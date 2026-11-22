@@ -1689,8 +1689,16 @@ impl App {
             });
         let max_lanes = graph_cache.max_lanes;
         let lane_step: f32 = 16.;
-        let graph_w: f32 = (56. + max_lanes.max(2) as f32 * lane_step).max(88.);
-        let ref_w: f32 = self.session.preferences.ref_col_width.clamp(90., 320.);
+        let auto_graph_w: f32 = (56. + max_lanes.max(2) as f32 * lane_step).max(88.);
+        let graph_w: f32 = if self.session.preferences.graph_col_width > 0.0 {
+            self.session.preferences.graph_col_width.clamp(72., 320.)
+        } else {
+            auto_graph_w
+        };
+        let ref_w: f32 = self.session.preferences.ref_col_width.clamp(80., 360.);
+        let author_w: f32 = self.session.preferences.author_col_width.clamp(70., 280.);
+        let date_w: f32 = self.session.preferences.date_col_width.clamp(70., 260.);
+        let sha_w: f32 = self.session.preferences.sha_col_width.clamp(56., 160.);
         let row_h: f32 = 26.;
         let mid_y: f32 = row_h / 2.;
         let lane_x = move |lane: usize| 28. + lane.min(7) as f32 * lane_step;
@@ -1699,74 +1707,124 @@ impl App {
         let show_author = self.session.preferences.show_col_author;
         let show_date = self.session.preferences.show_col_date;
         let show_sha = self.session.preferences.show_col_sha;
-        let title = row()
+        let visible_cols: Vec<crate::GraphColumn> =
+            crate::normalized_graph_columns(&self.session.preferences.graph_col_order)
+                .into_iter()
+                .filter(|c| match c {
+                    crate::GraphColumn::Ref => show_ref,
+                    crate::GraphColumn::Graph | crate::GraphColumn::Message => true,
+                    crate::GraphColumn::Author => show_author,
+                    crate::GraphColumn::Date => show_date,
+                    crate::GraphColumn::Sha => show_sha,
+                })
+                .collect();
+        let msg_pos = visible_cols
+            .iter()
+            .position(|&c| c == crate::GraphColumn::Message)
+            .unwrap_or(0);
+        let col_width = move |col: crate::GraphColumn| -> f32 {
+            match col {
+                crate::GraphColumn::Ref => ref_w,
+                crate::GraphColumn::Graph => graph_w,
+                crate::GraphColumn::Author => author_w,
+                crate::GraphColumn::Date => date_w,
+                crate::GraphColumn::Sha => sha_w,
+                crate::GraphColumn::Message => 0.0,
+            }
+        };
+        let mut title = row()
             .h(px(25.))
             .flex_shrink_0()
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(0x2d323c))
             .text_size(px(11.))
-            .text_color(rgb(MUTED))
-            .when(show_ref, |r| {
-                r.child(div().w(px(ref_w)).pl_4().child("BRANCH / TAG"))
-                    .child(self.v_resize_handle("resize-ref-col", ResizeTarget::RefCol, ref_w, cx))
-            })
-            .child(
-                div()
-                    .w(px(graph_w))
-                    .pl_2()
-                    .child("GRAPH"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .border_l_1()
-                    .border_color(rgb(BORDER))
-                    .pl_2()
-                    .child("COMMIT MESSAGE"),
-            )
-            .when(show_author, |r| {
-                r.child(
-                    div()
-                        .w(px(120.))
-                        .border_l_1()
-                        .border_color(rgb(BORDER))
-                        .pl_2()
-                        .child("AUTHOR"),
-                )
-            })
-            .when(show_date, |r| {
-                r.child(
-                    div()
-                        .w(px(136.))
-                        .border_l_1()
-                        .border_color(rgb(BORDER))
-                        .pl_2()
-                        .child("DATE"),
-                )
-            })
-            .when(show_sha, |r| {
-                r.child(
-                    div()
-                        .w(px(72.))
-                        .border_l_1()
-                        .border_color(rgb(BORDER))
-                        .pl_2()
-                        .child("SHA"),
-                )
-            })
-            .child(
-                simple("graph-cols-toggle", "", cx, |app| {
-                    app.graph_columns_open = !app.graph_columns_open;
+            .text_color(rgb(MUTED));
+        let drag_src_pos = self
+            .dragging_graph_col
+            .and_then(|src| visible_cols.iter().position(|&c| c == src));
+        for (pos, &col) in visible_cols.iter().enumerate() {
+            let is_dragging = self.dragging_graph_col == Some(col);
+            let is_drop_target = self.dragging_graph_col.is_some()
+                && !is_dragging
+                && self.hover_graph_col == Some(col);
+            let drop_on_left = is_drop_target && drag_src_pos.is_some_and(|sp| pos < sp);
+            let drop_on_right = is_drop_target && drag_src_pos.is_some_and(|sp| pos > sp);
+            let w = col_width(col);
+            if col != crate::GraphColumn::Message && pos > msg_pos {
+                title = title.child(self.v_resize_handle(
+                    col.resize_id(),
+                    ResizeTarget::GraphCol(col, true),
+                    w,
+                    cx,
+                ));
+            }
+            let mut hdr = div()
+                .id(col.header_id())
+                .h_full()
+                .flex()
+                .items_center()
+                .pl_2()
+                .pr_1()
+                .cursor_pointer()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .hover(|s| s.bg(rgb(0x282e3a)))
+                .when(is_dragging, |s| {
+                    s.bg(rgb(0x243b44)).text_color(rgb(TEAL))
                 })
-                .min_h(px(20.))
-                .px_2()
-                .child(icons::icon(
-                    "icons/settings.svg",
-                    13.,
-                    if self.graph_columns_open { TEAL } else { MUTED },
-                )),
-            );
+                .when(drop_on_left, |s| {
+                    s.border_l_2().border_color(rgb(TEAL)).bg(rgb(0x24323c))
+                })
+                .when(drop_on_right, |s| {
+                    s.border_r_2().border_color(rgb(TEAL)).bg(rgb(0x24323c))
+                })
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |app, _, _, cx| {
+                        app.dragging_graph_col = Some(col);
+                        app.hover_graph_col = Some(col);
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(move |app, ev: &gpui::MouseMoveEvent, _, cx| {
+                    if ev.pressed_button != Some(gpui::MouseButton::Left) {
+                        return;
+                    }
+                    if app.dragging_graph_col.is_some() && app.hover_graph_col != Some(col) {
+                        app.hover_graph_col = Some(col);
+                        cx.notify();
+                    }
+                }))
+                .child(col.header_label());
+            if col == crate::GraphColumn::Message {
+                hdr = hdr.flex_1().min_w_0();
+            } else {
+                hdr = hdr.w(px(w)).flex_shrink_0();
+            }
+            title = title.child(hdr);
+            if col != crate::GraphColumn::Message && pos < msg_pos {
+                title = title.child(self.v_resize_handle(
+                    col.resize_id(),
+                    ResizeTarget::GraphCol(col, false),
+                    w,
+                    cx,
+                ));
+            }
+        }
+        let title = title.child(
+            simple("graph-cols-toggle", "", cx, |app| {
+                app.graph_columns_open = !app.graph_columns_open;
+            })
+            .min_h(px(20.))
+            .px_2()
+            .child(icons::icon(
+                "icons/settings.svg",
+                13.,
+                if self.graph_columns_open { TEAL } else { MUTED },
+            )),
+        );
+        let visible_cols = std::rc::Rc::new(visible_cols);
         let solo_ids = self.solo_branch.as_ref().map(|(_, ids)| ids);
         let is_hidden_commit = |id: &str| {
             self.hidden_branches
@@ -1814,138 +1872,154 @@ impl App {
                     };
                     match item {
                         GraphListItem::Wip => {
-                            out.push(
-                                row()
-                                    .h(px(row_h))
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .bg(rgb(if wip { SELECTED } else { BACKGROUND }))
-                                    .hover(|s| s.bg(rgb(if wip { SELECTED } else { 0x242a35 })))
-                                    .when(show_ref, |r| r.child(div().w(px(ref_w + 3.)).flex_shrink_0()))
-                                    .child(
-                                        row()
-                                            .relative()
-                                            .w(px(graph_w))
-                                            .h_full()
-                                            .flex_shrink_0()
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .left(px(x0 - 1.))
-                                                    .top(px(mid_y))
-                                                    .bottom_0()
-                                                    .w(px(2.))
-                                                    .bg(rgb(TEAL)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .left(px(x0 - 9.))
-                                                    .top(px(mid_y - 9.))
-                                                    .size(px(18.))
-                                                    .rounded_full()
-                                                    .border_2()
-                                                    .border_color(rgb(TEAL))
-                                                    .bg(rgb(BACKGROUND))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        div()
-                                                            .size(px(10.))
-                                                            .rounded_full()
-                                                            .border_1()
-                                                            .border_color(rgb(0x3a6f70)),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("wip")
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .flex_1()
-                                            .h_full()
-                                            .pl_3()
-                                            .border_l_1()
-                                            .border_color(rgb(0x282d36))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|app, _, _, cx| {
-                                                app.editing = None;
-                                                app.working_tree();
-                                                cx.notify();
-                                            }))
-                                            .on_mouse_down(
-                                                gpui::MouseButton::Right,
-                                                cx.listener(|app, ev: &gpui::MouseDownEvent, _, cx| {
-                                                    app.editing = None;
-                                                    app.working_tree();
-                                                    app.commit_menu = None;
-                                                    app.file_menu = None;
-                                                    app.tab_menu = None;
-                                                    app.ref_menu = Some(RefContextMenu {
-                                                        kind: "WIP actions",
-                                                        value: "Working Directory".into(),
-                                                        x: f32::from(ev.position.x),
-                                                        y: f32::from(ev.position.y),
-                                                    });
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(
-                                                label("// WIP", MUTED)
-                                                    .px_2()
-                                                    .py(px(2.))
-                                                    .rounded_sm()
-                                                    .bg(rgb(0x202630))
-                                                    .border_1()
-                                                    .border_color(rgb(0x323a48))
-                                                    .font_family("Menlo")
-                                                    .text_size(px(11.)),
-                                            )
-                                            .when(!app.repo.files.is_empty(), |r| {
-                                                let mut added = 0usize;
-                                                let mut modified = 0usize;
-                                                let mut deleted = 0usize;
-                                                let mut renamed = 0usize;
-                                                for f in &app.repo.files {
-                                                    let code = if f.work != ' ' { f.work } else { f.index };
-                                                    match code {
-                                                        '?' | 'A' => added += 1,
-                                                        'D' => deleted += 1,
-                                                        'R' | 'C' => renamed += 1,
-                                                        _ => modified += 1,
-                                                    }
-                                                }
-                                                r.when(added > 0, |r| {
-                                                    r.child(
-                                                        label(format!("+ {added}"), GREEN)
-                                                            .text_size(px(12.)),
-                                                    )
-                                                })
-                                                .when(modified > 0, |r| {
-                                                    r.child(
-                                                        label(format!("✎ {modified}"), 0xe0b25c)
-                                                            .text_size(px(12.)),
-                                                    )
-                                                })
-                                                .when(deleted > 0, |r| {
-                                                    r.child(
-                                                        label(format!("− {deleted}"), 0xe87b7b)
-                                                            .text_size(px(12.)),
-                                                    )
-                                                })
-                                                .when(renamed > 0, |r| {
-                                                    r.child(
-                                                        label(format!("→ {renamed}"), TEAL)
-                                                            .text_size(px(12.)),
-                                                    )
-                                                })
-                                            }),
-                                    )
-                                    .into_any_element(),
-                            );
+                            let wip_graph = row()
+                                .relative()
+                                .w(px(graph_w + 3.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(x0 - 1.))
+                                        .top(px(mid_y))
+                                        .bottom_0()
+                                        .w(px(2.))
+                                        .bg(rgb(TEAL)),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(x0 - 9.))
+                                        .top(px(mid_y - 9.))
+                                        .size(px(18.))
+                                        .rounded_full()
+                                        .border_2()
+                                        .border_color(rgb(TEAL))
+                                        .bg(rgb(BACKGROUND))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .size(px(10.))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(rgb(0x3a6f70)),
+                                        ),
+                                );
+                            let wip_msg = div()
+                                .id("wip")
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .pl_3()
+                                .border_l_1()
+                                .border_color(rgb(0x282d36))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.editing = None;
+                                    app.working_tree();
+                                    cx.notify();
+                                }))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Right,
+                                    cx.listener(|app, ev: &gpui::MouseDownEvent, _, cx| {
+                                        app.editing = None;
+                                        app.working_tree();
+                                        app.commit_menu = None;
+                                        app.file_menu = None;
+                                        app.tab_menu = None;
+                                        app.ref_menu = Some(RefContextMenu {
+                                            kind: "WIP actions",
+                                            value: "Working Directory".into(),
+                                            x: f32::from(ev.position.x),
+                                            y: f32::from(ev.position.y),
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    label("// WIP", MUTED)
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_sm()
+                                        .bg(rgb(0x202630))
+                                        .border_1()
+                                        .border_color(rgb(0x323a48))
+                                        .font_family("Menlo")
+                                        .text_size(px(11.)),
+                                )
+                                .when(!app.repo.files.is_empty(), |r| {
+                                    let mut added = 0usize;
+                                    let mut modified = 0usize;
+                                    let mut deleted = 0usize;
+                                    let mut renamed = 0usize;
+                                    for f in &app.repo.files {
+                                        let code = if f.work != ' ' { f.work } else { f.index };
+                                        match code {
+                                            '?' | 'A' => added += 1,
+                                            'D' => deleted += 1,
+                                            'R' | 'C' => renamed += 1,
+                                            _ => modified += 1,
+                                        }
+                                    }
+                                    r.when(added > 0, |r| {
+                                        r.child(
+                                            label(format!("+ {added}"), GREEN)
+                                                .text_size(px(12.)),
+                                        )
+                                    })
+                                    .when(modified > 0, |r| {
+                                        r.child(
+                                            label(format!("✎ {modified}"), 0xe0b25c)
+                                                .text_size(px(12.)),
+                                        )
+                                    })
+                                    .when(deleted > 0, |r| {
+                                        r.child(
+                                            label(format!("− {deleted}"), 0xe87b7b)
+                                                .text_size(px(12.)),
+                                        )
+                                    })
+                                    .when(renamed > 0, |r| {
+                                        r.child(
+                                            label(format!("→ {renamed}"), TEAL)
+                                                .text_size(px(12.)),
+                                        )
+                                    })
+                                });
+                            let mut wip_graph_opt = Some(wip_graph);
+                            let mut wip_msg_opt = Some(wip_msg);
+                            let mut wip_row = row()
+                                .h(px(row_h))
+                                .w_full()
+                                .flex_shrink_0()
+                                .bg(rgb(if wip { SELECTED } else { BACKGROUND }))
+                                .hover(|s| s.bg(rgb(if wip { SELECTED } else { 0x242a35 })));
+                            for &col in visible_cols.iter() {
+                                match col {
+                                    crate::GraphColumn::Graph => {
+                                        if let Some(el) = wip_graph_opt.take() {
+                                            wip_row = wip_row.child(el);
+                                        }
+                                    }
+                                    crate::GraphColumn::Message => {
+                                        if let Some(el) = wip_msg_opt.take() {
+                                            wip_row = wip_row.child(el);
+                                        }
+                                    }
+                                    other => {
+                                        wip_row = wip_row.child(
+                                            div().w(px(col_width(other) + 3.)).flex_shrink_0(),
+                                        );
+                                    }
+                                }
+                            }
+                            out.push(wip_row.into_any_element());
                         }
                         GraphListItem::Stash(s_idx) => {
                             let Some(stash) = app.repo.stashes.get(s_idx) else {
@@ -1969,79 +2043,96 @@ impl App {
                                 .selected_stash
                                 .as_ref()
                                 .is_some_and(|(r, _)| r == &stash_ref);
-                            out.push(
+                            let mut stash_graph_opt = Some(
                                 row()
-                                    .id(("graph-stash", s_idx))
-                                    .h(px(row_h))
-                                    .w_full()
+                                    .relative()
+                                    .w(px(graph_w + 3.))
+                                    .h_full()
                                     .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .when(is_selected_stash, |s| s.bg(rgb(SELECTED)))
-                                    .hover(|s| s.bg(rgb(0x283140)))
-                                    .on_click(cx.listener(move |app, _, _, cx| {
-                                        app.select_stash(&stash_click);
-                                        cx.notify();
-                                    }))
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Right,
-                                        cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
-                                            app.commit_menu = None;
-                                            app.file_menu = None;
-                                            app.ref_menu = Some(RefContextMenu {
-                                                kind: "Stash actions",
-                                                value: stash_rclick.clone(),
-                                                x: f32::from(event.position.x),
-                                                y: f32::from(event.position.y) + 6.,
-                                            });
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .when(show_ref, |r| r.child(div().w(px(ref_w + 3.)).flex_shrink_0()))
+                                    .overflow_hidden()
                                     .child(
-                                        row()
-                                            .relative()
-                                            .w(px(graph_w))
-                                            .h_full()
-                                            .flex_shrink_0()
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .left(px(x0 - 1.))
-                                                    .top(px(mid_y))
-                                                    .bottom_0()
-                                                    .w(px(2.))
-                                                    .bg(rgb(TEAL)),
-                                            )
-                                            .child(
-                                                row()
-                                                    .absolute()
-                                                    .left(px(x0 - 8.))
-                                                    .top(px(mid_y - 8.))
-                                                    .size(px(16.))
-                                                    .justify_center()
-                                                    .rounded(px(4.))
-                                                    .border_1()
-                                                    .border_color(rgb(TEAL))
-                                                    .bg(rgb(0x1f2d34))
-                                                    .child(icons::icon("icons/stash.svg", 10., TEAL)),
-                                            ),
+                                        div()
+                                            .absolute()
+                                            .left(px(x0 - 1.))
+                                            .top(px(mid_y))
+                                            .bottom_0()
+                                            .w(px(2.))
+                                            .bg(rgb(TEAL)),
                                     )
                                     .child(
                                         row()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h_full()
-                                            .pl_3()
-                                            .border_l_1()
-                                            .border_color(rgb(0x282d36))
-                                            .child(
-                                                label(stash_msg, TEXT)
-                                                    .text_size(px(12. * app.zoom_scale()))
-                                                    .truncate(),
-                                            ),
-                                    )
-                                    .into_any_element(),
+                                            .absolute()
+                                            .left(px(x0 - 8.))
+                                            .top(px(mid_y - 8.))
+                                            .size(px(16.))
+                                            .justify_center()
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(rgb(TEAL))
+                                            .bg(rgb(0x1f2d34))
+                                            .child(icons::icon("icons/stash.svg", 10., TEAL)),
+                                    ),
                             );
+                            let mut stash_msg_opt = Some(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .pl_3()
+                                    .border_l_1()
+                                    .border_color(rgb(0x282d36))
+                                    .child(
+                                        label(stash_msg, TEXT)
+                                            .text_size(px(12. * app.zoom_scale()))
+                                            .truncate(),
+                                    ),
+                            );
+                            let mut stash_row = row()
+                                .id(("graph-stash", s_idx))
+                                .h(px(row_h))
+                                .w_full()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .when(is_selected_stash, |s| s.bg(rgb(SELECTED)))
+                                .hover(|s| s.bg(rgb(0x283140)))
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.select_stash(&stash_click);
+                                    cx.notify();
+                                }))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Right,
+                                    cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                                        app.commit_menu = None;
+                                        app.file_menu = None;
+                                        app.ref_menu = Some(RefContextMenu {
+                                            kind: "Stash actions",
+                                            value: stash_rclick.clone(),
+                                            x: f32::from(event.position.x),
+                                            y: f32::from(event.position.y) + 6.,
+                                        });
+                                        cx.notify();
+                                    }),
+                                );
+                            for &col in visible_cols.iter() {
+                                match col {
+                                    crate::GraphColumn::Graph => {
+                                        if let Some(el) = stash_graph_opt.take() {
+                                            stash_row = stash_row.child(el);
+                                        }
+                                    }
+                                    crate::GraphColumn::Message => {
+                                        if let Some(el) = stash_msg_opt.take() {
+                                            stash_row = stash_row.child(el);
+                                        }
+                                    }
+                                    other => {
+                                        stash_row = stash_row.child(
+                                            div().w(px(col_width(other) + 3.)).flex_shrink_0(),
+                                        );
+                                    }
+                                }
+                            }
+                            out.push(stash_row.into_any_element());
                         }
                         GraphListItem::Commit(index) => {
                             let Some(commit) = app.repo.commits.get(index) else {
@@ -2053,7 +2144,12 @@ impl App {
                             let lane = row_graph.lane;
                             let node_x = lane_x(lane);
                             let node_color = lane_color(lane);
-                            let mut rail = div().relative().w(px(graph_w)).h_full().flex_shrink_0();
+                            let mut rail = div()
+                                .relative()
+                                .w(px(graph_w + 3.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden();
 
                             // Vertical rails entering from above and continuing below.
                             // Skip straight stubs where a curved incoming/outgoing corner owns that half-rail.
@@ -2240,20 +2336,168 @@ impl App {
                             .find(|line| !line.is_empty())
                             .unwrap_or("")
                             .to_string();
-                        out.push(
+                        let mut ref_cell_opt = Some(
                             row()
-                                .id(("commit", index))
-                                .h(px(row_h))
-                                .w_full()
+                                .w(px(ref_w + 3.))
                                 .flex_shrink_0()
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(0x283140)))
-                                .when(app.selected == Some(index), |element| {
-                                    element.bg(rgb(SELECTED))
-                                })
-                                .when(app.compare_commit == Some(index), |element| {
-                                    element.bg(rgb(0x213a44))
-                                })
+                                .pl_2()
+                                .gap_1()
+                                .overflow_hidden()
+                                .when(has_refs, |cell| {
+                                    cell.children(ref_pills.into_iter().take(2).enumerate().map(
+                                        |(pill_idx, pill)| {
+                                            let kind = pill.kind;
+                                            let name = pill.name;
+                                            let (bg, fg, prefix) = match kind {
+                                                RefPillKind::Head => (0x245f6c, 0xf4ffff, "✓ "),
+                                                RefPillKind::Tag => (0x5c4820, 0xffe39e, ""),
+                                                RefPillKind::Branch => (0x2b3b52, 0xd0e2ff, ""),
+                                            };
+                                            let track = if matches!(
+                                                kind,
+                                                RefPillKind::Head | RefPillKind::Branch
+                                            ) {
+                                                app.repo.ahead_behind.get(&name).map(|(a, b)| {
+                                                    match (*a, *b) {
+                                                        (a, 0) => format!(" ↑{a}"),
+                                                        (0, b) => format!(" ↓{b}"),
+                                                        (a, b) => format!(" ↑{a} ↓{b}"),
+                                                    }
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            let is_remote = kind == RefPillKind::Branch
+                                                && !pill.has_local
+                                                && (pill.has_remote || app.repo.remote_branches.contains(&name));
+                                            let name_rclick = name.clone();
+                                            let name_dbl = name.clone();
+                                            row()
+                                                .id(("ref-pill", index * 4 + pill_idx))
+                                                .flex_shrink_0()
+                                                .gap(px(3.))
+                                                .bg(rgb(bg))
+                                                .border_1()
+                                                .border_color(rgb(if is_head_commit && kind == RefPillKind::Head {
+                                                    TEAL
+                                                } else {
+                                                    bg
+                                                }))
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded_sm()
+                                                .text_size(px(11.))
+                                                .cursor_pointer()
+                                                .when(kind == RefPillKind::Tag, |p| {
+                                                    p.child(icons::icon("icons/tag.svg", 10., fg))
+                                                })
+                                                .child(
+                                                    label(
+                                                        format!(
+                                                            "{prefix}{name}{}",
+                                                            track.as_deref().unwrap_or("")
+                                                        ),
+                                                        fg,
+                                                    )
+                                                    .whitespace_nowrap(),
+                                                )
+                                                .when(pill.has_local, |p| {
+                                                    p.child(icons::icon("icons/laptop.svg", 10., fg))
+                                                })
+                                                .when(pill.has_remote, |p| {
+                                                    p.child(icons::icon("icons/cloud.svg", 10., fg))
+                                                })
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Right,
+                                                    cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        app.commit_menu = None;
+                                                        app.file_menu = None;
+                                                        let menu_kind = match kind {
+                                                            RefPillKind::Tag => "Tag actions",
+                                                            RefPillKind::Branch if is_remote => {
+                                                                "Remote branch actions"
+                                                            }
+                                                            RefPillKind::Head | RefPillKind::Branch => {
+                                                                "Branch actions"
+                                                            }
+                                                        };
+                                                        app.ref_menu = Some(RefContextMenu {
+                                                            kind: menu_kind,
+                                                            value: name_rclick.clone(),
+                                                            x: f32::from(event.position.x),
+                                                            y: f32::from(event.position.y) + 6.,
+                                                        });
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                                                        if event.click_count >= 2 {
+                                                            cx.stop_propagation();
+                                                            match kind {
+                                                                RefPillKind::Tag => {
+                                                                    let tag_ref = format!("refs/tags/{name_dbl}");
+                                                                    app.action("Checkout tag", &["switch", "--detach", &tag_ref]);
+                                                                }
+                                                                RefPillKind::Branch if is_remote => {
+                                                                    app.checkout_remote_branch(&name_dbl);
+                                                                }
+                                                                RefPillKind::Branch => {
+                                                                    app.action("Checkout", &["checkout", &name_dbl]);
+                                                                }
+                                                                RefPillKind::Head => {}
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    }),
+                                                )
+                                        },
+                                    ))
+                                    .child(div().flex_1().h(px(2.)).bg(rgb(node_color)))
+                                }),
+                        );
+                        let mut rail_opt = Some(rail);
+                        let mut msg_cell_opt = Some(
+                            row()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .gap_2()
+                                .pl_3()
+                                .border_l_1()
+                                .border_color(rgb(0x282d36))
+                                .overflow_hidden()
+                                .child(
+                                    label(
+                                        commit.subject.clone(),
+                                        if commit.parents.len() > 1 { 0xa8b0be } else { TEXT },
+                                    )
+                                        .text_size(px(12. * app.zoom_scale()))
+                                        .whitespace_nowrap(),
+                                )
+                                .when(!body_preview.is_empty(), |r| {
+                                    r.child(
+                                        label(body_preview, MUTED)
+                                            .text_size(px(11. * app.zoom_scale()))
+                                            .truncate(),
+                                    )
+                                }),
+                        );
+                        let mut commit_row = row()
+                            .id(("commit", index))
+                            .h(px(row_h))
+                            .w_full()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x283140)))
+                            .when(app.selected == Some(index), |element| {
+                                element.bg(rgb(SELECTED))
+                            })
+                            .when(app.compare_commit == Some(index), |element| {
+                                element.bg(rgb(0x213a44))
+                            })
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
@@ -2285,188 +2529,58 @@ impl App {
                                     });
                                     cx.notify();
                                 }),
-                            )
-                            .when(show_ref, |r| {
-                                r.child(
-                                    row()
-                                        .w(px(ref_w + 3.))
-                                        .flex_shrink_0()
-                                        .pl_2()
-                                        .gap_1()
-                                        .overflow_hidden()
-                                        .when(has_refs, |cell| {
-                                            cell.children(ref_pills.into_iter().take(2).enumerate().map(
-                                                |(pill_idx, pill)| {
-                                                    let kind = pill.kind;
-                                                    let name = pill.name;
-                                                    let (bg, fg, prefix) = match kind {
-                                                        RefPillKind::Head => (0x245f6c, 0xf4ffff, "✓ "),
-                                                        RefPillKind::Tag => (0x5c4820, 0xffe39e, ""),
-                                                        RefPillKind::Branch => (0x2b3b52, 0xd0e2ff, ""),
-                                                    };
-                                                    let track = if matches!(
-                                                        kind,
-                                                        RefPillKind::Head | RefPillKind::Branch
-                                                    ) {
-                                                        app.repo.ahead_behind.get(&name).map(|(a, b)| {
-                                                            match (*a, *b) {
-                                                                (a, 0) => format!(" ↑{a}"),
-                                                                (0, b) => format!(" ↓{b}"),
-                                                                (a, b) => format!(" ↑{a} ↓{b}"),
-                                                            }
-                                                        })
-                                                    } else {
-                                                        None
-                                                    };
-                                                    let is_remote = kind == RefPillKind::Branch
-                                                        && !pill.has_local
-                                                        && (pill.has_remote || app.repo.remote_branches.contains(&name));
-                                                    let name_rclick = name.clone();
-                                                    let name_dbl = name.clone();
-                                                    row()
-                                                        .id(("ref-pill", index * 4 + pill_idx))
-                                                        .flex_shrink_0()
-                                                        .gap(px(3.))
-                                                        .bg(rgb(bg))
-                                                        .border_1()
-                                                        .border_color(rgb(if is_head_commit && kind == RefPillKind::Head {
-                                                            TEAL
-                                                        } else {
-                                                            bg
-                                                        }))
-                                                        .px_1p5()
-                                                        .py(px(1.))
-                                                        .rounded_sm()
-                                                        .text_size(px(11.))
-                                                        .cursor_pointer()
-                                                        .when(kind == RefPillKind::Tag, |p| {
-                                                            p.child(icons::icon("icons/tag.svg", 10., fg))
-                                                        })
-                                                        .child(
-                                                            label(
-                                                                format!(
-                                                                    "{prefix}{name}{}",
-                                                                    track.as_deref().unwrap_or("")
-                                                                ),
-                                                                fg,
-                                                            )
-                                                            .whitespace_nowrap(),
-                                                        )
-                                                        .when(pill.has_local, |p| {
-                                                            p.child(icons::icon("icons/laptop.svg", 10., fg))
-                                                        })
-                                                        .when(pill.has_remote, |p| {
-                                                            p.child(icons::icon("icons/cloud.svg", 10., fg))
-                                                        })
-                                                        .on_mouse_down(
-                                                            gpui::MouseButton::Right,
-                                                            cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
-                                                                cx.stop_propagation();
-                                                                app.commit_menu = None;
-                                                                app.file_menu = None;
-                                                                let menu_kind = match kind {
-                                                                    RefPillKind::Tag => "Tag actions",
-                                                                    RefPillKind::Branch if is_remote => {
-                                                                        "Remote branch actions"
-                                                                    }
-                                                                    RefPillKind::Head | RefPillKind::Branch => {
-                                                                        "Branch actions"
-                                                                    }
-                                                                };
-                                                                app.ref_menu = Some(RefContextMenu {
-                                                                    kind: menu_kind,
-                                                                    value: name_rclick.clone(),
-                                                                    x: f32::from(event.position.x),
-                                                                    y: f32::from(event.position.y) + 6.,
-                                                                });
-                                                                cx.notify();
-                                                            }),
-                                                        )
-                                                        .on_mouse_down(
-                                                            gpui::MouseButton::Left,
-                                                            cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
-                                                                if event.click_count >= 2 {
-                                                                    cx.stop_propagation();
-                                                                    match kind {
-                                                                        RefPillKind::Tag => {
-                                                                            let tag_ref = format!("refs/tags/{name_dbl}");
-                                                                            app.action("Checkout tag", &["switch", "--detach", &tag_ref]);
-                                                                        }
-                                                                        RefPillKind::Branch if is_remote => {
-                                                                            app.checkout_remote_branch(&name_dbl);
-                                                                        }
-                                                                        RefPillKind::Branch => {
-                                                                            app.action("Checkout", &["checkout", &name_dbl]);
-                                                                        }
-                                                                        RefPillKind::Head => {}
-                                                                    }
-                                                                    cx.notify();
-                                                                }
-                                                            }),
-                                                        )
-                                                },
-                                            ))
-                                            .child(div().flex_1().h(px(2.)).bg(rgb(node_color)))
-                                        }),
-                                )
-                            })
-                            .child(rail)
-                            .child(
-                                row()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .gap_2()
-                                    .pl_3()
-                                    .border_l_1()
-                                    .border_color(rgb(0x282d36))
-                                    .overflow_hidden()
-                                    .child(
-                                        label(
-                                            commit.subject.clone(),
-                                            if commit.parents.len() > 1 { 0xa8b0be } else { TEXT },
-                                        )
-                                            .text_size(px(12. * app.zoom_scale()))
-                                            .whitespace_nowrap(),
-                                    )
-                                    .when(!body_preview.is_empty(), |r| {
-                                        r.child(
-                                            label(body_preview, MUTED)
-                                                .text_size(px(11. * app.zoom_scale()))
-                                                .truncate(),
-                                        )
-                                    }),
-                            )
-                            .when(show_author, |r| {
-                                r.child(
-                                    label(commit.author.clone(), MUTED)
-                                        .w(px(120.))
-                                        .pl_2()
-                                        .text_size(px(11.))
-                                        .truncate(),
-                                )
-                            })
-                            .when(show_date, |r| {
-                                r.child(
-                                    label(commit.date.clone(), MUTED)
-                                        .w(px(136.))
-                                        .pl_2()
-                                        .text_size(px(11.))
-                                        .truncate(),
-                                )
-                            })
-                            .when(show_sha, |r| {
-                                let short_sha: String = commit.id.chars().take(7).collect();
-                                r.child(
-                                    label(short_sha, MUTED)
-                                        .w(px(72.))
-                                        .pl_2()
-                                        .font_family("Menlo")
-                                        .text_size(px(11.)),
-                                )
-                            })
-                            .into_any_element(),
-                        );
+                            );
+                        for &col in visible_cols.iter() {
+                            match col {
+                                crate::GraphColumn::Ref => {
+                                    if let Some(el) = ref_cell_opt.take() {
+                                        commit_row = commit_row.child(el);
+                                    }
+                                }
+                                crate::GraphColumn::Graph => {
+                                    if let Some(el) = rail_opt.take() {
+                                        commit_row = commit_row.child(el);
+                                    }
+                                }
+                                crate::GraphColumn::Message => {
+                                    if let Some(el) = msg_cell_opt.take() {
+                                        commit_row = commit_row.child(el);
+                                    }
+                                }
+                                crate::GraphColumn::Author => {
+                                    commit_row = commit_row.child(
+                                        label(commit.author.clone(), MUTED)
+                                            .w(px(author_w + 3.))
+                                            .flex_shrink_0()
+                                            .pl_2()
+                                            .text_size(px(11.))
+                                            .truncate(),
+                                    );
+                                }
+                                crate::GraphColumn::Date => {
+                                    commit_row = commit_row.child(
+                                        label(commit.date.clone(), MUTED)
+                                            .w(px(date_w + 3.))
+                                            .flex_shrink_0()
+                                            .pl_2()
+                                            .text_size(px(11.))
+                                            .truncate(),
+                                    );
+                                }
+                                crate::GraphColumn::Sha => {
+                                    let short_sha: String = commit.id.chars().take(7).collect();
+                                    commit_row = commit_row.child(
+                                        label(short_sha, MUTED)
+                                            .w(px(sha_w + 3.))
+                                            .flex_shrink_0()
+                                            .pl_2()
+                                            .font_family("Menlo")
+                                            .text_size(px(11.)),
+                                    );
+                                }
+                            }
+                        }
+                        out.push(commit_row.into_any_element());
                         }
                         GraphListItem::LoadMore => {
                             out.push(
@@ -2617,7 +2731,23 @@ impl App {
                             app.session.preferences.show_col_sha =
                                 !app.session.preferences.show_col_sha;
                             app.save();
-                        })),
+                        }))
+                        .child(spacer())
+                        .child(label("Drag headers to reorder", MUTED).text_size(px(10.5)))
+                        .child(outlined(
+                            simple("reset-graph-cols", "Reset Layout", cx, |app| {
+                                app.session.preferences.graph_col_order =
+                                    crate::default_graph_col_order();
+                                app.session.preferences.ref_col_width = 156.0;
+                                app.session.preferences.graph_col_width = 0.0;
+                                app.session.preferences.author_col_width = 120.0;
+                                app.session.preferences.date_col_width = 136.0;
+                                app.session.preferences.sha_col_width = 72.0;
+                                app.save();
+                            })
+                            .text_size(px(10.5)),
+                            false,
+                        )),
                 )
             })
             .child(history)
@@ -8460,9 +8590,32 @@ impl Render for App {
                         let delta = start - f32::from(event.position.y);
                         app.session.preferences.activity_height = (initial + delta).clamp(90., 420.);
                     }
-                    ResizeTarget::RefCol => {
-                        let delta = f32::from(event.position.x) - start;
-                        app.session.preferences.ref_col_width = (initial + delta).clamp(90., 320.);
+                    ResizeTarget::GraphCol(col, invert) => {
+                        let raw = f32::from(event.position.x) - start;
+                        let delta = if invert { -raw } else { raw };
+                        match col {
+                            crate::GraphColumn::Ref => {
+                                app.session.preferences.ref_col_width =
+                                    (initial + delta).clamp(80., 360.);
+                            }
+                            crate::GraphColumn::Graph => {
+                                app.session.preferences.graph_col_width =
+                                    (initial + delta).clamp(72., 320.);
+                            }
+                            crate::GraphColumn::Author => {
+                                app.session.preferences.author_col_width =
+                                    (initial + delta).clamp(70., 280.);
+                            }
+                            crate::GraphColumn::Date => {
+                                app.session.preferences.date_col_width =
+                                    (initial + delta).clamp(70., 260.);
+                            }
+                            crate::GraphColumn::Sha => {
+                                app.session.preferences.sha_col_width =
+                                    (initial + delta).clamp(56., 160.);
+                            }
+                            crate::GraphColumn::Message => {}
+                        }
                     }
                     ResizeTarget::PrefsSidebar => {
                         let delta = f32::from(event.position.x) - start;
@@ -8502,6 +8655,26 @@ impl Render for App {
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
+                    if let Some(src) = app.dragging_graph_col.take() {
+                        let target = app.hover_graph_col.take();
+                        if let Some(dst) = target {
+                            if src != dst {
+                                let mut order = crate::normalized_graph_columns(
+                                    &app.session.preferences.graph_col_order,
+                                );
+                                if let (Some(from_i), Some(to_i)) = (
+                                    order.iter().position(|&c| c == src),
+                                    order.iter().position(|&c| c == dst),
+                                ) {
+                                    let item = order.remove(from_i);
+                                    order.insert(to_i, item);
+                                    app.session.preferences.graph_col_order = order;
+                                    app.save();
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }
                     if app.dragging_diff_hscroll.take().is_some() {
                         cx.notify();
                     }

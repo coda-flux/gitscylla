@@ -181,6 +181,81 @@ fn default_activity_h() -> f32 {
 fn default_ref_col_w() -> f32 {
     156.0
 }
+fn default_author_col_w() -> f32 {
+    120.0
+}
+fn default_date_col_w() -> f32 {
+    136.0
+}
+fn default_sha_col_w() -> f32 {
+    72.0
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum GraphColumn {
+    Ref,
+    Graph,
+    Message,
+    Author,
+    Date,
+    Sha,
+}
+impl GraphColumn {
+    pub(crate) const DEFAULT_ORDER: [Self; 6] = [
+        Self::Ref,
+        Self::Graph,
+        Self::Message,
+        Self::Author,
+        Self::Date,
+        Self::Sha,
+    ];
+    pub(crate) fn header_label(self) -> &'static str {
+        match self {
+            Self::Ref => "BRANCH / TAG",
+            Self::Graph => "GRAPH",
+            Self::Message => "COMMIT MESSAGE",
+            Self::Author => "AUTHOR",
+            Self::Date => "DATE",
+            Self::Sha => "SHA",
+        }
+    }
+    pub(crate) fn resize_id(self) -> &'static str {
+        match self {
+            Self::Ref => "resize-col-ref",
+            Self::Graph => "resize-col-graph",
+            Self::Message => "resize-col-msg",
+            Self::Author => "resize-col-author",
+            Self::Date => "resize-col-date",
+            Self::Sha => "resize-col-sha",
+        }
+    }
+    pub(crate) fn header_id(self) -> &'static str {
+        match self {
+            Self::Ref => "hdr-col-ref",
+            Self::Graph => "hdr-col-graph",
+            Self::Message => "hdr-col-msg",
+            Self::Author => "hdr-col-author",
+            Self::Date => "hdr-col-date",
+            Self::Sha => "hdr-col-sha",
+        }
+    }
+}
+pub(crate) fn default_graph_col_order() -> Vec<GraphColumn> {
+    GraphColumn::DEFAULT_ORDER.to_vec()
+}
+pub(crate) fn normalized_graph_columns(order: &[GraphColumn]) -> Vec<GraphColumn> {
+    let mut out = Vec::with_capacity(6);
+    for &c in order {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    for c in GraphColumn::DEFAULT_ORDER {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
 fn default_prefs_sidebar_w() -> f32 {
     230.0
 }
@@ -244,7 +319,7 @@ pub(crate) enum ResizeTarget {
     Inspector,
     Terminal,
     Activity,
-    RefCol,
+    GraphCol(GraphColumn, bool),
     PrefsSidebar,
     CommitBox,
     UnstagedFiles,
@@ -344,6 +419,16 @@ pub(crate) struct Preferences {
     pub(crate) activity_height: f32,
     #[serde(default = "default_ref_col_w")]
     pub(crate) ref_col_width: f32,
+    #[serde(default)]
+    pub(crate) graph_col_width: f32,
+    #[serde(default = "default_author_col_w")]
+    pub(crate) author_col_width: f32,
+    #[serde(default = "default_date_col_w")]
+    pub(crate) date_col_width: f32,
+    #[serde(default = "default_sha_col_w")]
+    pub(crate) sha_col_width: f32,
+    #[serde(default = "default_graph_col_order")]
+    pub(crate) graph_col_order: Vec<GraphColumn>,
     #[serde(default = "default_prefs_sidebar_w")]
     pub(crate) prefs_sidebar_width: f32,
     #[serde(default = "default_commit_box_h")]
@@ -390,6 +475,11 @@ impl Default for Preferences {
             terminal_height: default_terminal_h(),
             activity_height: default_activity_h(),
             ref_col_width: default_ref_col_w(),
+            graph_col_width: 0.0,
+            author_col_width: default_author_col_w(),
+            date_col_width: default_date_col_w(),
+            sha_col_width: default_sha_col_w(),
+            graph_col_order: default_graph_col_order(),
             prefs_sidebar_width: default_prefs_sidebar_w(),
             commit_box_height: default_commit_box_h(),
             unstaged_height: default_unstaged_h(),
@@ -609,6 +699,8 @@ struct App {
     grep_results: Vec<(String, usize, String)>,
     file_filter: String,
     resizing: Option<(ResizeTarget, f32, f32)>,
+    dragging_graph_col: Option<GraphColumn>,
+    hover_graph_col: Option<GraphColumn>,
     dragging_diff_ruler: Option<(f32, f32)>,
     diff_hscroll: f32,
     dragging_diff_hscroll: Option<(f32, f32, f32)>,
@@ -767,6 +859,8 @@ impl App {
             grep_results: Vec::new(),
             file_filter: String::new(),
             resizing: None,
+            dragging_graph_col: None,
+            hover_graph_col: None,
             dragging_diff_ruler: None,
             diff_hscroll: 0.0,
             dragging_diff_hscroll: None,
@@ -3545,6 +3639,19 @@ mod app_tests {
         assert_eq!(PullMode::PullMerge.args(true), vec!["pull", "--no-rebase"]);
         assert_eq!(PullMode::PullFfOnly.args(true), vec!["pull", "--ff-only"]);
         assert_eq!(PullMode::PullRebase.args(true), vec!["pull", "--rebase"]);
+    }
+
+    #[test]
+    fn normalizes_graph_column_order_preserving_custom_positions() {
+        let custom = vec![GraphColumn::Sha, GraphColumn::Message, GraphColumn::Sha];
+        let norm = normalized_graph_columns(&custom);
+        assert_eq!(norm.len(), 6);
+        assert_eq!(norm[0], GraphColumn::Sha);
+        assert_eq!(norm[1], GraphColumn::Message);
+        assert!(norm.contains(&GraphColumn::Ref));
+        assert!(norm.contains(&GraphColumn::Graph));
+        assert!(norm.contains(&GraphColumn::Author));
+        assert!(norm.contains(&GraphColumn::Date));
     }
 
     #[test]
