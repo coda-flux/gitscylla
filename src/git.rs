@@ -709,6 +709,79 @@ pub fn object_size(root: &str, revision: &str, path: &str) -> Option<u64> {
     stdout.trim().parse::<u64>().ok()
 }
 
+/// Computes a fast, silent local fingerprint of a Git repository's working tree,
+/// index, HEAD, refs, stashes, pending operations, and (optionally) currently open file.
+/// Does not perform any network I/O and does not log to the live Git Console.
+pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
+    let run_silent = |args: &[&str]| -> Option<String> {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["-c", "core.quotepath=false"])
+            .args(args);
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let status = run_silent(&["status", "--porcelain=v1", "-uall", "--branch"])?;
+    let refs = run_silent(&[
+        "for-each-ref",
+        "--format=%(refname):%(objectname)",
+        "refs/heads",
+        "refs/remotes",
+        "refs/tags",
+        "refs/stash",
+    ])
+    .unwrap_or_default();
+    let head = run_silent(&["rev-parse", "--verify", "HEAD"]).unwrap_or_else(|| "UNBORN".into());
+    let git_dir = run_silent(&["rev-parse", "--git-dir"])
+        .map(|s| {
+            let p = std::path::PathBuf::from(s.trim());
+            if p.is_absolute() {
+                p
+            } else {
+                std::path::Path::new(root).join(p)
+            }
+        })
+        .unwrap_or_else(|| std::path::Path::new(root).join(".git"));
+    let mut ops = String::new();
+    for marker in [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+    ] {
+        if git_dir.join(marker).exists() {
+            ops.push_str(marker);
+            ops.push(',');
+        }
+    }
+    let open_meta = open_file
+        .filter(|p| !p.is_empty())
+        .and_then(|rel| std::fs::metadata(std::path::Path::new(root).join(rel)).ok())
+        .map(|m| {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{}:{secs}", m.len())
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "{}\x1e{}\x1e{}\x1e{}\x1e{}",
+        head.trim(),
+        ops,
+        open_meta,
+        status,
+        refs
+    ))
+}
+
 pub fn stash_commit(root: &str, stash_ref: &str) -> Result<Commit, String> {
     let (stdout, _) = git_output(
         root,
@@ -2251,6 +2324,44 @@ mod line_tests {
         let last = last.unwrap();
         assert_eq!(last.exit_code, 0);
         assert!(last.stdout.contains("git version"));
+    }
+
+    #[test]
+    fn repo_fingerprint_detects_external_edits_commits_and_branches() {
+        let dir = std::env::temp_dir().join(format!("gitscylla-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Tester"]).unwrap();
+        run(root, &["config", "user.email", "tester@example.com"]).unwrap();
+        std::fs::write(dir.join("note.txt"), "v1\n").unwrap();
+        run(root, &["add", "note.txt"]).unwrap();
+        run(root, &["commit", "-m", "init"]).unwrap();
+
+        let fp1 = repo_fingerprint(root, Some("note.txt")).unwrap();
+        assert!(
+            !console_entries()
+                .iter()
+                .any(|e| e.command.contains("status --porcelain=v1 -uall --branch")),
+            "fingerprint must not spam Git Console"
+        );
+
+        std::fs::write(dir.join("note.txt"), "v2 modified externally\n").unwrap();
+        let fp2 = repo_fingerprint(root, Some("note.txt")).unwrap();
+        assert_ne!(fp1, fp2, "external file edit must change fingerprint");
+
+        run(root, &["add", "note.txt"]).unwrap();
+        run(root, &["commit", "-m", "external commit"]).unwrap();
+        let fp3 = repo_fingerprint(root, Some("note.txt")).unwrap();
+        assert_ne!(fp2, fp3, "external commit must change fingerprint");
+
+        run(root, &["branch", "feature-ext"]).unwrap();
+        let fp4 = repo_fingerprint(root, Some("note.txt")).unwrap();
+        assert_ne!(fp3, fp4, "external branch creation must change fingerprint");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

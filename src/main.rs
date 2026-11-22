@@ -605,6 +605,9 @@ struct App {
     dragging_diff_ruler: Option<(f32, f32)>,
     ai_busy: bool,
     ai_show_key: bool,
+    last_repo_fingerprint: Option<(String, String)>,
+    last_sync_check: std::time::Instant,
+    bg_sync_rx: Option<mpsc::Receiver<(String, String, Option<git::Repo>)>>,
 }
 impl App {
     fn new(
@@ -755,6 +758,9 @@ impl App {
             dragging_diff_ruler: None,
             ai_busy: false,
             ai_show_key: false,
+            last_repo_fingerprint: None,
+            last_sync_check: std::time::Instant::now(),
+            bg_sync_rx: None,
         };
         app.prefs_initial_commits_text = app.session.preferences.initial_commits.to_string();
         let is_git_dir = |p: &str| {
@@ -1014,6 +1020,76 @@ impl App {
         if self.editing == Some(Field::Terminal) {
             self.editing = None;
         }
+    }
+
+    pub(crate) fn poll_bg_sync(&mut self) -> bool {
+        if let Some(rx) = &self.bg_sync_rx {
+            match rx.try_recv() {
+                Ok((root, fp, maybe_repo)) => {
+                    self.bg_sync_rx = None;
+                    if !self.real() || self.repo.root != root || self.task.is_some() {
+                        return false;
+                    }
+                    self.last_repo_fingerprint = Some((root, fp));
+                    if let Some(repo) = maybe_repo {
+                        let prev_selected_sha = self
+                            .selected
+                            .and_then(|i| self.repo.commits.get(i))
+                            .map(|c| c.id.clone());
+                        self.repo = repo;
+                        self.graph_cache = None;
+                        if let Some(sha) = prev_selected_sha {
+                            self.selected = self.repo.commits.iter().position(|c| c.id == sha);
+                        }
+                        if !self.file.is_empty()
+                            && self.selected.is_none()
+                            && self.selected_stash.is_none()
+                        {
+                            self.reload_current_diff();
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.bg_sync_rx = None;
+                }
+            }
+        }
+        if !self.real() || self.task.is_some() || self.shot.is_some() {
+            return false;
+        }
+        if self.last_sync_check.elapsed() < Duration::from_millis(1500) {
+            return false;
+        }
+        self.last_sync_check = std::time::Instant::now();
+        let root = self.repo.root.clone();
+        let prev_fp = self
+            .last_repo_fingerprint
+            .as_ref()
+            .filter(|(r, _)| r == &root)
+            .map(|(_, fp)| fp.clone());
+        let open_file = (!self.file.is_empty()).then(|| self.file.clone());
+        let limit = self
+            .session
+            .preferences
+            .initial_commits
+            .max(self.repo.commits.len())
+            .max(500);
+        let (tx, rx) = mpsc::channel();
+        self.bg_sync_rx = Some(rx);
+        std::thread::spawn(move || {
+            let Some(fp) = git::repo_fingerprint(&root, open_file.as_deref()) else {
+                return;
+            };
+            let loaded = match prev_fp {
+                Some(ref old) if old != &fp => git::load_with_history(&root, limit).ok(),
+                _ => None,
+            };
+            let _ = tx.send((root, fp, loaded));
+        });
+        false
     }
 
     fn poll_terminal(&mut self) -> bool {
@@ -1789,6 +1865,9 @@ impl App {
                             self.working_tree();
                         }
                         self.repo = repo;
+                        self.last_repo_fingerprint = None;
+                        self.bg_sync_rx = None;
+                        self.last_sync_check = std::time::Instant::now();
                         self.notice = format!("Showing {} commits", self.repo.commits.len());
                     }
                     Err(error) => {
@@ -1841,6 +1920,9 @@ impl App {
                             }
                         }
                         self.repo = repo;
+                        self.last_repo_fingerprint = None;
+                        self.bg_sync_rx = None;
+                        self.last_sync_check = std::time::Instant::now();
                         if matches!(
                             label.as_str(),
                             "Opening repository" | "Clone repository" | "Initialize repository"
@@ -1926,6 +2008,9 @@ impl App {
                             let operation_started = self.repo.pending_operation.is_none()
                                 && repo.pending_operation.is_some();
                             self.repo = repo;
+                        self.last_repo_fingerprint = None;
+                        self.bg_sync_rx = None;
+                        self.last_sync_check = std::time::Instant::now();
                             if operation_started || self.selected.is_some() {
                                 self.working_tree();
                             }

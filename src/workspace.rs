@@ -124,6 +124,9 @@ impl App {
                         if app.task.is_some() && app.poll() {
                             cx.notify();
                         }
+                        if app.poll_bg_sync() {
+                            cx.notify();
+                        }
                         if app.terminal_open && app.poll_terminal() {
                             cx.notify();
                         }
