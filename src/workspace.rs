@@ -6710,14 +6710,116 @@ impl App {
         self.input_field(field, placeholder, value, masked, true, cx)
     }
 
-    pub(crate) fn borderless_input(
+    fn field_text(&self, field: Field) -> Option<&str> {
+        match field {
+            Field::Filter => Some(self.ref_filter.as_str()),
+            Field::Summary => Some(self.summary.as_str()),
+            Field::Description => Some(self.description.as_str()),
+            Field::Name => Some(self.identity_name.as_str()),
+            Field::Email => Some(self.identity_email.as_str()),
+            Field::Value => self.dialog.as_ref().map(|d| d.value.as_str()),
+            Field::Extra => self.dialog.as_ref().map(|d| d.extra.as_str()),
+            Field::Merge => self.merge.as_ref().map(|(_, text)| text.as_str()),
+            Field::BranchSearch => Some(self.branch_search.as_str()),
+            Field::CommitSearch => Some(self.commit_search.as_str()),
+            Field::DiffSearch => Some(self.diff_search.as_str()),
+            Field::RepoSearch => Some(self.repo_search.as_str()),
+            Field::Terminal => None,
+            Field::DefaultBranch => Some(self.session.preferences.default_branch_name.as_str()),
+            Field::InitialCommits => Some(self.prefs_initial_commits_text.as_str()),
+            Field::TerminalShell => Some(self.session.preferences.terminal_shell.as_str()),
+            Field::SshKeyName => Some(self.ssh_key_name.as_str()),
+            Field::SigningKey => Some(self.gpg_signing_key.as_str()),
+            Field::PaletteQuery => Some(self.palette_query.as_str()),
+            Field::GitFlowName => Some(self.gitflow_name.as_str()),
+            Field::ConfigKey => Some(self.config_key_input.as_str()),
+            Field::ConfigVal => Some(self.config_val_input.as_str()),
+            Field::GrepQuery => Some(self.grep_query.as_str()),
+            Field::FileFilter => Some(self.file_filter.as_str()),
+            Field::StashMessage => Some(self.stash_message.as_str()),
+            Field::AiEndpoint => Some(self.session.preferences.ai.endpoint.as_str()),
+            Field::AiModel => Some(self.session.preferences.ai.model.as_str()),
+            Field::AiApiKey => Some(self.session.preferences.ai.api_key.as_str()),
+            Field::AiAgentCmd => Some(self.session.preferences.ai.agent_command.as_str()),
+            Field::AiAgentArgs => Some(self.session.preferences.ai.agent_args.as_str()),
+            Field::AiGlobalInstructions => {
+                Some(self.session.preferences.ai.global_instructions.as_str())
+            }
+            Field::AiCommitInstructions => {
+                Some(self.session.preferences.ai.commit_instructions.as_str())
+            }
+            Field::AiExplainInstructions => {
+                Some(self.session.preferences.ai.explain_instructions.as_str())
+            }
+        }
+    }
+
+    fn text_index_from_position(
+        layout: &gpui::TextLayout,
+        raw: &str,
+        masked: bool,
+        pos: gpui::Point<gpui::Pixels>,
+    ) -> usize {
+        if raw.is_empty() {
+            return 0;
+        }
+        let disp_idx = match layout.index_for_position(pos) {
+            Ok(i) | Err(i) => i,
+        };
+        if masked {
+            let char_ix = disp_idx / "•".len();
+            raw.char_indices()
+                .nth(char_ix)
+                .map_or(raw.len(), |(off, _)| off)
+        } else {
+            raw.floor_char_boundary(disp_idx.min(raw.len()))
+        }
+    }
+
+    fn word_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+        if s.is_empty() {
+            return (0, 0);
+        }
+        let idx = s.floor_char_boundary(idx.min(s.len()));
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let target_is_word = s[idx..]
+            .chars()
+            .next()
+            .or_else(|| s[..idx].chars().next_back())
+            .is_some_and(is_word);
+        let mut start = idx;
+        for (off, ch) in s[..idx].char_indices().rev() {
+            if is_word(ch) != target_is_word {
+                break;
+            }
+            start = off;
+        }
+        let mut end = idx;
+        for (rel, ch) in s[idx..].char_indices() {
+            if is_word(ch) != target_is_word {
+                break;
+            }
+            end = idx + rel + ch.len_utf8();
+        }
+        (start, end)
+    }
+
+    fn line_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+        let idx = s.floor_char_boundary(idx.min(s.len()));
+        let start = s[..idx].rfind('\n').map_or(0, |i| i + 1);
+        let end = s[idx..].find('\n').map_or(s.len(), |i| idx + i);
+        (start, end)
+    }
+
+    fn render_editable_text(
         &self,
         field: Field,
         placeholder: &'static str,
         raw_value: &str,
+        masked: bool,
         multiline: bool,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
+        scroll_handle: Option<ScrollHandle>,
+    ) -> (gpui::AnyElement, gpui::TextLayout) {
         let active = self.editing == Some(field);
         let raw_len = raw_value.len();
         let raw_cursor = raw_value.floor_char_boundary(self.cursor.min(raw_len));
@@ -6727,6 +6829,133 @@ impl App {
         let sel_end = raw_cursor.max(raw_anchor);
         let is_placeholder = raw_value.is_empty() && !active;
 
+        let display_text = if is_placeholder {
+            placeholder.to_string()
+        } else if masked {
+            "•".repeat(raw_value.chars().count())
+        } else {
+            raw_value.to_string()
+        };
+
+        let bullet_len = "•".len();
+        let disp_cursor = if masked {
+            raw_value[..raw_cursor].chars().count() * bullet_len
+        } else {
+            raw_cursor
+        };
+        let disp_sel_start = if masked {
+            raw_value[..sel_start].chars().count() * bullet_len
+        } else {
+            sel_start
+        };
+        let disp_sel_end = if masked {
+            raw_value[..sel_end].chars().count() * bullet_len
+        } else {
+            sel_end
+        };
+
+        let mut styled = gpui::StyledText::new(display_text);
+        if selected && disp_sel_start < disp_sel_end {
+            styled = styled.with_highlights([(
+                disp_sel_start..disp_sel_end,
+                gpui::HighlightStyle {
+                    color: Some(rgb(0xffffff).into()),
+                    background_color: Some(rgb(0x3b6396).into()),
+                    ..Default::default()
+                },
+            )]);
+        }
+        let text_layout = styled.layout().clone();
+        if active && !masked {
+            *self.active_text_layout.borrow_mut() = Some((field, text_layout.clone()));
+        }
+
+        let caret_layout = text_layout.clone();
+        let reveal_flag = self.reveal_cursor.clone();
+        let elem = div()
+            .relative()
+            .flex_shrink_0()
+            .when(multiline, |d| d.w_full().pb_2())
+            .when(!multiline, |d| d.min_w_full().pr_2().whitespace_nowrap())
+            .text_color(rgb(if is_placeholder { MUTED } else { TEXT }))
+            .child(styled)
+            .when(active, |d| {
+                d.child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let caret = if raw_len == 0 {
+                                let h = (bounds.size.height - px(2.)).clamp(px(12.), px(18.));
+                                gpui::Bounds::new(
+                                    gpui::point(bounds.origin.x, bounds.origin.y + px(1.)),
+                                    gpui::size(px(1.5), h),
+                                )
+                            } else {
+                                let line_h = caret_layout.line_height();
+                                let pos = caret_layout
+                                    .position_for_index(disp_cursor)
+                                    .unwrap_or(bounds.origin);
+                                gpui::Bounds::new(
+                                    gpui::point(pos.x, pos.y + px(1.)),
+                                    gpui::size(px(1.5), (line_h - px(2.)).max(px(12.))),
+                                )
+                            };
+                            if reveal_flag.replace(false) {
+                                if let Some(ref handle) = scroll_handle {
+                                    let vp = handle.bounds();
+                                    let old_off = handle.offset();
+                                    let max = handle.max_offset();
+                                    let mut off = old_off;
+                                    if multiline {
+                                        let pad = px(6.);
+                                        if caret.bottom() > vp.bottom() - pad {
+                                            off.y -= caret.bottom() - (vp.bottom() - pad);
+                                        } else if caret.top() < vp.top() + pad {
+                                            off.y += (vp.top() + pad) - caret.top();
+                                        }
+                                        off.y = off.y.clamp(-max.height, px(0.));
+                                    } else {
+                                        let pad = px(10.);
+                                        if caret.right() > vp.right() - pad {
+                                            off.x -= caret.right() - (vp.right() - pad);
+                                        } else if caret.left() < vp.left() + pad {
+                                            off.x += (vp.left() + pad) - caret.left();
+                                        }
+                                        off.x = off.x.clamp(-max.width, px(0.));
+                                    }
+                                    if off != old_off {
+                                        handle.set_offset(off);
+                                        window.refresh();
+                                    }
+                                }
+                            }
+                            if !selected {
+                                window.paint_quad(gpui::fill(caret, rgb(0x88b4ff)));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+            .into_any_element();
+
+        (elem, text_layout)
+    }
+
+    pub(crate) fn borderless_input(
+        &self,
+        field: Field,
+        placeholder: &'static str,
+        raw_value: &str,
+        multiline: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let scroll_handle = match field {
+            Field::Summary => Some(self.summary_scroll.clone()),
+            Field::Description => Some(self.description_scroll.clone()),
+            _ => None,
+        };
         let mut container = div()
             .id(placeholder)
             .flex()
@@ -6736,46 +6965,59 @@ impl App {
         container = if multiline {
             container.flex_col().items_start().overflow_y_scroll()
         } else {
-            container.items_center().overflow_hidden()
+            container.items_center().overflow_x_scroll()
         };
+        if let Some(ref handle) = scroll_handle {
+            container = container.track_scroll(handle);
+        }
 
-        let content: gpui::AnyElement = if is_placeholder {
-            label(placeholder, MUTED)
-                .when(!multiline, |l| l.whitespace_nowrap())
-                .into_any_element()
-        } else if selected {
-            let before = raw_value[..sel_start].to_string();
-            let mid = raw_value[sel_start..sel_end].to_string();
-            let after = raw_value[sel_end..].to_string();
-            div()
-                .flex()
-                .flex_wrap()
-                .w_full()
-                .when(!before.is_empty(), |d| d.child(label(before, TEXT)))
-                .child(label(mid, 0xffffff).bg(rgb(0x3b6396)).rounded(px(2.)))
-                .when(!after.is_empty(), |d| d.child(label(after, TEXT)))
-                .into_any_element()
-        } else if active {
-            let before = &raw_value[..raw_cursor];
-            let after = &raw_value[raw_cursor..];
-            label(format!("{before}│{after}"), TEXT)
-                .w_full()
-                .when(!multiline, |l| l.whitespace_nowrap())
-                .into_any_element()
-        } else {
-            label(raw_value.to_string(), TEXT)
-                .w_full()
-                .when(!multiline, |l| l.whitespace_nowrap())
-                .into_any_element()
-        };
+        let (content, text_layout) = self.render_editable_text(
+            field,
+            placeholder,
+            raw_value,
+            false,
+            multiline,
+            scroll_handle,
+        );
+        let raw_snapshot = raw_value.to_string();
 
-        container.child(content).on_click(cx.listener(move |app, _, window, cx| {
-            app.editing = Some(field);
-            app.cursor = raw_len;
-            app.selection_anchor = raw_len;
-            app.focus.focus(window);
-            cx.notify();
-        }))
+        container.child(content).on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |app, ev: &gpui::MouseDownEvent, window, cx| {
+                let idx = Self::text_index_from_position(
+                    &text_layout,
+                    &raw_snapshot,
+                    false,
+                    ev.position,
+                );
+                let was_active = app.editing == Some(field);
+                app.editing = Some(field);
+                if ev.click_count >= 3 {
+                    let (s, e) = if multiline {
+                        Self::line_bounds_at(&raw_snapshot, idx)
+                    } else {
+                        (0, raw_snapshot.len())
+                    };
+                    app.selection_anchor = s;
+                    app.cursor = e;
+                    app.dragging_text = None;
+                } else if ev.click_count == 2 {
+                    let (s, e) = Self::word_bounds_at(&raw_snapshot, idx);
+                    app.selection_anchor = s;
+                    app.cursor = e;
+                    app.dragging_text = None;
+                } else if ev.modifiers.shift && was_active {
+                    app.cursor = idx;
+                    app.dragging_text = Some((field, text_layout.clone(), false));
+                } else {
+                    app.cursor = idx;
+                    app.selection_anchor = idx;
+                    app.dragging_text = Some((field, text_layout.clone(), false));
+                }
+                app.focus.focus(window);
+                cx.notify();
+            }),
+        )
     }
 
     pub(crate) fn input_field(
@@ -6788,12 +7030,6 @@ impl App {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let active = self.editing == Some(field);
-        let raw_len = raw_value.len();
-        let raw_cursor = raw_value.floor_char_boundary(self.cursor.min(raw_len));
-        let raw_anchor = raw_value.floor_char_boundary(self.selection_anchor.min(raw_len));
-        let selected = active && raw_cursor != raw_anchor;
-        let sel_start = raw_cursor.min(raw_anchor);
-        let sel_end = raw_cursor.max(raw_anchor);
         let base = div()
             .id(placeholder)
             .flex()
@@ -6806,52 +7042,47 @@ impl App {
                 BORDER
             }))
             .bg(rgb(BACKGROUND))
-            .overflow_hidden();
-        let styled = if spacious {
+            .overflow_x_scroll();
+        let styled_box = if spacious {
             base.min_h(px(34.)).px_3().py_1p5().rounded_md()
         } else {
             base.min_h(px(22.)).px_1().rounded_sm()
         };
-        let content: gpui::AnyElement = if raw_value.is_empty() && !active {
-            label(placeholder, MUTED).into_any_element()
-        } else if masked {
-            let text = if active && !selected {
-                let before = raw_value[..raw_cursor].chars().count();
-                let after = raw_value[raw_cursor..].chars().count();
-                format!("{}│{}", "•".repeat(before), "•".repeat(after))
-            } else {
-                "•".repeat(raw_value.chars().count())
-            };
-            label(text, TEXT)
-                .when(selected, |t| t.bg(rgb(0x3b6396)))
-                .into_any_element()
-        } else if selected {
-            let before = raw_value[..sel_start].to_string();
-            let mid = raw_value[sel_start..sel_end].to_string();
-            let after = raw_value[sel_end..].to_string();
-            row()
-                .when(!before.is_empty(), |r| r.child(label(before, TEXT)))
-                .child(label(mid, 0xffffff).bg(rgb(0x3b6396)).rounded(px(2.)))
-                .when(!after.is_empty(), |r| r.child(label(after, TEXT)))
-                .into_any_element()
-        } else if active {
-            label(
-                format!("{}│{}", &raw_value[..raw_cursor], &raw_value[raw_cursor..]),
-                TEXT,
-            )
-            .into_any_element()
-        } else {
-            label(raw_value.to_string(), TEXT).into_any_element()
-        };
-        styled
-            .child(content)
-            .on_click(cx.listener(move |app, _, window, cx| {
+        let (content, text_layout) =
+            self.render_editable_text(field, placeholder, raw_value, masked, false, None);
+        let raw_snapshot = raw_value.to_string();
+        styled_box.child(content).on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |app, ev: &gpui::MouseDownEvent, window, cx| {
+                let idx = Self::text_index_from_position(
+                    &text_layout,
+                    &raw_snapshot,
+                    masked,
+                    ev.position,
+                );
+                let was_active = app.editing == Some(field);
                 app.editing = Some(field);
-                app.cursor = raw_len;
-                app.selection_anchor = raw_len;
+                if ev.click_count >= 3 {
+                    app.selection_anchor = 0;
+                    app.cursor = raw_snapshot.len();
+                    app.dragging_text = None;
+                } else if ev.click_count == 2 && !masked {
+                    let (s, e) = Self::word_bounds_at(&raw_snapshot, idx);
+                    app.selection_anchor = s;
+                    app.cursor = e;
+                    app.dragging_text = None;
+                } else if ev.modifiers.shift && was_active {
+                    app.cursor = idx;
+                    app.dragging_text = Some((field, text_layout.clone(), masked));
+                } else {
+                    app.cursor = idx;
+                    app.selection_anchor = idx;
+                    app.dragging_text = Some((field, text_layout.clone(), masked));
+                }
                 app.focus.focus(window);
                 cx.notify();
-            }))
+            }),
+        )
     }
 
     fn handle_escape(&mut self) -> bool {
@@ -7616,12 +7847,14 @@ impl App {
                         self.editing = Some(Field::Description);
                         self.cursor = self.description.len();
                         self.selection_anchor = self.cursor;
+                        self.reveal_cursor.set(true);
                         cx.notify();
                         return;
                     } else if field == Field::Description && key.modifiers.shift {
                         self.editing = Some(Field::Summary);
                         self.cursor = self.summary.len();
                         self.selection_anchor = self.cursor;
+                        self.reveal_cursor.set(true);
                         cx.notify();
                         return;
                     }
@@ -7630,9 +7863,11 @@ impl App {
                     self.editing = Some(Field::Description);
                     self.cursor = self.description.len();
                     self.selection_anchor = self.cursor;
+                    self.reveal_cursor.set(true);
                     cx.notify();
                     return;
                 }
+                self.reveal_cursor.set(true);
                 let mut insertion = None;
                 if command {
                     match key.key.as_str() {
@@ -7654,6 +7889,35 @@ impl App {
                             if !key.modifiers.shift {
                                 self.selection_anchor = self.cursor;
                             }
+                        }
+                        "up" => {
+                            self.cursor = 0;
+                            if !key.modifiers.shift {
+                                self.selection_anchor = self.cursor;
+                            }
+                        }
+                        "down" => {
+                            self.cursor = value.len();
+                            if !key.modifiers.shift {
+                                self.selection_anchor = self.cursor;
+                            }
+                        }
+                        "backspace" => {
+                            if selection.is_empty() {
+                                let line_start =
+                                    value[..cursor].rfind('\n').map_or(0, |index| index + 1);
+                                selection = line_start..cursor;
+                            }
+                            insertion = Some(String::new());
+                        }
+                        "delete" => {
+                            if selection.is_empty() {
+                                let line_end = value[cursor..]
+                                    .find('\n')
+                                    .map_or(value.len(), |index| cursor + index);
+                                selection = cursor..line_end;
+                            }
+                            insertion = Some(String::new());
                         }
                         "c" | "x" if !selection.is_empty() => {
                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -7701,39 +7965,73 @@ impl App {
                             }
                         }
                         "up" if multiline => {
-                            let line_start =
-                                value[..cursor].rfind('\n').map_or(0, |index| index + 1);
-                            let col = value[line_start..cursor].chars().count();
-                            if line_start > 0 {
-                                let prev_end = line_start - 1;
-                                let prev_start =
-                                    value[..prev_end].rfind('\n').map_or(0, |index| index + 1);
-                                self.cursor = value[prev_start..prev_end]
-                                    .char_indices()
-                                    .nth(col)
-                                    .map_or(prev_end, |(off, _)| prev_start + off);
+                            let visual_next = self
+                                .active_text_layout
+                                .borrow()
+                                .as_ref()
+                                .filter(|(f, _)| *f == field)
+                                .and_then(|(_, layout)| {
+                                    let pos = layout.position_for_index(cursor)?;
+                                    let line_h = layout.line_height();
+                                    let target = gpui::point(pos.x, pos.y - line_h * 0.5);
+                                    Some(Self::text_index_from_position(
+                                        layout, value, false, target,
+                                    ))
+                                });
+                            if let Some(next_idx) = visual_next {
+                                self.cursor = next_idx;
                             } else {
-                                self.cursor = 0;
+                                let line_start =
+                                    value[..cursor].rfind('\n').map_or(0, |index| index + 1);
+                                let col = value[line_start..cursor].chars().count();
+                                if line_start > 0 {
+                                    let prev_end = line_start - 1;
+                                    let prev_start =
+                                        value[..prev_end].rfind('\n').map_or(0, |index| index + 1);
+                                    self.cursor = value[prev_start..prev_end]
+                                        .char_indices()
+                                        .nth(col)
+                                        .map_or(prev_end, |(off, _)| prev_start + off);
+                                } else {
+                                    self.cursor = 0;
+                                }
                             }
                             if !key.modifiers.shift {
                                 self.selection_anchor = self.cursor;
                             }
                         }
                         "down" if multiline => {
-                            let line_start =
-                                value[..cursor].rfind('\n').map_or(0, |index| index + 1);
-                            let col = value[line_start..cursor].chars().count();
-                            if let Some(rel_nl) = value[cursor..].find('\n') {
-                                let next_start = cursor + rel_nl + 1;
-                                let next_end = value[next_start..]
-                                    .find('\n')
-                                    .map_or(value.len(), |rel| next_start + rel);
-                                self.cursor = value[next_start..next_end]
-                                    .char_indices()
-                                    .nth(col)
-                                    .map_or(next_end, |(off, _)| next_start + off);
+                            let visual_next = self
+                                .active_text_layout
+                                .borrow()
+                                .as_ref()
+                                .filter(|(f, _)| *f == field)
+                                .and_then(|(_, layout)| {
+                                    let pos = layout.position_for_index(cursor)?;
+                                    let line_h = layout.line_height();
+                                    let target = gpui::point(pos.x, pos.y + line_h * 1.5);
+                                    Some(Self::text_index_from_position(
+                                        layout, value, false, target,
+                                    ))
+                                });
+                            if let Some(next_idx) = visual_next {
+                                self.cursor = next_idx;
                             } else {
-                                self.cursor = value.len();
+                                let line_start =
+                                    value[..cursor].rfind('\n').map_or(0, |index| index + 1);
+                                let col = value[line_start..cursor].chars().count();
+                                if let Some(rel_nl) = value[cursor..].find('\n') {
+                                    let next_start = cursor + rel_nl + 1;
+                                    let next_end = value[next_start..]
+                                        .find('\n')
+                                        .map_or(value.len(), |rel| next_start + rel);
+                                    self.cursor = value[next_start..next_end]
+                                        .char_indices()
+                                        .nth(col)
+                                        .map_or(next_end, |(off, _)| next_start + off);
+                                } else {
+                                    self.cursor = value.len();
+                                }
                             }
                             if !key.modifiers.shift {
                                 self.selection_anchor = self.cursor;
@@ -8824,6 +9122,25 @@ impl Render for App {
                     }
                     return;
                 }
+                if let Some((field, layout, masked)) = app.dragging_text.clone() {
+                    if event.pressed_button != Some(gpui::MouseButton::Left) {
+                        app.dragging_text = None;
+                        return;
+                    }
+                    if let Some(text) = app.field_text(field) {
+                        let idx = Self::text_index_from_position(
+                            &layout,
+                            text,
+                            masked,
+                            event.position,
+                        );
+                        if app.cursor != idx {
+                            app.cursor = idx;
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 let Some((target, start, initial)) = app.resizing else {
                     return;
                 };
@@ -9024,6 +9341,9 @@ impl Render for App {
                                 }
                             }
                         }
+                        cx.notify();
+                    }
+                    if app.dragging_text.take().is_some() {
                         cx.notify();
                     }
                     if app.dragging_diff_hscroll.take().is_some() {
