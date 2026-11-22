@@ -4902,10 +4902,16 @@ impl App {
                                         .child(
                                             div()
                                                 .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
                                                 .pl_3()
-                                                .text_color(rgb(TEXT))
-                                                .whitespace_nowrap()
-                                                .child(styled),
+                                                .child(
+                                                    div()
+                                                        .ml(px(-app.diff_hscroll))
+                                                        .text_color(rgb(TEXT))
+                                                        .whitespace_nowrap()
+                                                        .child(styled),
+                                                ),
                                         )
                                         .into_any_element(),
                                 );
@@ -5099,9 +5105,15 @@ impl App {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_color(rgb(TEXT))
-                                            .whitespace_nowrap()
-                                            .child(styled),
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .ml(px(-app.diff_hscroll))
+                                                    .text_color(rgb(TEXT))
+                                                    .whitespace_nowrap()
+                                                    .child(styled),
+                                            ),
                                     )
                                     .into_any_element(),
                             );
@@ -5785,7 +5797,200 @@ impl App {
                                                 ),
                                         )
                                     })
-                                    .child(content),
+                                    .child({
+                                        let tab_sz = self.session.preferences.tab_size;
+                                        let max_chars = if let Some(Ok(lines)) = &self.blame_lines {
+                                            lines
+                                                .iter()
+                                                .map(|b| syntax::expand_tabs(&b.text, tab_sz).chars().count())
+                                                .max()
+                                                .unwrap_or(0)
+                                        } else if self.file_view {
+                                            self.file_contents
+                                                .as_ref()
+                                                .and_then(|r| r.as_ref().ok())
+                                                .map(|t| {
+                                                    t.lines()
+                                                        .map(|l| syntax::expand_tabs(l, tab_sz).chars().count())
+                                                        .max()
+                                                        .unwrap_or(0)
+                                                })
+                                                .unwrap_or(0)
+                                        } else {
+                                            data.max_line_chars
+                                        };
+                                        let char_w = 8.0 * code_zoom;
+                                        let visible_code_w = if self.blame_lines.is_some() {
+                                            420.0
+                                        } else if !self.file_view && layout != DiffLayout::Inline {
+                                            320.0
+                                        } else {
+                                            680.0
+                                        };
+                                        let content_px = max_chars as f32 * char_w + 48.0;
+                                        let max_hscroll = if wrap || self.binary_file.is_some() {
+                                            0.0
+                                        } else {
+                                            (content_px - visible_code_w).max(0.0)
+                                        };
+                                        let cur_hscroll = self.diff_hscroll.clamp(0.0, max_hscroll);
+                                        let track_w = 560.0_f32;
+                                        let thumb_frac = if content_px > 0.0 {
+                                            (visible_code_w / content_px).clamp(0.12, 0.92)
+                                        } else {
+                                            1.0
+                                        };
+                                        let thumb_w = (track_w * thumb_frac).max(36.0);
+                                        let travel = (track_w - thumb_w).max(1.0);
+                                        let thumb_left = if max_hscroll > 0.0 {
+                                            (cur_hscroll / max_hscroll) * travel
+                                        } else {
+                                            0.0
+                                        };
+                                        let scroll_entity = cx.entity();
+                                        column()
+                                            .relative()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .min_h_0()
+                                            .child(
+                                                gpui::canvas(
+                                                    |_, _, _| (),
+                                                    move |bounds, _, window, _| {
+                                                        let entity = scroll_entity.clone();
+                                                        window.on_mouse_event(
+                                                            move |ev: &gpui::ScrollWheelEvent, phase, _, cx| {
+                                                                if phase != gpui::DispatchPhase::Capture
+                                                                    || !bounds.contains(&ev.position)
+                                                                {
+                                                                    return;
+                                                                }
+                                                                let stop = entity.update(cx, |app, cx| {
+                                                                    if app.session.preferences.word_wrap
+                                                                        || max_hscroll <= 0.0
+                                                                    {
+                                                                        return false;
+                                                                    }
+                                                                    let (raw_dx, raw_dy) = match ev.delta {
+                                                                        gpui::ScrollDelta::Pixels(p) => {
+                                                                            (f32::from(p.x), f32::from(p.y))
+                                                                        }
+                                                                        gpui::ScrollDelta::Lines(l) => {
+                                                                            (l.x * 28.0, l.y * 28.0)
+                                                                        }
+                                                                    };
+                                                                    if ev.modifiers.shift {
+                                                                        let dx = if raw_dx.abs() > 0.01 {
+                                                                            raw_dx
+                                                                        } else {
+                                                                            raw_dy
+                                                                        };
+                                                                        if dx.abs() > 0.01 {
+                                                                            app.diff_hscroll =
+                                                                                (app.diff_hscroll - dx)
+                                                                                    .clamp(0.0, max_hscroll);
+                                                                            cx.notify();
+                                                                        }
+                                                                        return true;
+                                                                    }
+                                                                    let now = std::time::Instant::now();
+                                                                    if matches!(ev.touch_phase, gpui::TouchPhase::Started)
+                                                                        || app.diff_scroll_axis.is_some_and(|(_, t)| {
+                                                                            now.duration_since(t)
+                                                                                > Duration::from_millis(180)
+                                                                        })
+                                                                    {
+                                                                        app.diff_scroll_axis = None;
+                                                                    }
+                                                                    let locked_horiz = match app.diff_scroll_axis {
+                                                                        Some((is_h, _)) => {
+                                                                            app.diff_scroll_axis = Some((is_h, now));
+                                                                            is_h
+                                                                        }
+                                                                        None => {
+                                                                            if raw_dx.abs() < 0.5 && raw_dy.abs() < 0.5
+                                                                            {
+                                                                                return false;
+                                                                            }
+                                                                            let is_h =
+                                                                                raw_dx.abs() > raw_dy.abs() * 1.15;
+                                                                            app.diff_scroll_axis = Some((is_h, now));
+                                                                            is_h
+                                                                        }
+                                                                    };
+                                                                    if matches!(ev.touch_phase, gpui::TouchPhase::Ended) {
+                                                                        app.diff_scroll_axis = None;
+                                                                    }
+                                                                    if locked_horiz {
+                                                                        if raw_dx.abs() > 0.01 {
+                                                                            app.diff_hscroll =
+                                                                                (app.diff_hscroll - raw_dx)
+                                                                                    .clamp(0.0, max_hscroll);
+                                                                            cx.notify();
+                                                                        }
+                                                                        true
+                                                                    } else {
+                                                                        false
+                                                                    }
+                                                                });
+                                                                if stop {
+                                                                    cx.stop_propagation();
+                                                                }
+                                                            },
+                                                        );
+                                                    },
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            )
+                                            .child(content)
+                                            .when(max_hscroll > 0.0, |col| {
+                                                col.child(
+                                                    row()
+                                                        .id("diff-hscroll-bar")
+                                                        .h(px(12.))
+                                                        .w_full()
+                                                        .flex_shrink_0()
+                                                        .px_2()
+                                                        .bg(rgb(0x1a1e27))
+                                                        .border_t_1()
+                                                        .border_color(rgb(BORDER))
+                                                        .child(
+                                                            div()
+                                                                .relative()
+                                                                .w(px(track_w))
+                                                                .h(px(8.))
+                                                                .rounded_full()
+                                                                .bg(rgb(0x232834))
+                                                                .cursor_pointer()
+                                                                .child(
+                                                                    div()
+                                                                        .id("diff-hscroll-thumb")
+                                                                        .absolute()
+                                                                        .top_0()
+                                                                        .left(px(thumb_left))
+                                                                        .w(px(thumb_w))
+                                                                        .h(px(8.))
+                                                                        .rounded_full()
+                                                                        .bg(rgb(0x4c566a))
+                                                                        .hover(|s| s.bg(rgb(0x6b7a94)))
+                                                                        .on_mouse_down(
+                                                                            gpui::MouseButton::Left,
+                                                                            cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                                                                                cx.stop_propagation();
+                                                                                app.dragging_diff_hscroll = Some((
+                                                                                    f32::from(ev.position.x),
+                                                                                    cur_hscroll,
+                                                                                    max_hscroll,
+                                                                                ));
+                                                                                cx.notify();
+                                                                            }),
+                                                                        ),
+                                                                ),
+                                                        ),
+                                                )
+                                            })
+                                    }),
                             ),
                     ),
             )
@@ -6045,15 +6250,22 @@ impl App {
                 .child(
                     div()
                         .flex_1()
-                        .text_color(rgb(TEXT))
-                        .when(!self.session.preferences.word_wrap, |l| l.whitespace_nowrap())
-                        .child(syntax::styled_line_with_state_and_bg(
-                            syntax::expand_tabs(value.as_ref(), tab_sz),
-                            &self.file,
-                            syntax_on,
-                            &mut state,
-                            inline_bg,
-                        )),
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT))
+                                .when(!self.session.preferences.word_wrap, |l| {
+                                    l.ml(px(-self.diff_hscroll)).whitespace_nowrap()
+                                })
+                                .child(syntax::styled_line_with_state_and_bg(
+                                    syntax::expand_tabs(value.as_ref(), tab_sz),
+                                    &self.file,
+                                    syntax_on,
+                                    &mut state,
+                                    inline_bg,
+                                )),
+                        ),
                 )
                 .when_some(stage, |line, target| {
                     let btn_label = if reverse { "Unstage line" } else { "Stage line" };
@@ -6724,6 +6936,30 @@ impl App {
                 cx.notify();
             }
             return;
+        }
+        if self.editing.is_none()
+            && !self.settings
+            && !self.file.is_empty()
+            && self.dialog.is_none()
+            && !self.palette_open
+            && !self.session.preferences.word_wrap
+            && !key.modifiers.platform
+            && !key.modifiers.control
+            && !key.modifiers.alt
+        {
+            match key.key.as_str() {
+                "right" => {
+                    self.diff_hscroll = (self.diff_hscroll + 64.0).min(8000.0);
+                    cx.notify();
+                    return;
+                }
+                "left" => {
+                    self.diff_hscroll = (self.diff_hscroll - 64.0).max(0.0);
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
         }
         if self.editing.is_none()
             && !self.settings
@@ -8062,6 +8298,13 @@ impl Render for App {
                 .flatten()
                 .max()
                 .unwrap_or(rows.len());
+            let max_line_chars = rows
+                .iter()
+                .flat_map(|(a, b)| [a.as_ref().map(|c| c.1.as_ref()), b.as_ref().map(|c| c.1.as_ref())])
+                .flatten()
+                .map(|s| syntax::expand_tabs(s, self.session.preferences.tab_size).chars().count())
+                .max()
+                .unwrap_or(0);
             let total_rows = rows.len();
             let bucket_count = total_rows.clamp(1, 96);
             let mut ruler_buckets = Vec::with_capacity(bucket_count);
@@ -8098,6 +8341,7 @@ impl Render for App {
                 hunk_headers,
                 changes: diff_change_indices(comparison),
                 max_line_no,
+                max_line_chars,
                 ruler_buckets,
             }));
         }
@@ -8161,6 +8405,17 @@ impl Render for App {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::keys))
             .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, _, cx| {
+                if let Some((start_x, initial_h, max_h)) = app.dragging_diff_hscroll {
+                    if event.pressed_button != Some(gpui::MouseButton::Left) {
+                        app.dragging_diff_hscroll = None;
+                        return;
+                    }
+                    let delta_x = f32::from(event.position.x) - start_x;
+                    let scale = (max_h / 420.0).max(1.0);
+                    app.diff_hscroll = (initial_h + delta_x * scale).clamp(0.0, max_h);
+                    cx.notify();
+                    return;
+                }
                 if let Some((top_y, bottom_y)) = app.dragging_diff_ruler {
                     if event.pressed_button != Some(gpui::MouseButton::Left) {
                         app.dragging_diff_ruler = None;
@@ -8247,6 +8502,9 @@ impl Render for App {
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
+                    if app.dragging_diff_hscroll.take().is_some() {
+                        cx.notify();
+                    }
                     if app.dragging_diff_ruler.take().is_some() {
                         cx.notify();
                     }
@@ -8885,6 +9143,7 @@ pub(super) struct ComparisonData {
     hunk_headers: Vec<String>,
     changes: std::collections::HashMap<(bool, usize), usize>,
     max_line_no: usize,
+    max_line_chars: usize,
     ruler_buckets: Vec<(usize, u32)>,
 }
 

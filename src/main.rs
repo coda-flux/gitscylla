@@ -610,6 +610,9 @@ struct App {
     file_filter: String,
     resizing: Option<(ResizeTarget, f32, f32)>,
     dragging_diff_ruler: Option<(f32, f32)>,
+    diff_hscroll: f32,
+    dragging_diff_hscroll: Option<(f32, f32, f32)>,
+    diff_scroll_axis: Option<(bool, std::time::Instant)>,
     ai_busy: bool,
     ai_show_key: bool,
     ai_fetching_models: bool,
@@ -765,6 +768,9 @@ impl App {
             file_filter: String::new(),
             resizing: None,
             dragging_diff_ruler: None,
+            diff_hscroll: 0.0,
+            dragging_diff_hscroll: None,
+            diff_scroll_axis: None,
             ai_busy: false,
             ai_show_key: false,
             ai_fetching_models: false,
@@ -2472,6 +2478,7 @@ impl App {
         self.comparison_hunk = None;
         self.comparison_data = None;
         self.diff_scroll = ScrollHandle::new();
+        self.diff_hscroll = 0.0;
         self.file_view = false;
         self.whitespace_diff = None;
         self.file_contents = None;
