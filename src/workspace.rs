@@ -2314,18 +2314,22 @@ impl App {
                                 .justify_center()
                                 .child(div().size(px(5.)).rounded_full().bg(rgb(TEXT)))
                         } else {
+                            let avatar_seed = if !commit.author_email.is_empty() {
+                                commit.author_email.as_str()
+                            } else {
+                                commit.author.as_str()
+                            };
                             div()
                                 .size(px(18.))
                                 .rounded_full()
+                                .overflow_hidden()
                                 .border_2()
                                 .border_color(rgb(node_color))
-                                .bg(rgb(author_color(&commit.author)))
+                                .bg(rgb(0xf0f2f5))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_color(rgb(0xf0faf6))
-                                .text_size(px(9.))
-                                .child(commit.author.chars().next().unwrap_or('•').to_string())
+                                .child(identicon_avatar(avatar_seed, 14., true))
                         };
                         let node_el = div()
                             .id(("graph-node", index))
@@ -3209,16 +3213,20 @@ impl App {
                         .child(
                             row()
                                 .gap_2()
-                                .child(
-                                    row()
+                                .child({
+                                    let avatar_seed = if !commit.author_email.is_empty() {
+                                        commit.author_email.as_str()
+                                    } else {
+                                        commit.author.as_str()
+                                    };
+                                    div()
                                         .size(px(36.))
-                                        .justify_center()
-                                        .bg(rgb(author_color(&commit.author)))
+                                        .flex_shrink_0()
                                         .rounded_md()
-                                        .child(
-                                            commit.author.chars().next().unwrap_or('•').to_string(),
-                                        ),
-                                )
+                                        .overflow_hidden()
+                                        .bg(rgb(0xf0f2f5))
+                                        .child(identicon_avatar(avatar_seed, 36., false))
+                                })
                                 .child(
                                     column()
                                         .flex_1()
@@ -3256,19 +3264,13 @@ impl App {
                                     row()
                                         .gap_2()
                                         .child(
-                                            row()
+                                            div()
                                                 .size(px(36.))
-                                                .justify_center()
-                                                .bg(rgb(author_color(&commit.committer)))
+                                                .flex_shrink_0()
                                                 .rounded_md()
-                                                .child(
-                                                    commit
-                                                        .committer
-                                                        .chars()
-                                                        .next()
-                                                        .unwrap_or('•')
-                                                        .to_string(),
-                                                ),
+                                                .overflow_hidden()
+                                                .bg(rgb(0xf0f2f5))
+                                                .child(identicon_avatar(&commit.committer, 36., false)),
                                         )
                                         .child(
                                             column()
@@ -9826,6 +9828,21 @@ impl Render for App {
                                     .child(
                                         row()
                                             .gap_1p5()
+                                            .child({
+                                                let avatar_seed = if !commit.author_email.is_empty()
+                                                {
+                                                    commit.author_email.as_str()
+                                                } else {
+                                                    commit.author.as_str()
+                                                };
+                                                div()
+                                                    .size(px(18.))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .overflow_hidden()
+                                                    .bg(rgb(0xf0f2f5))
+                                                    .child(identicon_avatar(avatar_seed, 18., true))
+                                            })
                                             .child(
                                                 label(commit.author.clone(), TEXT)
                                                     .text_size(px(12.))
@@ -9945,6 +9962,64 @@ fn author_color(author: &str) -> u32 {
         .bytes()
         .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
     PALETTE[hash % PALETTE.len()]
+}
+
+fn identicon_avatar(seed: &str, size_px: f32, circular: bool) -> Div {
+    const IDENTICON_PALETTE: [u32; 8] = [
+        0x6ed4b2, // mint
+        0x6ea8f5, // sky blue
+        0xa882f2, // lavender
+        0xeb9863, // coral orange
+        0xe879a8, // rose pink
+        0x76cc7e, // leaf green
+        0x5cc5db, // cyan
+        0xe0b956, // warm gold
+    ];
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.trim().to_ascii_lowercase().bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let fg = IDENTICON_PALETTE[(hash as usize) % IDENTICON_PALETTE.len()];
+    let mut bits = ((hash >> 8) & 0x7fff) as u16;
+    if bits.count_ones() < 5 {
+        bits |= 0b010_111_010_101_010;
+    }
+    div().size(px(size_px)).child(
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                // Keep the 5x5 grid strictly inside the inscribed square of a circle (1 - 1/sqrt(2))/2 ≈ 0.146 -> 0.19 with margin.
+                let pad_frac = if circular { 0.19 } else { 0.14 };
+                let pad_x = w * pad_frac;
+                let pad_y = h * pad_frac;
+                let cell_w = (w - pad_x * 2.0) / 5.0;
+                let cell_h = (h - pad_y * 2.0) / 5.0;
+                let ox = f32::from(bounds.origin.x) + pad_x;
+                let oy = f32::from(bounds.origin.y) + pad_y;
+                for row_i in 0..5usize {
+                    for col_i in 0..5usize {
+                        let mirror_col = if col_i < 3 { col_i } else { 4 - col_i };
+                        let bit_idx = row_i * 3 + mirror_col;
+                        if (bits >> bit_idx) & 1 == 1 {
+                            let x0 = ox + col_i as f32 * cell_w;
+                            let y0 = oy + row_i as f32 * cell_h;
+                            window.paint_quad(gpui::fill(
+                                gpui::Bounds::new(
+                                    gpui::point(px(x0), px(y0)),
+                                    gpui::size(px(cell_w + 0.35), px(cell_h + 0.35)),
+                                ),
+                                rgb(fg),
+                            ));
+                        }
+                    }
+                }
+            },
+        )
+        .size_full(),
+    )
 }
 
 fn lane_color(lane: usize) -> u32 {
