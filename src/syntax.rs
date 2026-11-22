@@ -1,0 +1,971 @@
+use gpui::{rgb, HighlightStyle, SharedString, StyledText};
+use std::ops::Range;
+
+const KEYWORD: u32 = 0xc678dd;
+const TYPE: u32 = 0xe5c07b;
+const FUNCTION: u32 = 0x61afef;
+const MACRO: u32 = 0x56b6c2;
+const STRING: u32 = 0x98c379;
+const NUMBER: u32 = 0xd19a66;
+const COMMENT: u32 = 0x6c7788;
+const KEY: u32 = 0xe06c75;
+const OPERATOR: u32 = 0x56b6c2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HighlightState {
+    #[default]
+    Normal,
+    TripleSingle,
+    TripleDouble,
+    BlockComment,
+    HtmlComment,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Rust,
+    Python,
+    JsTs,
+    CLike,
+    Json,
+    TomlYaml,
+    Shell,
+    Markup,
+    Markdown,
+    Sql,
+    Plain,
+}
+
+fn detect_lang(path: &str) -> Lang {
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "rs" => Lang::Rust,
+        "py" | "pyi" => Lang::Python,
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => Lang::JsTs,
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "m" | "mm" | "java" | "cs" | "go" | "swift"
+        | "kt" | "kts" => Lang::CLike,
+        "json" | "jsonc" => Lang::Json,
+        "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" => Lang::TomlYaml,
+        "sh" | "bash" | "zsh" | "fish" => Lang::Shell,
+        "html" | "htm" | "xml" | "svg" | "css" | "scss" => Lang::Markup,
+        "md" | "markdown" => Lang::Markdown,
+        "sql" => Lang::Sql,
+        _ => Lang::Plain,
+    }
+}
+
+pub fn expand_tabs(text: &str, tab_size: usize) -> String {
+    let width = tab_size.clamp(1, 16);
+    if !text.contains('\t') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut col = 0usize;
+    for ch in text.chars() {
+        if ch == '\t' {
+            let spaces = width - (col % width);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else {
+            out.push(ch);
+            col += 1;
+        }
+    }
+    out
+}
+
+pub fn intraline_diff_ranges(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
+    if old == new || old.is_empty() || new.is_empty() {
+        return (None, None);
+    }
+    let old_chars: Vec<(usize, char)> = old.char_indices().collect();
+    let new_chars: Vec<(usize, char)> = new.char_indices().collect();
+    let mut prefix = 0usize;
+    while prefix < old_chars.len()
+        && prefix < new_chars.len()
+        && old_chars[prefix].1 == new_chars[prefix].1
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (old_chars.len() - prefix)
+        && suffix < (new_chars.len() - prefix)
+        && old_chars[old_chars.len() - 1 - suffix].1 == new_chars[new_chars.len() - 1 - suffix].1
+    {
+        suffix += 1;
+    }
+    // Only highlight intra-line changes when the lines share some common context
+    if prefix + suffix < 3 {
+        return (None, None);
+    }
+    let old_start = if prefix < old_chars.len() {
+        old_chars[prefix].0
+    } else {
+        old.len()
+    };
+    let old_end = if suffix == 0 {
+        old.len()
+    } else {
+        old_chars[old_chars.len() - suffix].0
+    };
+    let new_start = if prefix < new_chars.len() {
+        new_chars[prefix].0
+    } else {
+        new.len()
+    };
+    let new_end = if suffix == 0 {
+        new.len()
+    } else {
+        new_chars[new_chars.len() - suffix].0
+    };
+    (
+        (old_start < old_end).then_some(old_start..old_end),
+        (new_start < new_end).then_some(new_start..new_end),
+    )
+}
+
+pub fn styled_line_with_state(
+    text: impl Into<SharedString>,
+    path: &str,
+    enabled: bool,
+    state: &mut HighlightState,
+) -> StyledText {
+    styled_line_with_state_and_bg(text, path, enabled, state, None)
+}
+
+pub fn styled_line_with_state_and_bg(
+    text: impl Into<SharedString>,
+    path: &str,
+    enabled: bool,
+    state: &mut HighlightState,
+    bg_highlight: Option<(Range<usize>, u32)>,
+) -> StyledText {
+    let text: SharedString = text.into();
+    if text.is_empty() {
+        return StyledText::new(text);
+    }
+    let spans = if enabled {
+        highlight_line_with_state(text.as_ref(), path, state)
+    } else {
+        Vec::new()
+    };
+    let Some((bg_range, bg_color)) = bg_highlight.filter(|(r, _)| r.start < r.end && r.end <= text.len()) else {
+        if spans.is_empty() {
+            return StyledText::new(text);
+        }
+        return StyledText::new(text).with_highlights(spans.into_iter().map(|(range, color)| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(rgb(color).into()),
+                    ..Default::default()
+                },
+            )
+        }));
+    };
+
+    // Merge syntax foreground colors with the intra-line background highlight into sorted, non-overlapping spans.
+    let mut points = Vec::with_capacity(spans.len() * 2 + 2);
+    points.push(bg_range.start);
+    points.push(bg_range.end);
+    for (r, _) in &spans {
+        points.push(r.start);
+        points.push(r.end);
+    }
+    points.sort_unstable();
+    points.dedup();
+
+    let mut merged: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for win in points.windows(2) {
+        let (a, b) = (win[0], win[1]);
+        if a >= b {
+            continue;
+        }
+        let fg = spans
+            .iter()
+            .find(|(r, _)| r.start <= a && b <= r.end)
+            .map(|(_, c)| rgb(*c).into());
+        let bg = (bg_range.start <= a && b <= bg_range.end).then(|| rgb(bg_color).into());
+        if fg.is_some() || bg.is_some() {
+            merged.push((
+                a..b,
+                HighlightStyle {
+                    color: fg,
+                    background_color: bg,
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    if merged.is_empty() {
+        StyledText::new(text)
+    } else {
+        StyledText::new(text).with_highlights(merged)
+    }
+}
+
+pub fn highlight_line_with_state(
+    line: &str,
+    path: &str,
+    state: &mut HighlightState,
+) -> Vec<(Range<usize>, u32)> {
+    let lang = detect_lang(path);
+    match lang {
+        Lang::Markdown => highlight_markdown(line),
+        Lang::Json => highlight_json(line),
+        Lang::TomlYaml => highlight_toml_yaml(line),
+        Lang::Markup => highlight_markup_with_state(line, state),
+        _ => highlight_code_with_state(line, lang, state),
+    }
+}
+
+#[cfg(test)]
+pub fn highlight_line(line: &str, path: &str) -> Vec<(Range<usize>, u32)> {
+    let mut state = HighlightState::Normal;
+    highlight_line_with_state(line, path, &mut state)
+}
+
+fn highlight_markdown(line: &str) -> Vec<(Range<usize>, u32)> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        return vec![(0..line.len(), FUNCTION)];
+    }
+    if trimmed.starts_with("```") {
+        return vec![(0..line.len(), COMMENT)];
+    }
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'`' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            out.push((start..i, STRING));
+        } else if line[i..].starts_with("http://") || line[i..].starts_with("https://") {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b')' && bytes[i] != b']' {
+                i += 1;
+            }
+            out.push((start..i, MACRO));
+        } else if line[i..].starts_with("**") {
+            let start = i;
+            if let Some(end_rel) = line[i + 2..].find("**") {
+                i = i + 2 + end_rel + 2;
+                out.push((start..i, TYPE));
+            } else {
+                i += 2;
+            }
+        } else {
+            i += line[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    out
+}
+
+fn highlight_json(line: &str) -> Vec<(Range<usize>, u32)> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                out.push((i..bytes.len(), COMMENT));
+                break;
+            }
+            b'"' => {
+                let start = i;
+                i = scan_string(bytes, i, b'"');
+                let rest = line[i..].trim_start();
+                let color = if rest.starts_with(':') { KEY } else { STRING };
+                out.push((start..i, color));
+            }
+            b'0'..=b'9' | b'-' if bytes[i] != b'-' || bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
+                {
+                    i += 1;
+                }
+                out.push((start..i, NUMBER));
+            }
+            b'a'..=b'z' => {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                if matches!(&line[start..i], "true" | "false" | "null") {
+                    out.push((start..i, NUMBER));
+                }
+            }
+            _ => i += line[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    out
+}
+
+fn highlight_toml_yaml(line: &str) -> Vec<(Range<usize>, u32)> {
+    let trimmed = line.trim_start();
+    let lead = line.len() - trimmed.len();
+    if trimmed.starts_with('#') {
+        return vec![(lead..line.len(), COMMENT)];
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return vec![(lead..line.len(), TYPE)];
+    }
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = lead;
+    // Highlight leading key before '=' or ':'
+    let key_start = i;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'.'))
+    {
+        i += 1;
+    }
+    if i > key_start {
+        let rest = line[i..].trim_start();
+        if rest.starts_with('=') || rest.starts_with(':') {
+            out.push((key_start..i, KEY));
+        } else {
+            i = key_start;
+        }
+    }
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                out.push((i..bytes.len(), COMMENT));
+                break;
+            }
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                let start = i;
+                i = scan_string(bytes, i, q);
+                out.push((start..i, STRING));
+            }
+            b'0'..=b'9' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_')) {
+                    i += 1;
+                }
+                out.push((start..i, NUMBER));
+            }
+            b'a'..=b'z' | b'A'..=b'Z' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if matches!(&line[start..i], "true" | "false" | "null" | "yes" | "no") {
+                    out.push((start..i, NUMBER));
+                }
+            }
+            _ => i += line[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    out
+}
+
+fn highlight_markup_with_state(line: &str, state: &mut HighlightState) -> Vec<(Range<usize>, u32)> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    if *state == HighlightState::HtmlComment {
+        if let Some(end_rel) = line.find("-->") {
+            let end = end_rel + 3;
+            out.push((0..end, COMMENT));
+            *state = HighlightState::Normal;
+            i = end;
+        } else {
+            return vec![(0..bytes.len(), COMMENT)];
+        }
+    } else if *state == HighlightState::BlockComment {
+        if let Some(end_rel) = line.find("*/") {
+            let end = end_rel + 2;
+            out.push((0..end, COMMENT));
+            *state = HighlightState::Normal;
+            i = end;
+        } else {
+            return vec![(0..bytes.len(), COMMENT)];
+        }
+    }
+    while i < bytes.len() {
+        if line[i..].starts_with("<!--") {
+            if let Some(end_rel) = line[i + 4..].find("-->") {
+                let end = i + 4 + end_rel + 3;
+                out.push((i..end, COMMENT));
+                i = end;
+                continue;
+            } else {
+                out.push((i..bytes.len(), COMMENT));
+                *state = HighlightState::HtmlComment;
+                break;
+            }
+        }
+        if line[i..].starts_with("/*") {
+            if let Some(end_rel) = line[i + 2..].find("*/") {
+                let end = i + 2 + end_rel + 2;
+                out.push((i..end, COMMENT));
+                i = end;
+                continue;
+            } else {
+                out.push((i..bytes.len(), COMMENT));
+                *state = HighlightState::BlockComment;
+                break;
+            }
+        }
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                let start = i;
+                i = scan_string(bytes, i, q);
+                out.push((start..i, STRING));
+            }
+            b'<' => {
+                let start = i;
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'/' {
+                    i += 1;
+                }
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_')) {
+                    i += 1;
+                }
+                out.push((start..i, KEY));
+            }
+            b'>' => {
+                out.push((i..i + 1, KEY));
+                i += 1;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_')) {
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b'=') || bytes.get(i) == Some(&b':') {
+                    out.push((start..i, NUMBER));
+                }
+            }
+            _ => i += line[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    out
+}
+
+fn python_string_prefix_len(bytes: &[u8], i: usize) -> Option<usize> {
+    let is_prefix = |b: u8| matches!(b, b'r' | b'R' | b'u' | b'U' | b'b' | b'B' | b'f' | b'F');
+    if i + 1 < bytes.len() && is_prefix(bytes[i]) {
+        if matches!(bytes[i + 1], b'\'' | b'"') {
+            return Some(1);
+        }
+        if i + 2 < bytes.len() && is_prefix(bytes[i + 1]) && matches!(bytes[i + 2], b'\'' | b'"') {
+            return Some(2);
+        }
+    }
+    None
+}
+
+fn find_triple_quote(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+    let mut i = start;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote && bytes[i + 1] == quote && bytes[i + 2] == quote {
+            return Some(i + 3);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn highlight_code_with_state(
+    line: &str,
+    lang: Lang,
+    state: &mut HighlightState,
+) -> Vec<(Range<usize>, u32)> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let hash_comments = matches!(lang, Lang::Python | Lang::Shell);
+    let slash_comments = matches!(lang, Lang::Rust | Lang::JsTs | Lang::CLike | Lang::Plain);
+    let dash_comments = lang == Lang::Sql;
+
+    match *state {
+        HighlightState::TripleSingle | HighlightState::TripleDouble => {
+            let q = if *state == HighlightState::TripleSingle {
+                b'\''
+            } else {
+                b'"'
+            };
+            if let Some(end) = find_triple_quote(bytes, 0, q) {
+                out.push((0..end, STRING));
+                *state = HighlightState::Normal;
+                i = end;
+            } else {
+                if !bytes.is_empty() {
+                    out.push((0..bytes.len(), STRING));
+                }
+                return out;
+            }
+        }
+        HighlightState::BlockComment => {
+            if let Some(end_rel) = line.find("*/") {
+                let end = end_rel + 2;
+                out.push((0..end, COMMENT));
+                *state = HighlightState::Normal;
+                i = end;
+            } else {
+                if !bytes.is_empty() {
+                    out.push((0..bytes.len(), COMMENT));
+                }
+                return out;
+            }
+        }
+        HighlightState::Normal | HighlightState::HtmlComment => {}
+    }
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comments
+        if slash_comments && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            out.push((i..bytes.len(), COMMENT));
+            break;
+        }
+        if slash_comments && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            if let Some(end_rel) = line[i + 2..].find("*/") {
+                i = i + 2 + end_rel + 2;
+                out.push((start..i, COMMENT));
+            } else {
+                out.push((start..bytes.len(), COMMENT));
+                *state = HighlightState::BlockComment;
+                break;
+            }
+            continue;
+        }
+        if hash_comments && b == b'#' {
+            out.push((i..bytes.len(), COMMENT));
+            break;
+        }
+        if dash_comments && b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            out.push((i..bytes.len(), COMMENT));
+            break;
+        }
+        // Rust attributes / Python decorators / C preprocessor
+        if (lang == Lang::Rust && b == b'#' && bytes.get(i + 1) == Some(&b'['))
+            || (lang == Lang::CLike && b == b'#' && line[..i].trim().is_empty())
+        {
+            out.push((i..bytes.len(), MACRO));
+            break;
+        }
+        if matches!(lang, Lang::Python | Lang::JsTs | Lang::CLike) && b == b'@' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.')) {
+                i += 1;
+            }
+            out.push((start..i, MACRO));
+            continue;
+        }
+        // Python prefixed strings and triple-quoted docstrings (''' / """)
+        if lang == Lang::Python {
+            let prefix_len = python_string_prefix_len(bytes, i).unwrap_or(0);
+            let q_pos = i + prefix_len;
+            if q_pos < bytes.len() && matches!(bytes[q_pos], b'\'' | b'"') {
+                let q = bytes[q_pos];
+                let start = i;
+                if bytes.get(q_pos..q_pos + 3) == Some(&[q, q, q]) {
+                    if let Some(end) = find_triple_quote(bytes, q_pos + 3, q) {
+                        out.push((start..end, STRING));
+                        i = end;
+                    } else {
+                        out.push((start..bytes.len(), STRING));
+                        *state = if q == b'\'' {
+                            HighlightState::TripleSingle
+                        } else {
+                            HighlightState::TripleDouble
+                        };
+                        break;
+                    }
+                } else {
+                    i = scan_string(bytes, q_pos, q);
+                    out.push((start..i, STRING));
+                }
+                continue;
+            }
+        }
+        // Strings & char literals
+        if b == b'"' || (b == b'`' && lang == Lang::JsTs) || (b == b'\'' && lang != Lang::Rust) {
+            let start = i;
+            i = scan_string(bytes, i, b);
+            out.push((start..i, STRING));
+            continue;
+        }
+        if b == b'\'' && lang == Lang::Rust {
+            // Distinguish char literal 'a' / '\n' from lifetime 'a
+            let start = i;
+            if bytes.get(i + 1) == Some(&b'\\') {
+                i = scan_string(bytes, i, b'\'');
+                out.push((start..i, STRING));
+                continue;
+            } else if bytes.get(i + 2) == Some(&b'\'') {
+                i += 3;
+                out.push((start..i, STRING));
+                continue;
+            } else {
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.push((start..i, MACRO));
+                continue;
+            }
+        }
+        // Numbers
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
+            {
+                i += 1;
+            }
+            out.push((start..i, NUMBER));
+            continue;
+        }
+        // Identifiers, keywords, types, functions, macros
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            if lang == Lang::Rust && bytes.get(i) == Some(&b'!') {
+                i += 1;
+                out.push((start..i, MACRO));
+            } else if is_literal_constant(word) {
+                out.push((start..i, NUMBER));
+            } else if is_keyword(word, lang) {
+                out.push((start..i, KEYWORD));
+            } else if is_builtin_type(word, lang)
+                || word.chars().next().is_some_and(char::is_uppercase)
+            {
+                out.push((start..i, TYPE));
+            } else if bytes.get(i) == Some(&b'(') {
+                out.push((start..i, FUNCTION));
+            }
+            continue;
+        }
+        // Multi-char operators
+        if matches!(b, b'-' | b'=' | b':' | b'!' | b'<' | b'>')
+            && bytes
+                .get(i + 1)
+                .is_some_and(|&n| matches!(n, b'>' | b'=' | b':'))
+        {
+            out.push((i..i + 2, OPERATOR));
+            i += 2;
+            continue;
+        }
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out
+}
+
+fn scan_string(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn is_literal_constant(word: &str) -> bool {
+    matches!(
+        word,
+        "true" | "false" | "True" | "False" | "None" | "null" | "nil" | "undefined" | "NULL"
+    )
+}
+
+fn is_keyword(word: &str, lang: Lang) -> bool {
+    match lang {
+        Lang::Rust => matches!(
+            word,
+            "as" | "async"
+                | "await"
+                | "break"
+                | "const"
+                | "continue"
+                | "crate"
+                | "dyn"
+                | "else"
+                | "enum"
+                | "extern"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "self"
+                | "static"
+                | "struct"
+                | "super"
+                | "trait"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
+        ),
+        Lang::Python => matches!(
+            word,
+            "and" | "as"
+                | "assert"
+                | "async"
+                | "await"
+                | "break"
+                | "class"
+                | "continue"
+                | "def"
+                | "del"
+                | "elif"
+                | "else"
+                | "except"
+                | "finally"
+                | "for"
+                | "from"
+                | "global"
+                | "if"
+                | "import"
+                | "in"
+                | "is"
+                | "lambda"
+                | "nonlocal"
+                | "not"
+                | "or"
+                | "pass"
+                | "raise"
+                | "return"
+                | "try"
+                | "while"
+                | "with"
+                | "yield"
+        ),
+        Lang::JsTs => matches!(
+            word,
+            "async" | "await"
+                | "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "export"
+                | "extends"
+                | "finally"
+                | "for"
+                | "from"
+                | "function"
+                | "if"
+                | "implements"
+                | "import"
+                | "in"
+                | "instanceof"
+                | "interface"
+                | "let"
+                | "new"
+                | "of"
+                | "private"
+                | "protected"
+                | "public"
+                | "readonly"
+                | "return"
+                | "static"
+                | "switch"
+                | "this"
+                | "throw"
+                | "try"
+                | "type"
+                | "typeof"
+                | "var"
+                | "void"
+                | "while"
+                | "yield"
+        ),
+        Lang::Sql => matches!(
+            word.to_ascii_uppercase().as_str(),
+            "SELECT" | "FROM" | "WHERE" | "JOIN" | "LEFT" | "RIGHT" | "INNER" | "ON" | "AS"
+                | "AND" | "OR" | "NOT" | "IN" | "INSERT" | "INTO" | "VALUES" | "UPDATE" | "SET"
+                | "DELETE" | "CREATE" | "TABLE" | "DROP" | "ORDER" | "BY" | "GROUP" | "LIMIT"
+        ),
+        Lang::Shell => matches!(
+            word,
+            "if" | "then" | "else" | "elif" | "fi" | "for" | "while" | "do" | "done" | "case"
+                | "esac" | "in" | "function" | "local" | "export" | "return" | "exit"
+        ),
+        _ => matches!(
+            word,
+            "if" | "else"
+                | "for"
+                | "while"
+                | "return"
+                | "break"
+                | "continue"
+                | "switch"
+                | "case"
+                | "default"
+                | "struct"
+                | "enum"
+                | "class"
+                | "interface"
+                | "func"
+                | "fn"
+                | "def"
+                | "let"
+                | "var"
+                | "const"
+                | "static"
+                | "public"
+                | "private"
+                | "protected"
+                | "package"
+                | "import"
+                | "try"
+                | "catch"
+                | "throw"
+                | "new"
+                | "void"
+                | "auto"
+                | "type"
+                | "defer"
+                | "go"
+        ),
+    }
+}
+
+fn is_builtin_type(word: &str, lang: Lang) -> bool {
+    match lang {
+        Lang::Rust => matches!(
+            word,
+            "bool" | "char" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8"
+                | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" | "Self"
+        ),
+        Lang::Python => matches!(
+            word,
+            "int" | "float" | "str" | "bool" | "list" | "dict" | "set" | "tuple" | "bytes"
+                | "self"
+        ),
+        Lang::JsTs => matches!(word, "string" | "number" | "boolean" | "any" | "unknown" | "never"),
+        _ => matches!(word, "int" | "long" | "float" | "double" | "char" | "bool" | "string" | "size_t"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlights_rust_tokens_individually() {
+        let line = r#"pub fn greet(name: &str) -> usize { println!("hi"); 42 } // ok"#;
+        let spans = highlight_line(line, "src/main.rs");
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "pub" && *c == KEYWORD));
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "fn" && *c == KEYWORD));
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "greet" && *c == FUNCTION));
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "str" && *c == TYPE));
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "println!" && *c == MACRO));
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "\"hi\"" && *c == STRING));
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "42" && *c == NUMBER));
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "// ok" && *c == COMMENT));
+    }
+
+    #[test]
+    fn highlights_json_keys_and_values() {
+        let line = r#"  "version": 1, "active": true, "name": "GitScylla""#;
+        let spans = highlight_line(line, "package.json");
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "\"version\"" && *c == KEY));
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "1" && *c == NUMBER));
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "true" && *c == NUMBER));
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "\"GitScylla\"" && *c == STRING));
+    }
+
+    #[test]
+    fn highlights_python_multiline_triple_quote_docstrings() {
+        let lines = [
+            "def solve(x):",
+            "    '''First line with for and class keywords",
+            "    second line with None and 123",
+            "    closing line'''",
+            "    return x + 1",
+        ];
+        let mut state = HighlightState::Normal;
+        let s0 = highlight_line_with_state(lines[0], "day1.py", &mut state);
+        assert_eq!(state, HighlightState::Normal);
+        assert!(s0.iter().any(|(r, c)| &lines[0][r.clone()] == "def" && *c == KEYWORD));
+
+        let s1 = highlight_line_with_state(lines[1], "day1.py", &mut state);
+        assert_eq!(state, HighlightState::TripleSingle);
+        assert_eq!(s1, vec![(4..lines[1].len(), STRING)]);
+
+        let s2 = highlight_line_with_state(lines[2], "day1.py", &mut state);
+        assert_eq!(state, HighlightState::TripleSingle);
+        assert_eq!(s2, vec![(0..lines[2].len(), STRING)]);
+
+        let s3 = highlight_line_with_state(lines[3], "day1.py", &mut state);
+        assert_eq!(state, HighlightState::Normal);
+        assert_eq!(s3, vec![(0..lines[3].len(), STRING)]);
+
+        let s4 = highlight_line_with_state(lines[4], "day1.py", &mut state);
+        assert_eq!(state, HighlightState::Normal);
+        assert!(s4.iter().any(|(r, c)| &lines[4][r.clone()] == "return" && *c == KEYWORD));
+        assert!(s4.iter().any(|(r, c)| &lines[4][r.clone()] == "1" && *c == NUMBER));
+    }
+
+    #[test]
+    fn expands_tabs_to_configured_tab_stops() {
+        assert_eq!(expand_tabs("\thello", 2), "  hello");
+        assert_eq!(expand_tabs("\thello", 4), "    hello");
+        assert_eq!(expand_tabs("ab\tc", 4), "ab  c");
+        assert_eq!(expand_tabs("no tabs", 8), "no tabs");
+    }
+
+    #[test]
+    fn computes_intraline_diff_ranges_on_modified_lines() {
+        let old = r#"fn try_main(args: clap::ArgMatches<'_>) -> Result<()> {"#;
+        let new = r#"fn try_main(args: clap::ArgMatches) -> Result<()> {"#;
+        let (old_r, new_r) = intraline_diff_ranges(old, new);
+        assert_eq!(old_r.as_ref().map(|r| &old[r.clone()]), Some("<'_>"));
+        assert_eq!(new_r, None);
+    }
+}

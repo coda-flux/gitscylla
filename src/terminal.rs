@@ -1,0 +1,754 @@
+use std::{
+    io::Write,
+    os::unix::io::FromRawFd,
+    os::unix::process::CommandExt,
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+};
+
+pub const DEFAULT_FG: u32 = 0xd3d6de;
+pub const DEFAULT_BG: u32 = 0x14171c;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: char,
+    pub fg: u32,
+    pub bg: Option<u32>,
+    pub bold: bool,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            fg: DEFAULT_FG,
+            bg: None,
+            bold: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StyledSpan {
+    pub text: String,
+    pub fg: u32,
+    pub bg: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderRow {
+    pub spans: Vec<StyledSpan>,
+}
+
+enum ParseState {
+    Normal,
+    Esc,
+    EscCharset,
+    Csi(Vec<u8>),
+    Osc(bool), // true if saw ESC waiting for '\'
+}
+
+pub struct TerminalScreen {
+    pub rows: usize,
+    pub cols: usize,
+    grid: Vec<Vec<Cell>>,
+    alt_grid: Option<(Vec<Vec<Cell>>, usize, usize)>,
+    scrollback: Vec<Vec<Cell>>,
+    pub cursor_row: usize,
+    pub cursor_col: usize,
+    pub cursor_visible: bool,
+    fg: u32,
+    bg: Option<u32>,
+    bold: bool,
+    inverse: bool,
+    scroll_top: usize,
+    scroll_bottom: usize,
+    state: ParseState,
+    utf8_buf: Vec<u8>,
+}
+
+impl TerminalScreen {
+    pub fn new(rows: usize, cols: usize) -> Self {
+        let rows = rows.max(4);
+        let cols = cols.max(20);
+        Self {
+            rows,
+            cols,
+            grid: vec![vec![Cell::default(); cols]; rows],
+            alt_grid: None,
+            scrollback: Vec::new(),
+            cursor_row: 0,
+            cursor_col: 0,
+            cursor_visible: true,
+            fg: DEFAULT_FG,
+            bg: None,
+            bold: false,
+            inverse: false,
+            scroll_top: 0,
+            scroll_bottom: rows - 1,
+            state: ParseState::Normal,
+            utf8_buf: Vec::new(),
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.scrollback.clear();
+        for row in &mut self.grid {
+            row.fill(Cell::default());
+        }
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+    }
+
+    pub fn resize(&mut self, rows: usize, cols: usize) {
+        let rows = rows.max(4);
+        let cols = cols.max(20);
+        if self.rows == rows && self.cols == cols {
+            return;
+        }
+        for row in &mut self.grid {
+            row.resize(cols, Cell::default());
+        }
+        if rows > self.rows {
+            for _ in self.rows..rows {
+                self.grid.push(vec![Cell::default(); cols]);
+            }
+        } else {
+            while self.grid.len() > rows {
+                let removed = self.grid.remove(0);
+                if self.alt_grid.is_none() {
+                    self.scrollback.push(removed);
+                }
+                self.cursor_row = self.cursor_row.saturating_sub(1);
+            }
+        }
+        self.rows = rows;
+        self.cols = cols;
+        self.scroll_top = 0;
+        self.scroll_bottom = rows - 1;
+        self.cursor_row = self.cursor_row.min(rows - 1);
+        self.cursor_col = self.cursor_col.min(cols - 1);
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.process_byte(b);
+        }
+    }
+
+    fn process_byte(&mut self, b: u8) {
+        match &mut self.state {
+            ParseState::Normal => {
+                if !self.utf8_buf.is_empty() {
+                    if (b & 0xC0) == 0x80 {
+                        self.utf8_buf.push(b);
+                        if let Ok(s) = std::str::from_utf8(&self.utf8_buf) {
+                            let chars: Vec<char> = s.chars().collect();
+                            self.utf8_buf.clear();
+                            for ch in chars {
+                                self.put_char(ch);
+                            }
+                        } else if self.utf8_buf.len() >= 4 {
+                            self.utf8_buf.clear();
+                        }
+                        return;
+                    } else {
+                        self.utf8_buf.clear();
+                    }
+                }
+                match b {
+                    0x1b => self.state = ParseState::Esc,
+                    b'\r' => self.cursor_col = 0,
+                    b'\n' | 0x0b | 0x0c => self.line_feed(),
+                    0x08 => self.cursor_col = self.cursor_col.saturating_sub(1),
+                    b'\t' => {
+                        let next = ((self.cursor_col / 8) + 1) * 8;
+                        self.cursor_col = next.min(self.cols - 1);
+                    }
+                    0x07 | 0x00 | 0x0e | 0x0f => {}
+                    0x20..=0x7e => self.put_char(b as char),
+                    0xC0..=0xFF => self.utf8_buf.push(b),
+                    _ => {}
+                }
+            }
+            ParseState::Esc => match b {
+                b'[' => self.state = ParseState::Csi(Vec::new()),
+                b']' => self.state = ParseState::Osc(false),
+                b'(' | b')' | b'*' | b'+' => self.state = ParseState::EscCharset,
+                b'M' => {
+                    self.reverse_index();
+                    self.state = ParseState::Normal;
+                }
+                b'c' => {
+                    self.clear_all();
+                    self.state = ParseState::Normal;
+                }
+                _ => self.state = ParseState::Normal,
+            },
+            ParseState::EscCharset => {
+                self.state = ParseState::Normal;
+            }
+            ParseState::Osc(saw_esc) => {
+                if b == 0x07 || (*saw_esc && b == b'\\') {
+                    self.state = ParseState::Normal;
+                } else {
+                    *saw_esc = b == 0x1b;
+                }
+            }
+            ParseState::Csi(buf) => {
+                if (0x40..=0x7e).contains(&b) {
+                    let params = std::mem::take(buf);
+                    self.state = ParseState::Normal;
+                    self.dispatch_csi(&params, b);
+                } else if buf.len() < 64 {
+                    buf.push(b);
+                }
+            }
+        }
+    }
+
+    fn put_char(&mut self, ch: char) {
+        if self.cursor_col >= self.cols {
+            self.cursor_col = 0;
+            self.line_feed();
+        }
+        let (fg, bg) = if self.inverse {
+            (self.bg.unwrap_or(DEFAULT_BG), Some(self.fg))
+        } else {
+            (self.fg, self.bg)
+        };
+        self.grid[self.cursor_row][self.cursor_col] = Cell {
+            ch,
+            fg,
+            bg,
+            bold: self.bold,
+        };
+        self.cursor_col += 1;
+    }
+
+    fn line_feed(&mut self) {
+        if self.cursor_row >= self.scroll_bottom {
+            let removed = self.grid.remove(self.scroll_top);
+            if self.alt_grid.is_none() && self.scroll_top == 0 {
+                self.scrollback.push(removed);
+                if self.scrollback.len() > 500 {
+                    self.scrollback.remove(0);
+                }
+            }
+            self.grid
+                .insert(self.scroll_bottom, vec![Cell::default(); self.cols]);
+        } else {
+            self.cursor_row += 1;
+        }
+    }
+
+    fn reverse_index(&mut self) {
+        if self.cursor_row <= self.scroll_top {
+            self.grid.remove(self.scroll_bottom);
+            self.grid
+                .insert(self.scroll_top, vec![Cell::default(); self.cols]);
+        } else {
+            self.cursor_row -= 1;
+        }
+    }
+
+    fn dispatch_csi(&mut self, raw: &[u8], final_byte: u8) {
+        let s = std::str::from_utf8(raw).unwrap_or("");
+        let (private, body) = if let Some(rest) = s.strip_prefix('?') {
+            (true, rest)
+        } else if let Some(rest) = s.strip_prefix('>') {
+            (true, rest)
+        } else {
+            (false, s)
+        };
+        let nums: Vec<usize> = if body.is_empty() {
+            vec![]
+        } else {
+            body.split(';')
+                .map(|p| p.parse::<usize>().unwrap_or(0))
+                .collect()
+        };
+        let n = |idx: usize, default: usize| -> usize {
+            nums.get(idx).copied().filter(|&v| v > 0).unwrap_or(default)
+        };
+        let raw_n = |idx: usize| -> usize { nums.get(idx).copied().unwrap_or(0) };
+
+        if private {
+            match final_byte {
+                b'h' => {
+                    for &code in &nums {
+                        match code {
+                            1049 | 1047 | 47 => {
+                                if self.alt_grid.is_none() {
+                                    let saved = std::mem::replace(
+                                        &mut self.grid,
+                                        vec![vec![Cell::default(); self.cols]; self.rows],
+                                    );
+                                    self.alt_grid = Some((saved, self.cursor_row, self.cursor_col));
+                                    self.cursor_row = 0;
+                                    self.cursor_col = 0;
+                                }
+                            }
+                            25 => self.cursor_visible = true,
+                            _ => {}
+                        }
+                    }
+                }
+                b'l' => {
+                    for &code in &nums {
+                        match code {
+                            1049 | 1047 | 47 => {
+                                if let Some((saved, r, c)) = self.alt_grid.take() {
+                                    self.grid = saved;
+                                    self.cursor_row = r.min(self.rows - 1);
+                                    self.cursor_col = c.min(self.cols - 1);
+                                }
+                            }
+                            25 => self.cursor_visible = false,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match final_byte {
+            b'A' => self.cursor_row = self.cursor_row.saturating_sub(n(0, 1)),
+            b'B' => self.cursor_row = (self.cursor_row + n(0, 1)).min(self.rows - 1),
+            b'C' => self.cursor_col = (self.cursor_col + n(0, 1)).min(self.cols - 1),
+            b'D' => self.cursor_col = self.cursor_col.saturating_sub(n(0, 1)),
+            b'G' => self.cursor_col = n(0, 1).saturating_sub(1).min(self.cols - 1),
+            b'd' => self.cursor_row = n(0, 1).saturating_sub(1).min(self.rows - 1),
+            b'H' | b'f' => {
+                self.cursor_row = n(0, 1).saturating_sub(1).min(self.rows - 1);
+                self.cursor_col = n(1, 1).saturating_sub(1).min(self.cols - 1);
+            }
+            b'J' => match raw_n(0) {
+                0 => {
+                    let c = self.cursor_col.min(self.cols);
+                    self.grid[self.cursor_row][c..].fill(Cell::default());
+                    for r in (self.cursor_row + 1)..self.rows {
+                        self.grid[r].fill(Cell::default());
+                    }
+                }
+                1 => {
+                    for r in 0..self.cursor_row {
+                        self.grid[r].fill(Cell::default());
+                    }
+                    let c = (self.cursor_col + 1).min(self.cols);
+                    self.grid[self.cursor_row][..c].fill(Cell::default());
+                }
+                2 | 3 => {
+                    for r in &mut self.grid {
+                        r.fill(Cell::default());
+                    }
+                }
+                _ => {}
+            },
+            b'K' => match raw_n(0) {
+                0 => {
+                    let c = self.cursor_col.min(self.cols);
+                    self.grid[self.cursor_row][c..].fill(Cell::default());
+                }
+                1 => {
+                    let c = (self.cursor_col + 1).min(self.cols);
+                    self.grid[self.cursor_row][..c].fill(Cell::default());
+                }
+                2 => self.grid[self.cursor_row].fill(Cell::default()),
+                _ => {}
+            },
+            b'P' => {
+                let count = n(0, 1);
+                let row = &mut self.grid[self.cursor_row];
+                for _ in 0..count {
+                    if self.cursor_col < row.len() {
+                        row.remove(self.cursor_col);
+                        row.push(Cell::default());
+                    }
+                }
+            }
+            b'@' => {
+                let count = n(0, 1);
+                let row = &mut self.grid[self.cursor_row];
+                for _ in 0..count {
+                    if self.cursor_col < row.len() {
+                        row.insert(self.cursor_col, Cell::default());
+                        row.pop();
+                    }
+                }
+            }
+            b'X' => {
+                let count = n(0, 1);
+                let end = (self.cursor_col + count).min(self.cols);
+                self.grid[self.cursor_row][self.cursor_col..end].fill(Cell::default());
+            }
+            b'L' => {
+                let count = n(0, 1).min(self.scroll_bottom + 1 - self.cursor_row);
+                for _ in 0..count {
+                    self.grid.remove(self.scroll_bottom);
+                    self.grid
+                        .insert(self.cursor_row, vec![Cell::default(); self.cols]);
+                }
+            }
+            b'M' => {
+                let count = n(0, 1).min(self.scroll_bottom + 1 - self.cursor_row);
+                for _ in 0..count {
+                    self.grid.remove(self.cursor_row);
+                    self.grid
+                        .insert(self.scroll_bottom, vec![Cell::default(); self.cols]);
+                }
+            }
+            b'r' => {
+                let top = n(0, 1).saturating_sub(1).min(self.rows - 1);
+                let bot = n(1, self.rows).saturating_sub(1).min(self.rows - 1);
+                if top < bot {
+                    self.scroll_top = top;
+                    self.scroll_bottom = bot;
+                }
+                self.cursor_row = 0;
+                self.cursor_col = 0;
+            }
+            b'm' => self.apply_sgr(&nums),
+            _ => {}
+        }
+    }
+
+    fn apply_sgr(&mut self, nums: &[usize]) {
+        if nums.is_empty() {
+            self.reset_sgr();
+            return;
+        }
+        let mut i = 0;
+        while i < nums.len() {
+            match nums[i] {
+                0 => self.reset_sgr(),
+                1 => self.bold = true,
+                22 => self.bold = false,
+                7 => self.inverse = true,
+                27 => self.inverse = false,
+                30..=37 => self.fg = ansi_color(nums[i] - 30, self.bold),
+                39 => self.fg = DEFAULT_FG,
+                40..=47 => self.bg = Some(ansi_color(nums[i] - 40, false)),
+                49 => self.bg = None,
+                90..=97 => self.fg = ansi_color(nums[i] - 90, true),
+                100..=107 => self.bg = Some(ansi_color(nums[i] - 100, true)),
+                38 | 48 => {
+                    let is_fg = nums[i] == 38;
+                    if i + 2 < nums.len() && nums[i + 1] == 5 {
+                        let c = xterm256(nums[i + 2]);
+                        if is_fg {
+                            self.fg = c;
+                        } else {
+                            self.bg = Some(c);
+                        }
+                        i += 2;
+                    } else if i + 4 < nums.len() && nums[i + 1] == 2 {
+                        let c = ((nums[i + 2].min(255) as u32) << 16)
+                            | ((nums[i + 3].min(255) as u32) << 8)
+                            | (nums[i + 4].min(255) as u32);
+                        if is_fg {
+                            self.fg = c;
+                        } else {
+                            self.bg = Some(c);
+                        }
+                        i += 4;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn reset_sgr(&mut self) {
+        self.fg = DEFAULT_FG;
+        self.bg = None;
+        self.bold = false;
+        self.inverse = false;
+    }
+
+    pub fn snapshot(&self, focused: bool) -> Vec<RenderRow> {
+        let mut out = Vec::with_capacity(self.rows);
+        for (r, row) in self.grid.iter().enumerate() {
+            let last_non_empty = row
+                .iter()
+                .rposition(|c| c.ch != ' ' || c.bg.is_some())
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let cursor_here = focused && self.cursor_visible && r == self.cursor_row;
+            let len = if cursor_here {
+                last_non_empty.max(self.cursor_col + 1).min(self.cols)
+            } else {
+                last_non_empty
+            };
+            let mut spans: Vec<StyledSpan> = Vec::new();
+            for c in 0..len {
+                let cell = row[c];
+                let (fg, bg) = if cursor_here && c == self.cursor_col {
+                    (DEFAULT_BG, Some(0x48b8b1))
+                } else {
+                    (cell.fg, cell.bg)
+                };
+                if let Some(last) = spans.last_mut() {
+                    if last.fg == fg && last.bg == bg {
+                        last.text.push(cell.ch);
+                        continue;
+                    }
+                }
+                spans.push(StyledSpan {
+                    text: cell.ch.to_string(),
+                    fg,
+                    bg,
+                });
+            }
+            out.push(RenderRow { spans });
+        }
+        out
+    }
+}
+
+fn ansi_color(idx: usize, bright: bool) -> u32 {
+    const NORMAL: [u32; 8] = [
+        0x282c34, // black
+        0xe06c75, // red
+        0x98c379, // green
+        0xe5c07b, // yellow
+        0x61afef, // blue
+        0xc678dd, // magenta
+        0x56b6c2, // cyan
+        0xd3d6de, // white
+    ];
+    const BRIGHT: [u32; 8] = [
+        0x5c6370, // bright black
+        0xf28b92, // bright red
+        0xb5e095, // bright green
+        0xf5d696, // bright yellow
+        0x7ec4ff, // bright blue
+        0xdc96f0, // bright magenta
+        0x72d4e0, // bright cyan
+        0xffffff, // bright white
+    ];
+    if bright {
+        BRIGHT[idx % 8]
+    } else {
+        NORMAL[idx % 8]
+    }
+}
+
+fn xterm256(n: usize) -> u32 {
+    if n < 8 {
+        ansi_color(n, false)
+    } else if n < 16 {
+        ansi_color(n - 8, true)
+    } else if n < 232 {
+        let v = n - 16;
+        let r = (v / 36) * 51;
+        let g = ((v / 6) % 6) * 51;
+        let b = (v % 6) * 51;
+        ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    } else {
+        let gray = (8 + (n.min(255) - 232) * 10).min(255) as u32;
+        (gray << 16) | (gray << 8) | gray
+    }
+}
+
+pub struct PtyTerminal {
+    pub title: String,
+    master_fd: libc::c_int,
+    child: Child,
+    screen: Arc<Mutex<TerminalScreen>>,
+    dirty: Arc<AtomicBool>,
+}
+
+impl PtyTerminal {
+    pub fn spawn(cwd: &str, shell: &str, rows: u16, cols: u16) -> Result<Self, String> {
+        let shell_bin = if shell.trim().is_empty() {
+            "/bin/zsh"
+        } else {
+            shell.trim()
+        };
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        let mut ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut ws,
+            )
+        };
+        if rc != 0 {
+            return Err("Failed to open PTY".into());
+        }
+        let slave_in = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+        let slave_out = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+        let slave_err = unsafe { Stdio::from_raw_fd(slave) };
+
+        let mut cmd = Command::new(shell_bin);
+        cmd.arg("-i")
+            .current_dir(cwd)
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .stdin(slave_in)
+            .stdout(slave_out)
+            .stderr(slave_err);
+
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::setsid();
+                #[cfg(target_os = "macos")]
+                libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0);
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn().map_err(|e| {
+            unsafe { libc::close(master) };
+            format!("Failed to start {shell_bin}: {e}")
+        })?;
+
+        let screen = Arc::new(Mutex::new(TerminalScreen::new(rows as usize, cols as usize)));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let screen_bg = screen.clone();
+        let dirty_bg = dirty.clone();
+        let read_fd = unsafe { libc::dup(master) };
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = unsafe {
+                    libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                };
+                if n <= 0 {
+                    break;
+                }
+                if let Ok(mut scr) = screen_bg.lock() {
+                    scr.feed(&buf[..n as usize]);
+                }
+                dirty_bg.store(true, Ordering::Relaxed);
+            }
+            unsafe { libc::close(read_fd) };
+        });
+
+        let title = std::path::Path::new(shell_bin)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("zsh")
+            .to_string();
+
+        Ok(Self {
+            title,
+            master_fd: master,
+            child,
+            screen,
+            dirty,
+        })
+    }
+
+    pub fn write_bytes(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let mut f = unsafe { std::fs::File::from_raw_fd(libc::dup(self.master_fd)) };
+        let _ = f.write_all(data);
+        let _ = f.flush();
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut scr) = self.screen.lock() {
+            scr.clear_all();
+        }
+        self.write_bytes(b"\x0c");
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let rows = rows.max(4);
+        let cols = cols.max(20);
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe {
+            libc::ioctl(self.master_fd, libc::TIOCSWINSZ as libc::c_ulong, &ws);
+        }
+        if let Ok(mut scr) = self.screen.lock() {
+            scr.resize(rows as usize, cols as usize);
+        }
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn snapshot(&self, focused: bool) -> Vec<RenderRow> {
+        self.screen
+            .lock()
+            .map(|s| s.snapshot(focused))
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for PtyTerminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        unsafe {
+            libc::close(self.master_fd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ansi_colors_and_cursor_movement() {
+        let mut scr = TerminalScreen::new(6, 40);
+        scr.feed(b"\x1b[32mhello\x1b[0m world\r\nline2");
+        let rows = scr.snapshot(false);
+        assert_eq!(rows[0].spans.len(), 2);
+        assert_eq!(rows[0].spans[0].text, "hello");
+        assert_eq!(rows[0].spans[0].fg, ansi_color(2, false));
+        assert_eq!(rows[0].spans[1].text, " world");
+        assert_eq!(rows[1].spans[0].text, "line2");
+    }
+
+    #[test]
+    fn live_pty_runs_interactive_command() {
+        let pty = PtyTerminal::spawn("/tmp", "/bin/sh", 12, 80).unwrap();
+        pty.write_bytes(b"echo pty-live-ok\r");
+        let mut found = false;
+        for _ in 0..40 {
+            thread::sleep(std::time::Duration::from_millis(50));
+            let rows = pty.snapshot(false);
+            if rows.iter().any(|r| {
+                r.spans
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<String>()
+                    .contains("pty-live-ok")
+            }) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "PTY output should contain pty-live-ok");
+    }
+}

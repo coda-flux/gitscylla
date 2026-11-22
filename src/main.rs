@@ -1,0 +1,3478 @@
+mod ai;
+mod git;
+mod icons;
+mod menu;
+mod panels;
+mod syntax;
+mod terminal;
+mod workspace;
+use gpui::{
+    point, px, size, AppContext, Application, Bounds, Context, FocusHandle, ScrollHandle,
+    TitlebarOptions, WindowBounds, WindowOptions,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::mpsc,
+    time::Duration,
+};
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+enum DiffLayout {
+    #[default]
+    Split,
+    Inline,
+    Hunks,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PullMode {
+    FetchAll,
+    #[default]
+    PullMerge,
+    PullFfOnly,
+    PullRebase,
+}
+
+impl PullMode {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::FetchAll,
+        Self::PullMerge,
+        Self::PullFfOnly,
+        Self::PullRebase,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::FetchAll => "Fetch All",
+            Self::PullMerge => "Pull (fast-forward if possible)",
+            Self::PullFfOnly => "Pull (fast-forward only)",
+            Self::PullRebase => "Pull (rebase)",
+        }
+    }
+
+    pub(crate) fn toolbar_label(self) -> &'static str {
+        match self {
+            Self::FetchAll => "Fetch",
+            Self::PullMerge | Self::PullFfOnly | Self::PullRebase => "Pull",
+        }
+    }
+
+    pub(crate) fn action_name(self) -> &'static str {
+        match self {
+            Self::FetchAll => "Fetch All",
+            Self::PullMerge => "Pull",
+            Self::PullFfOnly => "Pull (ff-only)",
+            Self::PullRebase => "Pull (rebase)",
+        }
+    }
+
+    pub(crate) fn args(self, auto_prune: bool) -> Vec<&'static str> {
+        match self {
+            Self::FetchAll => {
+                if auto_prune {
+                    vec!["fetch", "--all", "--prune"]
+                } else {
+                    vec!["fetch", "--all"]
+                }
+            }
+            Self::PullMerge => vec!["pull", "--no-rebase"],
+            Self::PullFfOnly => vec!["pull", "--ff-only"],
+            Self::PullRebase => vec!["pull", "--rebase"],
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_branch() -> String {
+    "main".into()
+}
+fn default_initial_commits() -> usize {
+    2000
+}
+fn default_shell() -> String {
+    "/bin/zsh".into()
+}
+fn default_tab_size() -> usize {
+    4
+}
+fn default_zoom() -> u16 {
+    100
+}
+fn default_editor() -> String {
+    "Default".into()
+}
+fn default_ext_terminal() -> String {
+    "Terminal".into()
+}
+fn default_merge_tool() -> String {
+    "Git Config Default".into()
+}
+fn default_diff_tool() -> String {
+    "<Use Merge Tool>".into()
+}
+pub(crate) fn clone_repo_folder_name(source: &str) -> String {
+    let trimmed = source.trim().trim_end_matches('/');
+    let last = trimmed
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".git")
+        .trim();
+    if last.is_empty() {
+        "repository".into()
+    } else {
+        last.into()
+    }
+}
+pub(crate) fn delete_orig_files_in_dir(root: &std::path::Path) -> usize {
+    let mut removed = 0;
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|n| n == ".git") {
+            continue;
+        }
+        if path.is_dir() {
+            removed += delete_orig_files_in_dir(&path);
+        } else if path.extension().is_some_and(|e| e == "orig")
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub(crate) fn git_difftool_name(tool: &str) -> Option<&'static str> {
+    match tool {
+        "Visual Studio Code" => Some("vscode"),
+        "KDiff3" => Some("kdiff3"),
+        "Beyond Compare" => Some("bc"),
+        "Meld" => Some("meld"),
+        "Kaleidoscope" => Some("ksdiff"),
+        "P4Merge" => Some("p4merge"),
+        _ => None,
+    }
+}
+fn default_diff_context() -> usize {
+    3
+}
+fn default_sidebar_w() -> f32 {
+    207.0
+}
+fn default_inspector_w() -> f32 {
+    390.0
+}
+fn default_terminal_h() -> f32 {
+    244.0
+}
+fn default_activity_h() -> f32 {
+    170.0
+}
+fn default_ref_col_w() -> f32 {
+    156.0
+}
+fn default_prefs_sidebar_w() -> f32 {
+    230.0
+}
+fn default_commit_box_h() -> f32 {
+    142.0
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RefContextMenu {
+    pub(crate) kind: &'static str,
+    pub(crate) value: String,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TabContextMenu {
+    pub(crate) path: String,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HoveredTab {
+    Launchpad,
+    Repo(String),
+    NewTab,
+    Toolbar(&'static str),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FileContextMenu {
+    pub(crate) path: String,
+    pub(crate) staged: bool,
+    pub(crate) untracked: bool,
+    pub(crate) commit_sha: Option<String>,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FileHistoryState {
+    pub(crate) entries: Vec<git::FileHistoryEntry>,
+    pub(crate) selected_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingPick {
+    OpenRepo,
+    InitRepo,
+    CloneDest,
+    ApplyPatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResizeTarget {
+    Sidebar,
+    Inspector,
+    Terminal,
+    Activity,
+    RefCol,
+    PrefsSidebar,
+    CommitBox,
+    SidebarSection(&'static str, Option<&'static str>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActivityEntry {
+    pub(crate) label: String,
+    pub(crate) command: String,
+    pub(crate) detail: String,
+    pub(crate) is_error: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RebaseStep {
+    pub(crate) action: &'static str,
+    pub(crate) sha: String,
+    pub(crate) subject: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InteractiveRebaseState {
+    pub(crate) base: String,
+    pub(crate) steps: Vec<RebaseStep>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CommitContextMenu {
+    pub(crate) commit_index: usize,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) reset_submenu: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Preferences {
+    #[serde(default = "default_true")]
+    pub(crate) auto_prune: bool,
+    #[serde(default = "default_true")]
+    pub(crate) auto_update_submodules: bool,
+    #[serde(default = "default_branch")]
+    pub(crate) default_branch_name: String,
+    #[serde(default)]
+    pub(crate) show_all_commits: bool,
+    #[serde(default = "default_initial_commits")]
+    pub(crate) initial_commits: usize,
+    #[serde(default = "default_true")]
+    pub(crate) lazy_load_commits: bool,
+    #[serde(default = "default_true")]
+    pub(crate) remember_tabs: bool,
+    #[serde(default = "default_true")]
+    pub(crate) show_wip_summary: bool,
+    #[serde(default = "default_shell")]
+    pub(crate) terminal_shell: String,
+    #[serde(default)]
+    pub(crate) word_wrap: bool,
+    #[serde(default = "default_true")]
+    pub(crate) show_line_numbers: bool,
+    #[serde(default = "default_true")]
+    pub(crate) syntax_highlighting: bool,
+    #[serde(default = "default_tab_size")]
+    pub(crate) tab_size: usize,
+    #[serde(default)]
+    pub(crate) extended_logging: bool,
+    #[serde(default = "default_zoom")]
+    pub(crate) zoom_percent: u16,
+    #[serde(default = "default_true")]
+    pub(crate) show_col_ref: bool,
+    #[serde(default)]
+    pub(crate) show_col_author: bool,
+    #[serde(default)]
+    pub(crate) show_col_date: bool,
+    #[serde(default)]
+    pub(crate) show_col_sha: bool,
+    #[serde(default = "default_editor")]
+    pub(crate) external_editor: String,
+    #[serde(default = "default_ext_terminal")]
+    pub(crate) external_terminal: String,
+    #[serde(default = "default_merge_tool")]
+    pub(crate) external_merge_tool: String,
+    #[serde(default = "default_diff_tool")]
+    pub(crate) external_diff_tool: String,
+    #[serde(default)]
+    pub(crate) show_ignored_files: bool,
+    #[serde(default)]
+    pub(crate) delete_orig_files: bool,
+    #[serde(default = "default_diff_context")]
+    pub(crate) diff_context_lines: usize,
+    #[serde(default = "default_sidebar_w")]
+    pub(crate) sidebar_width: f32,
+    #[serde(default = "default_inspector_w")]
+    pub(crate) inspector_width: f32,
+    #[serde(default = "default_terminal_h")]
+    pub(crate) terminal_height: f32,
+    #[serde(default = "default_activity_h")]
+    pub(crate) activity_height: f32,
+    #[serde(default = "default_ref_col_w")]
+    pub(crate) ref_col_width: f32,
+    #[serde(default = "default_prefs_sidebar_w")]
+    pub(crate) prefs_sidebar_width: f32,
+    #[serde(default = "default_commit_box_h")]
+    pub(crate) commit_box_height: f32,
+    #[serde(default)]
+    pub(crate) ssh_key_path: String,
+    #[serde(default)]
+    pub(crate) ai: ai::AiConfig,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            auto_prune: true,
+            auto_update_submodules: true,
+            default_branch_name: default_branch(),
+            show_all_commits: false,
+            initial_commits: default_initial_commits(),
+            lazy_load_commits: true,
+            remember_tabs: true,
+            show_wip_summary: true,
+            terminal_shell: default_shell(),
+            word_wrap: false,
+            show_line_numbers: true,
+            syntax_highlighting: true,
+            tab_size: default_tab_size(),
+            extended_logging: false,
+            zoom_percent: default_zoom(),
+            show_col_ref: true,
+            show_col_author: false,
+            show_col_date: false,
+            show_col_sha: false,
+            external_editor: default_editor(),
+            external_terminal: default_ext_terminal(),
+            external_merge_tool: default_merge_tool(),
+            external_diff_tool: default_diff_tool(),
+            show_ignored_files: false,
+            delete_orig_files: false,
+            diff_context_lines: default_diff_context(),
+            sidebar_width: default_sidebar_w(),
+            inspector_width: default_inspector_w(),
+            terminal_height: default_terminal_h(),
+            activity_height: default_activity_h(),
+            ref_col_width: default_ref_col_w(),
+            prefs_sidebar_width: default_prefs_sidebar_w(),
+            commit_box_height: default_commit_box_h(),
+            ssh_key_path: String::new(),
+            ai: ai::AiConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UndoEntry {
+    pub(crate) label: String,
+    pub(crate) prev_head: String,
+    pub(crate) prev_branch: String,
+    pub(crate) after_head: String,
+    pub(crate) after_branch: String,
+}
+
+fn deserialize_diff_layout<'de, D>(deserializer: D) -> Result<DiffLayout, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum SavedDiffLayout {
+        Layout(DiffLayout),
+        LegacyInline(bool),
+    }
+
+    Ok(match serde::Deserialize::deserialize(deserializer)? {
+        SavedDiffLayout::Layout(layout) => layout,
+        SavedDiffLayout::LegacyInline(true) => DiffLayout::Inline,
+        SavedDiffLayout::LegacyInline(false) => DiffLayout::Split,
+    })
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Session {
+    paths: Vec<String>,
+    active: String,
+    #[serde(default)]
+    open_tabs: Vec<String>,
+    #[serde(default)]
+    favorites: Vec<String>,
+    #[serde(
+        default,
+        alias = "inline_diff",
+        deserialize_with = "deserialize_diff_layout"
+    )]
+    diff_layout: DiffLayout,
+    #[serde(default)]
+    ignore_whitespace: bool,
+    #[serde(default)]
+    pull_mode: PullMode,
+    #[serde(default)]
+    preferences: Preferences,
+}
+#[derive(Clone, Debug)]
+struct RetryContext {
+    label: String,
+    path: String,
+    args: Vec<String>,
+    reload: bool,
+    load_path: String,
+    url_hint: String,
+}
+
+struct Task {
+    rx: mpsc::Receiver<Result<(String, Option<git::Repo>), String>>,
+    label: String,
+    command: String,
+    history_only: bool,
+    undo_before: Option<(String, String)>,
+    undo_direction: i8, // 0 = normal, -1 = undo, 1 = redo
+    retry_ctx: Option<RetryContext>,
+}
+#[derive(Default)]
+struct Dialog {
+    kind: String,
+    value: String,
+    extra: String,
+    stash_staged_only: bool,
+    restore_stash_index: bool,
+    no_commit: bool,
+    merge_mode: u8, // 0 = default, 1 = --no-ff, 2 = --ff-only, 3 = --squash
+    shallow_clone: bool,
+    sparse_checkout: bool,
+    save_credentials: bool,
+    show_password: bool,
+}
+struct App {
+    repo: git::Repo,
+    session: Session,
+    selected: Option<usize>,
+    compare_commit: Option<usize>,
+    selected_stash: Option<(String, git::Commit)>,
+    file: String,
+    diff: String,
+    ref_filter: String,
+    draft_before_amend: Option<(String, String)>,
+    summary: String,
+    description: String,
+    notice: String,
+    error: bool,
+    task: Option<Task>,
+    pending_auth_retry: Option<RetryContext>,
+    dialog: Option<Dialog>,
+    pending_pick: Option<PendingPick>,
+    picker_active: bool,
+    settings: bool,
+    identity_name: String,
+    identity_email: String,
+    shot: Option<String>,
+    shot_diff: Option<(String, String)>,
+    tab: String,
+    commit_files: Vec<String>,
+    commit_file_statuses: HashMap<String, char>,
+    commit_file_stats: HashMap<String, (usize, usize)>,
+    all_commit_files: Option<Vec<String>>,
+    show_all_commit_files: bool,
+    reverse_file_order: bool,
+    unstaged_open: bool,
+    staged_open: bool,
+    staged_diff: bool,
+    tree_view: bool,
+    collapsed_tree_folders: HashSet<String>,
+    file_view: bool,
+    file_contents: Option<Result<String, String>>,
+    binary_file: Option<git::BinaryFileInfo>,
+    file_inspection: Option<(&'static str, Result<String, String>)>,
+    file_history_state: Option<FileHistoryState>,
+    blame_lines: Option<Result<Vec<git::BlameLine>, String>>,
+    comparison_hunk: Option<usize>,
+    comparison_data: Option<std::rc::Rc<workspace::ComparisonData>>,
+    graph_cache: Option<(String, usize, std::rc::Rc<workspace::GraphCache>)>,
+    comparison_list: gpui::ListState,
+    history_scroll: gpui::UniformListScrollHandle,
+    file_view_scroll: gpui::UniformListScrollHandle,
+    blame_scroll: gpui::UniformListScrollHandle,
+    diff_scroll: ScrollHandle,
+    whitespace_diff: Option<Result<String, String>>,
+    merge: Option<(String, String)>,
+    focus: FocusHandle,
+    editing: Option<Field>,
+    cursor: usize,
+    selection_anchor: usize,
+    actions_open: bool,
+    branch_menu_open: bool,
+    repo_menu_open: bool,
+    branch_search: String,
+    pull_menu_open: bool,
+    commit_search_open: bool,
+    commit_search: String,
+    diff_search_open: bool,
+    diff_search: String,
+    diff_search_match: Option<usize>,
+    repo_search: String,
+    repo_summaries: HashMap<String, git::RepoSummary>,
+    sidebar_collapsed: bool,
+    inspector_collapsed: bool,
+    sidebar_sections: HashSet<&'static str>,
+    sidebar_section_heights: HashMap<&'static str, f32>,
+    sidebar_resize_next_initial: f32,
+    repo_mgmt_sections: HashSet<&'static str>,
+    prefs_section: &'static str,
+    prefs_initial_commits_text: String,
+    git_version: String,
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
+    terminal_open: bool,
+    git_console_active: bool,
+    last_console_version: u64,
+    terminals: Vec<terminal::PtyTerminal>,
+    active_terminal: usize,
+    commit_options_open: bool,
+    stash_tab_active: bool,
+    stash_message: String,
+    stash_include_untracked: bool,
+    commit_no_verify: bool,
+    commit_signoff: bool,
+    commit_no_gpg_sign: bool,
+    push_after_commit: bool,
+    ssh_keys: Vec<(String, String)>,
+    ssh_key_name: String,
+    gpg_sign: bool,
+    gpg_format: String,
+    gpg_signing_key: String,
+    activity_log: Vec<ActivityEntry>,
+    activity_open: bool,
+    shortcuts_open: bool,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
+    graph_columns_open: bool,
+    reflog_entries: Option<Vec<(String, String, String)>>,
+    interactive_rebase: Option<InteractiveRebaseState>,
+    solo_branch: Option<(String, HashSet<String>)>,
+    hidden_branches: HashMap<String, HashSet<String>>,
+    hide_tags_in_graph: bool,
+    hide_stashes_in_graph: bool,
+    stats_contributors: Option<Vec<(usize, String)>>,
+    gitflow_open: bool,
+    gitflow_name: String,
+    lfs_open: bool,
+    bisect_open: bool,
+    git_config_entries: Option<Vec<(String, String)>>,
+    config_key_input: String,
+    config_val_input: String,
+    commit_menu: Option<CommitContextMenu>,
+    file_menu: Option<FileContextMenu>,
+    ref_menu: Option<RefContextMenu>,
+    tab_menu: Option<TabContextMenu>,
+    hovered_tab: Option<(HoveredTab, f32)>,
+    closed_tabs: Vec<String>,
+    grep_open: bool,
+    grep_query: String,
+    grep_results: Vec<(String, usize, String)>,
+    file_filter: String,
+    resizing: Option<(ResizeTarget, f32, f32)>,
+    dragging_diff_ruler: Option<(f32, f32)>,
+    ai_busy: bool,
+    ai_show_key: bool,
+}
+impl App {
+    fn new(
+        cx: &mut Context<Self>,
+        shot: Option<String>,
+        shot_diff: Option<(String, String)>,
+    ) -> Self {
+        let session: Session =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/session.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+        git::set_selected_ssh_key(&session.preferences.ssh_key_path);
+        let mut app = Self {
+            repo: git::Repo::default(),
+            session,
+            selected: None,
+            compare_commit: None,
+            selected_stash: None,
+            file: String::new(),
+            diff: String::new(),
+            ref_filter: String::new(),
+            draft_before_amend: None,
+            summary: String::new(),
+            description: String::new(),
+            notice: "Ready · Your work stays yours".into(),
+            error: false,
+            task: None,
+            pending_auth_retry: None,
+            dialog: None,
+            pending_pick: None,
+            picker_active: false,
+            settings: false,
+            identity_name: String::new(),
+            identity_email: String::new(),
+            shot,
+            shot_diff,
+            tab: "Launchpad".into(),
+            commit_files: vec![],
+            commit_file_statuses: HashMap::new(),
+            commit_file_stats: HashMap::new(),
+            all_commit_files: None,
+            show_all_commit_files: false,
+            reverse_file_order: false,
+            unstaged_open: true,
+            staged_open: true,
+            staged_diff: false,
+            tree_view: false,
+            collapsed_tree_folders: HashSet::new(),
+            file_view: false,
+            file_contents: None,
+            binary_file: None,
+            file_inspection: None,
+            file_history_state: None,
+            blame_lines: None,
+            comparison_hunk: None,
+            comparison_data: None,
+            graph_cache: None,
+            comparison_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.)),
+            history_scroll: gpui::UniformListScrollHandle::new(),
+            file_view_scroll: gpui::UniformListScrollHandle::new(),
+            blame_scroll: gpui::UniformListScrollHandle::new(),
+            diff_scroll: ScrollHandle::new(),
+            whitespace_diff: None,
+            merge: None,
+            focus: cx.focus_handle(),
+            editing: None,
+            cursor: 0,
+            selection_anchor: 0,
+            actions_open: false,
+            branch_menu_open: false,
+            repo_menu_open: false,
+            branch_search: String::new(),
+            pull_menu_open: false,
+            commit_search_open: false,
+            commit_search: String::new(),
+            diff_search_open: false,
+            diff_search: String::new(),
+            diff_search_match: None,
+            repo_search: String::new(),
+            repo_summaries: HashMap::new(),
+            sidebar_collapsed: false,
+            inspector_collapsed: false,
+            sidebar_sections: HashSet::from(["LOCAL", "REMOTE"]),
+            sidebar_section_heights: HashMap::new(),
+            sidebar_resize_next_initial: 162.0,
+            repo_mgmt_sections: HashSet::from([
+                "Open repositories",
+                "Favorites",
+                "Recent repositories",
+                "All repositories",
+            ]),
+            prefs_section: "General",
+            prefs_initial_commits_text: "2000".into(),
+            git_version: git::git_version(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            terminal_open: false,
+            git_console_active: false,
+            last_console_version: 0,
+            terminals: Vec::new(),
+            active_terminal: 0,
+            commit_options_open: false,
+            stash_tab_active: false,
+            stash_message: String::new(),
+            stash_include_untracked: true,
+            commit_no_verify: false,
+            commit_signoff: false,
+            commit_no_gpg_sign: false,
+            push_after_commit: false,
+            ssh_keys: Vec::new(),
+            ssh_key_name: "id_ed25519_gitscylla".into(),
+            gpg_sign: false,
+            gpg_format: "openpgp".into(),
+            gpg_signing_key: String::new(),
+            activity_log: Vec::new(),
+            activity_open: false,
+            shortcuts_open: false,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            graph_columns_open: false,
+            reflog_entries: None,
+            interactive_rebase: None,
+            solo_branch: None,
+            hidden_branches: HashMap::new(),
+            hide_tags_in_graph: false,
+            hide_stashes_in_graph: false,
+            stats_contributors: None,
+            gitflow_open: false,
+            gitflow_name: String::new(),
+            lfs_open: false,
+            bisect_open: false,
+            git_config_entries: None,
+            config_key_input: String::new(),
+            config_val_input: String::new(),
+            commit_menu: None,
+            file_menu: None,
+            ref_menu: None,
+            tab_menu: None,
+            hovered_tab: None,
+            closed_tabs: Vec::new(),
+            grep_open: false,
+            grep_query: String::new(),
+            grep_results: Vec::new(),
+            file_filter: String::new(),
+            resizing: None,
+            dragging_diff_ruler: None,
+            ai_busy: false,
+            ai_show_key: false,
+        };
+        app.prefs_initial_commits_text = app.session.preferences.initial_commits.to_string();
+        let is_git_dir = |p: &str| {
+            !p.is_empty()
+                && std::path::Path::new(p).exists()
+                && git::run(p, &["rev-parse", "--git-dir"]).is_ok()
+        };
+        app.session.open_tabs.retain(|p| is_git_dir(p));
+        if !app.session.preferences.remember_tabs {
+            app.session.open_tabs.clear();
+            app.session.active.clear();
+            app.tab = "Launchpad".into();
+            app.refresh_repo_summaries();
+        } else {
+            if !app.session.active.is_empty() && !is_git_dir(&app.session.active) {
+                app.session.active.clear();
+            }
+            if app.session.open_tabs.is_empty() && !app.session.active.is_empty() {
+                app.session.open_tabs.push(app.session.active.clone());
+            }
+            if app.session.active.is_empty() {
+                if let Some(first) = app.session.open_tabs.first().cloned() {
+                    app.session.active = first;
+                }
+            }
+            if !app.session.active.is_empty() {
+                let path = app.session.active.clone();
+                app.open(path);
+            } else {
+                app.tab = "Launchpad".into();
+                app.refresh_repo_summaries();
+            }
+        }
+        app
+    }
+    fn real(&self) -> bool {
+        !self.repo.root.is_empty()
+    }
+    fn save(&self) {
+        let _ = std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/session.json"),
+            serde_json::to_string_pretty(&self.session).unwrap(),
+        );
+    }
+    fn open(&mut self, path: String) {
+        if path.is_empty() {
+            return;
+        }
+        self.start("Opening repository", path, vec![], true);
+    }
+    fn start(&mut self, label: &str, path: String, args: Vec<String>, reload: bool) {
+        self.start_with_undo(label, path, args, reload, 0);
+    }
+
+    fn start_with_undo(
+        &mut self,
+        label: &str,
+        path: String,
+        args: Vec<String>,
+        reload: bool,
+        undo_direction: i8,
+    ) {
+        if self.task.is_some() {
+            return;
+        }
+        let undo_before = if self.real() && self.repo.root == path && !args.is_empty() {
+            git::head_sha(&path).map(|sha| (sha, self.repo.branch.clone()))
+        } else {
+            None
+        };
+        let (tx, rx) = mpsc::channel();
+        self.notice = label.into();
+        self.error = false;
+        let default_limit = if self.session.preferences.show_all_commits
+            || !self.session.preferences.lazy_load_commits
+        {
+            100_000
+        } else {
+            self.session.preferences.initial_commits.max(500)
+        };
+        let limit = if self.repo.root == path && label != "Reload graph" {
+            self.repo.commits.len().max(default_limit)
+        } else {
+            default_limit
+        };
+        let command_summary = if args.is_empty() {
+            "git status / log".to_string()
+        } else {
+            format!("git {}", args.join(" "))
+        };
+        let retry_ctx = (!args.is_empty()).then(|| RetryContext {
+            label: label.into(),
+            path: path.clone(),
+            args: args.clone(),
+            reload,
+            load_path: path.clone(),
+            url_hint: String::new(),
+        });
+        std::thread::spawn(move || {
+            let result = (|| {
+                let out = if args.is_empty() {
+                    String::new()
+                } else {
+                    git::run(&path, &args.iter().map(String::as_str).collect::<Vec<_>>())?
+                };
+                let repo = if reload {
+                    Some(git::load_with_history(&path, limit)?)
+                } else {
+                    None
+                };
+                Ok((out, repo))
+            })();
+            let _ = tx.send(result);
+        });
+        self.task = Some(Task {
+            rx,
+            label: label.into(),
+            command: command_summary,
+            history_only: false,
+            undo_before,
+            undo_direction,
+            retry_ctx,
+        });
+    }
+
+    fn execute_pull_mode(&mut self) {
+        let mode = self.session.pull_mode;
+        self.execute_specific_pull_mode(mode);
+    }
+
+    pub(crate) fn execute_specific_pull_mode(&mut self, mode: PullMode) {
+        if self.is_detached_head() && mode != PullMode::FetchAll {
+            self.notice = "Pull is not available while HEAD is detached; use Fetch All instead".into();
+            self.error = true;
+            return;
+        }
+        let args = mode.args(self.session.preferences.auto_prune);
+        self.action(mode.action_name(), &args);
+    }
+
+    pub(crate) fn is_detached_head(&self) -> bool {
+        self.real() && (self.repo.branch.is_empty() || self.repo.branch == "HEAD")
+    }
+
+    fn perform_undo(&mut self) {
+        if !self.real() || self.task.is_some() {
+            return;
+        }
+        let Some(entry) = self.undo_stack.pop() else {
+            self.notice = "Nothing to undo".into();
+            return;
+        };
+        let root = self.repo.root.clone();
+        let prev_is_branch = !entry.prev_branch.is_empty()
+            && entry.prev_branch != "HEAD"
+            && entry.prev_branch != "Detached HEAD";
+        let args = if prev_is_branch && entry.prev_branch != self.repo.branch {
+            vec!["switch".into(), entry.prev_branch.clone()]
+        } else if !prev_is_branch && !entry.prev_head.is_empty() && self.repo.branch != "HEAD" {
+            vec!["switch".into(), "--detach".into(), entry.prev_head.clone()]
+        } else if !entry.prev_head.is_empty() {
+            vec!["reset".into(), "--mixed".into(), entry.prev_head.clone()]
+        } else {
+            self.notice = "Cannot undo initial repository state".into();
+            self.error = true;
+            return;
+        };
+        self.redo_stack.push(entry.clone());
+        self.start_with_undo(&format!("Undo {}", entry.label), root, args, true, -1);
+    }
+
+    fn perform_redo(&mut self) {
+        if !self.real() || self.task.is_some() {
+            return;
+        }
+        let Some(entry) = self.redo_stack.pop() else {
+            self.notice = "Nothing to redo".into();
+            return;
+        };
+        let root = self.repo.root.clone();
+        let after_is_branch = !entry.after_branch.is_empty()
+            && entry.after_branch != "HEAD"
+            && entry.after_branch != "Detached HEAD";
+        let args = if after_is_branch && entry.after_branch != self.repo.branch {
+            vec!["switch".into(), entry.after_branch.clone()]
+        } else if !after_is_branch && !entry.after_head.is_empty() && self.repo.branch != "HEAD" {
+            vec!["switch".into(), "--detach".into(), entry.after_head.clone()]
+        } else if !entry.after_head.is_empty() {
+            vec!["reset".into(), "--mixed".into(), entry.after_head.clone()]
+        } else {
+            self.notice = "Cannot redo action without target commit".into();
+            self.error = true;
+            return;
+        };
+        self.undo_stack.push(entry.clone());
+        self.start_with_undo(&format!("Redo {}", entry.label), root, args, true, 1);
+    }
+
+    fn spawn_terminal_tab(&mut self) {
+        let cwd = if self.real() {
+            self.repo.root.clone()
+        } else {
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".into())
+        };
+        let shell = self.session.preferences.terminal_shell.clone();
+        match terminal::PtyTerminal::spawn(&cwd, &shell, 14, 110) {
+            Ok(pty) => {
+                self.terminals.push(pty);
+                self.active_terminal = self.terminals.len() - 1;
+                self.git_console_active = false;
+                self.terminal_open = true;
+                self.editing = Some(Field::Terminal);
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    fn open_or_toggle_terminal(&mut self) {
+        if self.terminal_open {
+            self.terminal_open = false;
+            if self.editing == Some(Field::Terminal) {
+                self.editing = None;
+            }
+        } else {
+            if self.terminals.is_empty() {
+                self.spawn_terminal_tab();
+            } else {
+                self.terminal_open = true;
+                self.editing = Some(Field::Terminal);
+            }
+        }
+    }
+
+    fn close_terminal_tab(&mut self, idx: usize) {
+        if idx < self.terminals.len() {
+            self.terminals.remove(idx);
+            if self.terminals.is_empty() {
+                self.terminal_open = false;
+                self.active_terminal = 0;
+                if self.editing == Some(Field::Terminal) {
+                    self.editing = None;
+                }
+            } else {
+                self.active_terminal = self.active_terminal.min(self.terminals.len() - 1);
+            }
+        }
+    }
+
+    fn open_git_console(&mut self) {
+        self.terminal_open = true;
+        self.git_console_active = true;
+        if self.editing == Some(Field::Terminal) {
+            self.editing = None;
+        }
+    }
+
+    fn poll_terminal(&mut self) -> bool {
+        let pty_dirty = self
+            .terminals
+            .get(self.active_terminal)
+            .is_some_and(terminal::PtyTerminal::take_dirty);
+        let ver = git::console_version();
+        let console_dirty = self.git_console_active && ver != self.last_console_version;
+        if console_dirty {
+            self.last_console_version = ver;
+        }
+        pty_dirty || console_dirty
+    }
+
+    fn refresh_repo_summaries(&mut self) {
+        if !self.session.preferences.show_wip_summary {
+            return;
+        }
+        let mut all_paths: Vec<String> = self.session.paths.clone();
+        for p in &self.session.open_tabs {
+            if !all_paths.contains(p) {
+                all_paths.push(p.clone());
+            }
+        }
+        for path in all_paths {
+            if std::path::Path::new(&path).exists() {
+                self.repo_summaries
+                    .insert(path.clone(), git::repo_summary(&path));
+            }
+        }
+    }
+
+    fn close_repo_tab(&mut self, path: &str) {
+        let closed_pos = self.session.open_tabs.iter().position(|p| p == path);
+        if !path.is_empty() && closed_pos.is_some() {
+            self.closed_tabs.retain(|p| p != path);
+            self.closed_tabs.push(path.to_string());
+        }
+        self.session.open_tabs.retain(|p| p != path);
+        let was_active = self.repo.root == path || self.session.active == path;
+        if was_active {
+            let next = if self.session.open_tabs.is_empty() {
+                None
+            } else {
+                let idx = closed_pos
+                    .unwrap_or(self.session.open_tabs.len())
+                    .min(self.session.open_tabs.len() - 1);
+                self.session.open_tabs.get(idx).cloned()
+            };
+            if let Some(next_path) = next {
+                self.open(next_path);
+            } else {
+                self.repo = git::Repo::default();
+                self.session.active.clear();
+                self.selected = None;
+                self.selected_stash = None;
+                self.file.clear();
+                self.diff.clear();
+                self.comparison_data = None;
+                self.file_history_state = None;
+                self.blame_lines = None;
+                self.tab = "Launchpad".into();
+                self.refresh_repo_summaries();
+            }
+        }
+        self.save();
+    }
+
+    pub(crate) fn close_other_repo_tabs(&mut self, keep_path: &str) {
+        let to_close: Vec<String> = self
+            .session
+            .open_tabs
+            .iter()
+            .filter(|p| p.as_str() != keep_path)
+            .cloned()
+            .collect();
+        for p in to_close {
+            self.closed_tabs.retain(|c| c != &p);
+            self.closed_tabs.push(p);
+        }
+        self.session.open_tabs.retain(|p| p == keep_path);
+        if self.repo.root != keep_path && !keep_path.is_empty() {
+            self.open(keep_path.to_string());
+        } else {
+            self.save();
+        }
+    }
+
+    pub(crate) fn close_repo_tabs_to_right(&mut self, path: &str) {
+        let Some(pos) = self.session.open_tabs.iter().position(|p| p == path) else {
+            return;
+        };
+        if pos + 1 >= self.session.open_tabs.len() {
+            return;
+        }
+        let closed: Vec<String> = self.session.open_tabs.drain((pos + 1)..).collect();
+        let active_was_closed = closed
+            .iter()
+            .any(|p| p == &self.repo.root || p == &self.session.active);
+        for p in closed {
+            self.closed_tabs.retain(|c| c != &p);
+            self.closed_tabs.push(p);
+        }
+        if active_was_closed && !path.is_empty() {
+            self.open(path.to_string());
+        } else {
+            self.save();
+        }
+    }
+
+    pub(crate) fn reopen_closed_tab(&mut self) {
+        while let Some(path) = self.closed_tabs.pop() {
+            if std::path::Path::new(&path).exists() {
+                self.open(path);
+                return;
+            }
+        }
+        self.notice = "No recently closed tab to reopen".into();
+        self.error = false;
+    }
+
+    pub(crate) fn go_to_commit_sha(&mut self, sha: &str) {
+        if let Some(idx) = self
+            .repo
+            .commits
+            .iter()
+            .position(|c| c.id == sha || c.id.starts_with(sha))
+        {
+            self.select_commit(idx);
+            self.scroll_history_to_commit(idx);
+            self.notice = format!("Jumped to commit {}", &sha[..sha.len().min(7)]);
+            self.error = false;
+        } else {
+            self.notice = format!("Commit {} is not in the loaded graph", &sha[..sha.len().min(7)]);
+            self.error = true;
+        }
+    }
+
+    pub(crate) fn switch_repo_tab_by_offset(&mut self, delta: isize) {
+        let len = self.session.open_tabs.len();
+        if len < 2 {
+            return;
+        }
+        let current = self
+            .session
+            .open_tabs
+            .iter()
+            .position(|p| p == &self.repo.root || p == &self.session.active)
+            .unwrap_or(0);
+        let next = ((current as isize + delta).rem_euclid(len as isize)) as usize;
+        if let Some(target) = self.session.open_tabs.get(next).cloned() {
+            if self.repo.root == target {
+                self.settings = false;
+                self.tab = "Graph".into();
+            } else {
+                self.open(target);
+            }
+        }
+    }
+
+    pub(crate) fn switch_repo_tab_index(&mut self, idx: usize) {
+        if let Some(target) = self.session.open_tabs.get(idx).cloned() {
+            if self.repo.root == target {
+                self.settings = false;
+                self.tab = "Graph".into();
+            } else {
+                self.open(target);
+            }
+        }
+    }
+
+    fn toggle_favorite(&mut self, path: &str) {
+        if let Some(pos) = self.session.favorites.iter().position(|p| p == path) {
+            self.session.favorites.remove(pos);
+        } else {
+            self.session.favorites.push(path.to_string());
+        }
+        self.save();
+    }
+
+    fn open_reflog(&mut self) {
+        if !self.real() {
+            self.notice = "Open a repository to view its reflog".into();
+            return;
+        }
+        match git::reflog(&self.repo.root) {
+            Ok(entries) => self.reflog_entries = Some(entries),
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    fn pick_apply_patch(&mut self) {
+        if !self.real() {
+            self.notice = "Open a repository to apply a patch".into();
+            return;
+        }
+        self.pending_pick = Some(PendingPick::ApplyPatch);
+    }
+
+    pub(crate) fn launch_path_picker(&mut self, kind: PendingPick, cx: &mut Context<Self>) {
+        if self.picker_active {
+            return;
+        }
+        self.picker_active = true;
+        let options = match kind {
+            PendingPick::OpenRepo => gpui::PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Open Repository".into()),
+            },
+            PendingPick::InitRepo => gpui::PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Initialize Repository".into()),
+            },
+            PendingPick::CloneDest => gpui::PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Choose Folder".into()),
+            },
+            PendingPick::ApplyPatch => gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Apply Patch".into()),
+            },
+        };
+        let rx = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            let picked = rx
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten()
+                .and_then(|mut paths| paths.drain(..).next());
+            let _ = this.update(cx, |app, cx| {
+                app.picker_active = false;
+                if let Some(path) = picked {
+                    let path_str = path.to_string_lossy().into_owned();
+                    match kind {
+                        PendingPick::OpenRepo => {
+                            app.settings = false;
+                            app.dialog = None;
+                            app.palette_open = false;
+                            if git::run(&path_str, &["rev-parse", "--is-inside-work-tree"]).is_ok()
+                            {
+                                app.open(path_str);
+                            } else {
+                                app.dialog(
+                                    "Initialize existing folder",
+                                    &format!(
+                                        "\"{path_str}\" is not a Git repository yet. Initialize a new Git repository here?"
+                                    ),
+                                );
+                                if let Some(d) = &mut app.dialog {
+                                    d.extra = path_str;
+                                }
+                            }
+                        }
+                        PendingPick::InitRepo => {
+                            app.settings = false;
+                            app.dialog = None;
+                            app.palette_open = false;
+                            let branch = app.session.preferences.default_branch_name.trim();
+                            let args = if branch.is_empty() {
+                                vec!["init".into()]
+                            } else {
+                                vec!["init".into(), "-b".into(), branch.to_string()]
+                            };
+                            app.start("Initialize repository", path_str, args, true);
+                        }
+                        PendingPick::CloneDest => {
+                            if let Some(dialog) = app.dialog.as_mut() {
+                                let folder = clone_repo_folder_name(&dialog.value);
+                                let already_named = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(&folder));
+                                let final_path = if already_named { path } else { path.join(folder) };
+                                dialog.extra = final_path.to_string_lossy().into();
+                            }
+                        }
+                        PendingPick::ApplyPatch => {
+                            app.action("Apply patch", &["apply", "--", &path_str]);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_interactive_rebase(&mut self, base: &str) {
+        if !self.real() {
+            return;
+        }
+        match git::rebase_commits(&self.repo.root, base) {
+            Ok(commits) if !commits.is_empty() => {
+                self.interactive_rebase = Some(InteractiveRebaseState {
+                    base: base.to_string(),
+                    steps: commits
+                        .into_iter()
+                        .map(|(sha, subject)| RebaseStep {
+                            action: "pick",
+                            sha,
+                            subject,
+                        })
+                        .collect(),
+                });
+            }
+            Ok(_) => {
+                self.notice = "No commits found between that commit and HEAD".into();
+                self.error = false;
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    fn execute_interactive_rebase(&mut self) {
+        let Some(state) = self.interactive_rebase.take() else {
+            return;
+        };
+        if !self.real() || self.task.is_some() {
+            return;
+        }
+        let todo: Vec<String> = state
+            .steps
+            .iter()
+            .map(|s| format!("{} {} {}", s.action, s.sha, s.subject))
+            .collect();
+        match git::run_interactive_rebase(&self.repo.root, &state.base, &todo) {
+            Ok(_) => self.action("Interactive rebase", &[]),
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+                self.action("Refresh", &[]);
+            }
+        }
+    }
+
+    fn solo_branch(&mut self, branch: &str) {
+        if !self.real() {
+            return;
+        }
+        if self.solo_branch.as_ref().is_some_and(|(b, _)| b == branch) {
+            self.solo_branch = None;
+            self.notice = format!("Stopped soloing {branch}");
+            self.error = false;
+            return;
+        }
+        let limit = self.repo.commits.len().max(2000);
+        match git::branch_commit_ids(&self.repo.root, branch, limit) {
+            Ok(ids) => {
+                self.solo_branch = Some((branch.to_string(), ids));
+                self.notice = format!("Soloing branch {branch}");
+                self.error = false;
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    fn toggle_hide_branch(&mut self, branch: &str) {
+        if !self.real() {
+            return;
+        }
+        if self.hidden_branches.remove(branch).is_some() {
+            self.notice = format!("Showing branch {branch}");
+            self.error = false;
+            return;
+        }
+        let limit = self.repo.commits.len().max(2000);
+        match git::branch_exclusive_commit_ids(&self.repo.root, branch, limit) {
+            Ok(ids) => {
+                self.hidden_branches.insert(branch.to_string(), ids);
+                self.notice = format!("Hid branch {branch}");
+                self.error = false;
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    pub(crate) fn hide_all_branches(&mut self, remote: bool) {
+        if !self.real() {
+            return;
+        }
+        let branches: Vec<String> = if remote {
+            self.repo.remote_branches.clone()
+        } else {
+            self.repo.branches.clone()
+        };
+        let limit = self.repo.commits.len().max(2000);
+        let mut count = 0usize;
+        for branch in branches {
+            if let Ok(ids) = git::branch_exclusive_commit_ids(&self.repo.root, &branch, limit) {
+                self.hidden_branches.insert(branch, ids);
+                count += 1;
+            }
+        }
+        self.notice = format!(
+            "Hid {} {} branch{}",
+            count,
+            if remote { "remote" } else { "local" },
+            if count == 1 { "" } else { "es" }
+        );
+        self.error = false;
+    }
+
+    pub(crate) fn show_all_branches(&mut self, remote: bool) {
+        if remote {
+            for branch in &self.repo.remote_branches {
+                self.hidden_branches.remove(branch);
+            }
+            self.notice = "Showing all remote branches".into();
+        } else {
+            for branch in &self.repo.branches {
+                self.hidden_branches.remove(branch);
+            }
+            self.notice = "Showing all local branches".into();
+        }
+        self.error = false;
+    }
+
+    pub(crate) fn maximize_sidebar_section(&mut self, section: &str) {
+        let key: &'static str = match section {
+            "LOCAL" => "LOCAL",
+            "REMOTE" => "REMOTE",
+            "TAGS" => "TAGS",
+            "STASHES" => "STASHES",
+            "SUBMODULES" => "SUBMODULES",
+            "WORKTREES" => "WORKTREES",
+            _ => return,
+        };
+        self.ref_filter.clear();
+        self.sidebar_sections.clear();
+        self.sidebar_sections.insert(key);
+        if key == "LOCAL" {
+            self.collapsed_tree_folders
+                .retain(|k| !k.starts_with("sb-local:"));
+        } else if key == "REMOTE" {
+            self.collapsed_tree_folders
+                .retain(|k| !k.starts_with("sb-remote:"));
+        }
+        self.notice = format!("Maximized {key} section");
+        self.error = false;
+    }
+
+    fn open_repo_stats(&mut self) {
+        if !self.real() {
+            self.notice = "Open a repository to view statistics".into();
+            return;
+        }
+        match git::contributors(&self.repo.root) {
+            Ok(list) => self.stats_contributors = Some(list),
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    fn toggle_command_palette(&mut self) {
+        self.palette_open = !self.palette_open;
+        if self.palette_open {
+            self.branch_menu_open = false;
+            self.pull_menu_open = false;
+            self.commit_menu = None;
+            self.actions_open = false;
+            self.palette_query.clear();
+            self.palette_selected = 0;
+            self.editing = Some(Field::PaletteQuery);
+            self.cursor = 0;
+            self.selection_anchor = 0;
+        } else if self.editing == Some(Field::PaletteQuery) {
+            self.editing = None;
+        }
+    }
+
+    fn open_grep(&mut self) {
+        if !self.real() {
+            self.notice = "Open a repository to search files".into();
+            return;
+        }
+        self.grep_open = true;
+        self.editing = Some(Field::GrepQuery);
+        self.cursor = self.grep_query.len();
+        self.selection_anchor = self.cursor;
+    }
+
+    fn run_grep(&mut self) {
+        if !self.real() {
+            return;
+        }
+        match git::grep_files(&self.repo.root, &self.grep_query) {
+            Ok(results) => {
+                self.grep_results = results;
+                self.error = false;
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    fn open_git_config(&mut self) {
+        if !self.real() {
+            self.notice = "Open a repository to view its Git config".into();
+            return;
+        }
+        match git::list_local_config(&self.repo.root) {
+            Ok(entries) => self.git_config_entries = Some(entries),
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    fn load_commit_template(&mut self) {
+        if !self.real() {
+            return;
+        }
+        match git::read_commit_template(&self.repo.root) {
+            Some((summary, desc)) => {
+                self.summary = summary;
+                self.description = desc;
+                self.notice = "Loaded commit.template".into();
+                self.error = false;
+            }
+            None => {
+                self.notice = "No commit.template configured in Git".into();
+                self.error = false;
+            }
+        }
+    }
+
+    fn compare_commit_with_working_dir(&mut self, commit_id: &str) {
+        if !self.real() {
+            return;
+        }
+        match git::run(&self.repo.root, &["diff", "--stat", "--no-color", commit_id]) {
+            Ok(out) => {
+                let short = &commit_id[..commit_id.len().min(7)];
+                let body = if out.trim().is_empty() {
+                    format!("No differences between {short} and the working directory.")
+                } else {
+                    format!("Working directory vs {short}:\n\n{out}")
+                };
+                self.dialog("Details", &body);
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    pub(crate) fn compare_ref_with_head(&mut self, ref_name: &str) {
+        if !self.real() {
+            return;
+        }
+        let spec = format!("{ref_name}^{{commit}}");
+        match git::run(&self.repo.root, &["rev-parse", "--verify", &spec]) {
+            Ok(sha) => {
+                let sha = sha.trim().to_string();
+                self.compare_commit_with_head(&sha);
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    fn compare_commit_with_head(&mut self, commit_id: &str) {
+        if !self.real() {
+            return;
+        }
+        if let Some(head_sha) = git::head_sha(&self.repo.root) {
+            if head_sha == commit_id {
+                self.notice = "Selected ref points to the same commit as HEAD".into();
+                self.error = false;
+                return;
+            }
+            let head_idx = self.repo.commits.iter().position(|c| c.id == head_sha);
+            let target_idx = self
+                .repo
+                .commits
+                .iter()
+                .position(|c| c.id == commit_id || c.id.starts_with(commit_id));
+            if let (Some(h_idx), Some(t_idx)) = (head_idx, target_idx) {
+                self.tab = "Graph".into();
+                self.settings = false;
+                self.compare_commit = None;
+                self.selected = Some(h_idx);
+                self.toggle_compare_commit(t_idx);
+                self.scroll_history_to_commit(t_idx);
+                return;
+            }
+        }
+        match git::compare_revisions(&self.repo.root, commit_id, "HEAD") {
+            Ok(out) => {
+                let short = &commit_id[..commit_id.len().min(7)];
+                let body = if out.trim().is_empty() {
+                    format!("No differences between {short} and HEAD.")
+                } else {
+                    format!("Diff summary {short}..HEAD:\n\n{out}")
+                };
+                self.dialog("Details", &body);
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+    fn load_older_commits(&mut self) {
+        if self.task.is_some() || !self.repo.has_more_commits {
+            return;
+        }
+        let mut repo = self.repo.clone();
+        let limit = repo.commits.len() + git::HISTORY_PAGE_SIZE;
+        let (tx, rx) = mpsc::channel();
+        self.notice = "Loading older commits".into();
+        self.error = false;
+        std::thread::spawn(move || {
+            let result = git::history(&repo.root, limit).map(|(commits, has_more)| {
+                repo.commits = commits;
+                repo.has_more_commits = has_more;
+                (String::new(), Some(repo))
+            });
+            let _ = tx.send(result);
+        });
+        self.task = Some(Task {
+            rx,
+            label: "Load older commits".into(),
+            command: format!("git log --max-count={limit}"),
+            history_only: true,
+            undo_before: None,
+            undo_direction: 0,
+            retry_ctx: None,
+        });
+    }
+
+    pub(crate) fn jump_to_ref(&mut self, ref_name: &str) {
+        if !self.real() {
+            return;
+        }
+        let target_spec = format!("{ref_name}^{{commit}}");
+        if let Ok(sha) = git::run(&self.repo.root, &["rev-parse", &target_spec]) {
+            let sha = sha.trim();
+            if let Some(idx) = self.repo.commits.iter().position(|c| c.id == sha) {
+                self.select_commit(idx);
+                self.scroll_history_to_commit(idx);
+                return;
+            }
+        }
+        // Fallback: match by ref label in loaded commits
+        if let Some(idx) = self
+            .repo
+            .commits
+            .iter()
+            .position(|c| c.refs.split(',').any(|r| {
+                let t = r.trim().strip_prefix("HEAD -> ").unwrap_or(r.trim());
+                let t = t.strip_prefix("tag: ").unwrap_or(t);
+                t == ref_name
+            }))
+        {
+            self.select_commit(idx);
+        }
+    }
+
+    fn select_parent(&mut self, parent: &str) {
+        if let Some(index) = self
+            .repo
+            .commits
+            .iter()
+            .position(|commit| commit.id == parent)
+        {
+            self.select_commit(index);
+            self.scroll_history_to_commit(index);
+        } else {
+            self.notice = if self.repo.has_more_commits {
+                "Load older commits to find this parent".into()
+            } else {
+                "This parent is unavailable in the local history".into()
+            };
+            self.error = true;
+        }
+    }
+
+    fn action(&mut self, label: &str, args: &[&str]) {
+        if !self.real() {
+            self.notice = "Open a repository to use Git actions".into();
+            return;
+        }
+        let actual: Vec<String> = if label.starts_with("Unstage") && !self.repo.has_head {
+            let path = if matches!(label, "Unstage file" | "Unstage folder") {
+                args.last().copied().unwrap_or(".")
+            } else {
+                "."
+            };
+            vec!["rm", "--cached", "--ignore-unmatch", "-r", "--", path]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        } else {
+            args.iter().map(|s| s.to_string()).collect()
+        };
+        self.start(label, self.repo.root.clone(), actual, true);
+    }
+    fn poll(&mut self) -> bool {
+        let result = self
+            .task
+            .as_ref()
+            .map(|task| task.rx.try_recv())
+            .and_then(|result| match result {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Git operation stopped unexpectedly".into()))
+                }
+            });
+        if let Some(r) = result {
+            let Task {
+                label,
+                command,
+                history_only,
+                undo_before,
+                undo_direction,
+                retry_ctx,
+                ..
+            } = self.task.take().unwrap();
+            let log_detail = match &r {
+                Ok((out, _)) => out.trim().lines().next().unwrap_or("Done").to_string(),
+                Err(err) => err.lines().next().unwrap_or("Failed").to_string(),
+            };
+            self.activity_log.push(ActivityEntry {
+                label: label.clone(),
+                command,
+                detail: log_detail,
+                is_error: r.is_err(),
+            });
+            if self.activity_log.len() > 200 {
+                self.activity_log.remove(0);
+            }
+            if history_only {
+                match r {
+                    Ok((_, Some(repo))) => {
+                        let selected = self
+                            .selected
+                            .map(|index| self.repo.commits[index].id.as_str());
+                        self.selected = selected
+                            .and_then(|id| repo.commits.iter().position(|commit| commit.id == id));
+                        if selected.is_some() && self.selected.is_none() {
+                            self.working_tree();
+                        }
+                        self.repo = repo;
+                        self.notice = format!("Showing {} commits", self.repo.commits.len());
+                    }
+                    Err(error) => {
+                        self.notice = error;
+                        self.error = true;
+                    }
+                    Ok((_, None)) => {}
+                }
+                return true;
+            }
+            match r {
+                Ok((out, repo)) => {
+                    self.notice = if out.trim().is_empty() {
+                        format!("{label} · Done")
+                    } else {
+                        out.trim().into()
+                    };
+                    self.error = false;
+                    if label == "Commit" {
+                        if self.draft_before_amend.is_some() {
+                            self.cancel_amend();
+                        } else {
+                            self.summary.clear();
+                            self.description.clear();
+                        }
+                    }
+                    let should_push_now = label == "Commit" && std::mem::take(&mut self.push_after_commit);
+                    if let Some(repo) = repo {
+                        if self.repo.root != repo.root {
+                            self.cancel_amend();
+                            self.undo_stack.clear();
+                            self.redo_stack.clear();
+                        } else if undo_direction == 0 {
+                            if let Some((prev_head, prev_branch)) = undo_before {
+                                if let Some(after_head) = git::head_sha(&repo.root) {
+                                    if after_head != prev_head || repo.branch != prev_branch {
+                                        self.undo_stack.push(UndoEntry {
+                                            label: label.clone(),
+                                            prev_head,
+                                            prev_branch,
+                                            after_head,
+                                            after_branch: repo.branch.clone(),
+                                        });
+                                        if self.undo_stack.len() > 30 {
+                                            self.undo_stack.remove(0);
+                                        }
+                                        self.redo_stack.clear();
+                                    }
+                                }
+                            }
+                        }
+                        self.repo = repo;
+                        if matches!(
+                            label.as_str(),
+                            "Opening repository" | "Clone repository" | "Initialize repository"
+                        ) {
+                            self.tab = "Graph".into();
+                            self.settings = false;
+                        }
+                        if matches!(label.as_str(), "Pop stash" | "Apply stash" | "Drop stash") {
+                            self.selected_stash = None;
+                        }
+                        self.selected = None;
+                        self.selected_stash = None;
+                        self.file.clear();
+                        self.diff.clear();
+                        self.comparison_data = None;
+                        if !self.session.paths.contains(&self.repo.root) {
+                            self.session.paths.push(self.repo.root.clone())
+                        }
+                        if !self.session.open_tabs.contains(&self.repo.root) {
+                            self.session.open_tabs.push(self.repo.root.clone())
+                        }
+                        self.session.active = self.repo.root.clone();
+                        self.save();
+                        if should_push_now {
+                            self.push_current_branch();
+                        } else if self.session.preferences.delete_orig_files
+                            && matches!(label.as_str(), "Merge" | "Resolve conflict")
+                        {
+                            let removed = delete_orig_files_in_dir(std::path::Path::new(&self.repo.root));
+                            if removed > 0 {
+                                self.notice = format!("{label} · Cleaned {removed} .orig file(s)");
+                            }
+                        } else if self.session.preferences.auto_update_submodules
+                            && !self.repo.submodules.is_empty()
+                            && matches!(
+                                label.as_str(),
+                                "Pull" | "Pull (ff-only)" | "Pull (rebase)" | "Checkout" | "Checkout remote" | "Merge" | "Rebase"
+                            )
+                        {
+                            self.action(
+                                "Update submodules",
+                                &["submodule", "update", "--init", "--recursive"],
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    if label == "Opening repository" {
+                        self.session.active = self.repo.root.clone();
+                        if !self.real() {
+                            self.tab = "Launchpad".into();
+                        }
+                    } else if matches!(label.as_str(), "Pop stash" | "Apply stash") {
+                        self.dialog("Details", &e);
+                    }
+                    if git::needs_http_auth(&e) {
+                        if let Some(mut ctx) = retry_ctx {
+                            if let Some(url) = git::extract_auth_url(&e) {
+                                ctx.url_hint = url;
+                            }
+                            self.pending_auth_retry = Some(ctx);
+                            self.dialog = Some(Dialog {
+                                kind: "Git Credentials".into(),
+                                value: String::new(),
+                                extra: String::new(),
+                                save_credentials: true,
+                                ..Dialog::default()
+                            });
+                            self.editing = Some(Field::Value);
+                            self.cursor = 0;
+                            self.selection_anchor = 0;
+                        }
+                    }
+                    self.notice = e;
+                    self.error = true;
+                    // A failed merge may still have created conflicts in the worktree.
+                    if self.real() {
+                        let limit = self.repo.commits.len().max(git::HISTORY_PAGE_SIZE);
+                        if let Ok(repo) = git::load_with_history(&self.repo.root, limit) {
+                            if self.repo.root != repo.root {
+                                self.cancel_amend();
+                            }
+                            let operation_started = self.repo.pending_operation.is_none()
+                                && repo.pending_operation.is_some();
+                            self.repo = repo;
+                            if operation_started || self.selected.is_some() {
+                                self.working_tree();
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+    fn dialog(&mut self, kind: &str, value: &str) {
+        let auto_focus = matches!(
+            kind,
+            "Create branch"
+                | "Create branch at commit"
+                | "Create branch from stash"
+                | "Rename branch"
+                | "Create tag"
+                | "Create tag at commit"
+                | "Add remote"
+                | "Edit remote URL"
+                | "Add worktree"
+                | "Add to .gitignore"
+                | "Save stash"
+                | "Clone repository"
+                | "Merge branch"
+                | "Git Credentials"
+        );
+        self.dialog = Some(Dialog {
+            kind: kind.into(),
+            value: value.into(),
+            ..Dialog::default()
+        });
+        if auto_focus {
+            self.editing = Some(Field::Value);
+            self.cursor = value.len();
+            self.selection_anchor = value.len();
+        }
+    }
+    pub(crate) fn checkout_remote_branch(&mut self, remote_ref: &str) {
+        let short = remote_ref
+            .split_once('/')
+            .map(|(_, b)| b)
+            .unwrap_or(remote_ref);
+        if self.repo.branches.iter().any(|b| b == short) {
+            self.action("Checkout branch", &["switch", short]);
+        } else {
+            self.action("Checkout remote branch", &["switch", "--track", remote_ref]);
+        }
+    }
+
+    pub(crate) fn primary_remote(&self) -> String {
+        self.repo
+            .remotes
+            .iter()
+            .filter_map(|line| line.split_whitespace().next())
+            .find(|&name| name == "origin")
+            .or_else(|| {
+                self.repo
+                    .remotes
+                    .first()
+                    .and_then(|line| line.split_whitespace().next())
+            })
+            .unwrap_or("origin")
+            .to_string()
+    }
+
+    pub(crate) fn push_current_branch(&mut self) {
+        if !self.real() {
+            return;
+        }
+        let branch = self.repo.branch.trim().to_string();
+        let has_upstream = git::run(
+            &self.repo.root,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        )
+        .is_ok();
+        if !has_upstream && !branch.is_empty() && branch != "HEAD" && !self.repo.remotes.is_empty() {
+            let remote = self.primary_remote();
+            self.action("Push", &["push", "--set-upstream", &remote, &branch]);
+        } else {
+            self.action("Push", &["push"]);
+        }
+    }
+
+    fn pick_open(&mut self) {
+        self.pending_pick = Some(PendingPick::OpenRepo);
+    }
+    fn select_commit(&mut self, i: usize) {
+        self.comparison_data = None;
+        self.selected = Some(i);
+        self.compare_commit = None;
+        self.selected_stash = None;
+        self.all_commit_files = None;
+        self.show_all_commit_files = false;
+        self.file.clear();
+        self.file_inspection = None;
+        self.file_history_state = None;
+        self.blame_lines = None;
+        if self.real() {
+            let c = &self.repo.commits[i];
+            self.diff = git::run(
+                &self.repo.root,
+                &["show", "--format=fuller", "--stat", &c.id],
+            )
+            .unwrap_or_default();
+            self.commit_files =
+                git::commit_paths(&self.repo.root, &c.id, false).unwrap_or_default();
+            self.commit_file_statuses =
+                git::commit_file_statuses(&self.repo.root, &c.id).unwrap_or_default();
+            self.commit_file_stats =
+                git::commit_file_numstat(&self.repo.root, &c.id).unwrap_or_default();
+        } else {
+            self.diff = self.repo.commits[i].body.clone();
+            self.commit_files = vec![];
+            self.commit_file_statuses.clear();
+            self.commit_file_stats.clear();
+        }
+    }
+    fn toggle_all_commit_files(&mut self) {
+        if self.show_all_commit_files {
+            self.show_all_commit_files = false;
+            return;
+        }
+        let Some(index) = self.selected.filter(|_| self.real()) else {
+            return;
+        };
+        if self.all_commit_files.is_none() {
+            match git::commit_paths(&self.repo.root, &self.repo.commits[index].id, true) {
+                Ok(paths) => self.all_commit_files = Some(paths),
+                Err(error) => {
+                    self.notice = error;
+                    self.error = true;
+                    return;
+                }
+            }
+        }
+        self.show_all_commit_files = true;
+    }
+
+    pub(crate) fn toggle_compare_commit(&mut self, i: usize) {
+        if !self.real() || i >= self.repo.commits.len() {
+            return;
+        }
+        let Some(first) = self.selected else {
+            self.select_commit(i);
+            return;
+        };
+        if first == i {
+            self.select_commit(i);
+            return;
+        }
+        if self.compare_commit == Some(i) {
+            self.select_commit(first);
+            return;
+        }
+        self.comparison_data = None;
+        self.compare_commit = Some(i);
+        self.selected_stash = None;
+        self.all_commit_files = None;
+        self.show_all_commit_files = false;
+        self.file.clear();
+        self.file_inspection = None;
+        self.file_history_state = None;
+        self.blame_lines = None;
+        let (base_idx, head_idx) = if first > i { (first, i) } else { (i, first) };
+        let base_id = self.repo.commits[base_idx].id.clone();
+        let head_id = self.repo.commits[head_idx].id.clone();
+        match git::diff_paths_and_statuses(&self.repo.root, &base_id, &head_id) {
+            Ok((paths, statuses)) => {
+                self.commit_files = paths;
+                self.commit_file_statuses = statuses;
+                self.commit_file_stats =
+                    git::diff_file_numstat(&self.repo.root, &base_id, &head_id).unwrap_or_default();
+                self.notice = format!(
+                    "Comparing {} ↔ {} ({} changed files)",
+                    &base_id[..base_id.len().min(7)],
+                    &head_id[..head_id.len().min(7)],
+                    self.commit_files.len()
+                );
+                self.error = false;
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    pub(crate) fn select_stash(&mut self, stash_ref: &str) {
+        if !self.real() {
+            return;
+        }
+        self.comparison_data = None;
+        self.selected = None;
+        self.compare_commit = None;
+        self.dialog = None;
+        self.all_commit_files = None;
+        self.show_all_commit_files = false;
+        self.file.clear();
+        self.file_inspection = None;
+        self.file_history_state = None;
+        self.blame_lines = None;
+        match git::stash_commit(&self.repo.root, stash_ref) {
+            Ok(commit) => {
+                let (paths, statuses) =
+                    git::stash_paths_and_statuses(&self.repo.root, stash_ref).unwrap_or_default();
+                self.commit_files = paths;
+                self.commit_file_statuses = statuses;
+                self.selected_stash = Some((stash_ref.to_string(), commit));
+                self.diff.clear();
+            }
+            Err(error) => {
+                self.notice = error;
+                self.error = true;
+            }
+        }
+    }
+
+    fn active_file_revision(&self) -> Option<&str> {
+        if let Some(hist) = &self.file_history_state {
+            if let Some(entry) = hist.entries.get(hist.selected_idx) {
+                return Some(entry.sha.as_str());
+            }
+        }
+        if let Some((_, commit)) = &self.selected_stash {
+            return Some(commit.id.as_str());
+        }
+        self.selected
+            .map(|index| self.repo.commits[index].id.as_str())
+    }
+
+    pub(crate) fn open_file_history(&mut self) {
+        if self.file_history_state.is_some() {
+            self.file_history_state = None;
+            self.blame_lines = None;
+            self.reload_current_diff();
+            return;
+        }
+        if !self.real() || self.file.is_empty() {
+            return;
+        }
+        let rev = self
+            .selected
+            .map(|index| self.repo.commits[index].id.as_str())
+            .unwrap_or("HEAD");
+        match git::file_history_entries(&self.repo.root, rev, &self.file) {
+            Ok(entries) if !entries.is_empty() => {
+                self.file_inspection = None;
+                self.file_history_state = Some(FileHistoryState {
+                    entries,
+                    selected_idx: 0,
+                });
+                self.reload_current_diff();
+                if self.blame_lines.is_some() {
+                    self.refresh_blame_lines();
+                } else if self.file_view {
+                    self.show_selected_file();
+                }
+            }
+            Ok(_) => {
+                self.notice = "No commit history found for this file".into();
+                self.error = false;
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    pub(crate) fn jump_to_blame_commit(&mut self, sha: &str) {
+        if !self.real() || self.file.is_empty() || sha.is_empty() {
+            return;
+        }
+        if self.file_history_state.is_none() {
+            self.open_file_history();
+        }
+        if let Some(hist) = &mut self.file_history_state {
+            if let Some(idx) = hist.entries.iter().position(|e| e.sha == sha) {
+                hist.selected_idx = idx;
+                self.blame_lines = None;
+                self.file_view = false;
+                self.reload_current_diff();
+                return;
+            }
+        }
+        if let Some(idx) = self.repo.commits.iter().position(|c| c.id == sha) {
+            self.select_commit(idx);
+        }
+    }
+
+    pub(crate) fn select_file_history_commit(&mut self, idx: usize) {
+        if let Some(hist) = &mut self.file_history_state {
+            if idx < hist.entries.len() {
+                hist.selected_idx = idx;
+                self.file_inspection = None;
+                self.reload_current_diff();
+                if self.blame_lines.is_some() {
+                    self.refresh_blame_lines();
+                } else if self.file_view {
+                    self.show_selected_file();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn toggle_blame(&mut self) {
+        if self.blame_lines.is_some() {
+            self.blame_lines = None;
+            return;
+        }
+        self.file_inspection = None;
+        self.refresh_blame_lines();
+    }
+
+    fn refresh_blame_lines(&mut self) {
+        if !self.real() || self.file.is_empty() {
+            return;
+        }
+        if self.binary_file.is_some() {
+            self.blame_lines = Some(Err("Blame is not available for binary files.".into()));
+            return;
+        }
+        let rev = self.active_file_revision().unwrap_or("HEAD").to_string();
+        self.blame_lines = Some(git::file_blame_lines(&self.repo.root, &rev, &self.file));
+    }
+
+    fn build_binary_file_info(&self, bytes_hint: Option<&[u8]>) -> git::BinaryFileInfo {
+        let full_path = std::path::Path::new(&self.repo.root).join(&self.file);
+        let is_image = git::is_image_path(&self.file);
+        let load_img_rev = |rev: &str, tag: &str| -> Option<std::path::PathBuf> {
+            if !is_image {
+                return None;
+            }
+            let bytes = git::show_file_bytes(&self.repo.root, rev, &self.file).ok()?;
+            git::write_preview_temp(&format!("{tag}_{rev}_{}", self.file), &self.file, &bytes)
+        };
+        let (old_size, new_size, old_preview_path, preview_path) =
+            if let Some((stash_ref, commit)) = &self.selected_stash {
+                let old_rev = format!("{stash_ref}^1");
+                let old_s = git::object_size(&self.repo.root, &old_rev, &self.file);
+                let new_s = bytes_hint
+                    .map(|b| b.len() as u64)
+                    .or_else(|| git::object_size(&self.repo.root, &commit.id, &self.file))
+                    .or_else(|| {
+                        git::object_size(&self.repo.root, &format!("{stash_ref}^3"), &self.file)
+                    });
+                let old_p = load_img_rev(&old_rev, "old");
+                let new_p = if is_image {
+                    if let Some(b) = bytes_hint {
+                        git::write_preview_temp(&format!("new_stash_{}", self.file), &self.file, b)
+                    } else {
+                        load_img_rev(&commit.id, "new")
+                            .or_else(|| load_img_rev(&format!("{stash_ref}^3"), "new"))
+                    }
+                } else {
+                    None
+                };
+                (old_s, new_s, old_p, new_p)
+            } else if let Some(rev) = self.active_file_revision() {
+                let old_rev = format!("{rev}^");
+                let old_s = git::object_size(&self.repo.root, &old_rev, &self.file);
+                let new_s = bytes_hint
+                    .map(|b| b.len() as u64)
+                    .or_else(|| git::object_size(&self.repo.root, rev, &self.file));
+                let old_p = load_img_rev(&old_rev, "old");
+                let new_p = if is_image {
+                    if let Some(b) = bytes_hint {
+                        git::write_preview_temp(&format!("new_{rev}_{}", self.file), &self.file, b)
+                    } else {
+                        load_img_rev(rev, "new")
+                    }
+                } else {
+                    None
+                };
+                (old_s, new_s, old_p, new_p)
+            } else if self.staged_diff {
+                let old_s = git::object_size(&self.repo.root, "HEAD", &self.file);
+                let new_s = bytes_hint
+                    .map(|b| b.len() as u64)
+                    .or_else(|| git::object_size(&self.repo.root, "", &self.file));
+                let old_p = load_img_rev("HEAD", "old");
+                let new_p = load_img_rev("", "staged")
+                    .or_else(|| (is_image && full_path.exists()).then_some(full_path));
+                (old_s, new_s, old_p, new_p)
+            } else {
+                let old_rev = if git::object_size(&self.repo.root, "", &self.file).is_some() {
+                    ""
+                } else {
+                    "HEAD"
+                };
+                let old_s = git::object_size(&self.repo.root, old_rev, &self.file);
+                let new_s = bytes_hint
+                    .map(|b| b.len() as u64)
+                    .or_else(|| std::fs::metadata(&full_path).ok().map(|m| m.len()));
+                let old_p = if old_s.is_some() {
+                    load_img_rev(old_rev, "old")
+                } else {
+                    None
+                };
+                let new_p = (is_image && full_path.exists()).then_some(full_path);
+                (old_s, new_s, old_p, new_p)
+            };
+        git::BinaryFileInfo {
+            path: self.file.clone(),
+            old_size,
+            new_size,
+            is_image,
+            old_preview_path,
+            preview_path,
+        }
+    }
+
+    fn show_selected_file(&mut self) {
+        self.file_view = true;
+        self.file_inspection = None;
+        self.blame_lines = None;
+        let raw_bytes = if let Some((stash_ref, commit)) = &self.selected_stash {
+            git::show_file_bytes(&self.repo.root, &commit.id, &self.file)
+                .or_else(|_| git::show_file_bytes(&self.repo.root, &format!("{stash_ref}^3"), &self.file))
+        } else if let Some(rev) = self.active_file_revision() {
+            git::show_file_bytes(&self.repo.root, rev, &self.file)
+        } else if self.staged_diff {
+            git::show_file_bytes(&self.repo.root, "", &self.file)
+        } else {
+            std::fs::read(std::path::Path::new(&self.repo.root).join(&self.file))
+                .map_err(|error| error.to_string())
+        };
+        match raw_bytes {
+            Ok(bytes) if git::is_binary_bytes(&bytes) => {
+                self.binary_file = Some(self.build_binary_file_info(Some(&bytes)));
+                self.file_contents = None;
+            }
+            Ok(bytes) => {
+                self.binary_file = None;
+                self.file_contents = Some(Ok(String::from_utf8_lossy(&bytes).into_owned()));
+            }
+            Err(err) => {
+                self.file_contents = Some(Err(err));
+            }
+        }
+    }
+
+    fn select_file(&mut self, path: String, staged: bool) {
+        self.comparison_hunk = None;
+        self.comparison_data = None;
+        self.diff_scroll = ScrollHandle::new();
+        self.file_view = false;
+        self.whitespace_diff = None;
+        self.file_contents = None;
+        self.binary_file = None;
+        self.file_inspection = None;
+        self.file_history_state = None;
+        self.blame_lines = None;
+        self.staged_diff = staged;
+        self.file = path.clone();
+        self.reload_current_diff();
+    }
+    pub(crate) fn reload_current_diff(&mut self) {
+        if !self.real() || self.file.is_empty() {
+            return;
+        }
+        self.comparison_data = None;
+        self.comparison_hunk = None;
+        self.binary_file = None;
+        let mut diff = self.load_file_diff(false);
+        if self.active_file_revision().is_none()
+            && !self.staged_diff
+            && diff.as_ref().is_ok_and(String::is_empty)
+        {
+            let full_path = std::path::Path::new(&self.repo.root).join(&self.file);
+            match std::fs::read(&full_path) {
+                Ok(bytes) if git::is_binary_bytes(&bytes) => {
+                    self.binary_file = Some(self.build_binary_file_info(Some(&bytes)));
+                    self.diff.clear();
+                    self.whitespace_diff = None;
+                    return;
+                }
+                Ok(bytes) => {
+                    diff = Ok(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                Err(error) => {
+                    diff = Err(error.to_string());
+                }
+            }
+        }
+        if let Ok(ref text) = diff {
+            if git::is_binary_diff(text) {
+                self.binary_file = Some(self.build_binary_file_info(None));
+                self.diff.clear();
+                self.whitespace_diff = None;
+                return;
+            }
+        }
+        let unchanged = self.active_file_revision().is_some()
+            && diff.as_ref().is_ok_and(String::is_empty);
+        self.diff = diff.unwrap_or_else(|error| error);
+        self.whitespace_diff = self
+            .session
+            .ignore_whitespace
+            .then(|| self.load_file_diff(true));
+        if unchanged {
+            self.show_selected_file();
+        }
+    }
+    fn load_file_diff(&self, ignore_whitespace: bool) -> Result<String, String> {
+        let context_lines = match self.session.diff_layout {
+            DiffLayout::Hunks => self.session.preferences.diff_context_lines.max(1),
+            DiffLayout::Split | DiffLayout::Inline => 999_999,
+        };
+        if let Some((stash_ref, _)) = &self.selected_stash {
+            if self.file_history_state.is_none() {
+                return git::stash_file_diff(
+                    &self.repo.root,
+                    stash_ref,
+                    &self.file,
+                    context_lines,
+                    ignore_whitespace,
+                );
+            }
+        }
+        if let (Some(first), Some(second)) = (self.selected, self.compare_commit) {
+            if self.file_history_state.is_none()
+                && first < self.repo.commits.len()
+                && second < self.repo.commits.len()
+            {
+                let (base_idx, head_idx) = if first > second {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                let base_id = &self.repo.commits[base_idx].id;
+                let head_id = &self.repo.commits[head_idx].id;
+                let unified = format!("--unified={context_lines}");
+                let mut args = vec![
+                    "--literal-pathspecs",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-color",
+                    &unified,
+                ];
+                if ignore_whitespace {
+                    args.push("--ignore-space-change");
+                }
+                args.extend([base_id.as_str(), head_id.as_str(), "--", &self.file]);
+                return git::run(&self.repo.root, &args);
+            }
+        }
+        let revision = self.active_file_revision();
+        let mut args = vec!["--literal-pathspecs"];
+        if revision.is_some() {
+            args.extend(["show", "--format=", "--diff-merges=first-parent"]);
+        } else {
+            args.push("diff");
+            if self.staged_diff {
+                args.push("--cached");
+            }
+        }
+        let unified = format!("--unified={context_lines}");
+        args.extend(["--no-ext-diff", "--no-color", &unified]);
+        if ignore_whitespace {
+            args.push("--ignore-space-change");
+        }
+        args.extend(revision);
+        args.extend(["--", &self.file]);
+        git::run(&self.repo.root, &args)
+    }
+    pub(crate) fn scroll_history_to_commit(&self, commit_idx: usize) {
+        let prefix = if self.commit_search.trim().is_empty() {
+            1 + self.repo.stashes.len().min(5)
+        } else {
+            0
+        };
+        self.history_scroll
+            .scroll_to_item(prefix + commit_idx, gpui::ScrollStrategy::Center);
+    }
+
+    pub(crate) fn test_ai_connection(&mut self, cx: &mut Context<Self>) {
+        if self.ai_busy {
+            return;
+        }
+        let cfg = self.session.preferences.ai.clone();
+        self.ai_busy = true;
+        self.notice = format!("Testing AI endpoint {}…", cfg.endpoint.trim());
+        self.error = false;
+        cx.spawn(async move |app, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    ai::call_openai_compatible(&cfg, "Reply with OK.")
+                })
+                .await;
+            let _ = app.update(cx, |app, cx| {
+                app.ai_busy = false;
+                match res {
+                    Ok(reply) => {
+                        let snippet: String = reply.trim().chars().take(60).collect();
+                        app.notice = format!("AI endpoint connected ({snippet})");
+                        app.error = false;
+                    }
+                    Err(err) => {
+                        app.notice = err;
+                        app.error = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn generate_stash_message_ai(&mut self, cx: &mut Context<Self>) {
+        if !self.real() {
+            return;
+        }
+        if !self.session.preferences.ai.enabled {
+            self.settings = true;
+            self.prefs_section = "AI";
+            self.notice = "Enable AI and set your OpenAI-compatible endpoint in Preferences → AI".into();
+            self.error = false;
+            return;
+        }
+        if self.ai_busy {
+            return;
+        }
+        let diff = git::run(&self.repo.root, &["diff", "HEAD", "--no-color"])
+            .or_else(|_| git::run(&self.repo.root, &["diff", "--no-color"]))
+            .unwrap_or_default();
+        if diff.trim().is_empty() {
+            self.notice = "No working-tree diff found to generate a stash message".into();
+            self.error = true;
+            return;
+        }
+        let cfg = self.session.preferences.ai.clone();
+        let instructions = ai::combine_instructions(&cfg.global_instructions, "");
+        let prompt = ai::build_stash_message_prompt(&diff, &instructions);
+        self.ai_busy = true;
+        self.notice = "Generating stash message…".into();
+        self.error = false;
+        cx.spawn(async move |app, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { ai::call_openai_compatible(&cfg, &prompt) })
+                .await;
+            let _ = app.update(cx, |app, cx| {
+                app.ai_busy = false;
+                match res {
+                    Ok(raw) => {
+                        let (summary, _) = ai::parse_tagged_response(&raw);
+                        app.stash_message = summary;
+                        app.notice = "Generated stash message".into();
+                        app.error = false;
+                    }
+                    Err(err) => {
+                        app.notice = err;
+                        app.error = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn generate_commit_message_ai(&mut self, cx: &mut Context<Self>) {
+        if !self.real() {
+            return;
+        }
+        if !self.session.preferences.ai.enabled {
+            self.settings = true;
+            self.prefs_section = "AI";
+            self.notice = "Enable AI and set your OpenAI-compatible endpoint in Preferences → AI".into();
+            self.error = false;
+            return;
+        }
+        if self.ai_busy {
+            return;
+        }
+        let staged = git::run(&self.repo.root, &["diff", "--cached", "--no-color"]).unwrap_or_default();
+        let diff = if !staged.trim().is_empty() {
+            staged
+        } else {
+            git::run(&self.repo.root, &["diff", "--no-color"]).unwrap_or_default()
+        };
+        if diff.trim().is_empty() {
+            self.notice = "No staged or unstaged diff found to generate a commit message".into();
+            self.error = true;
+            return;
+        }
+        let branch = self.repo.branch.clone();
+        let prior_repo_messages = self
+            .repo
+            .commits
+            .iter()
+            .take(10)
+            .map(|c| c.subject.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let author_name = git::run(&self.repo.root, &["config", "--get", "user.name"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let prior_author_messages = if author_name.is_empty() {
+            String::new()
+        } else {
+            git::run(
+                &self.repo.root,
+                &["log", "--author", &author_name, "-n", "10", "--format=%s"],
+            )
+            .unwrap_or_default()
+        };
+        let cfg = self.session.preferences.ai.clone();
+        let instructions =
+            ai::combine_instructions(&cfg.global_instructions, &cfg.commit_instructions);
+        let prompt = ai::build_commit_message_prompt(
+            &diff,
+            &branch,
+            &prior_repo_messages,
+            &prior_author_messages,
+            &instructions,
+        );
+        self.ai_busy = true;
+        self.notice = "Generating commit message…".into();
+        self.error = false;
+        cx.spawn(async move |app, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { ai::call_openai_compatible(&cfg, &prompt) })
+                .await;
+            let _ = app.update(cx, |app, cx| {
+                app.ai_busy = false;
+                match res {
+                    Ok(raw) => {
+                        let (summary, body) = ai::parse_tagged_response(&raw);
+                        app.summary = summary;
+                        app.description = body;
+                        app.notice = "Generated commit message".into();
+                        app.error = false;
+                    }
+                    Err(err) => {
+                        app.notice = err;
+                        app.error = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn explain_commit_ai(&mut self, cx: &mut Context<Self>) {
+        if !self.real() {
+            return;
+        }
+        if !self.session.preferences.ai.enabled {
+            self.settings = true;
+            self.prefs_section = "AI";
+            self.notice = "Enable AI and set your OpenAI-compatible endpoint in Preferences → AI".into();
+            self.error = false;
+            return;
+        }
+        if self.ai_busy {
+            return;
+        }
+        let Some(commit) = self
+            .selected
+            .and_then(|i| self.repo.commits.get(i))
+            .or_else(|| self.selected_stash.as_ref().map(|(_, c)| c))
+        else {
+            return;
+        };
+        let sha = commit.id.clone();
+        let short: String = sha.chars().take(7).collect();
+        let message = if commit.body.trim().is_empty() {
+            commit.subject.clone()
+        } else {
+            format!("{}\n\n{}", commit.subject, commit.body.trim())
+        };
+        let diff = git::run(
+            &self.repo.root,
+            &[
+                "show",
+                "--format=",
+                "--diff-merges=first-parent",
+                "--no-ext-diff",
+                "--no-color",
+                &sha,
+            ],
+        )
+        .unwrap_or_default();
+        if diff.trim().is_empty() {
+            self.notice = "This commit has no diff to explain".into();
+            self.error = true;
+            return;
+        }
+        let cfg = self.session.preferences.ai.clone();
+        let instructions =
+            ai::combine_instructions(&cfg.global_instructions, &cfg.explain_instructions);
+        let prompt = ai::build_explain_commit_prompt(&diff, &message, &instructions);
+        self.ai_busy = true;
+        self.notice = format!("Explaining commit {short}…");
+        self.error = false;
+        cx.spawn(async move |app, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { ai::call_openai_compatible(&cfg, &prompt) })
+                .await;
+            let _ = app.update(cx, |app, cx| {
+                app.ai_busy = false;
+                match res {
+                    Ok(raw) => {
+                        let (summary, body) = ai::parse_tagged_response(&raw);
+                        let formatted = if body.is_empty() {
+                            summary
+                        } else if summary.is_empty() {
+                            body
+                        } else {
+                            format!("{summary}\n\n{body}")
+                        };
+                        app.notice = format!("Explained commit {short}");
+                        app.error = false;
+                        app.dialog("Details", &formatted);
+                    }
+                    Err(err) => {
+                        app.notice = err;
+                        app.error = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_amend(&mut self) {
+        if !self.real() || !self.repo.has_head || self.task.is_some() {
+            return;
+        }
+        if self.draft_before_amend.is_some() {
+            self.cancel_amend();
+            return;
+        }
+        match git::run(
+            &self.repo.root,
+            &["show", "-s", "--format=%s%x00%b", "HEAD"],
+        ) {
+            Ok(message) => {
+                if let Some((summary, description)) = message.split_once('\0') {
+                    self.draft_before_amend = Some((
+                        std::mem::replace(&mut self.summary, summary.into()),
+                        std::mem::replace(
+                            &mut self.description,
+                            description.trim_end_matches('\n').into(),
+                        ),
+                    ));
+                }
+            }
+            Err(error) => {
+                self.notice = error;
+                self.error = true;
+            }
+        }
+    }
+
+    fn cancel_amend(&mut self) {
+        if let Some((summary, description)) = self.draft_before_amend.take() {
+            self.summary = summary;
+            self.description = description;
+        }
+    }
+
+    fn commit_and_push(&mut self) {
+        if !self.can_commit() {
+            return;
+        }
+        self.push_after_commit = true;
+        self.commit();
+    }
+
+    fn commit(&mut self) {
+        if !self.can_commit() {
+            return;
+        }
+        let message = if self.description.trim().is_empty() {
+            self.summary.clone()
+        } else {
+            format!("{}\n\n{}", self.summary, self.description)
+        };
+        let mut args = vec!["commit"];
+        if self.draft_before_amend.is_some() {
+            args.push("--amend");
+        }
+        if self.commit_no_verify {
+            args.push("--no-verify");
+        }
+        if self.commit_signoff {
+            args.push("--signoff");
+        }
+        if self.commit_no_gpg_sign {
+            args.push("--no-gpg-sign");
+        }
+        args.extend(["-m", &message]);
+        self.action("Commit", &args);
+    }
+    fn confirm_dialog(&mut self) {
+        if self.task.is_some() {
+            return;
+        }
+        let Some(d) = self.dialog.take() else { return };
+        let v = d.value.trim();
+        match d.kind.as_str() {
+            "Create branch" => self.action("Create branch", &["switch", "-c", v]),
+            "Create branch at commit" if !d.extra.is_empty() => {
+                self.action("Create branch", &["switch", "-c", v, &d.extra])
+            }
+            "Checkout commit" if !v.is_empty() => {
+                self.action("Checkout commit", &["switch", "--detach", v])
+            }
+            "Checkout branch" => self.action("Checkout branch", &["switch", v]),
+            "Merge branch" => {
+                let mut args = vec!["merge", "--no-edit"];
+                match d.merge_mode {
+                    1 => args.push("--no-ff"),
+                    2 => args.push("--ff-only"),
+                    3 => args.push("--squash"),
+                    _ => {}
+                }
+                args.push(v);
+                self.action("Merge branch", &args);
+            }
+            "Run maintenance" => self.action("Maintenance", &["maintenance", "run", "--auto"]),
+            "Restore file version" if !v.is_empty() && !d.extra.is_empty() => {
+                self.action("Restore file", &["checkout", &d.extra, "--", v])
+            }
+            "Rebase onto branch" => {
+                self.action("Rebase branch", &["-c", "core.editor=true", "rebase", v])
+            }
+            "Delete branch" => self.action("Delete branch", &["branch", "-d", v]),
+            "Force delete branch" => self.action("Force delete branch", &["branch", "-D", v]),
+            "Delete remote branch" if !v.is_empty() => {
+                if let Some((remote, branch)) = v.split_once('/') {
+                    self.action("Delete remote branch", &["push", remote, "--delete", branch]);
+                }
+            }
+            "Push all tags" => {
+                let remote = self.primary_remote();
+                self.action("Push all tags", &["push", &remote, "--tags"]);
+            }
+            "Rename branch" if !v.is_empty() && !d.extra.is_empty() => {
+                self.action("Rename branch", &["branch", "-m", &d.extra, v])
+            }
+            "Checkout remote branch" if !v.is_empty() => {
+                self.checkout_remote_branch(v);
+            }
+            "Checkout tag" if !v.is_empty() => {
+                let tag_ref = format!("refs/tags/{v}");
+                self.action("Checkout tag", &["switch", "--detach", &tag_ref]);
+            }
+            "Delete tag" if !v.is_empty() => self.action("Delete tag", &["tag", "-d", v]),
+            "Push tag" if !v.is_empty() => {
+                let remote = self.primary_remote();
+                let tag_ref = format!("refs/tags/{v}");
+                self.action("Push tag", &["push", &remote, &tag_ref]);
+            }
+            "Force push (with lease)" => {
+                let branch = self.repo.branch.trim().to_string();
+                let has_upstream = git::run(
+                    &self.repo.root,
+                    &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                )
+                .is_ok();
+                if !has_upstream && !branch.is_empty() && branch != "HEAD" {
+                    let remote = self.primary_remote();
+                    self.action(
+                        "Force push (with lease)",
+                        &["push", "--force-with-lease", "--set-upstream", &remote, &branch],
+                    );
+                } else {
+                    self.action("Force push (with lease)", &["push", "--force-with-lease"]);
+                }
+            }
+            "Add to .gitignore" if !v.is_empty() => {
+                if self.real() {
+                    match git::append_gitignore(&self.repo.root, v) {
+                        Ok(msg) => {
+                            self.notice = msg;
+                            self.error = false;
+                            self.action("Update .gitignore", &[]);
+                        }
+                        Err(err) => {
+                            self.notice = err;
+                            self.error = true;
+                        }
+                    }
+                }
+            }
+            "Add worktree" if !v.is_empty() && !d.extra.is_empty() => {
+                self.action("Add worktree", &["worktree", "add", v, &d.extra])
+            }
+            "Remove worktree" if !v.is_empty() => {
+                self.action("Remove worktree", &["worktree", "remove", v])
+            }
+            "Update submodule" if !v.is_empty() => self.action(
+                "Update submodule",
+                &["submodule", "update", "--init", "--recursive", "--", v],
+            ),
+            "Create tag" => {
+                let msg = d.extra.trim();
+                if msg.is_empty() {
+                    self.action("Create tag", &["tag", v]);
+                } else {
+                    self.action("Create annotated tag", &["tag", "-a", v, "-m", msg]);
+                }
+            }
+            "Create tag at commit" => {
+                let id = self
+                    .selected
+                    .map(|i| self.repo.commits[i].id.clone())
+                    .unwrap_or_else(|| "HEAD".into());
+                let msg = d.extra.trim();
+                if msg.is_empty() {
+                    self.action("Create tag", &["tag", v, &id]);
+                } else {
+                    self.action("Create annotated tag", &["tag", "-a", v, "-m", msg, &id]);
+                }
+            }
+            "Remove remote" if !v.is_empty() => {
+                self.action("Remove remote", &["remote", "remove", v])
+            }
+            "Edit remote URL" if !v.is_empty() && !d.extra.is_empty() => {
+                self.action("Edit remote URL", &["remote", "set-url", "--", v, &d.extra])
+            }
+            "Set upstream & push" if !v.is_empty() => {
+                let remote = self.primary_remote();
+                self.action("Set upstream & push", &["push", "-u", &remote, v]);
+            }
+            "Save stash" => {
+                let scope = if d.stash_staged_only {
+                    "--staged"
+                } else {
+                    "--include-untracked"
+                };
+                let message = if v.is_empty() {
+                    "Saved from GitScylla"
+                } else {
+                    v
+                };
+                self.action("Save stash", &["stash", "push", scope, "-m", message]);
+            }
+            "Apply stash" | "Pop stash" => {
+                let command = if d.kind == "Apply stash" {
+                    "apply"
+                } else {
+                    "pop"
+                };
+                let mut args = vec!["stash", command];
+                if d.restore_stash_index {
+                    args.push("--index");
+                }
+                args.push(v);
+                self.action(&d.kind, &args);
+            }
+            "Drop stash" => self.action("Drop stash", &["stash", "drop", v]),
+            "Clear all stashes" => self.action("Clear stashes", &["stash", "clear"]),
+            "Create branch from stash" if !v.is_empty() && !d.extra.is_empty() => {
+                self.action("Stash branch", &["stash", "branch", v, &d.extra])
+            }
+            "Cherry-pick commit" => {
+                let is_merge = self
+                    .repo
+                    .commits
+                    .iter()
+                    .find(|c| c.id == v)
+                    .is_some_and(|c| c.parents.len() > 1);
+                let mut args = vec!["cherry-pick"];
+                if is_merge {
+                    args.extend(["-m", "1"]);
+                }
+                if d.no_commit {
+                    args.push("--no-commit");
+                    args.push(v);
+                    self.action("Cherry-pick (no commit)", &args);
+                } else {
+                    args.push(v);
+                    self.action("Cherry-pick", &args);
+                }
+            }
+            "Skip commit" | "Abort operation" => {
+                if let Some(operation) = self.repo.pending_operation {
+                    let flag = if d.kind == "Skip commit" {
+                        if !operation.can_skip() {
+                            return;
+                        }
+                        "--skip"
+                    } else {
+                        "--abort"
+                    };
+                    self.action(
+                        &d.kind,
+                        &["-c", "core.editor=true", operation.command(), flag],
+                    );
+                }
+            }
+            "Revert commit" => {
+                let is_merge = self
+                    .repo
+                    .commits
+                    .iter()
+                    .find(|c| c.id == v)
+                    .is_some_and(|c| c.parents.len() > 1);
+                let mut args = vec!["revert"];
+                if is_merge {
+                    args.extend(["-m", "1"]);
+                }
+                if d.no_commit {
+                    args.push("--no-commit");
+                    args.push(v);
+                    self.action("Revert (no commit)", &args);
+                } else {
+                    args.push("--no-edit");
+                    args.push(v);
+                    self.action("Revert", &args);
+                }
+            }
+            "Drop commit" if !v.is_empty() => {
+                let parent = format!("{v}^");
+                self.action(
+                    "Drop commit",
+                    &["-c", "core.editor=true", "rebase", "--onto", &parent, v],
+                );
+            }
+            "Reset Soft" if !v.is_empty() => self.action("Reset Soft", &["reset", "--soft", v]),
+            "Reset Mixed" if !v.is_empty() => self.action("Reset Mixed", &["reset", "--mixed", v]),
+            "Reset Hard" if !v.is_empty() => self.action("Reset Hard", &["reset", "--hard", v]),
+            "Initialize existing folder" => {
+                let target_dir = d.extra.trim().to_string();
+                if !target_dir.is_empty() {
+                    let branch = self.session.preferences.default_branch_name.trim();
+                    let args = if branch.is_empty() {
+                        vec!["init".into()]
+                    } else {
+                        vec!["init".into(), "-b".into(), branch.to_string()]
+                    };
+                    self.start("Initialize repository", target_dir, args, true);
+                }
+            }
+            "Discard all changes" => {
+                if self.real() {
+                    let root = self.repo.root.clone();
+                    if self.repo.has_head {
+                        let _ = git::run(&root, &["reset", "--hard", "HEAD"]);
+                    } else {
+                        let _ = git::run(&root, &["rm", "--cached", "--ignore-unmatch", "-r", "."]);
+                    }
+                    self.action("Discard all changes", &["clean", "-fd"]);
+                }
+            }
+            "Discard file changes" if !v.is_empty() => {
+                if self.real() {
+                    let untracked = d.extra == "untracked";
+                    match git::discard_file(&self.repo.root, v, untracked) {
+                        Ok(_) => self.action("Discard file", &[]),
+                        Err(error) => {
+                            self.notice = error;
+                            self.error = true;
+                        }
+                    }
+                }
+            }
+            "Add remote" => self.action("Add remote", &["remote", "add", v, &d.extra]),
+            "Git Credentials" => {
+                if let Some(ctx) = self.pending_auth_retry.take() {
+                    let username = v.to_string();
+                    let password = d.extra.clone();
+                    let save = d.save_credentials;
+                    let url = ctx.url_hint.clone();
+                    let label = ctx.label.clone();
+                    let path = ctx.path.clone();
+                    let args_owned = ctx.args.clone();
+                    let reload = ctx.reload;
+                    let load_path = ctx.load_path.clone();
+                    let cmd_desc = format!("git {}", args_owned.join(" "));
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let result = (|| {
+                            let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+                            let output = git::run_with_credentials(
+                                &path,
+                                &arg_refs,
+                                &username,
+                                &password,
+                                save,
+                                &url,
+                            )?;
+                            let repo = if reload {
+                                Some(git::load(&load_path)?)
+                            } else {
+                                None
+                            };
+                            Ok((output, repo))
+                        })();
+                        let _ = tx.send(result);
+                    });
+                    self.notice = format!("Authenticating · {label}");
+                    self.error = false;
+                    self.task = Some(Task {
+                        rx,
+                        label,
+                        command: cmd_desc,
+                        history_only: false,
+                        undo_before: None,
+                        undo_direction: 0,
+                        retry_ctx: Some(ctx),
+                    });
+                }
+            }
+            "Clone repository" => {
+                let dest = d.extra.clone();
+                let source = v.to_string();
+                let shallow = d.shallow_clone;
+                let sparse = d.sparse_checkout;
+                let mut cmd_desc = String::from("git clone");
+                let mut args_owned: Vec<String> = vec!["clone".into()];
+                if shallow {
+                    cmd_desc.push_str(" --depth 1");
+                    args_owned.push("--depth".into());
+                    args_owned.push("1".into());
+                }
+                if sparse {
+                    cmd_desc.push_str(" --sparse");
+                    args_owned.push("--sparse".into());
+                }
+                args_owned.push("--".into());
+                args_owned.push(source.clone());
+                args_owned.push(dest.clone());
+                let retry_ctx = Some(RetryContext {
+                    label: "Clone repository".into(),
+                    path: env!("CARGO_MANIFEST_DIR").into(),
+                    args: args_owned.clone(),
+                    reload: true,
+                    load_path: dest.clone(),
+                    url_hint: source.clone(),
+                });
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = (|| {
+                        let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+                        let output = git::run(env!("CARGO_MANIFEST_DIR"), &arg_refs)?;
+                        Ok((output, Some(git::load(&dest)?)))
+                    })();
+                    let _ = tx.send(result);
+                });
+                self.task = Some(Task {
+                    rx,
+                    label: "Clone repository".into(),
+                    command: cmd_desc,
+                    history_only: false,
+                    undo_before: None,
+                    undo_direction: 0,
+                    retry_ctx,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn preview_stash(&mut self, stash: &str) {
+        self.select_stash(stash);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Field {
+    Filter,
+    Summary,
+    Description,
+    Value,
+    Extra,
+    Name,
+    Email,
+    Merge,
+    BranchSearch,
+    CommitSearch,
+    DiffSearch,
+    RepoSearch,
+    Terminal,
+    DefaultBranch,
+    InitialCommits,
+    TerminalShell,
+    SshKeyName,
+    SigningKey,
+    PaletteQuery,
+    GitFlowName,
+    ConfigKey,
+    ConfigVal,
+    GrepQuery,
+    FileFilter,
+    StashMessage,
+    AiEndpoint,
+    AiModel,
+    AiApiKey,
+    AiGlobalInstructions,
+    AiCommitInstructions,
+    AiExplainInstructions,
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_app_icon() {
+    use std::ffi::{c_char, c_void, CString};
+    #[link(name = "objc")]
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+    const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+    unsafe {
+        let msg0: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let msg1: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let msg1_cstr: extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let msg2_bytes: extern "C" fn(*mut c_void, *mut c_void, *const c_void, usize) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let msg_void0: extern "C" fn(*mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let msg_void1: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let msg_set_file_icon: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, usize) -> bool =
+            std::mem::transmute(objc_msgSend as *const c_void);
+
+        let ns_data_cls = objc_getClass(c"NSData".as_ptr());
+        let sel_data = sel_registerName(c"dataWithBytes:length:".as_ptr());
+        let data = msg2_bytes(ns_data_cls, sel_data, ICON_PNG.as_ptr().cast(), ICON_PNG.len());
+        if data.is_null() {
+            return;
+        }
+
+        let ns_image_cls = objc_getClass(c"NSImage".as_ptr());
+        let alloc_img = msg0(ns_image_cls, sel_registerName(c"alloc".as_ptr()));
+        let image = msg1(alloc_img, sel_registerName(c"initWithData:".as_ptr()), data);
+        if image.is_null() {
+            return;
+        }
+
+        // Apply icon to the running NSApplication and flush the Dock tile / Cmd-Tab switcher.
+        let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+        let ns_app = msg0(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+        if !ns_app.is_null() {
+            msg_void1(
+                ns_app,
+                sel_registerName(c"setApplicationIconImage:".as_ptr()),
+                image,
+            );
+            let dock_tile = msg0(ns_app, sel_registerName(c"dockTile".as_ptr()));
+            if !dock_tile.is_null() {
+                msg_void0(dock_tile, sel_registerName(c"display".as_ptr()));
+            }
+        }
+
+        // Also stamp the icon onto the executable file itself so Finder/Dock/Cmd-Tab cache it.
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Ok(c_path) = CString::new(exe_path.to_string_lossy().as_bytes()) {
+                let ns_str_cls = objc_getClass(c"NSString".as_ptr());
+                let ns_path = msg1_cstr(
+                    ns_str_cls,
+                    sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                    c_path.as_ptr(),
+                );
+                let ws_cls = objc_getClass(c"NSWorkspace".as_ptr());
+                let ws = msg0(ws_cls, sel_registerName(c"sharedWorkspace".as_ptr()));
+                if !ns_path.is_null() && !ws.is_null() {
+                    let _ = msg_set_file_icon(
+                        ws,
+                        sel_registerName(c"setIcon:forFile:options:".as_ptr()),
+                        image,
+                        ns_path,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    let shot = args
+        .iter()
+        .position(|a| a == "--screenshot")
+        .and_then(|index| args.get(index + 1))
+        .cloned();
+    let shot_diff = shot.as_ref().and_then(|_| {
+        let index = args.iter().position(|arg| arg == "--screenshot-diff")?;
+        Some((args.get(index + 1)?.clone(), args.get(index + 2)?.clone()))
+    });
+    Application::new()
+        .with_assets(icons::IconAssets)
+        .run(move |cx| {
+        let bounds = Bounds::centered(None, size(px(1470.), px(923.)), cx);
+        let screenshot = shot.is_some();
+        let handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("GitScylla".into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(8.), px(14.))),
+                    }),
+                    window_min_size: Some(size(px(1000.), px(650.))),
+                    focus: !screenshot,
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        let app = App::new(cx, shot, shot_diff);
+                        app.focus.focus(window);
+                        app
+                    })
+                },
+            )
+            .expect("open GitScylla window");
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        handle
+            .update(cx, |app, window, cx| app.run_updates(window, cx))
+            .expect("start window updates");
+        if !screenshot {
+            menu::install(handle, cx);
+            cx.activate(true);
+            #[cfg(target_os = "macos")]
+            {
+                set_macos_app_icon();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    set_macos_app_icon();
+                })
+                .detach();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    #[test]
+    fn pull_mode_defaults_and_args() {
+        assert_eq!(PullMode::default(), PullMode::PullMerge);
+        assert_eq!(PullMode::FetchAll.args(true), vec!["fetch", "--all", "--prune"]);
+        assert_eq!(PullMode::FetchAll.args(false), vec!["fetch", "--all"]);
+        assert_eq!(PullMode::PullMerge.args(true), vec!["pull", "--no-rebase"]);
+        assert_eq!(PullMode::PullFfOnly.args(true), vec!["pull", "--ff-only"]);
+        assert_eq!(PullMode::PullRebase.args(true), vec!["pull", "--rebase"]);
+    }
+
+    #[test]
+    fn legacy_session_deserializes_with_defaults() {
+        let legacy = r#"{"paths":["/tmp/a"],"active":"/tmp/a","diff_layout":"split","ignore_whitespace":false}"#;
+        let session: Session = serde_json::from_str(legacy).unwrap();
+        assert_eq!(session.pull_mode, PullMode::PullMerge);
+        assert!(session.preferences.auto_prune);
+        assert_eq!(session.preferences.default_branch_name, "main");
+        assert_eq!(session.preferences.initial_commits, 2000);
+        assert!(session.preferences.remember_tabs);
+        assert!(session.preferences.show_wip_summary);
+    }
+
+    #[test]
+    fn shell_command_runs_in_directory() {
+        let out = git::run_shell("/tmp", "/bin/sh", "echo quiet-git-ok").unwrap();
+        assert_eq!(out.trim(), "quiet-git-ok");
+    }
+
+    #[test]
+    fn gitignore_appends_without_duplicates() {
+        let dir = std::env::temp_dir().join(format!("quiet-ignore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+        git::append_gitignore(root, "*.log").unwrap();
+        git::append_gitignore(root, "*.log").unwrap();
+        git::append_gitignore(root, ".DS_Store").unwrap();
+        let content = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
+        assert_eq!(content, "*.log\n.DS_Store\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parses_ahead_behind_tracking_strings() {
+        assert_eq!(git::parse_track_counts("ahead 3"), Some((3, 0)));
+        assert_eq!(git::parse_track_counts("behind 2"), Some((0, 2)));
+        assert_eq!(git::parse_track_counts("ahead 4, behind 1"), Some((4, 1)));
+        assert_eq!(git::parse_track_counts(""), None);
+    }
+
+    #[test]
+    fn reads_commit_template_skipping_comments() {
+        let dir = std::env::temp_dir().join(format!("quiet-tpl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+        git::run(root, &["init"]).unwrap();
+        let tpl = dir.join(".gitmessage");
+        std::fs::write(&tpl, "# comment\nfeat: subject\n\nBody details\n# another\n").unwrap();
+        git::run(root, &["config", "commit.template", tpl.to_str().unwrap()]).unwrap();
+        let (summary, body) = git::read_commit_template(root).unwrap();
+        assert_eq!(summary, "feat: subject");
+        assert_eq!(body, "Body details");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn derives_clone_folder_name_from_url_and_ssh() {
+        assert_eq!(clone_repo_folder_name("https://github.com/user/my-repo.git"), "my-repo");
+        assert_eq!(clone_repo_folder_name("git@github.com:org/project.git"), "project");
+        assert_eq!(clone_repo_folder_name("/tmp/local-repo/"), "local-repo");
+        assert_eq!(clone_repo_folder_name(""), "repository");
+    }
+
+    #[test]
+    fn deletes_orig_files_skipping_git_dir() {
+        let dir = std::env::temp_dir().join(format!("gitscylla-orig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.rs.orig"), "backup").unwrap();
+        std::fs::write(dir.join("sub/b.py.orig"), "backup").unwrap();
+        std::fs::write(dir.join(".git/keep.orig"), "internal").unwrap();
+        std::fs::write(dir.join("keep.rs"), "code").unwrap();
+        let removed = delete_orig_files_in_dir(&dir);
+        assert_eq!(removed, 2);
+        assert!(!dir.join("a.rs.orig").exists());
+        assert!(!dir.join("sub/b.py.orig").exists());
+        assert!(dir.join(".git/keep.orig").exists());
+        assert!(dir.join("keep.rs").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
