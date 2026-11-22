@@ -187,6 +187,9 @@ fn default_prefs_sidebar_w() -> f32 {
 fn default_commit_box_h() -> f32 {
     142.0
 }
+fn default_unstaged_h() -> f32 {
+    220.0
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct RefContextMenu {
@@ -244,6 +247,7 @@ pub(crate) enum ResizeTarget {
     RefCol,
     PrefsSidebar,
     CommitBox,
+    UnstagedFiles,
     SidebarSection(&'static str, Option<&'static str>),
 }
 
@@ -344,6 +348,8 @@ pub(crate) struct Preferences {
     pub(crate) prefs_sidebar_width: f32,
     #[serde(default = "default_commit_box_h")]
     pub(crate) commit_box_height: f32,
+    #[serde(default = "default_unstaged_h")]
+    pub(crate) unstaged_height: f32,
     #[serde(default)]
     pub(crate) ssh_key_path: String,
     #[serde(default)]
@@ -386,6 +392,7 @@ impl Default for Preferences {
             ref_col_width: default_ref_col_w(),
             prefs_sidebar_width: default_prefs_sidebar_w(),
             commit_box_height: default_commit_box_h(),
+            unstaged_height: default_unstaged_h(),
             ssh_key_path: String::new(),
             ai: ai::AiConfig::default(),
         }

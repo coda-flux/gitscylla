@@ -3636,11 +3636,22 @@ impl App {
                         } else {
                             self.unstaged_open
                         };
+                        let both_open = self.unstaged_open && self.staged_open;
+                        let unstaged_h = self
+                            .session
+                            .preferences
+                            .unstaged_height
+                            .clamp(84.0, 520.0);
                         let has_files = !files.is_empty();
-                        column()
-                            .when(group_open && has_files, |c| c.flex_1().min_h_0())
-                            .when(!(group_open && has_files), |c| c.flex_shrink_0())
-                            .pb_2()
+                        let mut pane = column().min_w_0();
+                        if !group_open {
+                            pane = pane.flex_shrink_0();
+                        } else if !staged && both_open {
+                            pane = pane.flex_shrink_0().h(px(unstaged_h)).min_h(px(84.));
+                        } else {
+                            pane = pane.flex_1().min_h(px(84.));
+                        }
+                        pane
                             .child(
                                 row()
                                     .h(px(34.))
@@ -3703,7 +3714,7 @@ impl App {
                                         ))
                                     }),
                             )
-                            .when(group_open && has_files, |sec| {
+                            .when(group_open, |sec| {
                                 sec.child(
                                     column()
                                         .id(("file-group", staged as usize))
@@ -3929,6 +3940,38 @@ impl App {
                                             }
                                             out
                                         }),
+                                )
+                            })
+                            .when(!staged && both_open, |sec| {
+                                sec.child(
+                                    div()
+                                        .id("resize-unstaged-staged")
+                                        .h(px(10.))
+                                        .w_full()
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_ns_resize()
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                                                app.resizing = Some((
+                                                    ResizeTarget::UnstagedFiles,
+                                                    f32::from(ev.position.y),
+                                                    unstaged_h,
+                                                ));
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(64.))
+                                                .h(px(4.))
+                                                .rounded_full()
+                                                .bg(rgb(0x454c59))
+                                                .hover(|s| s.bg(rgb(0x6b768a))),
+                                        ),
                                 )
                             })
                     }))
@@ -8173,6 +8216,10 @@ impl Render for App {
                     ResizeTarget::CommitBox => {
                         let delta = start - f32::from(event.position.y);
                         app.session.preferences.commit_box_height = (initial + delta).clamp(88., 360.);
+                    }
+                    ResizeTarget::UnstagedFiles => {
+                        let delta = f32::from(event.position.y) - start;
+                        app.session.preferences.unstaged_height = (initial + delta).clamp(84., 520.);
                     }
                     ResizeTarget::SidebarSection(sec_key, next_key) => {
                         const MIN_H: f32 = 138.0;
