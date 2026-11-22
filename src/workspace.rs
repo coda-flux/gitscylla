@@ -6413,6 +6413,17 @@ impl App {
             }
         }
         if key.modifiers.platform || key.modifiers.control {
+            if matches!(key.key.as_str(), "c" | "C") && self.editing.is_none() {
+                if let Some(d) = &self.dialog {
+                    if !d.value.trim().is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(d.value.clone()));
+                        self.notice = "Copied dialog text to clipboard".into();
+                        self.error = false;
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
             match key.key.as_str() {
                 "tab" if key.modifiers.control && !key.modifiers.platform => {
                     self.switch_repo_tab_by_offset(if key.modifiers.shift { -1 } else { 1 });
@@ -6886,6 +6897,8 @@ impl App {
                 Field::AiEndpoint => Some(&mut self.session.preferences.ai.endpoint),
                 Field::AiModel => Some(&mut self.session.preferences.ai.model),
                 Field::AiApiKey => Some(&mut self.session.preferences.ai.api_key),
+                Field::AiAgentCmd => Some(&mut self.session.preferences.ai.agent_command),
+                Field::AiAgentArgs => Some(&mut self.session.preferences.ai.agent_args),
                 Field::AiGlobalInstructions => {
                     Some(&mut self.session.preferences.ai.global_instructions)
                 }
@@ -7832,6 +7845,8 @@ impl App {
                 col.child(
                     div()
                         .id("dialog-message")
+                        .w_full()
+                        .min_w_0()
                         .max_h(px(300.))
                         .overflow_y_scroll()
                         .when(details, |d| {
@@ -7888,6 +7903,7 @@ impl App {
                         }),
                 )
             });
+        let copy_text = (!input && !dialog.value.trim().is_empty()).then(|| dialog.value.clone());
         let footer = row()
             .px_5()
             .py_3()
@@ -7895,6 +7911,19 @@ impl App {
             .bg(rgb(0x1c2029))
             .border_t_1()
             .border_color(rgb(BORDER))
+            .when_some(copy_text, |r, text_to_copy| {
+                r.child(outlined(
+                    button("dialog-copy-text", "Copy Text", cx, move |app, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text_to_copy.clone()));
+                        app.notice = "Copied to clipboard".into();
+                        app.error = false;
+                    })
+                    .px_3()
+                    .h(px(30.))
+                    .text_color(rgb(TEAL)),
+                    false,
+                ))
+            })
             .child(spacer())
             .child(outlined(
                 simple(
@@ -8533,13 +8562,31 @@ impl Render for App {
             .when_some(self.modal(cx), |root, modal| {
                 root.child(
                     div()
+                        .id("modal-backdrop")
+                        .occlude()
                         .absolute()
                         .inset_0()
                         .flex()
                         .items_center()
                         .justify_center()
                         .bg(rgba(0x00000075))
-                        .child(modal),
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_scroll_wheel(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .occlude()
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(modal),
+                        ),
                 )
             })
     }

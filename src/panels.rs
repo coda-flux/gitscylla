@@ -1012,12 +1012,30 @@ impl App {
                             },
                         )),
                 ),
-            "AI" => column()
+            "AI" => {
+                let is_agent = prefs.ai.provider.is_agent();
+                let env_hint = {
+                    let vars = prefs.ai.provider.env_key_names();
+                    if vars.is_empty() {
+                        "API Key (optional for local endpoints)".to_string()
+                    } else {
+                        format!(
+                            "API Key (optional if {} is set in environment)",
+                            vars.join(" or ")
+                        )
+                    }
+                };
+                let cli_cmd_display = prefs.ai.resolved_agent_command();
+                let cli_found = is_agent && ai::find_cli_in_path(&cli_cmd_display).is_some();
+                column()
+                .w_full()
+                .max_w(px(760.))
+                .min_w_0()
                 .gap_4()
                 .child(label("AI", TEXT).text_size(px(20.)))
                 .child(
                     label(
-                        "Connect your own OpenAI-compatible endpoint for commit message generation and commit explanations. Requests only run when you explicitly click an AI button.",
+                        "Connect OpenAI, Anthropic, Google Gemini, OpenRouter, local Ollama/LM Studio, or your installed CLI coding agents (Claude Code, Codex CLI, Antigravity). Requests only run when you explicitly click an AI button.",
                         MUTED,
                     )
                     .text_size(px(12.)),
@@ -1034,69 +1052,369 @@ impl App {
                 ))
                 .child(
                     column()
-                        .gap_1()
-                        .child(label("OpenAI-Compatible Endpoint URL", MUTED).text_size(px(12.)))
-                        .child(
-                            self.input(
-                                Field::AiEndpoint,
-                                "https://api.openai.com/v1 or http://localhost:11434/v1",
-                                &prefs.ai.endpoint,
-                                cx,
-                            )
-                            .w(px(460.)),
-                        )
-                        .child(
-                            label(
-                                "Accepts a base URL (e.g. http://localhost:11434/v1 for Ollama, http://localhost:1234/v1 for LM Studio) or a full /chat/completions URL.",
-                                MUTED,
-                            )
-                            .text_size(px(11.)),
-                        ),
-                )
-                .child(
-                    column()
-                        .gap_1()
-                        .child(label("Model", MUTED).text_size(px(12.)))
-                        .child(
-                            self.input(
-                                Field::AiModel,
-                                "gpt-4o-mini, llama3.2, qwen2.5-coder…",
-                                &prefs.ai.model,
-                                cx,
-                            )
-                            .w(px(320.)),
-                        ),
-                )
-                .child(
-                    column()
-                        .gap_1()
-                        .child(label("API Key (optional for local endpoints)", MUTED).text_size(px(12.)))
-                        .child(
-                            row()
-                                .gap_2()
-                                .child(
-                                    self.input_field(
-                                        Field::AiApiKey,
-                                        "sk-…",
-                                        &prefs.ai.api_key,
-                                        !self.ai_show_key,
-                                        false,
-                                        cx,
-                                    )
-                                    .w(px(380.)),
+                        .gap_1p5()
+                        .child(label("API Providers", MUTED).text_size(px(12.)))
+                        .child(row().gap_1p5().flex_wrap().children(
+                            ai::AiProvider::API_PROVIDERS.into_iter().enumerate().map(|(i, p)| {
+                                outlined(
+                                    simple(("ai-prov-api", i), p.label(), cx, move |app| {
+                                        app.session.preferences.ai.select_provider(p);
+                                        app.ai_fetched_models.clear();
+                                        app.save();
+                                    })
+                                    .text_size(px(12.)),
+                                    prefs.ai.provider == p,
                                 )
-                                .child(outlined(
-                                    simple(
-                                        "pref-ai-show-key",
-                                        if self.ai_show_key { "Hide" } else { "Show" },
-                                        cx,
-                                        |app| app.ai_show_key = !app.ai_show_key,
+                            }),
+                        ))
+                        .child(label("Local Coding Agents (CLI)", MUTED).text_size(px(12.)).pt_1())
+                        .child(row().gap_1p5().flex_wrap().children(
+                            ai::AiProvider::AGENT_PROVIDERS.into_iter().enumerate().map(|(i, p)| {
+                                let installed = p == ai::AiProvider::CustomAgent
+                                    || ai::find_cli_in_path(p.default_agent_command()).is_some();
+                                let selected = prefs.ai.provider == p;
+                                if installed {
+                                    let btn_label = if p == ai::AiProvider::CustomAgent {
+                                        p.label().to_string()
+                                    } else {
+                                        format!("✓ {}", p.label())
+                                    };
+                                    outlined(
+                                        button(("ai-prov-agent", i), btn_label, cx, move |app, _, cx| {
+                                            app.session.preferences.ai.select_provider(p);
+                                            app.ai_fetched_models.clear();
+                                            app.save();
+                                            if p != ai::AiProvider::CustomAgent {
+                                                app.fetch_ai_models(cx);
+                                            }
+                                        })
+                                        .text_size(px(12.)),
+                                        selected,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    gpui::div()
+                                        .id(("ai-prov-agent-disabled", i))
+                                        .px_2p5()
+                                        .min_h(px(28.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded_sm()
+                                        .bg(rgb(0x1f232b))
+                                        .border_1()
+                                        .border_color(rgb(0x2a2f3a))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(0x555d6e))
+                                        .child(format!("{} (not installed)", p.label()))
+                                        .into_any_element()
+                                }
+                            }),
+                        )),
+                )
+                .when(!is_agent, |col| {
+                    col.child(
+                        column()
+                            .gap_1()
+                            .child(label("Endpoint URL", MUTED).text_size(px(12.)))
+                            .child(
+                                self.input(
+                                    Field::AiEndpoint,
+                                    prefs.ai.provider.default_endpoint(),
+                                    &prefs.ai.endpoint,
+                                    cx,
+                                )
+                                .w(px(460.)),
+                            ),
+                    )
+                    .child({
+                        let live = !self.ai_fetched_models.is_empty();
+                        let model_q = prefs.ai.model.trim().to_lowercase();
+                        let all_models: Vec<String> = if live {
+                            self.ai_fetched_models.clone()
+                        } else {
+                            prefs
+                                .ai
+                                .provider
+                                .suggested_models()
+                                .iter()
+                                .map(|s| (*s).to_string())
+                                .collect()
+                        };
+                        let exact_match = all_models
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(prefs.ai.model.trim()));
+                        let visible_models: Vec<String> = if model_q.is_empty() || exact_match {
+                            all_models.into_iter().take(24).collect()
+                        } else {
+                            let filtered: Vec<String> = all_models
+                                .iter()
+                                .filter(|m| m.to_lowercase().contains(&model_q))
+                                .take(24)
+                                .cloned()
+                                .collect();
+                            if filtered.is_empty() {
+                                all_models.into_iter().take(24).collect()
+                            } else {
+                                filtered
+                            }
+                        };
+                        column()
+                            .gap_1p5()
+                            .child(label("Model", MUTED).text_size(px(12.)))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        self.input(
+                                            Field::AiModel,
+                                            prefs.ai.provider.default_model(),
+                                            &prefs.ai.model,
+                                            cx,
+                                        )
+                                        .w(px(340.)),
+                                    )
+                                    .child(outlined(
+                                        button(
+                                            "pref-ai-fetch-models",
+                                            if self.ai_fetching_models {
+                                                "Fetching…"
+                                            } else {
+                                                "Fetch Models"
+                                            },
+                                            cx,
+                                            |app, _, cx| app.fetch_ai_models(cx),
+                                        )
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(TEAL)),
+                                        false,
+                                    )),
+                            )
+                            .when(!visible_models.is_empty(), |col| {
+                                col.child(
+                                    label(
+                                        if live {
+                                            format!(
+                                                "Available models ({} fetched — click to select)",
+                                                self.ai_fetched_models.len()
+                                            )
+                                        } else {
+                                            "Suggested models (click to fill, or click Fetch Models for live list)"
+                                                .into()
+                                        },
+                                        MUTED,
                                     )
                                     .text_size(px(11.)),
-                                    false,
-                                )),
-                        ),
-                )
+                                )
+                                .child(
+                                    gpui::div()
+                                        .id("ai-api-models-box")
+                                        .w(px(560.))
+                                        .max_h(px(160.))
+                                        .overflow_y_scroll()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(rgb(PANEL))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .child(
+                                            row().w_full().gap_1p5().flex_wrap().children(
+                                                visible_models.into_iter().enumerate().map(|(i, m)| {
+                                                    let selected = prefs.ai.model.trim() == m;
+                                                    let m_click = m.clone();
+                                                    outlined(
+                                                        simple(("ai-model-chip", i), m, cx, move |app| {
+                                                            app.session.preferences.ai.model =
+                                                                m_click.clone();
+                                                            app.save();
+                                                        })
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(if selected { TEXT } else { MUTED })),
+                                                        selected,
+                                                    )
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
+                    })
+                    .child(
+                        column()
+                            .gap_1()
+                            .child(label(env_hint, MUTED).text_size(px(12.)))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        self.input_field(
+                                            Field::AiApiKey,
+                                            "sk-…",
+                                            &prefs.ai.api_key,
+                                            !self.ai_show_key,
+                                            false,
+                                            cx,
+                                        )
+                                        .w(px(380.)),
+                                    )
+                                    .child(outlined(
+                                        simple(
+                                            "pref-ai-show-key",
+                                            if self.ai_show_key { "Hide" } else { "Show" },
+                                            cx,
+                                            |app| app.ai_show_key = !app.ai_show_key,
+                                        )
+                                        .text_size(px(11.)),
+                                        false,
+                                    )),
+                            ),
+                    )
+                })
+                .when(is_agent, |col| {
+                    col.child(
+                        column()
+                            .gap_1()
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(label("CLI Command or Full Path", MUTED).text_size(px(12.)))
+                                    .child(label(
+                                        if cli_found {
+                                            "✓ Installed"
+                                        } else {
+                                            "Not found in PATH"
+                                        },
+                                        if cli_found { GREEN } else { 0xe0b25c },
+                                    ).text_size(px(11.))),
+                            )
+                            .child(
+                                self.input(
+                                    Field::AiAgentCmd,
+                                    prefs.ai.provider.default_agent_command(),
+                                    &prefs.ai.agent_command,
+                                    cx,
+                                )
+                                .w(px(340.)),
+                            )
+                            .child(
+                                label(
+                                    "Uses your existing local login/subscription for the selected coding agent CLI. Prompts are passed via stdin in the active repository folder.",
+                                    MUTED,
+                                )
+                                .text_size(px(11.)),
+                            ),
+                    )
+                    .child({
+                        let fetched = self.ai_fetched_models.clone();
+                        let model_q = prefs.ai.model.trim().to_lowercase();
+                        let exact_match = fetched
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(prefs.ai.model.trim()));
+                        let visible_models: Vec<String> = if model_q.is_empty() || exact_match {
+                            fetched.iter().take(24).cloned().collect()
+                        } else {
+                            let filtered: Vec<String> = fetched
+                                .iter()
+                                .filter(|m| m.to_lowercase().contains(&model_q))
+                                .take(24)
+                                .cloned()
+                                .collect();
+                            if filtered.is_empty() {
+                                fetched.iter().take(24).cloned().collect()
+                            } else {
+                                filtered
+                            }
+                        };
+                        column()
+                            .gap_1p5()
+                            .child(label("Model Override (optional)", MUTED).text_size(px(12.)))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        self.input(
+                                            Field::AiModel,
+                                            "Leave blank to use the CLI default model",
+                                            &prefs.ai.model,
+                                            cx,
+                                        )
+                                        .w(px(340.)),
+                                    )
+                                    .when(cli_found, |r| {
+                                        r.child(outlined(
+                                            button(
+                                                "pref-ai-query-cli-models",
+                                                if self.ai_fetching_models {
+                                                    "Querying…"
+                                                } else {
+                                                    "Query CLI Models"
+                                                },
+                                                cx,
+                                                |app, _, cx| app.fetch_ai_models(cx),
+                                            )
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(TEAL)),
+                                            false,
+                                        ))
+                                    }),
+                            )
+                            .when(!visible_models.is_empty(), |col| {
+                                col.child(
+                                    label(
+                                        format!(
+                                            "Models reported by {} ({} found — click to select)",
+                                            cli_cmd_display,
+                                            self.ai_fetched_models.len()
+                                        ),
+                                        MUTED,
+                                    )
+                                    .text_size(px(11.)),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .id("ai-cli-models-box")
+                                        .w(px(560.))
+                                        .max_h(px(160.))
+                                        .overflow_y_scroll()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(rgb(PANEL))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .child(
+                                            row().w_full().gap_1p5().flex_wrap().children(
+                                                visible_models.into_iter().enumerate().map(|(i, m)| {
+                                                    let selected = prefs.ai.model.trim() == m;
+                                                    let m_click = m.clone();
+                                                    outlined(
+                                                        simple(("ai-agent-model-chip", i), m, cx, move |app| {
+                                                            app.session.preferences.ai.model =
+                                                                m_click.clone();
+                                                            app.save();
+                                                        })
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(if selected { TEXT } else { MUTED })),
+                                                        selected,
+                                                    )
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
+                    })
+                    .child(
+                        column()
+                            .gap_1()
+                            .child(label("Extra CLI Arguments (optional)", MUTED).text_size(px(12.)))
+                            .child(
+                                self.input(
+                                    Field::AiAgentArgs,
+                                    "e.g. --max-turns 1",
+                                    &prefs.ai.agent_args,
+                                    cx,
+                                )
+                                .w(px(420.)),
+                            ),
+                    )
+                })
                 .child(
                     row()
                         .gap_2()
@@ -1239,7 +1557,8 @@ impl App {
                             )
                             .w(px(520.)),
                         ),
-                ),
+                )
+            }
             "External Tools" => column()
                 .gap_4()
                 .child(label("External Tools", TEXT).text_size(px(20.)))
@@ -1917,6 +2236,7 @@ impl App {
                 column()
                     .id("prefs-content")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_6()

@@ -605,6 +605,8 @@ struct App {
     dragging_diff_ruler: Option<(f32, f32)>,
     ai_busy: bool,
     ai_show_key: bool,
+    ai_fetching_models: bool,
+    ai_fetched_models: Vec<String>,
     last_repo_fingerprint: Option<(String, String)>,
     last_sync_check: std::time::Instant,
     bg_sync_rx: Option<mpsc::Receiver<(String, String, Option<git::Repo>)>>,
@@ -758,6 +760,8 @@ impl App {
             dragging_diff_ruler: None,
             ai_busy: false,
             ai_show_key: false,
+            ai_fetching_models: false,
+            ai_fetched_models: Vec::new(),
             last_repo_fingerprint: None,
             last_sync_check: std::time::Instant::now(),
             bg_sync_rx: None,
@@ -2591,27 +2595,71 @@ impl App {
             .scroll_to_item(prefix + commit_idx, gpui::ScrollStrategy::Center);
     }
 
+    pub(crate) fn fetch_ai_models(&mut self, cx: &mut Context<Self>) {
+        if self.ai_fetching_models {
+            return;
+        }
+        let cfg = self.session.preferences.ai.clone();
+        let provider = cfg.provider;
+        let provider_label = provider.label();
+        self.ai_fetching_models = true;
+        self.notice = format!("Fetching available models from {provider_label}…");
+        self.error = false;
+        cx.spawn(async move |app, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { ai::fetch_available_models(&cfg) })
+                .await;
+            let _ = app.update(cx, |app, cx| {
+                app.ai_fetching_models = false;
+                match res {
+                    Ok(models) => {
+                        if app.session.preferences.ai.provider == provider {
+                            let count = models.len();
+                            if app.session.preferences.ai.model.trim().is_empty() {
+                                if let Some(first) = models.first() {
+                                    app.session.preferences.ai.model = first.clone();
+                                    app.save();
+                                }
+                            }
+                            app.ai_fetched_models = models;
+                            app.notice =
+                                format!("Loaded {count} available models from {provider_label}");
+                            app.error = false;
+                        }
+                    }
+                    Err(err) => {
+                        app.notice = err;
+                        app.error = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn test_ai_connection(&mut self, cx: &mut Context<Self>) {
         if self.ai_busy {
             return;
         }
         let cfg = self.session.preferences.ai.clone();
+        let root = self.real().then(|| self.repo.root.clone());
+        let provider_label = cfg.provider.label();
         self.ai_busy = true;
-        self.notice = format!("Testing AI endpoint {}…", cfg.endpoint.trim());
+        self.notice = format!("Testing {provider_label}…");
         self.error = false;
         cx.spawn(async move |app, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    ai::call_openai_compatible(&cfg, "Reply with OK.")
-                })
+                .spawn(async move { ai::call_ai(&cfg, "Reply with OK.", root.as_deref()) })
                 .await;
             let _ = app.update(cx, |app, cx| {
                 app.ai_busy = false;
                 match res {
                     Ok(reply) => {
                         let snippet: String = reply.trim().chars().take(60).collect();
-                        app.notice = format!("AI endpoint connected ({snippet})");
+                        app.notice = format!("{provider_label} connected ({snippet})");
                         app.error = false;
                     }
                     Err(err) => {
@@ -2648,6 +2696,7 @@ impl App {
             return;
         }
         let cfg = self.session.preferences.ai.clone();
+        let root = self.repo.root.clone();
         let instructions = ai::combine_instructions(&cfg.global_instructions, "");
         let prompt = ai::build_stash_message_prompt(&diff, &instructions);
         self.ai_busy = true;
@@ -2656,7 +2705,7 @@ impl App {
         cx.spawn(async move |app, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { ai::call_openai_compatible(&cfg, &prompt) })
+                .spawn(async move { ai::call_ai(&cfg, &prompt, Some(&root)) })
                 .await;
             let _ = app.update(cx, |app, cx| {
                 app.ai_busy = false;
@@ -2726,6 +2775,7 @@ impl App {
             .unwrap_or_default()
         };
         let cfg = self.session.preferences.ai.clone();
+        let root = self.repo.root.clone();
         let instructions =
             ai::combine_instructions(&cfg.global_instructions, &cfg.commit_instructions);
         let prompt = ai::build_commit_message_prompt(
@@ -2741,7 +2791,7 @@ impl App {
         cx.spawn(async move |app, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { ai::call_openai_compatible(&cfg, &prompt) })
+                .spawn(async move { ai::call_ai(&cfg, &prompt, Some(&root)) })
                 .await;
             let _ = app.update(cx, |app, cx| {
                 app.ai_busy = false;
@@ -2810,6 +2860,7 @@ impl App {
             return;
         }
         let cfg = self.session.preferences.ai.clone();
+        let root = self.repo.root.clone();
         let instructions =
             ai::combine_instructions(&cfg.global_instructions, &cfg.explain_instructions);
         let prompt = ai::build_explain_commit_prompt(&diff, &message, &instructions);
@@ -2819,7 +2870,7 @@ impl App {
         cx.spawn(async move |app, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { ai::call_openai_compatible(&cfg, &prompt) })
+                .spawn(async move { ai::call_ai(&cfg, &prompt, Some(&root)) })
                 .await;
             let _ = app.update(cx, |app, cx| {
                 app.ai_busy = false;
@@ -3315,6 +3366,8 @@ pub(crate) enum Field {
     AiEndpoint,
     AiModel,
     AiApiKey,
+    AiAgentCmd,
+    AiAgentArgs,
     AiGlobalInstructions,
     AiCommitInstructions,
     AiExplainInstructions,

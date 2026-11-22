@@ -97,16 +97,159 @@ Reply with this element and nothing else:
 The name of the stash
 </summary>"#;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AiProvider {
+    OpenAi,
+    Anthropic,
+    Google,
+    OpenRouter,
+    #[default]
+    OpenAiCompatible,
+    ClaudeCode,
+    CodexCli,
+    #[serde(alias = "GeminiCli")]
+    AntigravityCli,
+    CustomAgent,
+}
+
+impl AiProvider {
+    pub const API_PROVIDERS: [Self; 5] = [
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Google,
+        Self::OpenRouter,
+        Self::OpenAiCompatible,
+    ];
+
+    pub const AGENT_PROVIDERS: [Self; 4] = [
+        Self::ClaudeCode,
+        Self::CodexCli,
+        Self::AntigravityCli,
+        Self::CustomAgent,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Google => "Google Gemini",
+            Self::OpenRouter => "OpenRouter",
+            Self::OpenAiCompatible => "Ollama / Custom",
+            Self::ClaudeCode => "Claude Code",
+            Self::CodexCli => "Codex CLI",
+            Self::AntigravityCli => "Antigravity (agy)",
+            Self::CustomAgent => "Custom CLI",
+        }
+    }
+
+    pub fn is_agent(self) -> bool {
+        matches!(
+            self,
+            Self::ClaudeCode | Self::CodexCli | Self::AntigravityCli | Self::CustomAgent
+        )
+    }
+
+    pub fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com/v1",
+            Self::Google => "https://generativelanguage.googleapis.com/v1beta",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::OpenAiCompatible => "http://localhost:11434/v1",
+            Self::ClaudeCode | Self::CodexCli | Self::AntigravityCli | Self::CustomAgent => "",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenAi => "gpt-4o-mini",
+            Self::Anthropic => "claude-sonnet-4-20250514",
+            Self::Google => "gemini-2.5-flash",
+            Self::OpenRouter => "anthropic/claude-3.5-sonnet",
+            Self::OpenAiCompatible => "llama3.2",
+            Self::ClaudeCode | Self::CodexCli | Self::AntigravityCli | Self::CustomAgent => "",
+        }
+    }
+
+    pub fn default_agent_command(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude",
+            Self::CodexCli => "codex",
+            Self::AntigravityCli => "agy",
+            Self::CustomAgent => "opencode",
+            _ => "",
+        }
+    }
+
+    pub fn env_key_names(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi => &["OPENAI_API_KEY"],
+            Self::Anthropic => &["ANTHROPIC_API_KEY"],
+            Self::Google => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            Self::OpenRouter => &["OPENROUTER_API_KEY"],
+            Self::OpenAiCompatible => &["OPENAI_API_KEY"],
+            _ => &[],
+        }
+    }
+
+    pub fn suggested_models(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi => &[
+                "gpt-4o-mini",
+                "gpt-4o",
+                "gpt-4.1-mini",
+                "gpt-4.1",
+                "o4-mini",
+                "o3-mini",
+            ],
+            Self::Anthropic => &[
+                "claude-sonnet-4-20250514",
+                "claude-opus-4-20250514",
+                "claude-3-7-sonnet-latest",
+                "claude-3-5-sonnet-latest",
+                "claude-3-5-haiku-latest",
+            ],
+            Self::Google => &[
+                "gemini-2.5-flash",
+                "gemini-2.5-pro",
+                "gemini-2.0-flash",
+                "gemini-1.5-pro",
+            ],
+            Self::OpenRouter => &[
+                "anthropic/claude-sonnet-4",
+                "openai/gpt-4o-mini",
+                "google/gemini-2.5-flash",
+                "deepseek/deepseek-chat-v3-0324",
+                "meta-llama/llama-3.3-70b-instruct",
+            ],
+            Self::OpenAiCompatible => &[
+                "llama3.2",
+                "qwen2.5-coder",
+                "deepseek-r1",
+                "mistral",
+                "gemma3",
+            ],
+            Self::ClaudeCode | Self::CodexCli | Self::AntigravityCli | Self::CustomAgent => &[],
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AiConfig {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub provider: AiProvider,
     #[serde(default = "default_ai_endpoint")]
     pub endpoint: String,
     #[serde(default = "default_ai_model")]
     pub model: String,
     #[serde(default)]
     pub api_key: String,
+    #[serde(default)]
+    pub agent_command: String,
+    #[serde(default)]
+    pub agent_args: String,
     #[serde(default)]
     pub global_instructions: String,
     #[serde(default)]
@@ -127,14 +270,94 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: AiProvider::OpenAiCompatible,
             endpoint: default_ai_endpoint(),
             model: default_ai_model(),
             api_key: String::new(),
+            agent_command: String::new(),
+            agent_args: String::new(),
             global_instructions: String::new(),
             commit_instructions: String::new(),
             explain_instructions: String::new(),
         }
     }
+}
+
+impl AiConfig {
+    pub fn select_provider(&mut self, provider: AiProvider) {
+        self.provider = provider;
+        if provider.is_agent() {
+            self.agent_command = provider.default_agent_command().into();
+        } else {
+            self.endpoint = provider.default_endpoint().into();
+            self.model = provider.default_model().into();
+        }
+    }
+
+    pub fn resolved_api_key(&self) -> String {
+        let key = self.api_key.trim();
+        if !key.is_empty() {
+            return key.to_string();
+        }
+        for var in self.provider.env_key_names() {
+            if let Ok(val) = std::env::var(var) {
+                let t = val.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+        String::new()
+    }
+
+    pub fn resolved_agent_command(&self) -> String {
+        let cmd = self.agent_command.trim();
+        if !cmd.is_empty() {
+            cmd.to_string()
+        } else {
+            self.provider.default_agent_command().to_string()
+        }
+    }
+}
+
+pub fn extended_path_env() -> String {
+    let base = std::env::var("PATH").unwrap_or_default();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut parts = vec![
+        "/opt/homebrew/bin".to_string(),
+        "/usr/local/bin".to_string(),
+    ];
+    if !home.is_empty() {
+        parts.push(format!("{home}/.local/bin"));
+        parts.push(format!("{home}/.npm-global/bin"));
+        parts.push(format!("{home}/.bun/bin"));
+        parts.push(format!("{home}/.cargo/bin"));
+    }
+    if !base.is_empty() {
+        parts.push(base);
+    }
+    parts.join(":")
+}
+
+pub fn find_cli_in_path(binary: &str) -> Option<std::path::PathBuf> {
+    let trimmed = binary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(trimmed);
+    if p.is_absolute() || trimmed.contains('/') {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    for dir in extended_path_env().split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = std::path::Path::new(dir).join(trimmed);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub fn chat_completions_url(endpoint: &str) -> String {
@@ -143,6 +366,351 @@ pub fn chat_completions_url(endpoint: &str) -> String {
         trimmed.to_string()
     } else {
         format!("{trimmed}/chat/completions")
+    }
+}
+
+pub fn anthropic_messages_url(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.ends_with("/messages") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/messages")
+    }
+}
+
+pub fn google_generate_url(endpoint: &str, model: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    let clean_model = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+    if trimmed.contains(":generateContent") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/models/{clean_model}:generateContent")
+    }
+}
+
+pub fn models_list_url(provider: AiProvider, endpoint: &str) -> String {
+    let base = if endpoint.trim().is_empty() {
+        provider.default_endpoint()
+    } else {
+        endpoint.trim()
+    };
+    let trimmed = base
+        .trim_end_matches('/')
+        .trim_end_matches("/chat/completions")
+        .trim_end_matches("/messages");
+    if trimmed.ends_with("/models") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/models")
+    }
+}
+
+fn get_json_curl(url: &str, headers: &[(&str, String)]) -> Result<String, String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-sS", "--max-time", "20", url]);
+    for (name, value) in headers {
+        cmd.args(["-H", &format!("{name}: {value}")]);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to run curl to fetch models: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("Failed to fetch models (exit {})", output.status)
+        } else {
+            format!("Failed to fetch models: {stderr}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn parse_models_list(provider: AiProvider, body: &str) -> Result<Vec<String>, String> {
+    let parsed: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("Invalid JSON from models endpoint: {e}"))?;
+    if let Some(err_msg) = parsed
+        .pointer("/error/message")
+        .and_then(|v| v.as_str())
+        .or_else(|| parsed.get("error").and_then(|v| v.as_str()))
+    {
+        return Err(format!("{} error: {err_msg}", provider.label()));
+    }
+    let mut models: Vec<String> = Vec::new();
+    if let Some(arr) = parsed.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                models.push(id.to_string());
+            }
+        }
+    } else if let Some(arr) = parsed.get("models").and_then(|v| v.as_array()) {
+        for item in arr {
+            if provider == AiProvider::Google {
+                let supports_gen = item
+                    .get("supportedGenerationMethods")
+                    .and_then(|v| v.as_array())
+                    .map(|methods| {
+                        methods
+                            .iter()
+                            .any(|m| m.as_str() == Some("generateContent"))
+                    })
+                    .unwrap_or(true);
+                if !supports_gen {
+                    continue;
+                }
+            }
+            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                let clean = name.strip_prefix("models/").unwrap_or(name);
+                models.push(clean.to_string());
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        return Err(format!("No models returned by {}", provider.label()));
+    }
+    Ok(models)
+}
+
+pub fn parse_codex_models_cache(raw: &str) -> Vec<String> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = parsed.get("models").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let hidden = item
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.eq_ignore_ascii_case("hide"));
+        if hidden {
+            continue;
+        }
+        if let Some(slug) = item
+            .get("slug")
+            .or_else(|| item.get("id"))
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+        {
+            let s = slug.trim();
+            if !s.is_empty() && !out.iter().any(|x| x == s) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_cli_models_output(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let mut out = Vec::new();
+            let list = parsed
+                .as_array()
+                .or_else(|| parsed.get("models").and_then(|v| v.as_array()))
+                .or_else(|| parsed.get("data").and_then(|v| v.as_array()));
+            if let Some(arr) = list {
+                for item in arr {
+                    if let Some(s) = item
+                        .as_str()
+                        .or_else(|| item.get("slug").and_then(|v| v.as_str()))
+                        .or_else(|| item.get("id").and_then(|v| v.as_str()))
+                        .or_else(|| item.get("name").and_then(|v| v.as_str()))
+                    {
+                        let clean = s.trim();
+                        if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+                            out.push(clean.to_string());
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for line in trimmed.lines() {
+        let line_trimmed = line.trim();
+        if line_trimmed.ends_with("...")
+            || line_trimmed.starts_with("Fetching")
+            || line_trimmed.starts_with("Loading")
+        {
+            continue;
+        }
+        let token = line_trimmed
+            .trim_start_matches(['-', '*', '•'])
+            .trim()
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if token.len() >= 2
+            && !token.starts_with("Usage")
+            && !token.starts_with("Error")
+            && !token.starts_with("Available")
+            && !token.ends_with(':')
+            && token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+            && !out.iter().any(|x| x == token)
+        {
+            out.push(token.to_string());
+        }
+    }
+    out
+}
+
+fn read_json_model_field(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let m = v
+        .get("model")
+        .and_then(|x| x.as_str())
+        .or_else(|| v.pointer("/model/name").and_then(|x| x.as_str()))?;
+    let t = m.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+fn read_toml_model_field(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    for line in raw.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("model") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let cleaned = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn query_cli_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
+    let binary = cfg.resolved_agent_command();
+    if binary.is_empty() {
+        return Err("CLI command is empty.".into());
+    }
+    let resolved = find_cli_in_path(&binary)
+        .ok_or_else(|| format!("`{binary}` is not installed or not found in PATH."))?;
+    let home = std::env::var("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let mut models: Vec<String> = Vec::new();
+
+    match cfg.provider {
+        AiProvider::CodexCli => {
+            let codex_home = std::env::var("CODEX_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| home.join(".codex"));
+            if let Ok(raw) = std::fs::read_to_string(codex_home.join("models_cache.json")) {
+                models.extend(parse_codex_models_cache(&raw));
+            }
+            if let Some(cfg_model) = read_toml_model_field(&codex_home.join("config.toml")) {
+                if !models.iter().any(|m| m == &cfg_model) {
+                    models.insert(0, cfg_model);
+                }
+            }
+        }
+        AiProvider::ClaudeCode => {
+            if let Some(cfg_model) = read_json_model_field(&home.join(".claude/settings.json")) {
+                models.push(cfg_model);
+            }
+        }
+        AiProvider::AntigravityCli => {}
+        AiProvider::CustomAgent => {}
+        _ => {}
+    }
+
+    if models.is_empty() {
+        for sub_args in [&["models"][..], &["model", "list"][..]] {
+            if let Ok(out) = Command::new(&resolved)
+                .args(sub_args)
+                .env("PATH", extended_path_env())
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let parsed = parse_cli_models_output(&stdout);
+                    if !parsed.is_empty() {
+                        models = parsed;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if models.is_empty() {
+        Err(format!(
+            "`{binary}` did not report a local model list; leave Model Override blank to use its default."
+        ))
+    } else {
+        Ok(models)
+    }
+}
+
+/// Fetches the live list of available models from the selected AI provider or installed CLI.
+/// Never runs automatically; only called on explicit user action.
+pub fn fetch_available_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
+    if cfg.provider.is_agent() {
+        return query_cli_models(cfg);
+    }
+    let url = models_list_url(cfg.provider, &cfg.endpoint);
+    let key = cfg.resolved_api_key();
+    let mut headers: Vec<(&str, String)> = Vec::new();
+    match cfg.provider {
+        AiProvider::Anthropic => {
+            if key.is_empty() {
+                return Err(
+                    "Anthropic API key is required to fetch models (set in Preferences → AI or ANTHROPIC_API_KEY)."
+                        .into(),
+                );
+            }
+            headers.push(("x-api-key", key));
+            headers.push(("anthropic-version", "2023-06-01".into()));
+        }
+        AiProvider::Google => {
+            if key.is_empty() {
+                return Err(
+                    "Google Gemini API key is required to fetch models (set in Preferences → AI or GEMINI_API_KEY)."
+                        .into(),
+                );
+            }
+            headers.push(("x-goog-api-key", key));
+        }
+        AiProvider::OpenAi | AiProvider::OpenRouter | AiProvider::OpenAiCompatible => {
+            if !key.is_empty() {
+                headers.push(("Authorization", format!("Bearer {key}")));
+            }
+            if cfg.provider == AiProvider::OpenRouter {
+                headers.push(("HTTP-Referer", "https://gitscylla.local".into()));
+                headers.push(("X-Title", "GitScylla".into()));
+            }
+        }
+        _ => {}
+    }
+    match get_json_curl(&url, &headers).and_then(|body| parse_models_list(cfg.provider, &body)) {
+        Ok(list) => Ok(list),
+        Err(primary_err) if cfg.provider == AiProvider::OpenAiCompatible => {
+            // Fallback for local Ollama servers (/api/tags) if /v1/models fails.
+            let root = cfg
+                .endpoint
+                .trim()
+                .trim_end_matches('/')
+                .trim_end_matches("/chat/completions")
+                .trim_end_matches("/v1");
+            let ollama_url = format!("{root}/api/tags");
+            get_json_curl(&ollama_url, &[])
+                .and_then(|body| parse_models_list(cfg.provider, &body))
+                .map_err(|_| primary_err)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -219,27 +787,7 @@ pub fn parse_tagged_response(raw: &str) -> (String, String) {
     }
 }
 
-/// Perform a user-initiated OpenAI-compatible Chat Completions request via macOS `curl`.
-/// Never runs automatically; only called on explicit user action.
-pub fn call_openai_compatible(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
-    let endpoint = cfg.endpoint.trim();
-    if endpoint.is_empty() {
-        return Err("AI endpoint URL is empty. Configure it in Preferences → AI.".into());
-    }
-    let model = cfg.model.trim();
-    if model.is_empty() {
-        return Err("AI model name is empty. Configure it in Preferences → AI.".into());
-    }
-    let url = chat_completions_url(endpoint);
-    let payload = serde_json::json!({
-        "model": model,
-        "messages": [
-            { "role": "user", "content": prompt }
-        ],
-        "temperature": 0.2
-    })
-    .to_string();
-
+fn post_json_curl(url: &str, headers: &[(&str, String)], payload: &str) -> Result<String, String> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
@@ -247,15 +795,14 @@ pub fn call_openai_compatible(cfg: &AiConfig, prompt: &str) -> Result<String, St
         "60",
         "-X",
         "POST",
-        &url,
+        url,
         "-H",
         "Content-Type: application/json",
         "--data-binary",
         "@-",
     ]);
-    let key = cfg.api_key.trim();
-    if !key.is_empty() {
-        cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
+    for (name, value) in headers {
+        cmd.args(["-H", &format!("{name}: {value}")]);
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -280,8 +827,11 @@ pub fn call_openai_compatible(cfg: &AiConfig, prompt: &str) -> Result<String, St
             format!("AI request failed: {stderr}")
         });
     }
-    let body = String::from_utf8_lossy(&output.stdout);
-    let parsed: serde_json::Value = serde_json::from_str(&body)
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn parse_openai_response(body: &str) -> Result<String, String> {
+    let parsed: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| format!("Invalid JSON from AI endpoint: {e}\n{body}"))?;
     if let Some(err_msg) = parsed
         .pointer("/error/message")
@@ -294,7 +844,265 @@ pub fn call_openai_compatible(cfg: &AiConfig, prompt: &str) -> Result<String, St
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .ok_or_else(|| format!("Unexpected AI response format (missing choices[0].message.content): {body}"))
+        .ok_or_else(|| {
+            format!("Unexpected AI response format (missing choices[0].message.content): {body}")
+        })
+}
+
+pub fn parse_anthropic_response(body: &str) -> Result<String, String> {
+    let parsed: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("Invalid JSON from Anthropic: {e}\n{body}"))?;
+    if let Some(err_msg) = parsed
+        .pointer("/error/message")
+        .and_then(|v| v.as_str())
+        .or_else(|| parsed.get("error").and_then(|v| v.as_str()))
+    {
+        return Err(format!("Anthropic error: {err_msg}"));
+    }
+    if let Some(arr) = parsed.get("content").and_then(|v| v.as_array()) {
+        let combined: String = arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !combined.is_empty() {
+            return Ok(combined);
+        }
+    }
+    Err(format!(
+        "Unexpected Anthropic response format (missing content[].text): {body}"
+    ))
+}
+
+pub fn parse_google_response(body: &str) -> Result<String, String> {
+    let parsed: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("Invalid JSON from Google Gemini: {e}\n{body}"))?;
+    if let Some(err_msg) = parsed
+        .pointer("/error/message")
+        .and_then(|v| v.as_str())
+        .or_else(|| parsed.get("error").and_then(|v| v.as_str()))
+    {
+        return Err(format!("Google Gemini error: {err_msg}"));
+    }
+    if let Some(parts) = parsed
+        .pointer("/candidates/0/content/parts")
+        .and_then(|v| v.as_array())
+    {
+        let combined: String = parts
+            .iter()
+            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !combined.is_empty() {
+            return Ok(combined);
+        }
+    }
+    Err(format!(
+        "Unexpected Google Gemini response format (missing candidates[0].content.parts[].text): {body}"
+    ))
+}
+
+/// Perform a user-initiated OpenAI-compatible Chat Completions request via macOS `curl`.
+/// Never runs automatically; only called on explicit user action.
+pub fn call_openai_compatible(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
+    let endpoint = cfg.endpoint.trim();
+    if endpoint.is_empty() {
+        return Err("AI endpoint URL is empty. Configure it in Preferences → AI.".into());
+    }
+    let model = cfg.model.trim();
+    if model.is_empty() {
+        return Err("AI model name is empty. Configure it in Preferences → AI.".into());
+    }
+    let url = chat_completions_url(endpoint);
+    let payload = serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "user", "content": prompt }
+        ],
+        "temperature": 0.2
+    })
+    .to_string();
+
+    let mut headers: Vec<(&str, String)> = Vec::new();
+    let key = cfg.resolved_api_key();
+    if !key.is_empty() {
+        headers.push(("Authorization", format!("Bearer {key}")));
+    }
+    if cfg.provider == AiProvider::OpenRouter {
+        headers.push(("HTTP-Referer", "https://gitscylla.local".into()));
+        headers.push(("X-Title", "GitScylla".into()));
+    }
+    let body = post_json_curl(&url, &headers, &payload)?;
+    parse_openai_response(&body)
+}
+
+fn call_anthropic(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
+    let endpoint = if cfg.endpoint.trim().is_empty() {
+        AiProvider::Anthropic.default_endpoint()
+    } else {
+        cfg.endpoint.trim()
+    };
+    let model = cfg.model.trim();
+    if model.is_empty() {
+        return Err("Anthropic model name is empty. Configure it in Preferences → AI.".into());
+    }
+    let key = cfg.resolved_api_key();
+    if key.is_empty() {
+        return Err("Anthropic API key is missing (set in Preferences → AI or ANTHROPIC_API_KEY).".into());
+    }
+    let url = anthropic_messages_url(endpoint);
+    let payload = serde_json::json!({
+        "model": model,
+        "max_tokens": 1024,
+        "temperature": 0.2,
+        "messages": [
+            { "role": "user", "content": prompt }
+        ]
+    })
+    .to_string();
+    let headers = [
+        ("x-api-key", key),
+        ("anthropic-version", "2023-06-01".to_string()),
+    ];
+    let body = post_json_curl(&url, &headers, &payload)?;
+    parse_anthropic_response(&body)
+}
+
+fn call_google(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
+    let endpoint = if cfg.endpoint.trim().is_empty() {
+        AiProvider::Google.default_endpoint()
+    } else {
+        cfg.endpoint.trim()
+    };
+    let model = cfg.model.trim();
+    if model.is_empty() {
+        return Err("Google Gemini model name is empty. Configure it in Preferences → AI.".into());
+    }
+    let key = cfg.resolved_api_key();
+    if key.is_empty() {
+        return Err("Google Gemini API key is missing (set in Preferences → AI or GEMINI_API_KEY).".into());
+    }
+    let url = google_generate_url(endpoint, model);
+    let payload = serde_json::json!({
+        "contents": [
+            { "parts": [{ "text": prompt }] }
+        ],
+        "generationConfig": { "temperature": 0.2 }
+    })
+    .to_string();
+    let headers = [("x-goog-api-key", key)];
+    let body = post_json_curl(&url, &headers, &payload)?;
+    parse_google_response(&body)
+}
+
+fn call_coding_agent(
+    cfg: &AiConfig,
+    prompt: &str,
+    repo_root: Option<&str>,
+) -> Result<String, String> {
+    let binary = cfg.resolved_agent_command();
+    if binary.is_empty() {
+        return Err("Coding agent CLI command is empty. Configure it in Preferences → AI.".into());
+    }
+    let resolved = find_cli_in_path(&binary).ok_or_else(|| {
+        format!(
+            "Could not find `{binary}` in PATH. Install it or set its full path in Preferences → AI."
+        )
+    })?;
+    let mut args: Vec<String> = Vec::new();
+    let mut pass_prompt_via_stdin = true;
+    let model = cfg.model.trim();
+    match cfg.provider {
+        AiProvider::ClaudeCode => {
+            args.extend(["-p".into(), "--output-format".into(), "text".into()]);
+            if !model.is_empty() {
+                args.extend(["--model".into(), model.to_string()]);
+            }
+        }
+        AiProvider::CodexCli => {
+            args.extend(["exec".into(), "-".into()]);
+            if !model.is_empty() {
+                args.extend(["-m".into(), model.to_string()]);
+            }
+        }
+        AiProvider::AntigravityCli => {
+            pass_prompt_via_stdin = false;
+            args.extend([
+                "--output-format".into(),
+                "text".into(),
+                "--disable-slash-commands".into(),
+            ]);
+            if !model.is_empty() {
+                args.extend(["--model".into(), model.to_string()]);
+            }
+        }
+        AiProvider::CustomAgent => {}
+        _ => {}
+    }
+    for extra in cfg.agent_args.split_whitespace() {
+        args.push(extra.to_string());
+    }
+    if cfg.provider == AiProvider::AntigravityCli {
+        args.push(format!("--print={prompt}"));
+    }
+
+    let mut cmd = Command::new(&resolved);
+    cmd.args(&args)
+        .env("PATH", extended_path_env())
+        .stdin(if pass_prompt_via_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(root) = repo_root.filter(|r| !r.is_empty()) {
+        cmd.current_dir(root);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch `{binary}`: {e}"))?;
+    if pass_prompt_via_stdin {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(prompt.as_bytes())
+                .map_err(|e| format!("Failed to send prompt to `{binary}`: {e}"))?;
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Coding agent `{binary}` failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        return Err(if !stderr.is_empty() {
+            format!("`{binary}` failed: {stderr}")
+        } else if !stdout.is_empty() {
+            format!("`{binary}` failed: {stdout}")
+        } else {
+            format!("`{binary}` exited with {}", output.status)
+        });
+    }
+    if stdout.is_empty() {
+        return Err(format!("`{binary}` returned an empty response."));
+    }
+    Ok(stdout)
+}
+
+/// Unified user-initiated AI call dispatching to the configured API provider or CLI coding agent.
+/// Never runs automatically; only called on explicit user action.
+pub fn call_ai(cfg: &AiConfig, prompt: &str, repo_root: Option<&str>) -> Result<String, String> {
+    match cfg.provider {
+        AiProvider::Anthropic => call_anthropic(cfg, prompt),
+        AiProvider::Google => call_google(cfg, prompt),
+        AiProvider::OpenAi | AiProvider::OpenRouter | AiProvider::OpenAiCompatible => {
+            call_openai_compatible(cfg, prompt)
+        }
+        AiProvider::ClaudeCode
+        | AiProvider::CodexCli
+        | AiProvider::AntigravityCli
+        | AiProvider::CustomAgent => call_coding_agent(cfg, prompt, repo_root),
+    }
 }
 
 #[cfg(test)]
@@ -314,6 +1122,96 @@ mod tests {
         assert_eq!(
             chat_completions_url("http://localhost:1234/v1/chat/completions"),
             "http://localhost:1234/v1/chat/completions"
+        );
+        assert_eq!(
+            anthropic_messages_url("https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            google_generate_url("https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash"),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+    }
+
+    #[test]
+    fn parses_openai_anthropic_google_responses_and_runs_cli_agent() {
+        assert_eq!(
+            parse_openai_response(r#"{"choices":[{"message":{"content":"OK"}}]}"#).unwrap(),
+            "OK"
+        );
+        assert_eq!(
+            parse_anthropic_response(r#"{"content":[{"type":"text","text":"Hello from Claude"}]}"#)
+                .unwrap(),
+            "Hello from Claude"
+        );
+        assert_eq!(
+            parse_google_response(
+                r#"{"candidates":[{"content":{"parts":[{"text":"Hello from Gemini"}]}}]}"#
+            )
+            .unwrap(),
+            "Hello from Gemini"
+        );
+        assert!(parse_anthropic_response(r#"{"error":{"message":"invalid key"}}"#).is_err());
+        assert!(parse_google_response(r#"{"error":{"message":"quota exceeded"}}"#).is_err());
+
+        let cfg = AiConfig {
+            enabled: true,
+            provider: AiProvider::CustomAgent,
+            agent_command: "/bin/cat".into(),
+            ..Default::default()
+        };
+        assert_eq!(call_ai(&cfg, "<summary>Echo test</summary>", None).unwrap(), "<summary>Echo test</summary>");
+
+        assert_eq!(
+            models_list_url(AiProvider::OpenAi, "https://api.openai.com/v1"),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            models_list_url(AiProvider::Anthropic, "https://api.anthropic.com/v1"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            models_list_url(AiProvider::Google, "https://generativelanguage.googleapis.com/v1beta"),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+        assert_eq!(
+            parse_models_list(
+                AiProvider::OpenAi,
+                r#"{"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]}"#
+            )
+            .unwrap(),
+            vec!["gpt-4o", "gpt-4o-mini"]
+        );
+        assert_eq!(
+            parse_models_list(
+                AiProvider::Google,
+                r#"{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},{"name":"models/embedding-001","supportedGenerationMethods":["embedContent"]}]}"#
+            )
+            .unwrap(),
+            vec!["gemini-2.5-flash"]
+        );
+        assert_eq!(
+            parse_models_list(
+                AiProvider::OpenAiCompatible,
+                r#"{"models":[{"name":"llama3.2:latest"},{"name":"qwen2.5-coder:7b"}]}"#
+            )
+            .unwrap(),
+            vec!["llama3.2:latest", "qwen2.5-coder:7b"]
+        );
+        assert!(AiProvider::CodexCli.suggested_models().is_empty());
+        assert!(AiProvider::ClaudeCode.suggested_models().is_empty());
+        assert!(AiProvider::AntigravityCli.suggested_models().is_empty());
+        assert_eq!(
+            parse_codex_models_cache(
+                r#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"},{"slug":"gpt-6.1-terra","visibility":"list"}]}"#
+            ),
+            vec!["gpt-6.2-sol", "gpt-6.1-terra"]
+        );
+        assert_eq!(
+            parse_cli_models_output(
+                "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+            ),
+            vec!["gemini-4-neon-high", "claude-opus-5-5-high"]
         );
     }
 
