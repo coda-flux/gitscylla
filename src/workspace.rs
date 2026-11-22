@@ -933,7 +933,7 @@ impl App {
         let active = self.resizing.is_some_and(|(t, _, _)| t == target);
         div()
             .id(id)
-            .w(px(5.))
+            .w(px(3.))
             .h_full()
             .flex()
             .justify_center()
@@ -961,7 +961,7 @@ impl App {
         let active = self.resizing.is_some_and(|(t, _, _)| t == target);
         div()
             .id(id)
-            .h(px(5.))
+            .h(px(3.))
             .w_full()
             .flex()
             .flex_col()
@@ -1652,7 +1652,7 @@ impl App {
                                                 s.child(
                                                     gpui::div()
                                                         .id(("sec-resize", sec_idx))
-                                                        .h(px(4.))
+                                                        .h(px(3.))
                                                         .w_full()
                                                         .flex_shrink_0()
                                                         .cursor_ns_resize()
@@ -1821,7 +1821,7 @@ impl App {
                                     .flex_shrink_0()
                                     .bg(rgb(if wip { SELECTED } else { BACKGROUND }))
                                     .hover(|s| s.bg(rgb(if wip { SELECTED } else { 0x242a35 })))
-                                    .when(show_ref, |r| r.child(div().w(px(ref_w + 5.)).flex_shrink_0()))
+                                    .when(show_ref, |r| r.child(div().w(px(ref_w + 3.)).flex_shrink_0()))
                                     .child(
                                         row()
                                             .relative()
@@ -1996,7 +1996,7 @@ impl App {
                                             cx.notify();
                                         }),
                                     )
-                                    .when(show_ref, |r| r.child(div().w(px(ref_w + 5.)).flex_shrink_0()))
+                                    .when(show_ref, |r| r.child(div().w(px(ref_w + 3.)).flex_shrink_0()))
                                     .child(
                                         row()
                                             .relative()
@@ -2289,7 +2289,7 @@ impl App {
                             .when(show_ref, |r| {
                                 r.child(
                                     row()
-                                        .w(px(ref_w + 5.))
+                                        .w(px(ref_w + 3.))
                                         .flex_shrink_0()
                                         .pl_2()
                                         .gap_1()
@@ -3946,7 +3946,7 @@ impl App {
                                 sec.child(
                                     div()
                                         .id("resize-unstaged-staged")
-                                        .h(px(10.))
+                                        .h(px(7.))
                                         .w_full()
                                         .flex()
                                         .flex_shrink_0()
@@ -3966,8 +3966,8 @@ impl App {
                                         )
                                         .child(
                                             div()
-                                                .w(px(64.))
-                                                .h(px(4.))
+                                                .w(px(48.))
+                                                .h(px(2.))
                                                 .rounded_full()
                                                 .bg(rgb(0x454c59))
                                                 .hover(|s| s.bg(rgb(0x6b768a))),
@@ -4020,7 +4020,7 @@ impl App {
                     .child(
                         div()
                             .id("resize-commit-box")
-                            .h(px(10.))
+                            .h(px(7.))
                             .w_full()
                             .flex()
                             .items_center()
@@ -4039,8 +4039,8 @@ impl App {
                             )
                             .child(
                                 div()
-                                    .w(px(64.))
-                                    .h(px(4.))
+                                    .w(px(48.))
+                                    .h(px(2.))
                                     .rounded_full()
                                     .bg(rgb(0x454c59))
                                     .hover(|s| s.bg(rgb(0x6b768a))),
