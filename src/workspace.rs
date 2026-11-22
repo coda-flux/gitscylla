@@ -2272,7 +2272,14 @@ impl App {
                             ref_pills.retain(|p| p.kind != RefPillKind::Tag);
                         }
                         let has_refs = !ref_pills.is_empty();
-                        if has_refs {
+                        let is_node_hovered =
+                            matches!(app.hovered_commit, Some((i, _, _)) if i == index);
+                        let hover_branch = if !has_refs && is_node_hovered {
+                            row_graph.branch_name.clone()
+                        } else {
+                            None
+                        };
+                        if has_refs || hover_branch.is_some() {
                             // Connector line from left edge of graph column into the commit node.
                             rail = rail.child(
                                 div()
@@ -2288,19 +2295,13 @@ impl App {
                         // Commit node: small solid dot for merge commits, dark ring for root, avatar ring for normal.
                         let is_merge = commit.parents.len() > 1;
                         let is_root = commit.parents.is_empty();
-                        let node_el = if is_merge {
+                        let node_inner = if is_merge {
                             div()
-                                .absolute()
-                                .left(px(node_x - 4.5))
-                                .top(px(mid_y - 4.5))
                                 .size(px(9.))
                                 .rounded_full()
                                 .bg(rgb(node_color))
                         } else if is_root {
                             div()
-                                .absolute()
-                                .left(px(node_x - 9.))
-                                .top(px(mid_y - 9.))
                                 .size(px(18.))
                                 .rounded_full()
                                 .border_2()
@@ -2312,9 +2313,6 @@ impl App {
                                 .child(div().size(px(5.)).rounded_full().bg(rgb(TEXT)))
                         } else {
                             div()
-                                .absolute()
-                                .left(px(node_x - 9.))
-                                .top(px(mid_y - 9.))
                                 .size(px(18.))
                                 .rounded_full()
                                 .border_2()
@@ -2327,6 +2325,43 @@ impl App {
                                 .text_size(px(9.))
                                 .child(commit.author.chars().next().unwrap_or('•').to_string())
                         };
+                        let node_el = div()
+                            .id(("graph-node", index))
+                            .absolute()
+                            .left(px(node_x - 10.))
+                            .top(px(mid_y - 10.))
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if !matches!(app.hovered_commit, Some((i, _, _)) if i == index) {
+                                        app.hovered_commit = Some((index, 320., 160.));
+                                        cx.notify();
+                                    }
+                                } else if matches!(app.hovered_commit, Some((i, _, _)) if i == index) {
+                                    app.hovered_commit = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_move(cx.listener(
+                                move |app, ev: &gpui::MouseMoveEvent, _, cx| {
+                                    let mx = f32::from(ev.position.x);
+                                    let my = f32::from(ev.position.y);
+                                    let changed = match app.hovered_commit {
+                                        Some((i, ox, oy)) => {
+                                            i != index || (ox - mx).abs() > 2. || (oy - my).abs() > 2.
+                                        }
+                                        None => true,
+                                    };
+                                    if changed {
+                                        app.hovered_commit = Some((index, mx, my));
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .child(node_inner);
                         rail = rail.child(node_el);
 
                         let body_preview = commit
@@ -2455,6 +2490,27 @@ impl App {
                                                 )
                                         },
                                     ))
+                                    .child(div().flex_1().h(px(2.)).bg(rgb(node_color)))
+                                })
+                                .when_some(hover_branch, |cell, bname| {
+                                    cell.child(
+                                        row()
+                                            .flex_shrink_0()
+                                            .gap(px(3.))
+                                            .bg(rgb(0x232d3d))
+                                            .border_1()
+                                            .border_color(rgb(node_color))
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded_sm()
+                                            .text_size(px(11.))
+                                            .child(icons::icon(
+                                                "icons/git-branch.svg",
+                                                10.,
+                                                node_color,
+                                            ))
+                                            .child(label(bname, TEXT).whitespace_nowrap()),
+                                    )
                                     .child(div().flex_1().h(px(2.)).bg(rgb(node_color)))
                                 }),
                         );
@@ -7092,6 +7148,7 @@ impl App {
             | self.ref_menu.take().is_some()
             | self.tab_menu.take().is_some()
             | self.hovered_tab.take().is_some()
+            | self.hovered_commit.take().is_some()
             | std::mem::take(&mut self.actions_open)
             | std::mem::take(&mut self.branch_menu_open)
             | std::mem::take(&mut self.repo_menu_open)
@@ -9673,6 +9730,95 @@ impl Render for App {
                     )
                 },
             )
+            .when_some(
+                if self.dialog.is_none()
+                    && self.commit_menu.is_none()
+                    && self.file_menu.is_none()
+                    && self.ref_menu.is_none()
+                    && self.tab_menu.is_none()
+                    && !self.actions_open
+                    && !self.branch_menu_open
+                    && !self.pull_menu_open
+                    && !self.palette_open
+                    && !self.settings
+                    && self.file.is_empty()
+                {
+                    self.hovered_commit
+                        .and_then(|(idx, mx, my)| self.repo.commits.get(idx).map(|c| (c, mx, my)))
+                } else {
+                    None
+                },
+                |root, (commit, mx, my)| {
+                    let win_h = f32::from(window.viewport_size().height);
+                    let left = (mx + 18.).clamp(8., (win_w - 340.).max(8.));
+                    let top = (my - 14.).clamp(40., (win_h - 120.).max(40.));
+                    let date_line = if !commit.date_time.is_empty() && !commit.date.is_empty() {
+                        format!("{} ({})", commit.date_time, commit.date)
+                    } else if !commit.date_time.is_empty() {
+                        commit.date_time.clone()
+                    } else {
+                        commit.date.clone()
+                    };
+                    root.child(
+                        div()
+                            .absolute()
+                            .left(px(left))
+                            .top(px(top))
+                            .w(px(330.))
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(0x181c24))
+                            .border_1()
+                            .border_color(rgb(0x3a4354))
+                            .shadow_lg()
+                            .child(
+                                column()
+                                    .gap(px(4.))
+                                    .child(
+                                        row()
+                                            .gap_1p5()
+                                            .child(
+                                                label(commit.author.clone(), TEXT)
+                                                    .text_size(px(12.))
+                                                    .whitespace_nowrap(),
+                                            )
+                                            .when(!commit.author_email.is_empty(), |r| {
+                                                r.child(
+                                                    label(
+                                                        format!("<{}>", commit.author_email),
+                                                        0x8ab4f8,
+                                                    )
+                                                    .text_size(px(11.5))
+                                                    .truncate(),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap_1p5()
+                                            .child(label("Date:", MUTED).text_size(px(11.)))
+                                            .child(
+                                                label(date_line, TEXT)
+                                                    .text_size(px(11.))
+                                                    .truncate(),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap_1p5()
+                                            .child(label("SHA:", MUTED).text_size(px(11.)))
+                                            .child(
+                                                label(commit.id.clone(), TEAL)
+                                                    .font_family("Menlo")
+                                                    .text_size(px(10.5))
+                                                    .truncate(),
+                                            ),
+                                    ),
+                            ),
+                    )
+                },
+            )
             .when_some(self.tab_menu.clone(), |root, menu| {
                 let left = menu.x.clamp(8., (win_w - 246.).max(8.));
                 let top = menu.y.clamp(36., 240.);
@@ -9853,6 +9999,7 @@ struct GraphRow {
     after: Vec<bool>,
     incoming: Vec<usize>,
     edges: Vec<usize>,
+    branch_name: Option<String>,
 }
 
 fn compute_graph_lanes(commits: &[git::Commit]) -> (Vec<GraphRow>, usize) {
@@ -9861,6 +10008,27 @@ fn compute_graph_lanes(commits: &[git::Commit]) -> (Vec<GraphRow>, usize) {
         .enumerate()
         .map(|(index, commit)| (commit.id.as_str(), index))
         .collect();
+    let mut branch_names: Vec<Option<String>> = vec![None; commits.len()];
+    for (index, commit) in commits.iter().enumerate() {
+        let (pills, _) = parse_ref_pills(&commit.refs);
+        let direct_branch = pills
+            .iter()
+            .find(|p| p.kind == RefPillKind::Head)
+            .or_else(|| pills.iter().find(|p| p.kind == RefPillKind::Branch && p.has_local))
+            .or_else(|| pills.iter().find(|p| p.kind == RefPillKind::Branch))
+            .map(|p| p.name.clone());
+        let resolved = direct_branch.or_else(|| branch_names[index].clone());
+        if let Some(ref bname) = resolved {
+            branch_names[index] = Some(bname.clone());
+            for parent in &commit.parents {
+                if let Some(&p_idx) = positions.get(parent.as_str()) {
+                    if p_idx > index && branch_names[p_idx].is_none() {
+                        branch_names[p_idx] = Some(bname.clone());
+                    }
+                }
+            }
+        }
+    }
     let mut lanes = Vec::<Option<&str>>::new();
     let mut rows = Vec::with_capacity(commits.len());
     let mut max_lanes = 1usize;
@@ -9928,6 +10096,7 @@ fn compute_graph_lanes(commits: &[git::Commit]) -> (Vec<GraphRow>, usize) {
             after: lanes.iter().map(Option::is_some).collect(),
             incoming,
             edges,
+            branch_name: branch_names[index].clone(),
         });
     }
     (rows, max_lanes)

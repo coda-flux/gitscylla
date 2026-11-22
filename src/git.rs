@@ -6,7 +6,9 @@ pub struct Commit {
     pub refs: String,
     pub subject: String,
     pub author: String,
+    pub author_email: String,
     pub date: String,
+    pub date_time: String,
     pub body: String,
     pub committer: String,
     pub committed_date: String,
@@ -788,7 +790,8 @@ pub fn stash_commit(root: &str, stash_ref: &str) -> Result<Commit, String> {
         &[
             "show",
             "-s",
-            "--format=%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%ar%x1f%b%x1f%cn%x1f%cr",
+            "--date=format:%b %d, %Y at %H:%M",
+            "--format=%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%ar%x1f%ad%x1f%b%x1f%cn%x1f%cr",
             stash_ref,
         ],
     )?;
@@ -814,7 +817,9 @@ pub fn stash_commit(root: &str, stash_ref: &str) -> Result<Commit, String> {
         refs,
         subject,
         author: parts.next().unwrap_or("").to_string(),
+        author_email: parts.next().unwrap_or("").to_string(),
         date: parts.next().unwrap_or("").to_string(),
+        date_time: parts.next().unwrap_or("").to_string(),
         body: parts.next().unwrap_or("").trim().to_string(),
         committer: parts.next().unwrap_or("").to_string(),
         committed_date: parts.next().unwrap_or("").to_string(),
@@ -1550,8 +1555,9 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
         "--exclude=refs/stash",
         "--all",
         "--topo-order",
+        "--date=format:%b %d, %Y at %H:%M",
         &count,
-        "--format=%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%ar%x1f%cn%x1f%cr%x1f%G?%x1f%GS%x1f%b%x00",
+        "--format=%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%ar%x1f%ad%x1f%cn%x1f%cr%x1f%G?%x1f%GS%x1f%b%x00",
     ];
     if run(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
         args.push("HEAD");
@@ -1560,7 +1566,7 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
     let mut commits: Vec<_> = log
         .split('\0')
         .filter_map(|record| {
-            let mut fields = record.trim_start_matches('\n').splitn(11, '\x1f');
+            let mut fields = record.trim_start_matches('\n').splitn(13, '\x1f');
             Some(Commit {
                 id: fields.next()?.into(),
                 parents: fields
@@ -1571,7 +1577,9 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
                 refs: fields.next()?.into(),
                 subject: fields.next()?.into(),
                 author: fields.next()?.into(),
+                author_email: fields.next()?.into(),
                 date: fields.next()?.into(),
+                date_time: fields.next()?.into(),
                 committer: fields.next()?.into(),
                 committed_date: fields.next()?.into(),
                 sig_status: fields.next()?.into(),
