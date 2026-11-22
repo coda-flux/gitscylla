@@ -8464,6 +8464,14 @@ impl Render for App {
                 }
             }
             self.comparison_list.reset(rows.len());
+            if let Some(saved) = self.pending_diff_scroll.take() {
+                if !rows.is_empty() {
+                    self.comparison_list.scroll_to(gpui::ListOffset {
+                        item_ix: saved.item_ix.min(rows.len() - 1),
+                        offset_in_item: saved.offset_in_item,
+                    });
+                }
+            }
             self.comparison_data = Some(std::rc::Rc::new(ComparisonData {
                 rows,
                 row_states,

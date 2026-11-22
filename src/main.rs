@@ -705,6 +705,7 @@ struct App {
     diff_hscroll: f32,
     dragging_diff_hscroll: Option<(f32, f32, f32)>,
     diff_scroll_axis: Option<(bool, std::time::Instant)>,
+    pending_diff_scroll: Option<gpui::ListOffset>,
     ai_busy: bool,
     ai_show_key: bool,
     ai_fetching_models: bool,
@@ -865,6 +866,7 @@ impl App {
             diff_hscroll: 0.0,
             dragging_diff_hscroll: None,
             diff_scroll_axis: None,
+            pending_diff_scroll: None,
             ai_busy: false,
             ai_show_key: false,
             ai_fetching_models: false,
@@ -2573,6 +2575,7 @@ impl App {
         self.comparison_data = None;
         self.diff_scroll = ScrollHandle::new();
         self.diff_hscroll = 0.0;
+        self.pending_diff_scroll = None;
         self.file_view = false;
         self.whitespace_diff = None;
         self.file_contents = None;
@@ -2588,9 +2591,8 @@ impl App {
         if !self.real() || self.file.is_empty() {
             return;
         }
-        self.comparison_data = None;
-        self.comparison_hunk = None;
-        self.binary_file = None;
+        let had_data = self.comparison_data.is_some();
+        let prev_scroll = had_data.then(|| self.comparison_list.logical_scroll_top());
         let mut diff = self.load_file_diff(false);
         if self.active_file_revision().is_none()
             && !self.staged_diff
@@ -2599,6 +2601,8 @@ impl App {
             let full_path = std::path::Path::new(&self.repo.root).join(&self.file);
             match std::fs::read(&full_path) {
                 Ok(bytes) if git::is_binary_bytes(&bytes) => {
+                    self.comparison_data = None;
+                    self.comparison_hunk = None;
                     self.binary_file = Some(self.build_binary_file_info(Some(&bytes)));
                     self.diff.clear();
                     self.whitespace_diff = None;
@@ -2614,6 +2618,8 @@ impl App {
         }
         if let Ok(ref text) = diff {
             if git::is_binary_diff(text) {
+                self.comparison_data = None;
+                self.comparison_hunk = None;
                 self.binary_file = Some(self.build_binary_file_info(None));
                 self.diff.clear();
                 self.whitespace_diff = None;
@@ -2622,7 +2628,17 @@ impl App {
         }
         let unchanged = self.active_file_revision().is_some()
             && diff.as_ref().is_ok_and(String::is_empty);
-        self.diff = diff.unwrap_or_else(|error| error);
+        let new_diff = diff.unwrap_or_else(|error| error);
+        if had_data && self.binary_file.is_none() && !unchanged && new_diff == self.diff {
+            return;
+        }
+        self.binary_file = None;
+        self.comparison_data = None;
+        self.comparison_hunk = None;
+        if prev_scroll.is_some() {
+            self.pending_diff_scroll = prev_scroll;
+        }
+        self.diff = new_diff;
         self.whitespace_diff = self
             .session
             .ignore_whitespace
