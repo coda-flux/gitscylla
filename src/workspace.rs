@@ -2274,12 +2274,13 @@ impl App {
                         let has_refs = !ref_pills.is_empty();
                         let is_node_hovered =
                             matches!(app.hovered_commit, Some((i, _, _)) if i == index);
-                        let hover_branch = if !has_refs && is_node_hovered {
+                        let is_selected_commit = app.selected == Some(index);
+                        let inferred_branch = if !has_refs && (is_node_hovered || is_selected_commit) {
                             row_graph.branch_name.clone()
                         } else {
                             None
                         };
-                        if has_refs || hover_branch.is_some() {
+                        if has_refs || inferred_branch.is_some() {
                             // Connector line from left edge of graph column into the commit node.
                             rail = rail.child(
                                 div()
@@ -2288,7 +2289,8 @@ impl App {
                                     .top(px(mid_y - 1.))
                                     .w(px(node_x))
                                     .h(px(2.))
-                                    .bg(rgb(node_color)),
+                                    .bg(rgb(node_color))
+                                    .when(!has_refs, |d| d.opacity(0.45)),
                             );
                         }
 
@@ -2492,26 +2494,33 @@ impl App {
                                     ))
                                     .child(div().flex_1().h(px(2.)).bg(rgb(node_color)))
                                 })
-                                .when_some(hover_branch, |cell, bname| {
+                                .when_some(inferred_branch, |cell, bname| {
                                     cell.child(
                                         row()
                                             .flex_shrink_0()
                                             .gap(px(3.))
-                                            .bg(rgb(0x232d3d))
+                                            .bg(rgb(0x1f2633))
                                             .border_1()
                                             .border_color(rgb(node_color))
                                             .px_1p5()
                                             .py(px(1.))
                                             .rounded_sm()
                                             .text_size(px(11.))
+                                            .opacity(0.5)
                                             .child(icons::icon(
                                                 "icons/git-branch.svg",
                                                 10.,
-                                                node_color,
+                                                MUTED,
                                             ))
-                                            .child(label(bname, TEXT).whitespace_nowrap()),
+                                            .child(label(bname, MUTED).whitespace_nowrap()),
                                     )
-                                    .child(div().flex_1().h(px(2.)).bg(rgb(node_color)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h(px(2.))
+                                            .bg(rgb(node_color))
+                                            .opacity(0.45),
+                                    )
                                 }),
                         );
                         let mut rail_opt = Some(rail);
