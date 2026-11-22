@@ -263,7 +263,10 @@ fn default_commit_box_h() -> f32 {
     142.0
 }
 fn default_unstaged_h() -> f32 {
-    220.0
+    200.0
+}
+fn default_staged_h() -> f32 {
+    160.0
 }
 
 #[derive(Clone, Debug)]
@@ -323,6 +326,7 @@ pub(crate) enum ResizeTarget {
     PrefsSidebar,
     CommitBox,
     UnstagedFiles,
+    StagedFiles,
     SidebarSection(&'static str, Option<&'static str>),
 }
 
@@ -435,6 +439,8 @@ pub(crate) struct Preferences {
     pub(crate) commit_box_height: f32,
     #[serde(default = "default_unstaged_h")]
     pub(crate) unstaged_height: f32,
+    #[serde(default = "default_staged_h")]
+    pub(crate) staged_height: f32,
     #[serde(default)]
     pub(crate) ssh_key_path: String,
     #[serde(default)]
@@ -483,6 +489,7 @@ impl Default for Preferences {
             prefs_sidebar_width: default_prefs_sidebar_w(),
             commit_box_height: default_commit_box_h(),
             unstaged_height: default_unstaged_h(),
+            staged_height: default_staged_h(),
             ssh_key_path: String::new(),
             ai: ai::AiConfig::default(),
         }
@@ -603,6 +610,7 @@ struct App {
     reverse_file_order: bool,
     unstaged_open: bool,
     staged_open: bool,
+    ignored_open: bool,
     staged_diff: bool,
     tree_view: bool,
     collapsed_tree_folders: HashSet<String>,
@@ -699,6 +707,9 @@ struct App {
     grep_results: Vec<(String, usize, String)>,
     file_filter: String,
     resizing: Option<(ResizeTarget, f32, f32)>,
+    staging_resize_next_initial: Option<f32>,
+    working_files_height: std::rc::Rc<std::cell::Cell<f32>>,
+    commit_resize_wf_initial: f32,
     dragging_graph_col: Option<GraphColumn>,
     hover_graph_col: Option<GraphColumn>,
     dragging_diff_ruler: Option<(f32, f32)>,
@@ -759,6 +770,7 @@ impl App {
             reverse_file_order: false,
             unstaged_open: true,
             staged_open: true,
+            ignored_open: true,
             staged_diff: false,
             tree_view: false,
             collapsed_tree_folders: HashSet::new(),
@@ -860,6 +872,9 @@ impl App {
             grep_results: Vec::new(),
             file_filter: String::new(),
             resizing: None,
+            staging_resize_next_initial: None,
+            working_files_height: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            commit_resize_wf_initial: 0.0,
             dragging_graph_col: None,
             hover_graph_col: None,
             dragging_diff_ruler: None,

@@ -2782,15 +2782,6 @@ impl App {
             ))
     }
 
-    fn file_name(&self, path: &str) -> String {
-        if self.tree_view {
-            path.rsplit_once('/')
-                .map_or_else(|| path.to_owned(), |(_, name)| name.to_owned())
-        } else {
-            path.into()
-        }
-    }
-
     fn tree_indent_guides(depth: usize) -> impl IntoIterator<Item = Div> {
         (0..depth).map(|_| {
             div()
@@ -3696,7 +3687,11 @@ impl App {
                         ))
                     }),
             )
-            .when(self.repo.files.len() > 5, |panel| {
+            .when(
+                self.repo.files.len() > 5
+                    || (self.session.preferences.show_ignored_files
+                        && self.repo.ignored_files.len() > 5),
+                |panel| {
                 let ff_focused = self.editing == Some(Field::FileFilter);
                 panel.child(
                     div().flex_shrink_0().px_3().pb_2().child(
@@ -3737,9 +3732,24 @@ impl App {
             .child(
                 column()
                     .id("working-files")
+                    .relative()
                     .flex_1()
                     .min_h_0()
+                    .overflow_hidden()
                     .px_3()
+                    .child(
+                        gpui::canvas(
+                            {
+                                let h_cell = self.working_files_height.clone();
+                                move |bounds, _, _| {
+                                    h_cell.set(f32::from(bounds.size.height));
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .children([false, true].into_iter().map(|staged| {
                         let file_q = self.file_filter.trim().to_lowercase();
                         let mut files: Vec<_> = self
@@ -3766,20 +3776,33 @@ impl App {
                         } else {
                             self.unstaged_open
                         };
-                        let both_open = self.unstaged_open && self.staged_open;
+                        let ignored_open =
+                            self.session.preferences.show_ignored_files && self.ignored_open;
+                        let has_below_open = if staged {
+                            ignored_open
+                        } else {
+                            self.staged_open || ignored_open
+                        };
                         let unstaged_h = self
                             .session
                             .preferences
                             .unstaged_height
-                            .clamp(84.0, 520.0);
+                            .clamp(64.0, 520.0);
+                        let staged_h = self
+                            .session
+                            .preferences
+                            .staged_height
+                            .clamp(64.0, 520.0);
+                        let pane_h = if staged { staged_h } else { unstaged_h };
+                        let pair_staged_next = !staged && self.staged_open && ignored_open;
                         let has_files = !files.is_empty();
                         let mut pane = column().min_w_0();
                         if !group_open {
                             pane = pane.flex_shrink_0();
-                        } else if !staged && both_open {
-                            pane = pane.flex_shrink_0().h(px(unstaged_h)).min_h(px(84.));
+                        } else if has_below_open {
+                            pane = pane.h(px(pane_h)).min_h(px(64.)).flex_shrink();
                         } else {
-                            pane = pane.flex_1().min_h(px(84.));
+                            pane = pane.flex_1().min_h(px(64.));
                         }
                         pane
                             .child(
@@ -4072,10 +4095,14 @@ impl App {
                                         }),
                                 )
                             })
-                            .when(!staged && both_open, |sec| {
+                            .when(group_open && has_below_open, |sec| {
                                 sec.child(
                                     div()
-                                        .id("resize-unstaged-staged")
+                                        .id(if staged {
+                                            "resize-staged-ignored"
+                                        } else {
+                                            "resize-unstaged-staged"
+                                        })
                                         .h(px(7.))
                                         .w_full()
                                         .flex()
@@ -4086,10 +4113,19 @@ impl App {
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
                                             cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                                                app.staging_resize_next_initial = if pair_staged_next {
+                                                    Some(staged_h)
+                                                } else {
+                                                    None
+                                                };
                                                 app.resizing = Some((
-                                                    ResizeTarget::UnstagedFiles,
+                                                    if staged {
+                                                        ResizeTarget::StagedFiles
+                                                    } else {
+                                                        ResizeTarget::UnstagedFiles
+                                                    },
                                                     f32::from(ev.position.y),
-                                                    unstaged_h,
+                                                    pane_h,
                                                 ));
                                                 cx.notify();
                                             }),
@@ -4105,36 +4141,250 @@ impl App {
                                 )
                             })
                     }))
-                    .when(
-                        self.session.preferences.show_ignored_files && !self.repo.ignored_files.is_empty(),
-                        |col| {
-                            col.child(
-                                column()
-                                    .pb_3()
+                    .when(self.session.preferences.show_ignored_files, |col| {
+                        let file_q = self.file_filter.trim().to_lowercase();
+                        let mut ignored: Vec<&String> = self
+                            .repo
+                            .ignored_files
+                            .iter()
+                            .filter(|p| {
+                                file_q.is_empty() || p.to_lowercase().contains(&file_q)
+                            })
+                            .collect();
+                        if self.reverse_file_order {
+                            ignored.reverse();
+                        }
+                        let ignored_open = self.ignored_open;
+                        let mut pane = column().min_w_0();
+                        if !ignored_open {
+                            pane = pane.flex_shrink_0();
+                        } else {
+                            pane = pane.flex_1().min_h(px(64.));
+                        }
+                        col.child(
+                            pane.child(
+                                row()
+                                    .h(px(34.))
+                                    .flex_shrink_0()
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
                                     .child(
-                                        row()
-                                            .h(px(32.))
-                                            .border_b_1()
-                                            .border_color(rgb(BORDER))
-                                            .gap_1p5()
-                                            .child(icons::icon("icons/chevron-down.svg", 12., MUTED))
-                                            .child(label(
-                                                format!(
-                                                    "Ignored Files ({})",
-                                                    self.repo.ignored_files.len()
-                                                ),
-                                                MUTED,
-                                            )),
-                                    )
-                                    .children(self.repo.ignored_files.iter().take(40).map(|p| {
-                                        row()
-                                            .h(px(26.))
-                                            .px_2()
-                                            .child(label(self.file_name(p), MUTED).truncate())
-                                    })),
+                                        simple(
+                                            "toggle-ignored-group",
+                                            "",
+                                            cx,
+                                            |app| {
+                                                app.ignored_open = !app.ignored_open;
+                                            },
+                                        )
+                                        .px_0()
+                                        .gap_1p5()
+                                        .child(icons::icon(
+                                            if ignored_open {
+                                                "icons/chevron-down.svg"
+                                            } else {
+                                                "icons/chevron-right.svg"
+                                            },
+                                            12.,
+                                            MUTED,
+                                        ))
+                                        .child(label(
+                                            format!("Ignored Files ({})", ignored.len()),
+                                            TEXT,
+                                        )),
+                                    ),
                             )
-                        },
-                    ),
+                            .when(ignored_open, |sec| {
+                                sec.child(
+                                    column()
+                                        .id("ignored-files-list")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .children({
+                                            let render_ignored_row = |index: usize,
+                                                                      full_path: &str,
+                                                                      display_name: String,
+                                                                      depth: usize| {
+                                                let is_dir = full_path.ends_with('/');
+                                                let target = full_path.to_string();
+                                                let ctx_target = target.clone();
+                                                row()
+                                                    .h(px(28.))
+                                                    .w_full()
+                                                    .flex_shrink_0()
+                                                    .children(Self::tree_indent_guides(depth))
+                                                    .when(!is_dir, |r| {
+                                                        r.on_mouse_down(
+                                                            gpui::MouseButton::Right,
+                                                            cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                                                                app.commit_menu = None;
+                                                                app.file_menu = Some(FileContextMenu {
+                                                                    path: ctx_target.clone(),
+                                                                    staged: false,
+                                                                    untracked: true,
+                                                                    commit_sha: None,
+                                                                    x: f32::from(event.position.x),
+                                                                    y: f32::from(event.position.y),
+                                                                });
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        simple(
+                                                            ("ignored-file", index),
+                                                            "",
+                                                            cx,
+                                                            move |app| {
+                                                                if !is_dir {
+                                                                    app.select_file(
+                                                                        target.clone(),
+                                                                        false,
+                                                                    );
+                                                                }
+                                                            },
+                                                        )
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .gap_1p5()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            if is_dir {
+                                                                icons::icon(
+                                                                    "icons/folder.svg",
+                                                                    12.,
+                                                                    MUTED,
+                                                                )
+                                                                .into_any_element()
+                                                            } else {
+                                                                label("∅", MUTED)
+                                                                    .w(px(12.))
+                                                                    .flex_none()
+                                                                    .into_any_element()
+                                                            },
+                                                        )
+                                                        .child(
+                                                            if let Some((dir_part, base)) =
+                                                                display_name
+                                                                    .trim_end_matches('/')
+                                                                    .rsplit_once('/')
+                                                            {
+                                                                let suffix =
+                                                                    if is_dir { "/" } else { "" };
+                                                                row()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .child(label(
+                                                                        format!("{dir_part}/"),
+                                                                        MUTED,
+                                                                    ))
+                                                                    .child(label(
+                                                                        format!("{base}{suffix}"),
+                                                                        0xb0b8c5,
+                                                                    ))
+                                                            } else {
+                                                                row()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .child(label(
+                                                                        display_name,
+                                                                        0xb0b8c5,
+                                                                    ))
+                                                            },
+                                                        ),
+                                                    )
+                                                    .into_any_element()
+                                            };
+                                            let mut out: Vec<gpui::AnyElement> = Vec::new();
+                                            if self.tree_view {
+                                                let cleaned: Vec<String> = ignored
+                                                    .iter()
+                                                    .map(|p| {
+                                                        p.trim_end_matches('/').to_string()
+                                                    })
+                                                    .collect();
+                                                let path_refs: Vec<&str> = cleaned
+                                                    .iter()
+                                                    .map(|s| s.as_str())
+                                                    .collect();
+                                                let tree_rows = flatten_file_tree(
+                                                    &path_refs,
+                                                    "wip-i",
+                                                    &self.collapsed_tree_folders,
+                                                    self.reverse_file_order,
+                                                );
+                                                for (row_idx, trow) in
+                                                    tree_rows.into_iter().enumerate()
+                                                {
+                                                    match trow {
+                                                        FileTreeRow::Folder {
+                                                            key,
+                                                            full_path,
+                                                            label: folder_label,
+                                                            depth,
+                                                            file_count,
+                                                            collapsed,
+                                                        } => {
+                                                            out.push(
+                                                                self.tree_folder_row(
+                                                                    "wip-i-tree-dir",
+                                                                    row_idx,
+                                                                    key,
+                                                                    full_path,
+                                                                    folder_label,
+                                                                    depth,
+                                                                    file_count,
+                                                                    collapsed,
+                                                                    None,
+                                                                    cx,
+                                                                )
+                                                                .into_any_element(),
+                                                            );
+                                                        }
+                                                        FileTreeRow::File {
+                                                            name,
+                                                            depth,
+                                                            orig_index,
+                                                            ..
+                                                        } => {
+                                                            if let Some(orig) =
+                                                                ignored.get(orig_index)
+                                                            {
+                                                                let display =
+                                                                    if orig.ends_with('/') {
+                                                                        format!("{name}/")
+                                                                    } else {
+                                                                        name
+                                                                    };
+                                                                out.push(render_ignored_row(
+                                                                    orig_index, orig, display,
+                                                                    depth,
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                for (index, p) in ignored.iter().enumerate() {
+                                                    out.push(render_ignored_row(
+                                                        index,
+                                                        p,
+                                                        (*p).clone(),
+                                                        0,
+                                                    ));
+                                                }
+                                            }
+                                            out
+                                        }),
+                                )
+                            }),
+                        )
+                    }),
             )
             .child({
                 let commit_box_h = self
@@ -4159,6 +4409,7 @@ impl App {
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                                    app.commit_resize_wf_initial = app.working_files_height.get();
                                     app.resizing = Some((
                                         ResizeTarget::CommitBox,
                                         f32::from(ev.position.y),
@@ -8630,12 +8881,104 @@ impl Render for App {
                         app.session.preferences.prefs_sidebar_width = (initial + delta).clamp(170., 360.);
                     }
                     ResizeTarget::CommitBox => {
+                        const MIN_PANE_H: f32 = 64.0;
+                        const COLLAPSED_H: f32 = 34.0;
                         let delta = start - f32::from(event.position.y);
-                        app.session.preferences.commit_box_height = (initial + delta).clamp(88., 360.);
+                        let ignored_shown = app.session.preferences.show_ignored_files;
+                        let ignored_open = ignored_shown && app.ignored_open;
+                        let unstaged_h = app
+                            .session
+                            .preferences
+                            .unstaged_height
+                            .clamp(MIN_PANE_H, 520.0);
+                        let staged_h = app
+                            .session
+                            .preferences
+                            .staged_height
+                            .clamp(MIN_PANE_H, 520.0);
+                        let mut min_wf_h = 0.0;
+                        if !app.unstaged_open {
+                            min_wf_h += COLLAPSED_H;
+                        } else if app.staged_open || ignored_open {
+                            min_wf_h += unstaged_h;
+                        } else {
+                            min_wf_h += MIN_PANE_H;
+                        }
+                        if !app.staged_open {
+                            min_wf_h += COLLAPSED_H;
+                        } else if ignored_open {
+                            min_wf_h += staged_h;
+                        } else {
+                            min_wf_h += MIN_PANE_H;
+                        }
+                        if ignored_shown {
+                            min_wf_h += if ignored_open { MIN_PANE_H } else { COLLAPSED_H };
+                        }
+                        let wf_init = app.commit_resize_wf_initial;
+                        let max_h = if wf_init > 0.0 {
+                            (initial + (wf_init - min_wf_h).max(0.0)).clamp(88.0, 360.0)
+                        } else {
+                            360.0
+                        };
+                        app.session.preferences.commit_box_height =
+                            (initial + delta).clamp(88.0, max_h);
                     }
                     ResizeTarget::UnstagedFiles => {
+                        const MIN_PANE_H: f32 = 64.0;
+                        const COLLAPSED_H: f32 = 34.0;
+                        let raw_delta = f32::from(event.position.y) - start;
+                        if let Some(staged_init) = app.staging_resize_next_initial {
+                            let min_delta = MIN_PANE_H - initial;
+                            let max_delta = staged_init - MIN_PANE_H;
+                            let delta = if min_delta <= max_delta {
+                                raw_delta.clamp(min_delta, max_delta)
+                            } else {
+                                0.0
+                            };
+                            app.session.preferences.unstaged_height =
+                                (initial + delta).clamp(MIN_PANE_H, 520.);
+                            app.session.preferences.staged_height =
+                                (staged_init - delta).clamp(MIN_PANE_H, 520.);
+                        } else {
+                            let wf_h = app.working_files_height.get();
+                            let ignored_shown = app.session.preferences.show_ignored_files;
+                            let ignored_open = ignored_shown && app.ignored_open;
+                            let below_reserved = MIN_PANE_H
+                                + if !app.staged_open { COLLAPSED_H } else { 0.0 }
+                                + if ignored_shown && !ignored_open {
+                                    COLLAPSED_H
+                                } else {
+                                    0.0
+                                };
+                            let max_h = if wf_h > 0.0 {
+                                (wf_h - below_reserved).clamp(MIN_PANE_H, 520.0)
+                            } else {
+                                520.0
+                            };
+                            app.session.preferences.unstaged_height =
+                                (initial + raw_delta).clamp(MIN_PANE_H, max_h);
+                        }
+                    }
+                    ResizeTarget::StagedFiles => {
+                        const MIN_PANE_H: f32 = 64.0;
+                        const COLLAPSED_H: f32 = 34.0;
                         let delta = f32::from(event.position.y) - start;
-                        app.session.preferences.unstaged_height = (initial + delta).clamp(84., 520.);
+                        let wf_h = app.working_files_height.get();
+                        let above_used = if app.unstaged_open {
+                            app.session
+                                .preferences
+                                .unstaged_height
+                                .clamp(MIN_PANE_H, 520.0)
+                        } else {
+                            COLLAPSED_H
+                        };
+                        let max_h = if wf_h > 0.0 {
+                            (wf_h - above_used - MIN_PANE_H).clamp(MIN_PANE_H, 520.0)
+                        } else {
+                            520.0
+                        };
+                        app.session.preferences.staged_height =
+                            (initial + delta).clamp(MIN_PANE_H, max_h);
                     }
                     ResizeTarget::SidebarSection(sec_key, next_key) => {
                         const MIN_H: f32 = 138.0;
