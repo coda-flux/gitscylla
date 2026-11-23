@@ -3947,6 +3947,10 @@ impl App {
                     .filter(|e| !e.is_empty() && !e.contains('/'))
             })
             .flatten();
+        // Folder actions that create or delete files are only safe for genuinely empty folders
+        // (e.g. an ignored "target/" folder must never be offered "Delete" or ".gitkeep").
+        let is_empty_dir = is_dir && self.real() && git::is_empty_dir_path(&self.repo.root, &path);
+        let allow_wip_file_actions = !is_dir || is_empty_dir;
         let sep = || gpui::div().h(px(1.)).my_1().mx_2().bg(rgb(0x343a46));
         fn f_item(
             btn_id: &'static str,
@@ -4022,7 +4026,7 @@ impl App {
                     },
                 ))
             })
-            .when(is_wip, |col| {
+            .when(is_wip && allow_wip_file_actions, |col| {
                 col.child(sep())
                     .child(f_item(
                         "fctx-stage",

@@ -201,7 +201,7 @@ pub fn set_branch_upstream(
     {
         return Ok(());
     }
-    // If the remote-tracking ref doesn't exist locally yet,
+    // When setting the upstream, if the remote-tracking ref doesn't exist locally yet,
     // create the remote-tracking ref at the local branch tip (if HEAD/branch exists) and set config.
     let local_ref = format!("refs/heads/{local_branch}");
     let remote_ref = format!("refs/remotes/{remote}/{remote_branch}");
@@ -262,33 +262,39 @@ pub fn is_own_git_repo_root(path: &str) -> bool {
 
 pub fn is_empty_dir_path(root: &str, rel_path: &str) -> bool {
     let trimmed = rel_path.trim_end_matches('/');
-    if trimmed.is_empty() {
+    let relative = Path::new(trimmed);
+    if trimmed.is_empty()
+        || !relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
         return false;
     }
-    let full = Path::new(root).join(trimmed);
-    let Ok(meta) = std::fs::symlink_metadata(&full) else {
-        return false;
-    };
-    if !meta.file_type().is_dir() {
-        return false;
-    }
-    std::fs::read_dir(&full)
+    let root = Path::new(root);
+    let full = root.join(relative);
+    if !root
+        .canonicalize()
         .ok()
-        .is_some_and(|mut it| it.next().is_none())
+        .is_some_and(|root| full.canonicalize().ok().as_ref() == Some(&root.join(relative)))
+    {
+        return false;
+    }
+    std::fs::read_dir(full).ok().is_some_and(|mut entries| {
+        entries.all(|entry| {
+            entry.ok().is_some_and(|entry| {
+                entry.file_name() == ".DS_Store"
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+            })
+        })
+    })
 }
 
 pub fn ensure_gitkeep_in_empty_dir(root: &str, rel_path: &str) -> Result<String, String> {
-    let trimmed = rel_path.trim_matches('/');
-    if trimmed.is_empty() {
-        return Err("Directory path is empty".into());
+    if !is_empty_dir_path(root, rel_path) {
+        return Err(format!("{rel_path} is no longer an empty directory"));
     }
-    let dir_path = Path::new(root).join(trimmed);
-    std::fs::create_dir_all(&dir_path).map_err(|e| e.to_string())?;
-    let keep_rel = format!("{trimmed}/.gitkeep");
-    let keep_full = dir_path.join(".gitkeep");
-    if !keep_full.exists() {
-        std::fs::write(&keep_full, "").map_err(|e| e.to_string())?;
-    }
+    let keep_rel = format!("{}/.gitkeep", rel_path.trim_end_matches('/'));
+    std::fs::File::create_new(Path::new(root).join(&keep_rel)).map_err(|e| e.to_string())?;
     Ok(keep_rel)
 }
 
@@ -318,102 +324,132 @@ pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<St
         if depth > MAX_DEPTH || *visited >= MAX_DIRS_VISITED {
             return;
         }
-        let Ok(read_dir) = std::fs::read_dir(cur) else {
+        let Some(rel) = cur.strip_prefix(root_path).ok().and_then(Path::to_str) else {
             return;
         };
-        let mut entries = Vec::new();
-        for entry in read_dir.flatten() {
-            let name = entry.file_name();
-            if name == ".DS_Store" {
-                continue;
-            }
-            entries.push(entry);
-        }
-        if entries.is_empty() {
-            if depth > 0 {
-                if let Ok(rel) = cur.strip_prefix(root_path) {
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    if !rel_str.is_empty() {
-                        candidates.push(format!("{rel_str}/"));
-                    }
-                }
-            }
+        if ignored_dirs.iter().any(|ignored| {
+            rel == *ignored
+                || rel
+                    .strip_prefix(ignored)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        }) || cur.join(".git").exists()
+        {
             return;
         }
+        *visited += 1;
+        let Ok(entries) = std::fs::read_dir(cur) else {
+            return;
+        };
+        let mut empty = true;
         for entry in entries {
-            if *visited >= MAX_DIRS_VISITED {
-                break;
-            }
-            let Ok(ft) = entry.file_type() else {
-                continue;
+            let Ok(entry) = entry else {
+                return;
             };
-            if !ft.is_dir() || ft.is_symlink() {
-                continue;
-            }
+            let Ok(kind) = entry.file_type() else {
+                return;
+            };
             let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if matches!(
-                name_str,
-                ".git" | "target" | "node_modules" | ".build" | ".next" | "dist" | "__pycache__"
-            ) {
+            if name == ".DS_Store" && kind.is_file() {
                 continue;
             }
-            let child_path = entry.path();
-            let Ok(rel) = child_path.strip_prefix(root_path) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if ignored_dirs
-                .iter()
-                .any(|ig| rel_str == *ig || rel_str.starts_with(&format!("{ig}/")))
+            empty = false;
+            if kind.is_dir()
+                && !matches!(
+                    name.to_str(),
+                    Some(
+                        ".git"
+                            | "target"
+                            | "node_modules"
+                            | ".build"
+                            | ".next"
+                            | "dist"
+                            | "__pycache__"
+                    )
+                )
             {
-                continue;
+                walk(
+                    root_path,
+                    &entry.path(),
+                    depth + 1,
+                    visited,
+                    ignored_dirs,
+                    candidates,
+                );
             }
-            // Skip nested git repositories / submodules
-            if child_path.join(".git").exists() {
-                continue;
-            }
-            *visited += 1;
-            walk(
-                root_path,
-                &child_path,
-                depth + 1,
-                visited,
-                ignored_dirs,
-                candidates,
-            );
+        }
+        if empty {
+            candidates.push(format!("{rel}/"));
         }
     }
 
-    walk(
-        root_path,
-        root_path,
-        0,
-        &mut visited,
-        &ignored_dirs,
-        &mut candidates,
-    );
-    if candidates.is_empty() {
+    let Ok((output, _)) = git_output(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--directory",
+            "--exclude-standard",
+        ],
+    ) else {
         return candidates;
+    };
+    for relative in output
+        .split_terminator('\0')
+        .filter_map(|path| path.strip_suffix('/'))
+    {
+        let start = root_path.join(relative);
+        if start.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            walk(
+                root_path,
+                &start,
+                relative.split('/').count(),
+                &mut visited,
+                &ignored_dirs,
+                &mut candidates,
+            );
+        }
     }
-    // Filter out any candidate directories that match .gitignore rules via a single silent git check-ignore call.
-    let mut cmd = Command::new("git");
-    cmd.current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-c", "core.quotepath=false", "check-ignore", "-z", "--"])
-        .args(candidates.iter().map(|s| s.as_str()));
-    if let Ok(out) = cmd.output() {
-        let ignored_set: std::collections::HashSet<String> = String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("{}/", s.trim_end_matches('/')))
-            .collect();
-        candidates.retain(|c| !ignored_set.contains(c));
+    if !candidates.is_empty() {
+        // Git may collapse a whole untracked tree into a single root. Ask separately
+        // about its empty descendants so ignore patterns inside that tree still apply.
+        let Ok(ignored) = ignored_empty_dirs(root, &candidates) else {
+            return Vec::new();
+        };
+        candidates.retain(|path| !ignored.contains(path.as_str()));
     }
     candidates.sort();
     candidates
+}
+
+fn ignored_empty_dirs(
+    root: &str,
+    paths: &[String],
+) -> std::io::Result<std::collections::HashSet<String>> {
+    use std::{io::Write, process::Stdio};
+
+    let mut git = Command::new("git")
+        .current_dir(root)
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = git.stdin.take().expect("Git stdin is piped");
+    let input = paths.join("\0") + "\0";
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = git.wait_with_output();
+    writer.join().expect("Git input writer panicked")?;
+    let output = output?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(std::io::Error::other(
+            "Git could not check ignored directories",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect())
 }
 
 pub fn repo_summary(path: &str) -> RepoSummary {
@@ -510,11 +546,23 @@ pub fn generate_ssh_key(name: &str) -> Result<String, String> {
 
 pub fn discard_file(root: &str, path: &str, untracked: bool) -> Result<String, String> {
     if untracked {
-        let full = Path::new(root).join(path);
-        if full.is_dir() {
-            std::fs::remove_dir_all(&full).map_err(|e| e.to_string())?;
-        } else if full.exists() {
-            std::fs::remove_file(&full).map_err(|e| e.to_string())?;
+        let full = Path::new(root).join(path.trim_end_matches('/'));
+        if path.ends_with('/') {
+            if !is_empty_dir_path(root, path) {
+                return Err(format!("{path} is no longer an empty directory"));
+            }
+            match std::fs::remove_file(full.join(".DS_Store")) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            std::fs::remove_dir(&full).map_err(|e| format!("Could not delete {path}: {e}"))?;
+            return Ok(format!("Removed empty directory {path}"));
+        }
+        match std::fs::remove_file(&full) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
         }
         Ok(format!("Removed untracked file {path}"))
     } else {
@@ -3067,7 +3115,12 @@ mod line_tests {
         std::fs::write(non_empty_sub.join("mod.rs"), "pub fn ok() {}\n").unwrap();
 
         // An ignored empty directory should not be listed as an untracked empty directory
-        std::fs::write(base.join(".gitignore"), "ignored_empty/\n").unwrap();
+        std::fs::write(
+            base.join(".gitignore"),
+            "ignored_empty/\n/pkg/nested/ignored_empty/\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(non_empty_sub.join("ignored_empty")).unwrap();
         std::fs::create_dir_all(base.join("ignored_empty")).unwrap();
 
         let repo = load(root).unwrap();
@@ -3076,7 +3129,26 @@ mod line_tests {
         assert!(!paths.contains(&"pkg/"));
         assert!(paths.contains(&"src/empty_folder/"));
         assert!(!paths.contains(&"ignored_empty/"));
+        assert!(!paths.contains(&"pkg/nested/ignored_empty/"));
         assert!(is_empty_dir_path(root, "src/empty_folder/"));
+
+        // macOS metadata should not prevent showing or removing an empty directory.
+        let metadata_dir = base.join("metadata");
+        std::fs::create_dir(&metadata_dir).unwrap();
+        std::fs::write(metadata_dir.join(".DS_Store"), "metadata").unwrap();
+        assert!(find_empty_untracked_dirs(root, &[]).contains(&"metadata/".into()));
+        assert!(is_empty_dir_path(root, "metadata/"));
+        discard_file(root, "metadata/", true).unwrap();
+        assert!(!metadata_dir.exists());
+
+        // A stale empty-folder action must preserve newly added files.
+        let new_file = empty_sub.join("new.txt");
+        std::fs::write(&new_file, "keep me").unwrap();
+        assert!(discard_file(root, "src/empty_folder/", true).is_err());
+        assert!(discard_file(root, "src/empty_folder", true).is_err());
+        assert!(ensure_gitkeep_in_empty_dir(root, "src/empty_folder/").is_err());
+        assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "keep me");
+        std::fs::remove_file(&new_file).unwrap();
 
         // Creating .gitkeep makes the empty directory stageable in Git
         let keep_rel = ensure_gitkeep_in_empty_dir(root, "src/empty_folder/").unwrap();

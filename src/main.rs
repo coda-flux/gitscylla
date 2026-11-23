@@ -3510,7 +3510,7 @@ impl App {
         if !self.real() {
             return;
         }
-        if path.ends_with('/') || git::is_empty_dir_path(&self.repo.root, path) {
+        if path.ends_with('/') {
             match git::ensure_gitkeep_in_empty_dir(&self.repo.root, path) {
                 Ok(keep_rel) => {
                     if self.file == path {
@@ -3542,7 +3542,7 @@ impl App {
             .repo
             .files
             .iter()
-            .filter(|f| f.path.ends_with('/') || git::is_empty_dir_path(&self.repo.root, &f.path))
+            .filter(|f| f.path.ends_with('/') && git::is_empty_dir_path(&self.repo.root, &f.path))
             .map(|f| f.path.clone())
             .collect();
         for dir in &empty_dirs {
