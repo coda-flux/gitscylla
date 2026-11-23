@@ -111,7 +111,7 @@ impl App {
                                 app.branch_menu_open = false;
                                 app.branch_search.clear();
                                 if app.real() && app.repo.branch != target {
-                                    app.action("Checkout branch", &["switch", &target]);
+                                    app.action("Checkout branch", &["switch", "--", &target]);
                                 }
                             },
                         )
@@ -2595,7 +2595,7 @@ impl App {
             PaletteEntry::Action(_, run) => run(self),
             PaletteEntry::Branch(branch) => {
                 if self.real() && self.repo.branch != branch {
-                    self.action("Checkout branch", &["switch", &branch]);
+                    self.action("Checkout branch", &["switch", "--", &branch]);
                 }
             }
             PaletteEntry::Tag(tag) => {
@@ -3422,7 +3422,7 @@ impl App {
                         "Checkout branch" => app.action("Checkout", &["switch", "--", &val]),
                         "Compare against current branch" => app.compare_ref_with_head(&val),
                         "Fast-forward current branch" => {
-                            app.action("Fast-forward", &["merge", "--ff-only", &val])
+                            app.action("Fast-forward", &["merge", "--ff-only", "--no-overwrite-ignore", "--", &format!("refs/heads/{val}")])
                         }
                         "Push" => {
                             app.push_branch(&val, false);
@@ -3451,7 +3451,7 @@ impl App {
                         }
                         "Merge branch" => app.dialog("Merge branch", &val),
                         "Rebase onto branch" => {
-                            app.action("Rebase", &["-c", "core.editor=true", "rebase", &val])
+                            app.action("Rebase", &["rebase", "--no-update-refs", "--no-autostash", "--", &format!("refs/heads/{val}")])
                         }
                         "Interactive rebase onto branch" => app.open_interactive_rebase(&val),
                         "Create worktree from branch" => {
@@ -3468,11 +3468,11 @@ impl App {
                             app.checkout_remote_branch(&val);
                         }
                         "Merge remote branch" => {
-                            app.action("Merge", &["merge", "--no-edit", &val])
+                            app.action("Merge", &["merge", "--no-edit", "--no-overwrite-ignore", "--", &format!("refs/remotes/{val}")])
                         }
                         "Fetch remote" => {
                             let remote = val.split('/').next().unwrap_or(&val).to_string();
-                            app.action("Fetch remote", &["fetch", &remote]);
+                            app.action("Fetch remote", &["fetch", "--", &remote]);
                         }
                         "Edit remote URL" => {
                             let remote = val.split('/').next().unwrap_or(&val).to_string();
@@ -3501,7 +3501,7 @@ impl App {
                         "Push tag" => {
                             let remote = app.primary_remote();
                             let tag_ref = format!("refs/tags/{val}");
-                            app.action("Push tag", &["push", &remote, &tag_ref]);
+                            app.action("Push tag", &["push", "--", &remote, &tag_ref]);
                         }
                         "Delete tag" => app.dialog("Delete tag", &val),
                         "Delete tag from remote" => {
@@ -4000,7 +4000,7 @@ impl App {
         let p_restore = path.clone();
         let p_copy = path.clone();
         let p_reveal = path.clone();
-        let p_ign = path.clone();
+        let p_ign = git::literal_ignore_pattern(&path);
 
         column()
             .w(px(250.))
@@ -4432,7 +4432,7 @@ impl App {
                     format!("Copy link to commit on {remote_name}"),
                     cx,
                     move |app, _, cx| {
-                        match git::run(&app.repo.root, &["remote", "get-url", &r_name])
+                        match git::run(&app.repo.root, &["remote", "get-url", "--", &r_name])
                             .ok()
                             .and_then(|url| git::commit_remote_url(&url, &sha_link))
                         {

@@ -845,6 +845,7 @@ struct Task {
 }
 #[derive(Default)]
 struct Dialog {
+    history_target: Option<(String, Option<String>)>,
     repository: Option<String>,
     kind: String,
     value: String,
@@ -1401,6 +1402,8 @@ impl App {
         };
         let discard_all = label == "Discard all changes";
         let hard_reset = label == "Reset Hard";
+        let drop_commit = label == "Drop commit";
+        let existing_repo = self.real() && self.repo.root == path && label != "Initialize repository";
         let command_summary = if discard_all {
             "Discard tracked changes and clean untracked files".to_string()
         } else if args.is_empty() {
@@ -1408,7 +1411,7 @@ impl App {
         } else {
             format!("git {}", args.join(" "))
         };
-        let retry_ctx = (!args.is_empty()).then(|| RetryContext {
+        let retry_ctx = args.first().is_some_and(|arg| matches!(arg.as_str(), "fetch" | "pull" | "push" | "submodule")).then(|| RetryContext {
             label: label.into(),
             path: path.clone(),
             args: args.clone(),
@@ -1419,6 +1422,12 @@ impl App {
         });
         std::thread::spawn(move || {
             let result = (|| {
+                if existing_repo && !git::is_own_git_repo_root(&path) {
+                    return Err("The repository moved or is unavailable. Reopen it before continuing.".into());
+                }
+                if drop_commit {
+                    git::guard_drop_commit(&path, args.last().ok_or("Missing commit to drop")?)?;
+                }
                 if hard_reset {
                     git::guard_history_operation(&path)?;
                     let target = args.last().ok_or("Missing reset target")?;
@@ -1931,7 +1940,12 @@ impl App {
             let _ = this.update(cx, |app, cx| {
                 app.picker_active = false;
                 if let Some(path) = picked {
-                    let path_str = path.to_string_lossy().into_owned();
+                    let Some(path_str) = path.to_str().map(str::to_owned) else {
+                        app.notice = "The selected path cannot be displayed as UTF-8.".into();
+                        app.error = true;
+                        cx.notify();
+                        return;
+                    };
                     match kind {
                         PendingPick::OpenRepo => {
                             app.settings = false;
@@ -3009,7 +3023,10 @@ impl App {
                 | "Merge branch"
                 | "Git Credentials"
         );
+        let history_target = matches!(kind, "Reset Hard" | "Reset Mixed" | "Reset Soft" | "Drop commit")
+            .then(|| (self.repo.branch.clone(), git::head_sha(&self.repo.root)));
         self.dialog = Some(Dialog {
+            history_target,
             repository: Some(self.repo.root.clone()),
             kind: kind.into(),
             value: value.into(),
@@ -3027,9 +3044,9 @@ impl App {
             .map(|(_, b)| b)
             .unwrap_or(remote_ref);
         if self.repo.branches.iter().any(|b| b == short) {
-            self.action("Checkout branch", &["switch", short]);
+            self.action("Checkout branch", &["switch", "--", short]);
         } else {
-            self.action("Checkout remote branch", &["switch", "--track", remote_ref]);
+            self.action("Checkout remote branch", &["switch", "--track", "--", &format!("refs/remotes/{remote_ref}")]);
         }
     }
 
@@ -3162,7 +3179,8 @@ impl App {
                     PullMode::PullRebase => "--rebase",
                     _ => "--no-rebase",
                 };
-                let args = ["pull", flag, "--", &remote, &target_branch]
+                let remote_ref = format!("refs/heads/{target_branch}");
+                let args = ["pull", flag, "--", &remote, &remote_ref]
                     .into_iter()
                     .map(str::to_string)
                     .collect();
@@ -3349,7 +3367,7 @@ impl App {
         match git::stash_commit(&self.repo.root, stash_ref) {
             Ok(commit) => {
                 let (paths, statuses) =
-                    git::stash_paths_and_statuses(&self.repo.root, stash_ref).unwrap_or_default();
+                    git::stash_paths_and_statuses(&self.repo.root, &commit.id).unwrap_or_default();
                 self.commit_files = paths;
                 self.commit_file_statuses = statuses;
                 self.selected_stash = Some((stash_ref.to_string(), commit));
@@ -3512,14 +3530,14 @@ impl App {
 
         let mut head_sample: Option<Vec<u8>> = bytes_hint.map(|b| b[..b.len().min(512)].to_vec());
         let (old_size, new_size, old_preview_path, preview_path, old_dims, new_dims) =
-            if let Some((stash_ref, commit)) = &self.selected_stash {
-                let old_rev = format!("{stash_ref}^1");
+            if let Some((_, commit)) = &self.selected_stash {
+                let old_rev = format!("{}^1", commit.id);
                 let old_s = git::object_size(&self.repo.root, &old_rev, &self.file);
                 let new_s = bytes_hint
                     .map(|b| b.len() as u64)
                     .or_else(|| git::object_size(&self.repo.root, &commit.id, &self.file))
                     .or_else(|| {
-                        git::object_size(&self.repo.root, &format!("{stash_ref}^3"), &self.file)
+                        git::object_size(&self.repo.root, &format!("{}^3", commit.id), &self.file)
                     });
                 let (old_p, old_d, old_b) = load_rev_preview(&old_rev, "old");
                 let (new_p, new_d, new_b) = if is_image {
@@ -3534,7 +3552,7 @@ impl App {
                         if first.0.is_some() {
                             first
                         } else {
-                            load_rev_preview(&format!("{stash_ref}^3"), "new")
+                            load_rev_preview(&format!("{}^3", commit.id), "new")
                         }
                     }
                 } else {
@@ -3758,9 +3776,9 @@ impl App {
                 }
             }
         }
-        let raw_bytes = if let Some((stash_ref, commit)) = &self.selected_stash {
+        let raw_bytes = if let Some((_, commit)) = &self.selected_stash {
             git::show_file_bytes(&self.repo.root, &commit.id, &self.file)
-                .or_else(|_| git::show_file_bytes(&self.repo.root, &format!("{stash_ref}^3"), &self.file))
+                .or_else(|_| git::show_file_bytes(&self.repo.root, &format!("{}^3", commit.id), &self.file))
         } else if let Some(rev) = self.active_file_revision() {
             git::show_file_bytes(&self.repo.root, rev, &self.file)
         } else if self.staged_diff {
@@ -3889,11 +3907,11 @@ impl App {
             DiffLayout::Hunks => self.session.preferences.diff_context_lines.max(1),
             DiffLayout::Split | DiffLayout::Inline => 999_999,
         };
-        if let Some((stash_ref, _)) = &self.selected_stash {
+        if let Some((_, commit)) = &self.selected_stash {
             if self.file_history_state.is_none() {
                 return git::stash_file_diff(
                     &self.repo.root,
-                    stash_ref,
+                    &commit.id,
                     &self.file,
                     context_lines,
                     ignore_whitespace,
@@ -3938,7 +3956,7 @@ impl App {
             }
         }
         let unified = format!("--unified={context_lines}");
-        args.extend(["--no-ext-diff", "--no-color", &unified]);
+        args.extend(["--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-color", &unified]);
         if ignore_whitespace {
             args.push("--ignore-space-change");
         }
@@ -4481,6 +4499,14 @@ impl App {
             self.error = true;
             return;
         }
+        if let Some((branch, head)) = &d.history_target {
+            if head.is_none() || git::head_sha(&self.repo.root) != *head ||
+                git::current_branch(&self.repo.root).as_deref().unwrap_or("Detached HEAD") != branch {
+                self.notice = "The current branch or commit changed. Reopen the action to review it.".into();
+                self.error = true;
+                return;
+            }
+        }
         let v = match d.kind.as_str() {
             "Discard file changes" | "Restore file version" | "Remove worktree" => d.value.as_str(),
             _ => d.value.trim(),
@@ -4491,7 +4517,7 @@ impl App {
                 self.action("Create branch", &["switch", "-c", v, &d.extra])
             }
             "Checkout commit" if !v.is_empty() => {
-                self.action("Checkout commit", &["switch", "--detach", v])
+                self.action("Checkout commit", &["switch", "--detach", "--", v])
             }
             "Checkout branch" => self.action("Checkout branch", &["switch", "--", v]),
             "Merge branch" => {
@@ -4502,7 +4528,9 @@ impl App {
                     3 => args.push("--squash"),
                     _ => {}
                 }
-                args.extend(["--no-overwrite-ignore", "--", v]);
+                let local_ref = format!("refs/heads/{v}");
+                let target = if self.repo.branches.iter().any(|name| name == v) { &local_ref } else { v };
+                args.extend(["--no-overwrite-ignore", "--", target]);
                 self.action("Merge branch", &args);
             }
             "Run maintenance" => self.action("Maintenance", &["maintenance", "run", "--auto"]),
@@ -4510,7 +4538,7 @@ impl App {
                 self.action("Restore file", &["checkout", &d.extra, "--", v])
             }
             "Rebase onto branch" => {
-                self.action("Rebase branch", &["-c", "core.editor=true", "rebase", v])
+                self.action("Rebase branch", &["rebase", "--no-update-refs", "--no-autostash", "--", v])
             }
             "Delete branch" => self.action("Delete branch", &["branch", "-d", "--", v]),
             "Force delete branch" => self.action("Force delete branch", &["branch", "-D", "--", v]),
@@ -4521,7 +4549,7 @@ impl App {
             }
             "Push all tags" => {
                 let remote = self.primary_remote();
-                self.action("Push all tags", &["push", &remote, "--tags"]);
+                self.action("Push all tags", &["push", "--tags", "--", &remote]);
             }
             "Rename branch" if !v.is_empty() && !d.extra.is_empty() => {
                 self.action("Rename branch", &["branch", "-m", "--", &d.extra, v])
@@ -4541,7 +4569,7 @@ impl App {
             "Push tag" if !v.is_empty() => {
                 let remote = self.primary_remote();
                 let tag_ref = format!("refs/tags/{v}");
-                self.action("Push tag", &["push", &remote, &tag_ref]);
+                self.action("Push tag", &["push", "--", &remote, &tag_ref]);
             }
             "Force push (with lease)" => {
                 let branch = self.repo.branch.trim().to_string();
@@ -4593,7 +4621,7 @@ impl App {
                 }
             }
             "Remove remote" if !v.is_empty() => {
-                self.action("Remove remote", &["remote", "remove", v])
+                self.action("Remove remote", &["remote", "remove", "--", v])
             }
             "Edit remote URL" if !v.is_empty() && !d.extra.is_empty() => {
                 self.action("Edit remote URL", &["remote", "set-url", "--", v, &d.extra])
@@ -4693,14 +4721,14 @@ impl App {
                 let parent = format!("{v}^");
                 self.action(
                     "Drop commit",
-                    &["-c", "core.editor=true", "rebase", "--onto", &parent, v],
+                    &["-c", "core.editor=true", "rebase", "--no-update-refs", "--no-autostash", "--no-rebase-merges", "--reapply-cherry-picks", "--empty=keep", "--onto", &parent, "--", v],
                 );
             }
             "Reset Soft" if !v.is_empty() => self.action("Reset Soft", &["reset", "--soft", v]),
             "Reset Mixed" if !v.is_empty() => self.action("Reset Mixed", &["reset", "--mixed", v]),
             "Reset Hard" if !v.is_empty() => self.action("Reset Hard", &["reset", "--hard", "--no-recurse-submodules", v]),
             "Initialize existing folder" => {
-                let target_dir = d.extra.trim().to_string();
+                let target_dir = d.extra.clone();
                 if !target_dir.is_empty() {
                     let branch = self.session.preferences.default_branch_name.trim();
                     let args = if branch.is_empty() {
@@ -4743,6 +4771,9 @@ impl App {
                     let (tx, rx) = mpsc::channel();
                     std::thread::spawn(move || {
                         let result = (|| {
+                            if args_owned.first().is_some_and(|arg| arg != "clone") && !git::is_own_git_repo_root(&path) {
+                                return Err("Reopen the repository before retrying.".into());
+                            }
                             let run = |args: &[&str]| {
                                 git::run_with_credentials(
                                     &path, args, &username, &password, save, &url,

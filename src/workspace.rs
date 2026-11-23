@@ -4,9 +4,9 @@ use gpui::{
     SharedString, Stateful, Window,
 };
 
-pub(crate) const BACKGROUND: u32 = 0x1c2026;
-pub(crate) const PANEL: u32 = 0x262a32;
-pub(crate) const HEADER: u32 = 0x323742;
+pub(crate) const BACKGROUND: u32 = 0x1c1e23;
+pub(crate) const PANEL: u32 = 0x282a31;
+pub(crate) const HEADER: u32 = 0x34373e;
 pub(crate) const BORDER: u32 = 0x3a404c;
 pub(crate) const TEXT: u32 = 0xd3d6de;
 pub(crate) const MUTED: u32 = 0x9ca4b2;
@@ -402,7 +402,7 @@ impl App {
         let tab_bar_h = self.session.preferences.ui_metrics.tab_bar_h;
         let toolbar_h = self.session.preferences.ui_metrics.toolbar_h;
         let toolbar_font = self.session.preferences.ui_metrics.toolbar_font;
-        let tab_bar_bg = 0x1e222a;
+        let tab_bar_bg = 0x2b2d34;
         let launchpad_active = self.tab == "Launchpad" && !self.settings;
         let tabs = div()
             .flex()
@@ -1348,7 +1348,7 @@ impl App {
                     ("TAGS", "icons/tag.svg", self.repo.tags.clone()),
                     ("STASHES", "icons/stash.svg", self.repo.stashes.clone()),
                     ("SUBMODULES", "icons/folder.svg", self.repo.submodules.clone()),
-                    ("WORKTREES", "icons/worktree.svg", self.repo.worktrees.clone()),
+                    ("WORKTREES", "icons/worktree.svg", self.repo.worktrees.iter().map(|worktree| worktree.path.clone()).collect()),
                 ];
                 let open_indices: Vec<usize> = sections
                     .iter()
@@ -1531,6 +1531,11 @@ impl App {
                                                     "{leaf_name}{}{state_suffix}",
                                                     track_badge.as_deref().unwrap_or("")
                                                 )
+                                            } else if group == "WORKTREES" {
+                                                self.repo.worktrees.iter()
+                                                    .find(|worktree| worktree.path == entry)
+                                                    .and_then(|worktree| worktree.branch.as_deref())
+                                                    .map_or(leaf_name.clone(), |branch| format!("{leaf_name}  [{branch}]"))
                                             } else {
                                                 leaf_name
                                             };
@@ -1561,11 +1566,7 @@ impl App {
                                                                 &target,
                                                             ),
                                                             "WORKTREES" => {
-                                                                let wt_path = target
-                                                                    .split("  [")
-                                                                    .next()
-                                                                    .unwrap_or(&target);
-                                                                app.dialog("Worktree actions", wt_path);
+                                                                app.dialog("Worktree actions", &target);
                                                             }
                                                             _ => {}
                                                         }
@@ -1653,11 +1654,7 @@ impl App {
                                                                 "WORKTREES" => {
                                                                     app.ref_menu = Some(RefContextMenu {
                                                                         kind: "Worktree actions",
-                                                                        value: target_rclick
-                                                                            .split("  [")
-                                                                            .next()
-                                                                            .unwrap_or(&target_rclick)
-                                                                            .to_string(),
+                                                                        value: target_rclick.clone(),
                                                                         x,
                                                                         y,
                                                                     });
@@ -1676,7 +1673,7 @@ impl App {
                                                                 && app.repo.branch != target_dbl
                                                             {
                                                                 app.dialog = None;
-                                                                app.action("Checkout branch", &["switch", &target_dbl]);
+                                                                app.action("Checkout branch", &["switch", "--", &target_dbl]);
                                                                 cx.notify();
                                                             } else if group == "REMOTE"
                                                                 && event.click_count >= 2
