@@ -2015,97 +2015,138 @@ mod tests {
 
 /// Apply one changed line while keeping every other change outside the index.
 pub fn stage_line(root: &str, diff: &str, selected: usize) -> Result<(), String> {
-    apply_line_patch(root, diff, selected, false)
+    apply_lines_patch(root, diff, &[selected], true, false)
 }
 
 /// Remove one changed line from the index while keeping every other staged change.
 pub fn unstage_line(root: &str, diff: &str, selected: usize) -> Result<(), String> {
-    apply_line_patch(root, diff, selected, true)
+    apply_lines_patch(root, diff, &[selected], true, true)
 }
 
-fn apply_line_patch(root: &str, diff: &str, selected: usize, reverse: bool) -> Result<(), String> {
+/// Discard one changed line from the working tree while keeping every other unstaged change.
+pub fn discard_line(root: &str, diff: &str, selected: usize) -> Result<(), String> {
+    apply_lines_patch(root, diff, &[selected], false, true)
+}
+
+/// Apply one or more selected changed lines to the index.
+pub fn stage_lines(root: &str, diff: &str, selected: &[usize]) -> Result<(), String> {
+    apply_lines_patch(root, diff, selected, true, false)
+}
+
+/// Remove one or more selected changed lines from the index.
+pub fn unstage_lines(root: &str, diff: &str, selected: &[usize]) -> Result<(), String> {
+    apply_lines_patch(root, diff, selected, true, true)
+}
+
+/// Discard one or more selected changed lines from the working tree.
+pub fn discard_lines(root: &str, diff: &str, selected: &[usize]) -> Result<(), String> {
+    apply_lines_patch(root, diff, selected, false, true)
+}
+
+fn apply_lines_patch(
+    root: &str,
+    diff: &str,
+    selected: &[usize],
+    cached: bool,
+    reverse: bool,
+) -> Result<(), String> {
     let lines: Vec<_> = diff.lines().collect();
-    let start = (0..=selected)
-        .rev()
-        .find(|&i| lines[i].starts_with("@@ "))
-        .ok_or("Select a changed line inside a text hunk")?;
-    let end = (start + 1..lines.len())
-        .find(|&i| lines[i].starts_with("@@ ") || lines[i].starts_with("diff --git"))
-        .unwrap_or(lines.len());
-    if !matches!(lines[selected].as_bytes().first(), Some(b'+') | Some(b'-')) {
+    let valid: std::collections::HashSet<usize> = selected
+        .iter()
+        .copied()
+        .filter(|&i| {
+            i < lines.len() && matches!(lines[i].as_bytes().first(), Some(b'+') | Some(b'-'))
+        })
+        .collect();
+    if valid.is_empty() {
         return Err("Select an added or removed line".into());
     }
-    if lines[start + 1..end]
-        .iter()
-        .any(|l| l.starts_with("\\ No newline"))
-    {
-        return Err("Stage this file as a whole: it has no final newline".into());
-    }
-    let anchor_field = if reverse { 2 } else { 1 };
-    let anchor_prefix = if reverse { '+' } else { '-' };
-    let base = lines[start]
-        .split_whitespace()
-        .nth(anchor_field)
-        .ok_or("Invalid hunk")?
-        .trim_start_matches(anchor_prefix)
-        .split(',')
-        .next()
-        .ok_or("Invalid hunk")?;
-    let mut body = String::new();
-    let (mut before, mut after) = (0, 0);
-    for (i, line) in lines.iter().enumerate().take(end).skip(start + 1) {
-        match (reverse, line.as_bytes().first()) {
-            (_, Some(b' ')) => {
-                body.push_str(line);
-                before += 1;
-                after += 1;
-            }
-            (false, Some(b'-')) => {
-                before += 1;
-                if i == selected {
-                    body.push_str(line);
-                } else {
-                    body.push(' ');
-                    body.push_str(&line[1..]);
-                    after += 1;
-                }
-            }
-            (false, Some(b'+')) if i == selected => {
-                body.push_str(line);
-                after += 1;
-            }
-            (true, Some(b'+')) => {
-                after += 1;
-                if i == selected {
-                    body.push_str(line);
-                } else {
-                    body.push(' ');
-                    body.push_str(&line[1..]);
-                    before += 1;
-                }
-            }
-            (true, Some(b'-')) if i == selected => {
-                body.push_str(line);
-                before += 1;
-            }
-            _ => continue,
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for &sel in &valid {
+        let start = (0..=sel)
+            .rev()
+            .find(|&i| lines[i].starts_with("@@ "))
+            .ok_or("Select a changed line inside a text hunk")?;
+        let end = (start + 1..lines.len())
+            .find(|&i| lines[i].starts_with("@@ ") || lines[i].starts_with("diff --git"))
+            .unwrap_or(lines.len());
+        if !hunks.contains(&(start, end)) {
+            hunks.push((start, end));
         }
-        body.push('\n');
     }
-    let header = lines[..start]
+    // Apply from bottom hunk to top hunk so line count changes never shift earlier hunk anchors.
+    hunks.sort_by(|a, b| b.0.cmp(&a.0));
+    let header = lines
         .iter()
         .position(|l| l.starts_with("@@ "))
-        .unwrap_or(start);
-    let patch = format!(
-        "{}\n@@ -{},{} +{},{} @@\n{}",
-        lines[..header].join("\n"),
-        base,
-        before,
-        base,
-        after,
-        body
-    );
-    apply_index_patch(root, &patch, reverse)
+        .unwrap_or(0);
+    let file_header = lines[..header].join("\n");
+    let anchor_field = if reverse { 2 } else { 1 };
+    let anchor_prefix = if reverse { '+' } else { '-' };
+
+    for (start, end) in hunks {
+        if lines[start + 1..end]
+            .iter()
+            .any(|l| l.starts_with("\\ No newline"))
+        {
+            return Err("Stage this file as a whole: it has no final newline".into());
+        }
+        let base = lines[start]
+            .split_whitespace()
+            .nth(anchor_field)
+            .ok_or("Invalid hunk")?
+            .trim_start_matches(anchor_prefix)
+            .split(',')
+            .next()
+            .ok_or("Invalid hunk")?;
+        let mut body = String::new();
+        let (mut before, mut after) = (0, 0);
+        for (i, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+            match (reverse, line.as_bytes().first()) {
+                (_, Some(b' ')) => {
+                    body.push_str(line);
+                    before += 1;
+                    after += 1;
+                }
+                (false, Some(b'-')) => {
+                    before += 1;
+                    if valid.contains(&i) {
+                        body.push_str(line);
+                    } else {
+                        body.push(' ');
+                        body.push_str(&line[1..]);
+                        after += 1;
+                    }
+                }
+                (false, Some(b'+')) if valid.contains(&i) => {
+                    body.push_str(line);
+                    after += 1;
+                }
+                (true, Some(b'+')) => {
+                    after += 1;
+                    if valid.contains(&i) {
+                        body.push_str(line);
+                    } else {
+                        body.push(' ');
+                        body.push_str(&line[1..]);
+                        before += 1;
+                    }
+                }
+                (true, Some(b'-')) if valid.contains(&i) => {
+                    body.push_str(line);
+                    before += 1;
+                }
+                _ => continue,
+            }
+            body.push('\n');
+        }
+        let patch = format!(
+            "{}\n@@ -{},{} +{},{} @@\n{}",
+            file_header, base, before, base, after, body
+        );
+        apply_patch(root, &patch, cached, reverse)?;
+    }
+    Ok(())
 }
 
 pub fn apply_hunk(root: &str, diff: &str, index: usize, reverse: bool) -> Result<(), String> {
@@ -2182,10 +2223,6 @@ fn apply_hunk_target(
         patch.push('\n');
     }
     apply_patch(root, &patch, cached, reverse)
-}
-
-fn apply_index_patch(root: &str, patch: &str, reverse: bool) -> Result<(), String> {
-    apply_patch(root, patch, true, reverse)
 }
 
 fn apply_patch(root: &str, patch: &str, cached: bool, reverse: bool) -> Result<(), String> {
@@ -2308,6 +2345,23 @@ mod line_tests {
             std::fs::read_to_string(dir.join("file.txt")).unwrap(),
             format!("inserted\n{first}")
         );
+        // Verify discard_line reverts a single unstaged addition in the working tree.
+        let unstaged_after = run(root, &["diff", "--", "file.txt"]).unwrap();
+        let ins_line = unstaged_after.lines().position(|l| l == "+inserted").unwrap();
+        discard_line(root, &unstaged_after, ins_line).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("file.txt")).unwrap(),
+            first
+        );
+        // Verify stage_lines stages multiple selected lines at once.
+        std::fs::write(dir.join("file.txt"), "ALPHA\nBETA\n3\n").unwrap();
+        let multi_diff = run(root, &["diff", "--", "file.txt"]).unwrap();
+        let sel_a = multi_diff.lines().position(|l| l == "+ALPHA").unwrap();
+        let sel_b = multi_diff.lines().position(|l| l == "+BETA").unwrap();
+        stage_lines(root, &multi_diff, &[sel_a, sel_b]).unwrap();
+        assert!(run(root, &["show", ":file.txt"])
+            .unwrap()
+            .starts_with("1\n2\nALPHA\nBETA\n3\n"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

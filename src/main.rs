@@ -567,6 +567,15 @@ pub(crate) struct CommitContextMenu {
     pub(crate) reset_submenu: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct DiffLineContextMenu {
+    pub(crate) targets: Vec<usize>,
+    pub(crate) is_multi: bool,
+    pub(crate) reverse: bool,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Preferences {
     #[serde(default = "default_true")]
@@ -911,9 +920,14 @@ struct App {
     file_menu: Option<FileContextMenu>,
     ref_menu: Option<RefContextMenu>,
     tab_menu: Option<TabContextMenu>,
+    diff_line_menu: Option<DiffLineContextMenu>,
     hovered_tab: Option<(HoveredTab, f32)>,
     hovered_commit: Option<(usize, f32, f32)>,
     hovered_wip_file: Option<(bool, String)>,
+    hovered_diff_line: Option<(usize, bool)>,
+    hovered_diff_line_btn: Option<(usize, bool)>,
+    diff_line_selection: Option<(usize, usize, bool)>,
+    dragging_diff_selection: bool,
     closed_tabs: Vec<String>,
     grep_open: bool,
     grep_query: String,
@@ -1133,9 +1147,14 @@ impl App {
             file_menu: None,
             ref_menu: None,
             tab_menu: None,
+            diff_line_menu: None,
             hovered_tab: None,
             hovered_commit: None,
             hovered_wip_file: None,
+            hovered_diff_line: None,
+            hovered_diff_line_btn: None,
+            diff_line_selection: None,
+            dragging_diff_selection: false,
             closed_tabs: Vec::new(),
             grep_open: false,
             grep_query: String::new(),

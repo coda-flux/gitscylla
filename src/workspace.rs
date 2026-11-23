@@ -6519,11 +6519,20 @@ impl App {
                                         };
                                         let scroll_entity = cx.entity();
                                         column()
+                                            .id("diff-scroll-container")
                                             .relative()
                                             .flex_1()
                                             .min_w_0()
                                             .min_h_0()
                                             .pt_2()
+                                            .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
+                                                if !*hovered
+                                                    && (app.hovered_diff_line.take().is_some()
+                                                        | app.hovered_diff_line_btn.take().is_some())
+                                                {
+                                                    cx.notify();
+                                                }
+                                            }))
                                             .child(
                                                 gpui::canvas(
                                                     |_, _, _| (),
@@ -6726,9 +6735,9 @@ impl App {
         if layout == DiffLayout::Hunks && old.is_none() && new.is_none() {
             let hunk = data.hunks.partition_point(|start| *start <= index) - 1;
             let action = if reverse {
-                "Unstage hunk"
+                "Unstage Hunk"
             } else {
-                "Stage hunk"
+                "Stage Hunk"
             };
             let header_text = data
                 .hunk_headers
@@ -6743,10 +6752,12 @@ impl App {
             let row_h = (self.session.preferences.ui_metrics.diff_line_h * z)
                 .round()
                 .max(12.0);
+            let btn_h = (row_h - 3.0).max(14.0);
             return row()
                 .h(px(row_h))
                 .flex_shrink_0()
                 .px_3()
+                .gap_1p5()
                 .bg(rgb(SELECTED))
                 .child(label(header_text, MUTED).text_size(px(11.0 * z)).flex_1())
                 .when(commit_revertable, |row| {
@@ -6758,7 +6769,7 @@ impl App {
                             match git::discard_hunk(&app.repo.root, &app.diff, hunk) {
                                 Ok(()) => {
                                     app.start(
-                                        "Revert hunk",
+                                        "Revert Hunk",
                                         app.repo.root.clone(),
                                         Vec::new(),
                                         true,
@@ -6770,14 +6781,14 @@ impl App {
                                 }
                             }
                         })
-                        .text_size(px(11.)),
+                        .text_size(px(11. * z)),
                         false,
                     ))
                 })
                 .when(hunk_stageable, |row| {
                     row.when(!reverse, |row| {
                         row.child(
-                            simple(("discard-hunk", hunk), "Discard hunk", cx, move |app| {
+                            simple(("discard-hunk", hunk), "Discard Hunk", cx, move |app| {
                                 if app.task.is_some() {
                                     return;
                                 }
@@ -6792,7 +6803,7 @@ impl App {
                                 });
                                 match result {
                                     Ok(()) => app.start(
-                                        "Discard hunk",
+                                        "Discard Hunk",
                                         app.repo.root.clone(),
                                         Vec::new(),
                                         true,
@@ -6803,8 +6814,13 @@ impl App {
                                     }
                                 }
                             })
-                            .text_size(px(11.))
-                            .text_color(rgb(0xe87b7b)),
+                            .h(px(btn_h))
+                            .px_1p5()
+                            .rounded(px(3.))
+                            .bg(rgb(0xd9413d))
+                            .hover(|s| s.bg(rgb(0xe6534f)))
+                            .text_size(px(11. * z))
+                            .text_color(rgb(0xffffff)),
                         )
                     })
                     .child(
@@ -6830,7 +6846,13 @@ impl App {
                                 }
                             }
                         })
-                        .text_size(px(11.)),
+                        .h(px(btn_h))
+                        .px_1p5()
+                        .rounded(px(3.))
+                        .bg(rgb(if reverse { 0xd9413d } else { 0x09944a }))
+                        .hover(move |s| s.bg(rgb(if reverse { 0xe6534f } else { 0x10b35a })))
+                        .text_size(px(11. * z))
+                        .text_color(rgb(0xffffff)),
                     )
                 });
         }
@@ -6898,21 +6920,164 @@ impl App {
             } else {
                 old_inline_bg.clone()
             };
+            let is_cell_hovered =
+                self.hovered_diff_line == Some((index, addition)) && stage.is_some();
+            let is_btn_hovered =
+                self.hovered_diff_line_btn == Some((index, addition)) && stage.is_some();
+            let is_selected_row = line_actionable
+                && !blank
+                && self.diff_line_selection.is_some_and(|(a, b, sel_side)| {
+                    let lo = a.min(b);
+                    let hi = a.max(b);
+                    index >= lo
+                        && index <= hi
+                        && (layout != DiffLayout::Split || sel_side == addition)
+                });
+            let num_color = if is_selected_row { TEXT } else { MUTED };
+            let cell_bg = if is_selected_row {
+                if changed && addition {
+                    0x2e524a
+                } else if changed {
+                    0x56394b
+                } else {
+                    0x26354d
+                }
+            } else if changed && addition {
+                0x283e34
+            } else if changed {
+                0x492f38
+            } else if blank {
+                0x1e222b
+            } else {
+                BACKGROUND
+            };
             row()
+                .id(("diff-cell", index * 2 + usize::from(addition)))
                 .relative()
                 .h_full()
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .bg(rgb(if changed && addition {
-                    0x283e34
-                } else if changed {
-                    0x492f38
-                } else if blank {
-                    0x1e222b
-                } else {
-                    BACKGROUND
-                }))
+                .bg(rgb(cell_bg))
+                .when(line_actionable && !blank, |r| {
+                    r.on_mouse_move(cx.listener(move |app, _, _, cx| {
+                        let mut changed_state = false;
+                        let next_hover = stage.map(|_| (index, addition));
+                        if app.hovered_diff_line != next_hover {
+                            app.hovered_diff_line = next_hover;
+                            if next_hover.is_none() {
+                                app.hovered_diff_line_btn = None;
+                            }
+                            changed_state = true;
+                        }
+                        if app.dragging_diff_selection {
+                            if let Some((anchor, head, side)) = app.diff_line_selection {
+                                if head != index {
+                                    app.diff_line_selection = Some((anchor, index, side));
+                                    changed_state = true;
+                                }
+                            }
+                        }
+                        if changed_state {
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                            app.diff_line_menu = None;
+                            if ev.modifiers.shift {
+                                if let Some((anchor, _, side)) = app.diff_line_selection {
+                                    app.diff_line_selection = Some((anchor, index, side));
+                                } else {
+                                    app.diff_line_selection = Some((index, index, addition));
+                                }
+                            } else {
+                                app.diff_line_selection = Some((index, index, addition));
+                                app.dragging_diff_selection = true;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let (lo, hi, sel_side, is_multi) = match app.diff_line_selection {
+                                Some((a, b, s)) => {
+                                    let lo = a.min(b);
+                                    let hi = a.max(b);
+                                    if index >= lo
+                                        && index <= hi
+                                        && (layout != DiffLayout::Split || s == addition)
+                                    {
+                                        (lo, hi, s, lo != hi)
+                                    } else {
+                                        app.diff_line_selection = Some((index, index, addition));
+                                        (index, index, addition, false)
+                                    }
+                                }
+                                None => {
+                                    app.diff_line_selection = Some((index, index, addition));
+                                    (index, index, addition, false)
+                                }
+                            };
+                            let mut targets = Vec::new();
+                            if let Some(comp) = app.comparison_data.as_ref() {
+                                for r_ix in lo..=hi {
+                                    if let Some((o_cell, n_cell)) = comp.rows.get(r_ix) {
+                                        if layout == DiffLayout::Split {
+                                            let primary = if sel_side { n_cell } else { o_cell };
+                                            if let Some((num, _, true)) = primary {
+                                                if let Some(&t) =
+                                                    comp.changes.get(&(sel_side, *num))
+                                                {
+                                                    if !targets.contains(&t) {
+                                                        targets.push(t);
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            if let Some((num, _, true)) = o_cell {
+                                                if let Some(&t) = comp.changes.get(&(false, *num)) {
+                                                    if !targets.contains(&t) {
+                                                        targets.push(t);
+                                                    }
+                                                }
+                                            }
+                                            if let Some((num, _, true)) = n_cell {
+                                                if let Some(&t) = comp.changes.get(&(true, *num)) {
+                                                    if !targets.contains(&t) {
+                                                        targets.push(t);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !targets.is_empty() {
+                                app.diff_line_menu = Some(crate::DiffLineContextMenu {
+                                    targets,
+                                    is_multi,
+                                    reverse,
+                                    x: f32::from(ev.position.x),
+                                    y: f32::from(ev.position.y),
+                                });
+                            }
+                            cx.notify();
+                        }),
+                    )
+                })
+                .when(line_actionable && blank, |r| {
+                    r.on_mouse_move(cx.listener(|app, _, _, cx| {
+                        if app.hovered_diff_line.take().is_some()
+                            | app.hovered_diff_line_btn.take().is_some()
+                        {
+                            cx.notify();
+                        }
+                    }))
+                })
                 .when(blank, |r| {
                     r.child(
                         gpui::canvas(
@@ -6952,7 +7117,7 @@ impl App {
                             .map(|(n, _, _)| n.to_string())
                             .unwrap_or_default();
                         r.child(
-                            label(old_num, MUTED)
+                            label(old_num, num_color)
                                 .w(px(num_w))
                                 .flex_none()
                                 .text_right()
@@ -6961,7 +7126,7 @@ impl App {
                                 .overflow_hidden(),
                         )
                         .child(
-                            label(new_num, MUTED)
+                            label(new_num, num_color)
                                 .w(px(num_w))
                                 .flex_none()
                                 .text_right()
@@ -6971,7 +7136,7 @@ impl App {
                         )
                     } else {
                         r.child(
-                            label(number, MUTED)
+                            label(number, num_color)
                                 .w(px(num_w))
                                 .flex_none()
                                 .text_right()
@@ -6992,7 +7157,7 @@ impl App {
                         } else {
                             ""
                         },
-                        MUTED,
+                        num_color,
                     )
                     .w(px((10.0 * z).round().max(8.0)))
                     .flex_none(),
@@ -7017,28 +7182,99 @@ impl App {
                                 )),
                         ),
                 )
-                .when_some(stage, |line, target| {
-                    let btn_label = if reverse { "Unstage line" } else { "Stage line" };
+                .when_some(stage.filter(|_| is_cell_hovered), |line, target| {
+                    let symbol = if reverse { "-" } else { "+" };
+                    let tooltip_text = if reverse {
+                        "Unstage this line"
+                    } else {
+                        "Stage this line"
+                    };
+                    let btn_bg = if reverse { 0xd9413d } else { 0x09944a };
+                    let btn_hover_bg = if reverse { 0xe6534f } else { 0x10b35a };
+                    let btn_w = (18.0 * z).round().max(16.0);
+                    let btn_h = (row_h - 1.0).max(14.0);
                     line.child(
-                        simple(("stage-line", target), btn_label, cx, move |app| {
-                            if app.task.is_some() {
-                                return;
-                            }
-                            let res = if reverse {
-                                git::unstage_line(&app.repo.root, &app.diff, target)
-                            } else {
-                                git::stage_line(&app.repo.root, &app.diff, target)
-                            };
-                            match res {
-                                Ok(()) => app.action(btn_label, &[]),
-                                Err(error) => {
-                                    app.notice = error;
-                                    app.error = true;
-                                }
-                            }
-                        })
-                        .min_h(px(row_h))
-                        .text_size(px(11.0 * z)),
+                        row()
+                            .id(("stage-line-overlay", target))
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(0.))
+                            .h(px(row_h))
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(("stage-line", target))
+                                    .w(px(btn_w))
+                                    .h(px(btn_h))
+                                    .rounded(px(3.))
+                                    .bg(rgb(btn_bg))
+                                    .hover(move |s| s.bg(rgb(btn_hover_bg)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                                        let next = (*hovered).then_some((index, addition));
+                                        if app.hovered_diff_line_btn != next {
+                                            app.hovered_diff_line_btn = next;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        |_, _, cx| {
+                                            cx.stop_propagation();
+                                        },
+                                    )
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        if app.task.is_some() {
+                                            return;
+                                        }
+                                        let res = if reverse {
+                                            git::unstage_line(&app.repo.root, &app.diff, target)
+                                        } else {
+                                            git::stage_line(&app.repo.root, &app.diff, target)
+                                        };
+                                        match res {
+                                            Ok(()) => {
+                                                app.diff_line_selection = None;
+                                                app.hovered_diff_line = None;
+                                                app.hovered_diff_line_btn = None;
+                                                app.action(tooltip_text, &[]);
+                                            }
+                                            Err(error) => {
+                                                app.notice = error;
+                                                app.error = true;
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        label(symbol, 0xffffff)
+                                            .text_size(px(12.0 * z))
+                                            .line_height(px(btn_h)),
+                                    ),
+                            )
+                            .when(is_btn_hovered, |r| {
+                                r.child(
+                                    div()
+                                        .h(px(btn_h))
+                                        .px_2()
+                                        .rounded(px(3.))
+                                        .bg(rgb(0x14171f))
+                                        .border_1()
+                                        .border_color(rgb(0x3a4354))
+                                        .shadow_md()
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            label(tooltip_text, 0xffffff)
+                                                .text_size(px(11.0 * z))
+                                                .whitespace_nowrap(),
+                                        ),
+                                )
+                            }),
                     )
                 })
         };
@@ -7499,6 +7735,7 @@ impl App {
             | self.file_menu.take().is_some()
             | self.ref_menu.take().is_some()
             | self.tab_menu.take().is_some()
+            | self.diff_line_menu.take().is_some()
             | self.hovered_tab.take().is_some()
             | self.hovered_commit.take().is_some()
             | std::mem::take(&mut self.actions_open)
@@ -9413,6 +9650,11 @@ impl Render for App {
                 ruler_spans.push((idx, idx + 1, has_del, has_add));
             }
             self.comparison_list.reset(rows.len());
+            self.hovered_diff_line = None;
+            self.hovered_diff_line_btn = None;
+            self.diff_line_selection = None;
+            self.dragging_diff_selection = false;
+            self.diff_line_menu = None;
             if let Some(saved) = self.pending_diff_scroll.take() {
                 if !rows.is_empty() {
                     self.comparison_list.scroll_to(gpui::ListOffset {
@@ -9743,6 +9985,9 @@ impl Render for App {
                     }
                     app.handle_tuner_mouse_up(cx);
                     if app.dragging_text.take().is_some() {
+                        cx.notify();
+                    }
+                    if std::mem::take(&mut app.dragging_diff_selection) {
                         cx.notify();
                     }
                     if app.dragging_diff_hscroll.take().is_some() {
@@ -10216,6 +10461,157 @@ impl Render for App {
                                     cx.stop_propagation();
                                 })
                                 .child(self.tab_context_menu(&menu, cx)),
+                        ),
+                )
+            })
+            .when_some(self.diff_line_menu.clone(), |root, menu| {
+                let win_h = f32::from(window.viewport_size().height);
+                let left = menu.x.clamp(8., (win_w - 220.).max(8.));
+                let top = menu.y.clamp(48., (win_h - 140.).max(48.));
+                let targets_primary = menu.targets.clone();
+                let targets_discard = menu.targets.clone();
+                let is_multi = menu.is_multi;
+                let reverse = menu.reverse;
+                let primary_label = if reverse {
+                    if is_multi {
+                        "Unstage Selection"
+                    } else {
+                        "Unstage this line"
+                    }
+                } else if is_multi {
+                    "Stage selected lines"
+                } else {
+                    "Stage this line"
+                };
+                let discard_label = if is_multi {
+                    "Discard Selection"
+                } else {
+                    "Discard this line"
+                };
+                root.child(
+                    div()
+                        .id("diff-line-ctx-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|app, _, _, cx| {
+                                app.diff_line_menu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(|app, _, _, cx| {
+                                app.diff_line_menu = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("diff-line-ctx-popup")
+                                .absolute()
+                                .left(px(left))
+                                .top(px(top))
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    column()
+                                        .w(px(200.))
+                                        .bg(rgb(0x22262e))
+                                        .border_1()
+                                        .border_color(rgb(0x3f4656))
+                                        .rounded_lg()
+                                        .shadow_lg()
+                                        .py_1p5()
+                                        .child(
+                                            button(
+                                                "diff-ctx-stage",
+                                                primary_label,
+                                                cx,
+                                                move |app, _, cx| {
+                                                    app.diff_line_menu = None;
+                                                    if app.task.is_some() {
+                                                        return;
+                                                    }
+                                                    let res = if reverse {
+                                                        git::unstage_lines(
+                                                            &app.repo.root,
+                                                            &app.diff,
+                                                            &targets_primary,
+                                                        )
+                                                    } else {
+                                                        git::stage_lines(
+                                                            &app.repo.root,
+                                                            &app.diff,
+                                                            &targets_primary,
+                                                        )
+                                                    };
+                                                    match res {
+                                                        Ok(()) => {
+                                                            app.diff_line_selection = None;
+                                                            app.action(primary_label, &[]);
+                                                        }
+                                                        Err(error) => {
+                                                            app.notice = error;
+                                                            app.error = true;
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            )
+                                            .h(px(26.))
+                                            .px_3()
+                                            .text_size(px(12.5))
+                                            .text_color(rgb(TEXT)),
+                                        )
+                                        .when(!reverse, |col| {
+                                            col.child(
+                                                button(
+                                                    "diff-ctx-discard",
+                                                    discard_label,
+                                                    cx,
+                                                    move |app, _, cx| {
+                                                        app.diff_line_menu = None;
+                                                        if app.task.is_some() {
+                                                            return;
+                                                        }
+                                                        let res = if let [single] =
+                                                            targets_discard.as_slice()
+                                                        {
+                                                            git::discard_line(
+                                                                &app.repo.root,
+                                                                &app.diff,
+                                                                *single,
+                                                            )
+                                                        } else {
+                                                            git::discard_lines(
+                                                                &app.repo.root,
+                                                                &app.diff,
+                                                                &targets_discard,
+                                                            )
+                                                        };
+                                                        match res {
+                                                            Ok(()) => {
+                                                                app.diff_line_selection = None;
+                                                                app.action(discard_label, &[]);
+                                                            }
+                                                            Err(error) => {
+                                                                app.notice = error;
+                                                                app.error = true;
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                )
+                                                .h(px(26.))
+                                                .px_3()
+                                                .text_size(px(12.5))
+                                                .text_color(rgb(0xe87b7b)),
+                                            )
+                                        }),
+                                ),
                         ),
                 )
             })
