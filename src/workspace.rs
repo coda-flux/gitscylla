@@ -857,7 +857,7 @@ impl App {
                         "Stash",
                         "Stash",
                         "icons/stash.svg",
-                        self.real() && !self.repo.files.is_empty(),
+                        self.real() && self.repo.change_count() > 0,
                         false,
                         |app| {
                             app.action("Save stash", &["stash", "push", "--include-untracked"]);
@@ -2162,7 +2162,7 @@ impl App {
                                         .font_family("Menlo")
                                         .text_size(px(11.)),
                                 )
-                                .when(!app.repo.files.is_empty(), |r| {
+                                .when(app.repo.change_count() > 0, |r| {
                                     let mut added = 0usize;
                                     let mut modified = 0usize;
                                     let mut deleted = 0usize;
@@ -2198,6 +2198,15 @@ impl App {
                                         r.child(
                                             label(format!("→ {renamed}"), TEAL)
                                                 .text_size(px(12.)),
+                                        )
+                                    })
+                                    .when(app.repo.non_utf8_changes > 0, |r| {
+                                        r.child(
+                                            label(
+                                                format!("⚠ {} hidden", app.repo.non_utf8_changes),
+                                                0xf2c97d,
+                                            )
+                                            .text_size(px(12.)),
                                         )
                                     })
                                 });
@@ -2774,7 +2783,7 @@ impl App {
                                                                     app.checkout_remote_branch(&name_dbl);
                                                                 }
                                                                 RefPillKind::Branch => {
-                                                                    app.action("Checkout", &["checkout", &name_dbl]);
+                                                                    app.action("Checkout", &["switch", "--", &name_dbl]);
                                                                 }
                                                                 RefPillKind::Head => {}
                                                             }
@@ -3307,7 +3316,7 @@ impl App {
                         .bg(rgb(SELECTED))
                         .child(format!(
                             "{} file changes in working directory",
-                            self.repo.files.len()
+                            self.repo.change_count()
                         ))
                         .child(outlined(
                             simple("work-changes", "View Changes", cx, Self::working_tree),
@@ -3963,14 +3972,11 @@ impl App {
                     .gap_2()
                     .border_b_1()
                     .border_color(rgb(BORDER))
-                    .when(self.real() && !self.repo.files.is_empty(), |header| {
+                    .when(self.real() && self.repo.change_count() > 0, |header| {
                         header.child(
                             outlined(
                                 simple("discard-all", "", cx, |app| {
-                                    app.dialog(
-                                        "Discard all changes",
-                                        "Discard all unstaged and untracked changes in the working directory? This cannot be undone.",
-                                    );
+                                    app.dialog("Discard all changes", "");
                                 })
                                 .child(icons::icon("icons/trash.svg", 14., 0xe87b7b)),
                                 false,
@@ -3978,7 +3984,7 @@ impl App {
                         )
                     })
                     .child(spacer())
-                    .child(format!("{} file changes on", self.repo.files.len()))
+                    .child(format!("{} file changes on", self.repo.change_count()))
                     .child(
                         label(self.repo.branch.clone(), TEXT)
                             .px_2()
@@ -3987,6 +3993,22 @@ impl App {
                     )
                     .child(spacer()),
             )
+            .when(self.repo.non_utf8_changes > 0, |panel| {
+                panel.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_1p5()
+                        .bg(rgb(0x3a2f1d))
+                        .child(label(
+                            format!(
+                                "{} changed path(s) contain invalid UTF-8 and are hidden.",
+                                self.repo.non_utf8_changes
+                            ),
+                            0xf2c97d,
+                        )),
+                )
+            })
             .when(self.is_detached_head(), |panel| {
                 panel.child(
                     row()
@@ -4976,7 +4998,7 @@ impl App {
                             ),
                     )
                     .when(self.stash_tab_active, |form| {
-                        let has_changes = self.real() && !self.repo.files.is_empty();
+                        let has_changes = self.real() && self.repo.change_count() > 0;
                         form.child(
                             checkbox(
                                 "stash-untracked-opt",
@@ -5044,7 +5066,7 @@ impl App {
                                 },
                                 cx,
                                 |app| {
-                                    if !app.real() || app.repo.files.is_empty() {
+                                    if !app.real() || app.repo.change_count() == 0 {
                                         return;
                                     }
                                     let msg = app.stash_message.trim().to_string();
@@ -5425,19 +5447,16 @@ impl App {
                         } else {
                             app.session.preferences.external_diff_tool.as_str()
                         };
-                        let mut cmd = std::process::Command::new("git");
-                        cmd.args(["-C", &app.repo.root, "difftool", "--no-prompt"]);
-                        if let Some(tool_name) = crate::git_difftool_name(chosen) {
-                            cmd.args(["--tool", tool_name]);
+                        let mut args = vec!["--literal-pathspecs", "difftool", "--no-prompt"];
+                        if let Some(tool) = crate::git_difftool_name(chosen) {
+                            args.extend(["--tool", tool]);
                         }
                         if app.staged_diff {
-                            cmd.arg("--cached");
+                            args.push("--cached");
                         }
-                        cmd.args(["--", &app.file]);
-                        if let Err(error) = cmd.spawn() {
-                            app.notice = error.to_string();
-                            app.error = true;
-                        }
+                        let path = app.file.clone();
+                        args.extend(["--", &path]);
+                        app.action("External diff", &args);
                     }
                 }),
                 false,
@@ -7826,7 +7845,7 @@ impl App {
             Field::Email => Some(self.identity_email.as_str()),
             Field::Value => self.dialog.as_ref().map(|d| d.value.as_str()),
             Field::Extra => self.dialog.as_ref().map(|d| d.extra.as_str()),
-            Field::Merge => self.merge.as_ref().map(|(_, text)| text.as_str()),
+            Field::Merge => self.merge.as_ref().map(|edit| edit.text.as_str()),
             Field::BranchSearch => Some(self.branch_search.as_str()),
             Field::CommitSearch => Some(self.commit_search.as_str()),
             Field::DiffSearch => Some(self.diff_search.as_str()),
@@ -8889,7 +8908,7 @@ impl App {
                 Field::Email => Some(&mut self.identity_email),
                 Field::Value => self.dialog.as_mut().map(|dialog| &mut dialog.value),
                 Field::Extra => self.dialog.as_mut().map(|dialog| &mut dialog.extra),
-                Field::Merge => self.merge.as_mut().map(|(_, text)| text),
+                Field::Merge => self.merge.as_mut().map(|edit| &mut edit.text),
                 Field::BranchSearch => Some(&mut self.branch_search),
                 Field::CommitSearch => Some(&mut self.commit_search),
                 Field::DiffSearch => Some(&mut self.diff_search),
@@ -9234,15 +9253,8 @@ impl App {
             let path = file.path.clone();
             self.working_tree();
             self.select_file(path.clone(), false);
-            match std::fs::read(std::path::Path::new(&self.repo.root).join(&path)) {
-                Ok(bytes) if git::is_binary_bytes(&bytes) => {
-                    self.notice =
-                        "Binary conflict cannot be edited as text; use Checkout Ours/Theirs".into();
-                    self.error = true;
-                }
-                Ok(bytes) => {
-                    self.merge = Some((path, String::from_utf8_lossy(&bytes).into_owned()));
-                }
+            match git::ConflictEdit::open(&self.repo.root, path) {
+                Ok(edit) => self.merge = Some(edit),
                 Err(error) => {
                     self.notice = error.to_string();
                     self.error = true;
@@ -9352,7 +9364,8 @@ impl App {
                     ),
             );
         }
-        if let Some((path, text)) = &self.merge {
+        if let Some(edit) = &self.merge {
+            let (path, text) = (&edit.path, &edit.text);
             let title = format!("Merge editor · {path}");
             return Some(
                 form.w(px(840.))
@@ -9363,12 +9376,12 @@ impl App {
                             .children([("Use ours", 2), ("Use theirs", 3)].into_iter().map(
                                 |(name, side)| {
                                     simple(name, name, cx, move |app| {
-                                        if let Some((path, text)) = &mut app.merge {
-                                            match git::run(
-                                                &app.repo.root,
-                                                &["show", &format!(":{side}:{path}")],
-                                            ) {
-                                                Ok(value) => *text = value,
+                                        if let Some(edit) = &mut app.merge {
+                                            let path = &edit.path;
+                                            match git::show_file_bytes(&app.repo.root, &format!(":{side}"), path)
+                                                .and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string())) {
+                                                Ok(value) if !value.contains('\0') => edit.text = value,
+                                                Ok(_) => { app.notice = "Binary conflict data".into(); app.error = true; }
                                                 Err(error) => {
                                                     app.notice = error;
                                                     app.error = true;
@@ -9380,23 +9393,18 @@ impl App {
                             ))
                             .child(outlined(
                                 simple("ext-mergetool", "Open in External Merge Tool", cx, |app| {
-                                    if let Some((path, _)) = &app.merge {
-                                        let mut cmd = std::process::Command::new("git");
-                                        cmd.args(["-C", &app.repo.root]);
+                                    if let Some(edit) = &app.merge {
+                                        let path = edit.path.clone();
+                                        let mut args = vec!["--literal-pathspecs"];
                                         if app.session.preferences.delete_orig_files {
-                                            cmd.args(["-c", "mergetool.keepBackup=false"]);
+                                            args.extend(["-c", "mergetool.keepBackup=false"]);
                                         }
-                                        cmd.args(["mergetool", "--no-prompt"]);
-                                        if let Some(tool) = crate::git_difftool_name(
-                                            &app.session.preferences.external_merge_tool,
-                                        ) {
-                                            cmd.args(["--tool", tool]);
+                                        args.extend(["mergetool", "--no-prompt"]);
+                                        if let Some(tool) = crate::git_difftool_name(&app.session.preferences.external_merge_tool) {
+                                            args.extend(["--tool", tool]);
                                         }
-                                        cmd.args(["--", path]);
-                                        if let Err(err) = cmd.spawn() {
-                                            app.notice = err.to_string();
-                                            app.error = true;
-                                        }
+                                        args.extend(["--", &path]);
+                                        app.action("External merge", &args);
                                     }
                                 }),
                                 false,
@@ -9420,10 +9428,10 @@ impl App {
                                     if app.task.is_some() {
                                         return;
                                     }
-                                    let Some((path, text)) = &app.merge else {
+                                    let Some(edit) = &app.merge else {
                                         return;
                                     };
-                                    if text.lines().any(|line| {
+                                    if edit.text.lines().any(|line| {
                                         line.starts_with("<<<<<<< ")
                                             || line == "======="
                                             || line.starts_with(">>>>>>> ")
@@ -9433,11 +9441,8 @@ impl App {
                                         app.error = true;
                                         return;
                                     }
-                                    let path = path.clone();
-                                    match std::fs::write(
-                                        std::path::Path::new(&app.repo.root).join(&path),
-                                        text,
-                                    ) {
+                                    let path = edit.path.clone();
+                                    match edit.save(&app.repo.root) {
                                         Ok(()) => {
                                             app.merge = None;
                                             app.action("Resolve conflict", &["add", "--", &path]);
@@ -9654,8 +9659,12 @@ impl App {
                 | "Discard all changes"
                 | "Discard file changes"
                 | "Delete branch"
+                | "Force delete branch"
                 | "Delete remote branch"
                 | "Delete tag"
+                | "Delete tag from remote"
+                | "Remove worktree"
+                | "Clear all stashes"
                 | "Drop stash"
                 | "Drop commit"
                 | "Force push (with lease)"
@@ -10027,12 +10036,28 @@ impl App {
                                 "Hard reset current branch to {}? All uncommitted changes will be permanently discarded.",
                                 &dialog.value[..dialog.value.len().min(7)]
                             ),
-                            "Discard file changes" => format!(
-                                "Discard all uncommitted changes in {}? This cannot be undone.",
+                            "Discard file changes" if dialog.extra == "untracked" => format!(
+                                "Permanently delete {}?",
                                 dialog.value
                             ),
+                            "Discard file changes" => format!(
+                                "Discard unstaged changes in {}? Staged changes will be kept.",
+                                dialog.value
+                            ),
+                            "Delete branch" => format!("Delete local branch {}?", dialog.value),
+                            "Force delete branch" => format!(
+                                "Delete local branch {} even if it contains unmerged commits?",
+                                dialog.value
+                            ),
+                            "Delete remote branch" => format!("Delete remote branch {}?", dialog.value),
+                            "Delete tag" => format!("Delete local tag {}?", dialog.value),
+                            "Delete tag from remote" => format!(
+                                "Delete tag {} from {}?", dialog.value, dialog.extra
+                            ),
+                            "Remove worktree" => format!("Remove worktree {}?", dialog.value),
+                            "Clear all stashes" => "Permanently delete all stashes?".into(),
                             "Restore file version" => format!(
-                                "Restore {} in your working directory to commit {}?",
+                                "Replace the staged and working copies of {} with the version from commit {}?",
                                 dialog.value,
                                 &dialog.extra[..dialog.extra.len().min(7)]
                             ),
@@ -11119,21 +11144,16 @@ impl Render for App {
                                                         if app.task.is_some() {
                                                             return;
                                                         }
-                                                        let res = if let [single] =
-                                                            targets_discard.as_slice()
-                                                        {
-                                                            git::discard_line(
-                                                                &app.repo.root,
-                                                                &app.diff,
-                                                                *single,
-                                                            )
-                                                        } else {
-                                                            git::discard_lines(
-                                                                &app.repo.root,
-                                                                &app.diff,
-                                                                &targets_discard,
-                                                            )
-                                                        };
+                                                        let res = app.load_file_diff(false).and_then(|current| {
+                                                            if current != app.diff {
+                                                                return Err("The diff changed. Reopen the file and try again.".into());
+                                                            }
+                                                            if let [single] = targets_discard.as_slice() {
+                                                                git::discard_line(&app.repo.root, &current, *single)
+                                                            } else {
+                                                                git::discard_lines(&app.repo.root, &current, &targets_discard)
+                                                            }
+                                                        });
                                                         match res {
                                                             Ok(()) => {
                                                                 app.diff_line_selection = None;

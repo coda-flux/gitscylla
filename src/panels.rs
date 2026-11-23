@@ -2871,7 +2871,7 @@ impl App {
                                 false,
                             ))
                             .child(
-                                label(step.sha.clone(), TEAL)
+                                label(step.sha.chars().take(7).collect::<String>(), TEAL)
                                     .font_family("Menlo")
                                     .text_size(px(12.))
                                     .w(px(64.)),
@@ -3010,15 +3010,17 @@ impl App {
                     } else {
                         "main"
                     };
-                    for (k, v) in [
-                        ("gitflow.branch.master", prod_branch),
-                        ("gitflow.branch.develop", "develop"),
-                        ("gitflow.prefix.feature", "feature/"),
-                        ("gitflow.prefix.release", "release/"),
-                        ("gitflow.prefix.hotfix", "hotfix/"),
-                        ("gitflow.prefix.versiontag", ""),
-                    ] {
-                        let _ = git::run(&app.repo.root, &["config", k, v]);
+                    if let Err(error) = git::edit_local_config_atomically(&app.repo.root, || Ok(vec![
+                        ["", "gitflow.branch.master", prod_branch],
+                        ["", "gitflow.branch.develop", "develop"],
+                        ["", "gitflow.prefix.feature", "feature/"],
+                        ["", "gitflow.prefix.release", "release/"],
+                        ["", "gitflow.prefix.hotfix", "hotfix/"],
+                        ["", "gitflow.prefix.versiontag", ""],
+                    ])) {
+                        app.notice = error;
+                        app.error = true;
+                        return;
                     }
                     app.gitflow_open = false;
                     if !app.repo.branches.iter().any(|b| b == "develop") {
@@ -3417,7 +3419,7 @@ impl App {
                 button(("rctx-item", idx), name, cx, move |app, _, cx| {
                     app.ref_menu = None;
                     match name {
-                        "Checkout branch" => app.action("Checkout", &["checkout", &val]),
+                        "Checkout branch" => app.action("Checkout", &["switch", "--", &val]),
                         "Compare against current branch" => app.compare_ref_with_head(&val),
                         "Fast-forward current branch" => {
                             app.action("Fast-forward", &["merge", "--ff-only", &val])
@@ -3458,9 +3460,9 @@ impl App {
                                 d.extra = val.clone();
                             }
                         }
-                        "Delete branch" => app.action("Delete branch", &["branch", "-d", &val]),
+                        "Delete branch" => app.dialog("Delete branch", &val),
                         "Force delete branch" => {
-                            app.action("Force delete branch", &["branch", "-D", &val])
+                            app.dialog("Force delete branch", &val)
                         }
                         "Checkout remote branch" => {
                             app.checkout_remote_branch(&val);
@@ -3481,12 +3483,7 @@ impl App {
                             }
                         }
                         "Delete remote branch" => {
-                            if let Some((remote, branch)) = val.split_once('/') {
-                                app.action(
-                                    "Delete remote branch",
-                                    &["push", remote, "--delete", branch],
-                                );
-                            }
+                            app.dialog("Delete remote branch", &val);
                         }
                         "Remove remote" => {
                             let remote = val.split('/').next().unwrap_or(&val);
@@ -3506,11 +3503,13 @@ impl App {
                             let tag_ref = format!("refs/tags/{val}");
                             app.action("Push tag", &["push", &remote, &tag_ref]);
                         }
-                        "Delete tag" => app.action("Delete tag", &["tag", "-d", &val]),
+                        "Delete tag" => app.dialog("Delete tag", &val),
                         "Delete tag from remote" => {
                             let remote = app.primary_remote();
-                            let refspec = format!(":refs/tags/{val}");
-                            app.action("Delete remote tag", &["push", &remote, &refspec]);
+                            app.dialog("Delete tag from remote", &val);
+                            if let Some(dialog) = &mut app.dialog {
+                                dialog.extra = remote;
+                            }
                         }
                         "Inspect stash" => app.select_stash(&val),
                         "Apply stash" => app.action("Apply stash", &["stash", "apply", &val]),
@@ -3523,7 +3522,7 @@ impl App {
                         }
                         "Open worktree" => app.open(val.clone()),
                         "Remove worktree" => {
-                            app.action("Remove worktree", &["worktree", "remove", &val])
+                            app.dialog("Remove worktree", &val)
                         }
                         "Stage all changes" => app.action("Stage all", &["add", "--all"]),
                         "Unstage all changes" => {
@@ -4567,7 +4566,7 @@ impl App {
                         format!("Create a new branch at {} (⌘B)", self.repo.branch),
                     ),
                     "Stash" => {
-                        let count = self.repo.files.len();
+                        let count = self.repo.change_count();
                         if count == 0 {
                             ("Stash".into(), "No working directory changes to stash".into())
                         } else {
@@ -4657,7 +4656,7 @@ impl App {
                     })
                     .unwrap_or_else(|| path.clone());
                 let (branch, wip_count) = if self.repo.root == *path && self.real() {
-                    (self.repo.branch.clone(), self.repo.files.len())
+                    (self.repo.branch.clone(), self.repo.change_count())
                 } else if let Some(sum) = self.repo_summaries.get(path) {
                     (sum.branch.clone(), sum.wip_count)
                 } else {

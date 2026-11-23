@@ -105,6 +105,13 @@ pub struct Repo {
     pub ignored_files: Vec<String>,
     pub is_bisecting: bool,
     pub files: Vec<File>,
+    pub non_utf8_changes: usize,
+}
+
+impl Repo {
+    pub fn change_count(&self) -> usize {
+        self.files.len() + self.non_utf8_changes
+    }
 }
 
 #[derive(Clone, Default, Debug)]
@@ -113,8 +120,103 @@ pub struct RepoSummary {
     pub wip_count: usize,
 }
 
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    // A desktop client launched by a hook or another Git process must use
+    // the repository and index selected in its own window.
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+        "GIT_IMPLICIT_WORK_TREE", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE",
+        "GIT_NAMESPACE", "GIT_QUARANTINE_PATH", "GIT_CONFIG"] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+#[derive(Clone)]
+pub struct ConflictEdit {
+    root: String,
+    pub path: String,
+    original: String,
+    stages: Vec<u8>,
+    pub text: String,
+}
+
+impl ConflictEdit {
+    fn stages(root: &str, path: &str) -> Result<Vec<u8>, String> {
+        let (stages, _) = git_bytes(root, &["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--", path])?;
+        if stages.is_empty() {
+            return Err("This file no longer has a conflict.".into());
+        }
+        Ok(stages)
+    }
+
+    fn read(root: &str, path: &str) -> Result<(String, std::fs::Permissions), String> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        if !Path::new(path).components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+            return Err("Invalid conflict path.".into());
+        }
+        let root = Path::new(root).canonicalize().map_err(|e| e.to_string())?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
+        #[cfg(not(target_os = "macos"))]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let mut file = options.open(root.join(path)).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("Only regular text files can be edited here.".into());
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(|e| e.to_string())?;
+        if text.contains('\0') {
+            return Err("Use Checkout Ours/Theirs to resolve a binary conflict.".into());
+        }
+        Ok((text, meta.permissions()))
+    }
+
+    pub fn open(root: &str, path: String) -> Result<Self, String> {
+        let stages = Self::stages(root, &path)?;
+        let (original, _) = Self::read(root, &path)?;
+        Ok(Self { root: root.into(), path, text: original.clone(), original, stages })
+    }
+
+    pub fn save(&self, root: &str) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
+        if root != self.root || Self::stages(root, &self.path)? != self.stages {
+            return Err("The conflict changed. Reopen the merge editor.".into());
+        }
+        let full = Path::new(root).canonicalize().map_err(|e| e.to_string())?.join(&self.path);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY);
+        #[cfg(not(target_os = "macos"))]
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        let parent = options.open(full.parent().ok_or("Missing conflict directory")?).map_err(|e| e.to_string())?;
+        let (current, permissions) = Self::read(root, &self.path)?;
+        if current != self.original {
+            return Err("The file changed. Reopen the merge editor before saving.".into());
+        }
+        let mut replacement = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
+        replacement.write_all(self.text.as_bytes()).map_err(|e| e.to_string())?;
+        replacement.as_file().set_permissions(permissions).map_err(|e| e.to_string())?;
+        let source = std::ffi::CString::new(replacement.path().as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        let name = std::ffi::CString::new(full.file_name().ok_or("Invalid conflict path")?.as_bytes()).map_err(|e| e.to_string())?;
+        // Replace the entry relative to the opened parent, without following links
+        // or truncating the old contents if the write fails.
+        if unsafe { libc::renameat(libc::AT_FDCWD, source.as_ptr(), parent.as_raw_fd(), name.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(())
+    }
+}
+
 pub fn git_version() -> String {
-    Command::new("git")
+    git_command()
         .arg("--version")
         .output()
         .ok()
@@ -136,39 +238,209 @@ pub fn branch_upstream(root: &str, branch: &str) -> Option<(String, String)> {
     if branch.is_empty() || branch == "HEAD" {
         return None;
     }
-    if let Ok(up) = run(
-        root,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            &format!("{branch}@{{u}}"),
-        ],
-    ) {
-        let up = up.trim();
-        if let Some((remote, remote_branch)) = up.split_once('/') {
-            if !remote.is_empty() && !remote_branch.is_empty() {
-                return Some((remote.to_string(), remote_branch.to_string()));
-            }
-        }
-    }
     let remote = run(root, &["config", "--get", &format!("branch.{branch}.remote")])
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s != ".")?;
-    let merge = run(root, &["config", "--get", &format!("branch.{branch}.merge")])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
-    let remote_branch = merge
-        .strip_prefix("refs/heads/")
-        .unwrap_or(&merge)
-        .trim()
-        .to_string();
+    let (merges, _) = git_bytes(root, &["config", "--null", "--get-all", &format!("branch.{branch}.merge")]).ok()?;
+    let merge = std::str::from_utf8(merges.split(|byte| *byte == 0).next()?).ok()?;
+    let remote_branch = merge.strip_prefix("refs/heads/")?.to_string();
     if remote_branch.is_empty() {
         None
     } else {
         Some((remote, remote_branch))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PullUpstream {
+    pub local_branch: String,
+    pub remote: String,
+    pub remote_branch: String,
+}
+
+impl PullUpstream {
+    pub fn configure(
+        &self,
+        root: &str,
+        fetch: impl FnOnce(&[&str]) -> Result<String, String>,
+    ) -> Result<(), String> {
+        let Self { local_branch, remote, remote_branch } = self;
+        let local_ref = format!("refs/heads/{local_branch}");
+        if !run(root, &["symbolic-ref", "--quiet", "HEAD"])
+            .is_ok_and(|head| head.trim() == local_ref)
+        {
+            return Err("Switch to the branch before pulling into it.".into());
+        }
+        if run(root, &["show-ref", "--verify", "--quiet", &local_ref]).is_err() {
+            return Err("Make a commit on the branch before setting up its upstream.".into());
+        }
+        let source = format!("refs/heads/{remote_branch}");
+        let key = format!("remote.{remote}.fetch");
+        let (prefix, tracking, configured, has_excluded_overlap) =
+            self.validate_fetch_mapping(root, &key, &source)?;
+
+        let upstream = format!("--set-upstream-to={tracking}");
+        let set_upstream = ["branch", &upstream, "--", local_branch.as_str()];
+        if configured && !has_excluded_overlap && run(root, &set_upstream).is_ok() {
+            return Ok(());
+        }
+
+        let mapping = format!("{prefix}{source}:{tracking}");
+        if !has_excluded_overlap || !configured
+            || run(root, &["show-ref", "--verify", &tracking]).is_err()
+        {
+            fetch(&["fetch", "--no-tags", "--no-prune", "--refmap=", "--", remote, &mapping])?;
+        }
+        if !configured || has_excluded_overlap {
+            run(root, &["show-ref", "--verify", &tracking])?;
+            let merge_key = format!("branch.{local_branch}.merge");
+            let remote_key = format!("branch.{local_branch}.remote");
+            edit_local_config_atomically(root, || {
+                let (current_prefix, current_tracking, configured, _) =
+                    self.validate_fetch_mapping(root, &key, &source)?;
+                if current_tracking != tracking || current_prefix != prefix {
+                    return Err("The upstream fetch mapping changed during setup. Retry the pull.".into());
+                }
+                let mut edits = Vec::new();
+                if !configured {
+                    // A narrow fetch configuration needs an explicit mapping for @{upstream}.
+                    edits.push(["--add", key.as_str(), mapping.as_str()]);
+                }
+                // Git's branch command can reject a destination with an excluded reverse match.
+                edits.push(["--replace-all", &merge_key, &source]);
+                edits.push(["", &remote_key, remote]);
+                Ok(edits)
+            })?;
+        } else {
+            run(root, &set_upstream)?;
+        }
+        Ok(())
+    }
+
+    fn validate_fetch_mapping(
+        &self,
+        root: &str,
+        key: &str,
+        source: &str,
+    ) -> Result<(&'static str, String, bool, bool), String> {
+        let Self { remote, remote_branch, .. } = self;
+        let refspecs = fetch_refspecs(root, key)?;
+        if fetch_source_is_excluded(&refspecs, source) {
+            return Err(format!("The fetch refspecs for {remote} exclude {source}."));
+        }
+        let mappings: Vec<_> = fetch_mappings(&refspecs).collect();
+
+        let conflict = || format!("Conflicting fetch refspecs for {remote} and {source}.");
+        let mut destinations = mappings.iter()
+            .filter_map(|(prefix, from, to)| {
+                map_fetch_ref(from, to, source).map(|destination| (*prefix, destination))
+            });
+        let configured = destinations.next();
+        let (prefix, tracking) = configured.as_ref().map_or_else(
+            || ("+", format!("refs/remotes/{remote}/{remote_branch}")),
+            |(prefix, destination)| (*prefix, destination.clone()),
+        );
+        if !tracking.starts_with("refs/remotes/")
+            || run(root, &["check-ref-format", &tracking]).is_err()
+            || run(root, &["symbolic-ref", "--quiet", &tracking]).is_ok()
+        {
+            return Err(format!("Unsafe upstream tracking ref {tracking}."));
+        }
+        let competing_sources: Vec<_> = mappings.iter()
+            .filter_map(|(_, from, to)| map_fetch_ref(to, from, &tracking))
+            .filter(|mapped| mapped.as_str() != source)
+            .collect();
+        if destinations.any(|(_, destination)| destination != tracking)
+            || competing_sources.iter().any(|mapped| !fetch_source_is_excluded(&refspecs, mapped))
+        {
+            return Err(conflict());
+        }
+
+        for other in run(root, &["remote"])?.lines().filter(|other| *other != remote) {
+            let other_refspecs = fetch_refspecs(root, &format!("remote.{other}.fetch"))?;
+            if fetch_mappings(&other_refspecs)
+                .filter_map(|(_, from, to)| map_fetch_ref(to, from, &tracking))
+                .any(|mapped| !fetch_source_is_excluded(&other_refspecs, &mapped))
+            {
+                return Err(format!("Remotes {remote} and {other} share the tracking ref {tracking}."));
+            }
+        }
+
+        Ok((prefix, tracking, configured.is_some(), !competing_sources.is_empty()))
+    }
+}
+
+pub(crate) fn edit_local_config_atomically<'a>(
+    root: &str,
+    prepare_edits: impl FnOnce() -> Result<Vec<[&'a str; 3]>, String>,
+) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (path, _) = git_bytes(root, &["rev-parse", "--path-format=absolute", "--git-path", "config"])?;
+    let config = Path::new(OsStr::from_bytes(path.strip_suffix(b"\n").unwrap_or(&path)));
+    let config = config.canonicalize().map_err(|error| error.to_string())?;
+    let directory = config.parent().ok_or("Missing Git config directory.")?;
+    let staged = tempfile::tempdir_in(directory).map_err(|error| error.to_string())?;
+    let replacement = staged.path().join("config");
+    let mut lock = config.as_os_str().to_owned();
+    lock.push(".lock");
+    let lock = Path::new(&lock);
+    // Hold Git's config lock across the read, both edits, and publication.
+    let _lock_file = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock)
+        .map_err(|error| format!("Could not lock Git config: {error}"))?;
+    let result = (|| {
+        let edits = prepare_edits()?;
+        std::fs::copy(&config, &replacement).map_err(|error| error.to_string())?;
+        for edit in edits {
+            let mut args = vec![OsStr::new("config"), OsStr::new("--file"), replacement.as_os_str()];
+            let [option, key, value] = edit;
+            if !option.is_empty() {
+                args.push(OsStr::new(option));
+            }
+            args.extend([OsStr::new(key), OsStr::new(value)]);
+            git_bytes_with_index(root, &args, None)?;
+        }
+        std::fs::rename(&replacement, &config).map_err(|error| error.to_string())
+    })();
+    let unlock = std::fs::remove_file(&lock).map_err(|error| error.to_string());
+    result.and(unlock)
+}
+
+fn fetch_refspecs(root: &str, key: &str) -> Result<String, String> {
+    let config = git_command_output(root, &["config", "--null", "--get-all", key], None)?;
+    match config.status.code() {
+        Some(0) => String::from_utf8(config.stdout).map_err(|error| error.to_string()),
+        Some(1) if config.stderr.is_empty() => Ok(String::new()),
+        _ => Err(String::from_utf8_lossy(&config.stderr).trim_end().to_owned()),
+    }
+}
+
+fn fetch_source_is_excluded(refspecs: &str, source: &str) -> bool {
+    refspecs.split_terminator('\0')
+        .filter_map(|refspec| refspec.strip_prefix('^'))
+        .any(|pattern| map_fetch_ref(pattern, pattern, source).is_some())
+}
+
+fn fetch_mappings(refspecs: &str) -> impl Iterator<Item = (&'static str, &str, &str)> {
+    refspecs.split_terminator('\0')
+        .filter(|refspec| !refspec.starts_with('^'))
+        .filter_map(|refspec| {
+            let (prefix, spec) = match refspec.strip_prefix('+') {
+                Some(spec) => ("+", spec),
+                None => ("", refspec),
+            };
+            let (from, to) = spec.split_once(':')?;
+            (!from.is_empty() && !to.is_empty()).then_some((prefix, from, to))
+        })
+}
+
+fn map_fetch_ref(pattern: &str, destination: &str, reference: &str) -> Option<String> {
+    if let Some((prefix, suffix)) = pattern.split_once('*') {
+        let matched = reference.strip_prefix(prefix)?.strip_suffix(suffix)?;
+        Some(destination.replacen('*', matched, 1))
+    } else {
+        (pattern == reference).then(|| destination.to_owned())
     }
 }
 
@@ -177,69 +449,253 @@ pub fn is_valid_branch_name(name: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    run(".", &["check-ref-format", "--branch", trimmed]).is_ok()
+    run(".", &["check-ref-format", "--branch", trimmed]).is_ok_and(|name| name.trim_end() == trimmed)
 }
 
-pub fn set_branch_upstream(
-    root: &str,
-    local_branch: &str,
-    remote: &str,
-    remote_branch: &str,
-) -> Result<(), String> {
-    let local_branch = local_branch.trim();
-    let remote = remote.trim();
-    let remote_branch = remote_branch.trim();
-    if local_branch.is_empty() || remote.is_empty() || remote_branch.is_empty() {
-        return Err("Branch and remote names cannot be empty".into());
+pub fn discard_all_changes(root: &str) -> Result<String, String> {
+    guard_history_operation(root)?;
+    let discard_error = |error| format!("Could not discard tracked changes: {error}");
+    if staged_review_head(root)?.is_some() {
+        guard_reset_obstructions(root, "HEAD", true).map_err(discard_error)?;
+        run(root, &["reset", "--hard", "--no-recurse-submodules", "HEAD"]).map_err(discard_error)?;
+    } else {
+        discard_unborn_changes(root).map_err(discard_error)?;
     }
-    let target = format!("{remote}/{remote_branch}");
-    if run(
-        root,
-        &[
-            "branch",
-            &format!("--set-upstream-to={target}"),
-            local_branch,
-        ],
-    )
-    .is_ok()
-    {
+    run(root, &["clean", "-fd"])
+        .map_err(|error| format!("Tracked changes were discarded. Cleanup failed: {error}"))
+}
+
+pub fn guard_reset_obstructions(root: &str, target: &str, ignored_only: bool) -> Result<(), String> {
+    use std::collections::{HashMap, HashSet};
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    let mut args = vec!["ls-files", "--others", "-z"];
+    if ignored_only {
+        args.extend(["--ignored", "--exclude-standard"]);
+    }
+    let (ignored, _) = git_bytes(root, &args)?;
+    if ignored.is_empty() {
         return Ok(());
     }
-    // When setting the upstream, if the remote-tracking ref doesn't exist locally yet,
-    // create the remote-tracking ref at the local branch tip (if HEAD/branch exists) and set config.
-    let local_ref = format!("refs/heads/{local_branch}");
-    let remote_ref = format!("refs/remotes/{remote}/{remote_branch}");
-    if run(root, &["rev-parse", "--verify", &local_ref]).is_ok() {
-        let _ = run(root, &["update-ref", &remote_ref, &local_ref]);
-        let _ = run(
-            root,
-            &["remote", "set-branches", "--add", remote, remote_branch],
-        );
-        if run(
-            root,
-            &[
-                "branch",
-                &format!("--set-upstream-to={target}"),
-                local_branch,
-            ],
-        )
-        .is_ok()
-        {
-            return Ok(());
+    let (tracked, _) = git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", target, "--"])?;
+    let tracked: HashSet<_> = tracked.split(|byte| *byte == 0).filter(|path| !path.is_empty()).collect();
+    let root = Path::new(root);
+    let kind = if ignored_only { "ignored" } else { "untracked" };
+    let obstruction = |path: &Path| format!("Reset would overwrite the {kind} path {}.", path.display());
+    let mut visited = HashSet::new();
+    let mut ignored_identities = HashMap::new();
+    let mut ignored_leaves = HashMap::new();
+    for path in ignored.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
+        let path = Path::new(OsStr::from_bytes(path.strip_suffix(b"/").unwrap_or(path)));
+        if let Ok(metadata) = root.join(path).symlink_metadata() {
+            ignored_leaves.insert((metadata.dev(), metadata.ino()), path);
+        }
+        for ancestor in path.ancestors().take_while(|ancestor| !ancestor.as_os_str().is_empty()) {
+            if !visited.insert(ancestor) {
+                break;
+            }
+            if tracked.contains(ancestor.as_os_str().as_bytes()) {
+                return Err(obstruction(path));
+            }
+            if let Ok(metadata) = root.join(ancestor).symlink_metadata() {
+                ignored_identities.insert((metadata.dev(), metadata.ino()), path);
+            }
         }
     }
-    run(
-        root,
-        &["config", &format!("branch.{local_branch}.remote"), remote],
-    )?;
-    run(
-        root,
-        &[
-            "config",
-            &format!("branch.{local_branch}.merge"),
-            &format!("refs/heads/{remote_branch}"),
-        ],
-    )?;
+    // Compare filesystem identities too, since the worktree can spell a path
+    // differently from HEAD on a case-insensitive or normalization-insensitive volume.
+    if !ignored_identities.is_empty() {
+        for path in tracked {
+            let path = Path::new(OsStr::from_bytes(path));
+            let ancestors: Vec<_> = path.ancestors()
+                .take_while(|ancestor| !ancestor.as_os_str().is_empty())
+                .collect();
+            for ancestor in ancestors.into_iter().rev() {
+                let Ok(metadata) = root.join(ancestor).symlink_metadata() else {
+                    break;
+                };
+                let identity = (metadata.dev(), metadata.ino());
+                if ancestor == path {
+                    if let Some(ignored) = ignored_identities.get(&identity) {
+                        return Err(obstruction(ignored));
+                    }
+                }
+                if !metadata.is_dir() {
+                    if let Some(ignored) = ignored_leaves.get(&identity) {
+                        return Err(obstruction(ignored));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn discard_unborn_changes(root: &str) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    fn open_directory(parent: libc::c_int, path: &CStr) -> std::io::Result<OwnedFd> {
+        // Each call opens one component relative to an already opened directory.
+        let fd = unsafe {
+            libc::openat(parent, path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // openat returned a fresh descriptor owned by this call.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    let (index_path, _) = git_bytes(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let index = Path::new(OsStr::from_bytes(index_path.strip_suffix(b"\n").unwrap_or(&index_path)));
+    let mut lock_path = index.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock_path = Path::new(&lock_path);
+    let index_dir = index.parent().ok_or("Git did not return an absolute index path.")?;
+    let temporary = tempfile::tempdir_in(index_dir).map_err(|error| error.to_string())?;
+    let empty_index = temporary.path().join("index");
+    git_bytes_with_index(root, &["read-tree", "--empty"], Some(&empty_index))?;
+
+    // A hard link acquires Git's lock exclusively and puts the finished replacement
+    // index in place before any worktree files are touched.
+    std::fs::hard_link(&empty_index, lock_path)
+        .map_err(|error| format!("Could not acquire {}: {error}", lock_path.display()))?;
+
+    let result = (|| {
+        let (entries, _) = git_bytes(root, &["ls-files", "--stage", "-z"])?;
+        let worktree = CString::new(root).map_err(|error| error.to_string())?;
+        let worktree = open_directory(libc::AT_FDCWD, &worktree)
+            .map_err(|error| format!("{root}: {error}"))?;
+        let open_parent = |parent: &Path| -> Result<Option<OwnedFd>, String> {
+            let mut directory = None;
+            for component in parent.components() {
+                let name = CString::new(component.as_os_str().as_bytes())
+                    .map_err(|error| error.to_string())?;
+                let fd = directory.as_ref().unwrap_or(&worktree).as_raw_fd();
+                match open_directory(fd, &name) {
+                    Ok(opened) => directory = Some(opened),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(format!(
+                        "Cannot open staged file parent {} without following symlinks: {error}",
+                        parent.display()
+                    )),
+                }
+            }
+            Ok(directory)
+        };
+        let mut removals = BTreeSet::new();
+        for entry in entries.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+            let tab = entry.iter().position(|byte| *byte == b'\t')
+                .ok_or("Invalid staged file entry.")?;
+            let relative = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
+            if !relative.components().all(|part| matches!(part, Component::Normal(_))) {
+                return Err(format!("Invalid staged path {}.", relative.display()));
+            }
+            let parent = relative.parent().ok_or("Missing staged file parent.")?;
+            let name = relative.file_name().ok_or("Missing staged file name.")?;
+            let name = CString::new(name.as_bytes()).map_err(|error| error.to_string())?;
+            let directory = open_parent(parent)?;
+            if directory.is_none() && !parent.as_os_str().is_empty() {
+                continue;
+            }
+            let directory = directory.as_ref().unwrap_or(&worktree);
+            let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // Do not follow a symlink at the file itself. Its directory entry is removable.
+            let status = unsafe {
+                libc::fstatat(directory.as_raw_fd(), name.as_ptr(), metadata.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW)
+            };
+            if status != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(format!("{}: {error}", relative.display()));
+            }
+            if entry.starts_with(b"160000 ") {
+                return Err(format!(
+                    "Cannot discard the staged submodule or embedded repository {}.",
+                    relative.display()
+                ));
+            }
+            // fstatat succeeded and initialized the metadata.
+            let mode = unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT;
+            if mode != libc::S_IFREG && mode != libc::S_IFLNK {
+                return Err(format!("Cannot remove {} as a staged file.", relative.display()));
+            }
+            removals.insert((relative, parent, name));
+        }
+
+        let mut deleted = Vec::new();
+        let partial_error = |mut error: String, deleted: &[String]| {
+            if !deleted.is_empty() {
+                error.push_str("\nAlready deleted from the working tree:\n");
+                error.push_str(&deleted.join("\n"));
+            }
+            error
+        };
+        for (relative, parent, name) in removals {
+            let directory = open_parent(parent).map_err(|error| partial_error(error, &deleted))?;
+            if directory.is_none() && !parent.as_os_str().is_empty() {
+                continue;
+            }
+            let directory = directory.as_ref().unwrap_or(&worktree);
+            // unlinkat uses the parent descriptor even if its pathname is replaced after opening.
+            if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+                deleted.push(format!("{relative:?}"));
+            } else {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(partial_error(format!("{}: {error}", relative.display()), &deleted));
+                }
+            }
+        }
+        // A successful rename publishes the empty index and releases the lock atomically.
+        std::fs::rename(lock_path, index)
+            .map_err(|error| partial_error(format!("Could not replace the Git index: {error}"), &deleted))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(lock_path);
+    }
+    result
+}
+
+pub fn guard_history_operation(root: &str) -> Result<(), String> {
+    let git_dir = run(root, &["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = Path::new(git_dir.trim_end_matches('\n'));
+    let operation_markers = [
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "MERGE_HEAD",
+        "BISECT_START",
+    ];
+    for marker in operation_markers {
+        if git_dir.join(marker).try_exists().map_err(|error| error.to_string())? {
+            return Err("Finish or abort the Git operation in progress first.".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn guard_undo_redo(root: &str, expected_head: &str, expected_branch: &str) -> Result<(), String> {
+    guard_history_operation(root)?;
+    let branch = run(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .unwrap_or_else(|_| "Detached HEAD".into());
+    if head_sha(root).as_deref() != Some(expected_head) || branch.trim() != expected_branch {
+        return Err("The current branch or commit changed outside this action's history.".into());
+    }
+    if !run(root, &["diff", "--cached", "--ignore-submodules=none", "--name-only", "-z"])?.is_empty() {
+        return Err("Commit or unstage your staged changes before undoing or redoing.".into());
+    }
     Ok(())
 }
 
@@ -309,7 +765,7 @@ pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<St
     if !root_path.is_dir() {
         return Vec::new();
     }
-    let ignored_dirs: Vec<&str> = ignored_files
+    let ignored_identities: Vec<&str> = ignored_files
         .iter()
         .map(|s| s.trim_end_matches('/'))
         .filter(|s| !s.is_empty())
@@ -322,7 +778,7 @@ pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<St
         cur: &Path,
         depth: usize,
         visited: &mut usize,
-        ignored_dirs: &[&str],
+        ignored_identities: &[&str],
         candidates: &mut Vec<String>,
     ) {
         if depth > MAX_DEPTH || *visited >= MAX_DIRS_VISITED {
@@ -331,7 +787,7 @@ pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<St
         let Some(rel) = cur.strip_prefix(root_path).ok().and_then(Path::to_str) else {
             return;
         };
-        if ignored_dirs.iter().any(|ignored| {
+        if ignored_identities.iter().any(|ignored| {
             rel == *ignored
                 || rel
                     .strip_prefix(ignored)
@@ -376,7 +832,7 @@ pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<St
                     &entry.path(),
                     depth + 1,
                     visited,
-                    ignored_dirs,
+                    ignored_identities,
                     candidates,
                 );
             }
@@ -409,7 +865,7 @@ pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<St
                 &start,
                 relative.split('/').count(),
                 &mut visited,
-                &ignored_dirs,
+                &ignored_identities,
                 &mut candidates,
             );
         }
@@ -432,7 +888,7 @@ fn ignored_empty_dirs(
 ) -> std::io::Result<std::collections::HashSet<String>> {
     use std::{io::Write, process::Stdio};
 
-    let mut git = Command::new("git")
+    let mut git = git_command()
         .current_dir(root)
         .args(["check-ignore", "-z", "--stdin"])
         .stdin(Stdio::piped())
@@ -461,8 +917,11 @@ pub fn repo_summary(path: &str) -> RepoSummary {
         .unwrap_or_else(|_| "HEAD".into())
         .trim()
         .to_string();
-    let wip_count = run(path, &["status", "--porcelain=v1", "-z", "-uall"])
-        .map(|status| status.split('\0').filter(|e| e.len() >= 3).count())
+    let wip_count = git_bytes(path, &["status", "--porcelain=v1", "-z", "-uall"])
+        .map(|(status, _)| {
+            let (files, non_utf8_changes) = parse_worktree_status(&status);
+            files.len() + non_utf8_changes
+        })
         .unwrap_or(0);
     RepoSummary { branch, wip_count }
 }
@@ -563,14 +1022,19 @@ pub fn discard_file(root: &str, path: &str, untracked: bool) -> Result<String, S
             std::fs::remove_dir(&full).map_err(|e| format!("Could not delete {path}: {e}"))?;
             return Ok(format!("Removed empty directory {path}"));
         }
-        match std::fs::remove_file(&full) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
+        let relative = Path::new(path);
+        if !relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+            || !std::fs::symlink_metadata(&full).is_ok_and(|meta| !meta.is_dir())
+        {
+            return Err(format!("{path} is no longer an untracked file"));
         }
-        Ok(format!("Removed untracked file {path}"))
+        let output = run(root, &["--literal-pathspecs", "clean", "-f", "--", path])?;
+        if output.is_empty() {
+            return Err(format!("{path} is no longer an untracked file"));
+        }
+        Ok(output)
     } else {
-        run(root, &["checkout", "--", path])
+        run(root, &["--literal-pathspecs", "restore", "--", path])
     }
 }
 
@@ -579,17 +1043,27 @@ pub fn append_gitignore(root: &str, pattern: &str) -> Result<String, String> {
     if pattern.is_empty() {
         return Err("Empty ignore pattern".into());
     }
-    let path = Path::new(root).join(".gitignore");
-    let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(Path::new(root).join(".gitignore"))
+        .map_err(|error| error.to_string())?;
+    if !file.metadata().map_err(|error| error.to_string())?.is_file() {
+        return Err(".gitignore must be a regular file".into());
+    }
+    let mut existing = String::new();
+    file.read_to_string(&mut existing).map_err(|error| error.to_string())?;
     if existing.lines().any(|line| line.trim() == pattern) {
         return Ok(format!("{pattern} is already in .gitignore"));
     }
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        existing.push('\n');
-    }
-    existing.push_str(pattern);
-    existing.push('\n');
-    std::fs::write(&path, existing).map_err(|e| e.to_string())?;
+    let separator = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
+    file.write_all(format!("{separator}{pattern}\n").as_bytes())
+        .map_err(|error| error.to_string())?;
     Ok(format!("Added {pattern} to .gitignore"))
 }
 
@@ -610,7 +1084,7 @@ pub fn reflog(root: &str) -> Result<Vec<(String, String, String)>, String> {
 
 pub fn rebase_commits(root: &str, base: &str) -> Result<Vec<(String, String)>, String> {
     let range = format!("{base}..HEAD");
-    let out = run(root, &["log", "--reverse", "--format=%h%x1f%s", &range])?;
+    let out = run(root, &["log", "--reverse", "--format=%H%x1f%s", &range, "--"])?;
     Ok(out
         .lines()
         .filter_map(|line| {
@@ -620,45 +1094,69 @@ pub fn rebase_commits(root: &str, base: &str) -> Result<Vec<(String, String)>, S
         .collect())
 }
 
+fn private_git_tempdir() -> Result<tempfile::TempDir, String> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|e| e.to_string())
+}
+
 pub fn run_interactive_rebase(
     root: &str,
     base: &str,
     todo_lines: &[String],
 ) -> Result<String, String> {
-    let stamp = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let todo_path = std::env::temp_dir().join(format!("gitscylla-rebase-todo-{stamp}.txt"));
-    let editor_path = std::env::temp_dir().join(format!("gitscylla-rebase-editor-{stamp}.sh"));
-    let mut content = todo_lines.join("\n");
-    content.push('\n');
-    std::fs::write(&todo_path, &content).map_err(|e| e.to_string())?;
-    let escaped_todo = todo_path.to_string_lossy().replace('\'', "'\\''");
-    let script = format!("#!/bin/sh\ncp '{escaped_todo}' \"$1\"\n");
-    std::fs::write(&editor_path, script).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&editor_path, std::fs::Permissions::from_mode(0o700));
+    guard_history_operation(root)?;
+    let directory = private_git_tempdir()?;
+    let todo_path = directory.path().join("todo");
+    let expected_path = directory.path().join("expected");
+    let mut ids = Vec::new();
+    for line in todo_lines {
+        let mut fields = line.split_whitespace();
+        let action = fields.next();
+        let id = fields.next().unwrap_or("");
+        if !matches!(action, Some("pick" | "squash" | "fixup" | "drop"))
+            || !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            || line.contains(['\r', '\n']) {
+            return Err("Invalid rebase step.".into());
+        }
+        ids.push(id);
     }
+    ids.sort_unstable();
+    std::fs::write(&expected_path, ids.join("\n") + "\n").map_err(|e| e.to_string())?;
+    std::fs::write(&todo_path, todo_lines.join("\n") + "\n").map_err(|e| e.to_string())?;
+    // Compare with Git's actual plan after it starts the rebase. Refuse to
+    // discard new commits or replace instructions this editor cannot represent.
+    let editor = r##"sh -c '
+        set -eu
+        while read -r action sha rest; do
+            case "$action" in
+                "" | "#"*) continue ;;
+                pick) git rev-parse --verify "$sha^{commit}" ;;
+                *) exit 1 ;;
+            esac
+        done < "$1" > "$GITSCYLLA_EXPECTED.actual"
+        sort "$GITSCYLLA_EXPECTED.actual" > "$GITSCYLLA_EXPECTED.sorted"
+        cmp -s "$GITSCYLLA_EXPECTED.sorted" "$GITSCYLLA_EXPECTED" || {
+            echo "The rebase plan changed. Reopen the rebase editor." >&2
+            exit 1
+        }
+        cat "$GITSCYLLA_TODO" > "$1"
+    ' editor"##;
     let started = std::time::Instant::now();
-    let out = Command::new("git")
+    let out = git_command()
         .arg("-C")
         .arg(root)
-        .args(["-c", "core.quotepath=false", "-c", "core.editor=true", "rebase", "-i", base])
-        .env("GIT_SEQUENCE_EDITOR", &editor_path)
+        .args(["-c", "core.quotepath=false", "-c", "core.editor=true", "-c", "rebase.abbreviateCommands=false", "-c", "core.commentChar=#", "rebase", "-i", "--", base])
+        .env("GIT_SEQUENCE_EDITOR", editor)
+        .env("GITSCYLLA_TODO", todo_path)
+        .env("GITSCYLLA_EXPECTED", expected_path)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
         .output()
         .map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&todo_path);
-    let _ = std::fs::remove_file(&editor_path);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let exit_code = out.status.code().unwrap_or(if out.status.success() { 0 } else { 1 });
@@ -883,26 +1381,33 @@ pub fn grep_files(root: &str, query: &str) -> Result<Vec<(String, usize, String)
     if q.is_empty() {
         return Ok(vec![]);
     }
-    let o = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["-c", "core.quotepath=false"])
-        .args(["grep", "-n", "-I", "-i", "--max-count=5", "-F", "--", q])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PAGER", "cat")
-        .output()
-        .map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&o.stdout);
-    Ok(stdout
-        .lines()
-        .take(100)
-        .filter_map(|line| {
-            let (path, rest) = line.split_once(':')?;
-            let (line_no, snippet) = rest.split_once(':')?;
-            let num = line_no.parse::<usize>().ok()?;
-            Some((path.to_string(), num, snippet.trim().to_string()))
-        })
-        .collect())
+    let out = git_command_output(root, &["grep", "--no-color", "-z", "-n", "-I", "-i",
+        "--max-count=5", "-F", "-e", q, "--"], None)?;
+    if out.status.code() == Some(1) {
+        return Ok(Vec::new());
+    }
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim_end().to_owned());
+    }
+    let mut records = out.stdout.as_slice();
+    let mut hits = Vec::new();
+    while !records.is_empty() && hits.len() < 100 {
+        let mut field = |delimiter| {
+            let end = records.iter().position(|byte| *byte == delimiter)?;
+            let value = &records[..end];
+            records = &records[end + 1..];
+            Some(value)
+        };
+        let path = field(0).ok_or("Missing filename in Git search result")?;
+        let number = field(0).ok_or("Missing line number in Git search result")?;
+        let snippet = field(b'\n').ok_or("Incomplete Git search result")?;
+        if let Ok(path) = std::str::from_utf8(path) {
+            let number = std::str::from_utf8(number).ok().and_then(|n| n.parse().ok())
+                .ok_or("Invalid line number in Git search result")?;
+            hits.push((path.to_owned(), number, String::from_utf8_lossy(snippet).trim().to_owned()));
+        }
+    }
+    Ok(hits)
 }
 
 pub fn list_local_config(root: &str) -> Result<Vec<(String, String)>, String> {
@@ -1373,7 +1878,7 @@ pub fn object_size(root: &str, revision: &str, path: &str) -> Option<u64> {
 /// Does not perform any network I/O and does not log to the live Git Console.
 pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
     let run_silent = |args: &[&str]| -> Option<String> {
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command();
         cmd.current_dir(root)
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(["-c", "core.quotepath=false"])
@@ -2077,23 +2582,20 @@ pub fn run_with_credentials(
     url: &str,
 ) -> Result<String, String> {
     use std::io::Write;
-    let script_path = std::env::temp_dir().join(format!(
-        "gitscylla-askpass-{}-{}.sh",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    if [username, password, url].iter().any(|field| field.contains(['\r', '\n', '\0'])) {
+        return Err("Invalid line break or null character in Git credentials.".into());
+    }
+    let directory = private_git_tempdir()?;
+    let script_path = directory.path().join("askpass");
     let script = "#!/bin/sh\ncase \"$1\" in\n  *sername*|*USER*) printf '%s\\n' \"$GITSCYLLA_USER\" ;;\n  *) printf '%s\\n' \"$GITSCYLLA_PASS\" ;;\nesac\n";
     std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     }
 
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("-C")
         .arg(path)
         .args(["-c", "core.quotepath=false"])
@@ -2108,7 +2610,6 @@ pub fn run_with_credentials(
         .env_remove("EDITOR");
     let started = std::time::Instant::now();
     let out = cmd.output().map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&script_path);
     let o = out?;
     record_console(
         path,
@@ -2120,7 +2621,8 @@ pub fn run_with_credentials(
     );
     if o.status.success() {
         if save_to_keychain && !url.trim().is_empty() {
-            if let Ok(mut child) = Command::new("git")
+            if let Ok(mut child) = git_command()
+                .current_dir(path)
                 .args(["credential", "approve"])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
@@ -2193,7 +2695,7 @@ fn git_command_output(
     args: &[impl AsRef<OsStr>],
     index: Option<&Path>,
 ) -> Result<std::process::Output, String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("-C")
         .arg(path)
         .args(["-c", "core.quotepath=false"])
@@ -2291,32 +2793,42 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
     Ok((commits, has_more))
 }
 
+fn parse_worktree_status(status: &[u8]) -> (Vec<File>, usize) {
+    let mut entries = status.split(|byte| *byte == 0);
+    let mut files = vec![];
+    let mut non_utf8_changes = 0;
+    while let Some(entry) = entries.next() {
+        let [index, work, b' ', path @ ..] = entry else {
+            continue;
+        };
+        if matches!(index, b'R' | b'C') || matches!(work, b'R' | b'C') {
+            entries.next();
+        }
+        // A lossy filename could select a different file with a similar name.
+        if let Ok(path) = std::str::from_utf8(path) {
+            files.push(File {
+                path: path.into(),
+                index: *index as char,
+                work: *work as char,
+            });
+        } else {
+            non_utf8_changes += 1;
+        }
+    }
+    (files, non_utf8_changes)
+}
+
 pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
     let root = run(path, &["rev-parse", "--show-toplevel"])?
-        .trim()
+        .trim_end_matches('\n')
         .to_string();
     let branch = run(&root, &["symbolic-ref", "--short", "HEAD"])
         .unwrap_or_else(|_| "Detached HEAD".into())
         .trim()
         .to_string();
     let (commits, has_more_commits) = history(&root, limit)?;
-    let status = run(&root, &["status", "--porcelain=v1", "-z", "-uall"])?;
-    let mut entries = status.split('\0');
-    let mut files = vec![];
-    while let Some(e) = entries.next() {
-        if e.len() < 3 {
-            continue;
-        }
-        let b = e.as_bytes();
-        files.push(File {
-            path: e[3..].into(),
-            index: b[0] as char,
-            work: b[1] as char,
-        });
-        if b[0] == b'R' || b[0] == b'C' {
-            entries.next();
-        }
-    }
+    let (status, _) = git_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall"])?;
+    let (mut files, non_utf8_changes) = parse_worktree_status(&status);
     let ignored_files = load_ignored_files(&root);
     for empty_dir in find_empty_untracked_dirs(&root, &ignored_files) {
         if !files.iter().any(|f| f.path == empty_dir) {
@@ -2341,6 +2853,7 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
         commits,
         has_more_commits,
         files,
+        non_utf8_changes,
         branches: lines(&["for-each-ref", "--format=%(refname:short)", "refs/heads"]),
         remote_branches: lines(&["for-each-ref", "--format=%(refname:short)", "refs/remotes"])
             .into_iter()
@@ -2416,6 +2929,42 @@ pub fn name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn protects_conflicts_and_handles_literal_search_paths() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap();
+        let path = "a:b\n[c]";
+        let file = repo.path().join(path);
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.org"]).unwrap();
+        let commit = |content: &str| {
+            std::fs::write(&file, content).unwrap();
+            run(root, &["add", "-A"]).unwrap();
+            run(root, &["commit", "-m", content]).unwrap();
+        };
+        commit("base");
+        run(root, &["switch", "-c", "other"]).unwrap();
+        commit("other");
+        run(root, &["switch", "main"]).unwrap();
+        commit("-main");
+        assert_eq!(grep_files(root, "-main").unwrap(), [(path.to_string(), 1, "-main".to_string())]);
+        assert!(run(root, &["merge", "other"]).is_err());
+        let mut edit = ConflictEdit::open(root, path.to_owned()).unwrap();
+        edit.text = "resolved".into();
+        std::fs::write(&file, "changed elsewhere").unwrap();
+        assert!(edit.save(root).is_err());
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &file).unwrap();
+        assert!(edit.save(root).is_err());
+        assert!(ConflictEdit::open(root, path.to_owned()).is_err());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, &edit.original).unwrap();
+        edit.save(root).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "resolved");
+    }
+
     #[test]
     fn interrupted_operations_can_abort_skip_and_continue() {
         for operation in [
@@ -2799,7 +3348,7 @@ fn apply_patch(root: &str, patch: &str, cached: bool, reverse: bool) -> Result<(
     }
     options.push("-");
     let started = std::time::Instant::now();
-    let mut child = Command::new("git")
+    let mut child = git_command()
         .arg("-C")
         .arg(root)
         .args(["-c", "core.quotepath=false"])
@@ -2928,12 +3477,38 @@ mod line_tests {
         assert!(is_valid_branch_name("feature/upstream-test"));
         assert!(!is_valid_branch_name("bad..name"));
         run(root, &["remote", "add", "origin", "https://example.invalid/repo.git"]).unwrap();
-        set_branch_upstream(root, "main", "origin", "main").unwrap();
+        assert!(run(root, &["branch", "--set-upstream-to=origin/main", "--", "main"]).is_err());
+        assert!(branch_upstream(root, "main").is_none());
+        assert!(run(root, &["show-ref", "--verify", "refs/remotes/origin/main"]).is_err());
+        run(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        run(root, &["branch", "--set-upstream-to=origin/main", "--", "main"]).unwrap();
         assert_eq!(
             branch_upstream(root, "main"),
             Some(("origin".to_string(), "main".to_string()))
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn branch_upstream_uses_first_merge_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "initial",
+        ]).unwrap();
+        run(root, &["remote", "add", "origin", "https://example.invalid/repo.git"]).unwrap();
+        for target in ["primary", "secondary"] {
+            run(root, &["update-ref", &format!("refs/remotes/origin/{target}"), "HEAD"]).unwrap();
+            run(root, &["config", "--add", "branch.main.merge", &format!("refs/heads/{target}")]).unwrap();
+        }
+        run(root, &["config", "branch.main.remote", "origin"]).unwrap();
+
+        let (remote, branch) = branch_upstream(root, "main").unwrap();
+        let upstream = run(root, &["rev-parse", "--symbolic-full-name", "@{upstream}"]).unwrap();
+        assert_eq!(upstream.trim(), "refs/remotes/origin/primary");
+        assert_eq!(format!("refs/remotes/{remote}/{branch}"), upstream.trim());
     }
 
     fn staged_rename_fixture() -> tempfile::TempDir {
@@ -3636,8 +4211,7 @@ exit 1
         std::fs::write(dir.join("a.txt"), "staged edit\n").unwrap();
         run(root, &["add", "a.txt"]).unwrap();
         std::fs::write(dir.join("untracked.txt"), "temp\n").unwrap();
-        run(root, &["reset", "--hard", "HEAD"]).unwrap();
-        run(root, &["clean", "-fd"]).unwrap();
+        discard_all_changes(root).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "base\n");
         assert!(!dir.join("untracked.txt").exists());
 
@@ -3650,6 +4224,719 @@ exit 1
         assert_eq!(stats.get("café.txt"), Some(&(1, 0)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_preserves_ignored_contents_obstructing_a_head_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let tracked = dir.path().join("tracked");
+        std::fs::write(&tracked, "committed").unwrap();
+        run(root, &["add", "--", "tracked"]).unwrap();
+        run(root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-m", "base",
+        ]).unwrap();
+        // Use the on-disk casing on case-insensitive volumes and an exact match elsewhere.
+        let differently_cased = dir.path().join("Tracked");
+        let obstruction = if differently_cased.exists() { differently_cased } else { tracked.clone() };
+        std::fs::remove_file(&tracked).unwrap();
+        std::fs::write(dir.path().join(".git/info/exclude"), "*.ignored\n").unwrap();
+        std::fs::create_dir_all(obstruction.join("nested")).unwrap();
+        let ignored = obstruction.join("nested/keep.ignored");
+        std::fs::write(&ignored, "keep").unwrap();
+
+        assert!(discard_all_changes(root).unwrap_err().contains("keep.ignored"));
+        assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "keep");
+        assert!(run(root, &["diff", "--cached", "--name-status"]).unwrap().is_empty());
+
+        run(root, &["update-index", "--force-remove", "--", "tracked"]).unwrap();
+        assert!(discard_all_changes(root).unwrap_err().contains("keep.ignored"));
+        assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "keep");
+        assert_eq!(run(root, &["diff", "--cached", "--name-status"]).unwrap(), "D\ttracked\n");
+    }
+
+    #[test]
+    fn discard_all_preserves_dirty_submodule_with_recursion_enabled() {
+        let submodule = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        let sub = submodule.path().to_str().unwrap();
+        let root = repository.path().to_str().unwrap();
+        for repo in [sub, root] {
+            run(repo, &["init", "-b", "main"]).unwrap();
+            std::fs::write(Path::new(repo).join("tracked"), "base").unwrap();
+            run(repo, &["add", "tracked"]).unwrap();
+            run(repo, &[
+                "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "commit", "-m", "base",
+            ]).unwrap();
+        }
+        run(root, &["-c", "protocol.file.allow=always", "submodule", "add", "--", sub, "sub"]).unwrap();
+        run(root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-m", "add submodule",
+        ]).unwrap();
+        run(root, &["config", "submodule.recurse", "true"]).unwrap();
+        let sub_file = repository.path().join("sub/tracked");
+        let root_file = repository.path().join("tracked");
+        std::fs::write(&sub_file, "keep submodule edit").unwrap();
+        std::fs::write(&root_file, "discard superproject edit").unwrap();
+
+        discard_all_changes(root).unwrap();
+
+        assert_eq!(std::fs::read_to_string(sub_file).unwrap(), "keep submodule edit");
+        assert_eq!(std::fs::read_to_string(root_file).unwrap(), "base");
+    }
+
+    #[test]
+    fn discard_preserves_ignored_ancestors_of_head_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let case_aliases = dir.path().join("CACHE").is_dir();
+        std::fs::write(cache.join("item"), "tracked").unwrap();
+        run(root, &["add", "--", "cache/item"]).unwrap();
+        run(root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-m", "base",
+        ]).unwrap();
+        run(root, &["rm", "--", "cache/item"]).unwrap();
+        let staged = run(root, &["diff", "--cached", "--name-status"]).unwrap();
+
+        for name in ["cache", "CACHE"].into_iter().filter(|name| *name == "cache" || case_aliases) {
+            std::fs::write(dir.path().join(".git/info/exclude"), format!("/{name}\n")).unwrap();
+            let ignored = dir.path().join(name);
+            std::fs::write(&ignored, "keep").unwrap();
+            let error = discard_all_changes(root).unwrap_err();
+            assert!(error.contains(&format!("ignored path {name}")), "{error}");
+            assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "keep");
+            std::fs::remove_file(&ignored).unwrap();
+
+            std::os::unix::fs::symlink("missing-target", &ignored).unwrap();
+            let error = discard_all_changes(root).unwrap_err();
+            assert!(error.contains(&format!("ignored path {name}")), "{error}");
+            assert_eq!(std::fs::read_link(&ignored).unwrap(), Path::new("missing-target"));
+            std::fs::remove_file(&ignored).unwrap();
+            assert_eq!(run(root, &["diff", "--cached", "--name-status"]).unwrap(), staged);
+        }
+    }
+
+    #[test]
+    fn discard_preserves_case_aliased_ignored_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let tracked = dir.path().join("Foo");
+        let ignored = dir.path().join("foo");
+        std::fs::write(&tracked, "committed").unwrap();
+        if !ignored.exists() {
+            eprintln!("Case-insensitive filesystem required");
+            return;
+        }
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["add", "--", "Foo"]).unwrap();
+        run(root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-m", "base",
+        ]).unwrap();
+        run(root, &["update-index", "--force-remove", "--", "Foo"]).unwrap();
+        std::fs::remove_file(&tracked).unwrap();
+        std::fs::write(dir.path().join(".git/info/exclude"), "/foo\n").unwrap();
+
+        std::fs::write(&ignored, "keep file").unwrap();
+        assert!(discard_all_changes(root).unwrap_err().contains("ignored path foo"));
+        assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "keep file");
+        std::fs::remove_file(&ignored).unwrap();
+
+        std::os::unix::fs::symlink("missing-target", &ignored).unwrap();
+        assert!(discard_all_changes(root).unwrap_err().contains("ignored path foo"));
+        assert_eq!(std::fs::read_link(&ignored).unwrap(), Path::new("missing-target"));
+        assert_eq!(run(root, &["diff", "--cached", "--name-status"]).unwrap(), "D\tFoo\n");
+    }
+
+    #[test]
+    fn discard_unborn_reopens_parents_within_the_descriptor_limit() {
+        use std::os::unix::process::CommandExt;
+
+        const LIMIT: libc::rlim_t = 64;
+        const CHILD: &str = "GITSCYLLA_DISCARD_DESCRIPTOR_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child.arg("discard_unborn_reopens_parents_within_the_descriptor_limit")
+                .env(CHILD, "1");
+            // Apply the limit only to the child so parallel tests keep their own budget.
+            unsafe {
+                child.pre_exec(|| {
+                    let limits = libc::rlimit { rlim_cur: LIMIT, rlim_max: LIMIT };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let parents: Vec<_> = (0..LIMIT * 2).map(|i| dir.path().join(i.to_string())).collect();
+        for parent in &parents {
+            std::fs::create_dir(parent).unwrap();
+            std::fs::write(parent.join("staged"), "discard").unwrap();
+        }
+        run(root, &["add", "--all"]).unwrap();
+
+        discard_all_changes(root).unwrap();
+        assert!(run(root, &["ls-files"]).unwrap().is_empty());
+        assert!(parents.iter().all(|parent| !parent.join("staged").exists()));
+    }
+
+    #[test]
+    fn discard_unborn_removes_file_edited_after_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let file = dir.path().join("edited.txt");
+        std::fs::write(&file, "staged contents").unwrap();
+        run(root, &["add", "--", "edited.txt"]).unwrap();
+        std::fs::write(&file, "edited contents").unwrap();
+
+        discard_all_changes(root).unwrap();
+
+        assert!(run(root, &["ls-files"]).unwrap().is_empty());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn discard_unborn_clears_files_outside_sparse_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["sparse-checkout", "set", "--cone", "included"]).unwrap();
+
+        for path in ["included/inside.txt", "excluded/outside.txt"] {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "staged contents").unwrap();
+            run(root, &["add", "--sparse", "--", path]).unwrap();
+        }
+        assert_eq!(
+            run(root, &["ls-files"]).unwrap().lines().collect::<Vec<_>>(),
+            ["excluded/outside.txt", "included/inside.txt"],
+        );
+
+        discard_all_changes(root).unwrap();
+
+        assert!(run(root, &["ls-files"]).unwrap().is_empty());
+        assert!(!dir.path().join("excluded/outside.txt").exists());
+        assert!(!dir.path().join("included/inside.txt").exists());
+    }
+
+    #[test]
+    fn discard_unborn_preserves_staged_contents_when_removal_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let earlier = dir.path().join("earlier.txt");
+        std::fs::write(&earlier, "earlier staged contents").unwrap();
+        let parent = dir.path().join("protected");
+        std::fs::create_dir(&parent).unwrap();
+        let file = parent.join("edited.txt");
+        std::fs::write(&file, "staged contents").unwrap();
+        run(root, &["add", "--", "earlier.txt", "protected/edited.txt"]).unwrap();
+        std::fs::write(&file, "edited contents").unwrap();
+
+        std::fs::write(&earlier, "earlier edited contents").unwrap();
+
+        let permissions = parent.metadata().unwrap().permissions();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = discard_all_changes(root);
+        std::fs::set_permissions(&parent, permissions).unwrap();
+
+        let error = result.unwrap_err();
+        assert!(error.contains("protected/edited.txt"));
+        assert!(error.contains("Already deleted from the working tree:\n\"earlier.txt\""));
+        assert!(!earlier.exists());
+        assert_eq!(run(root, &["show", ":earlier.txt"]).unwrap(), "earlier staged contents");
+        assert_eq!(run(root, &["show", ":protected/edited.txt"]).unwrap(), "staged contents");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited contents");
+
+        discard_all_changes(root).unwrap();
+        assert!(run(root, &["ls-files"]).unwrap().is_empty());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn discard_unborn_removes_force_added_ignored_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        std::fs::write(dir.path().join(".git/info/exclude"), "*.ignored\n").unwrap();
+        std::fs::write(dir.path().join("staged.ignored"), "discard").unwrap();
+        std::fs::write(dir.path().join("unstaged.ignored"), "keep").unwrap();
+        run(root, &["add", "-f", "--", "staged.ignored"]).unwrap();
+
+        discard_all_changes(root).unwrap();
+
+        assert!(run(root, &["ls-files"]).unwrap().is_empty());
+        assert!(!dir.path().join("staged.ignored").exists());
+        assert!(dir.path().join("unstaged.ignored").exists());
+    }
+
+    #[test]
+    fn discard_unborn_preserves_index_when_a_gitlink_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let nested_root = nested.to_str().unwrap();
+        run(nested_root, &["init", "-b", "main"]).unwrap();
+        run(nested_root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "nested",
+        ]).unwrap();
+        std::fs::write(dir.path().join("first"), "staged").unwrap();
+        run(root, &["add", "--", "first", "nested"]).unwrap();
+        let index = run(root, &["ls-files", "--stage"]).unwrap();
+
+        assert!(discard_all_changes(root).unwrap_err().contains("embedded repository"));
+        assert_eq!(run(root, &["ls-files", "--stage"]).unwrap(), index);
+        assert!(dir.path().join("first").is_file());
+        assert!(nested.join(".git").is_dir());
+    }
+
+    #[test]
+    fn discard_unborn_preserves_index_when_a_parent_is_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let parent = dir.path().join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(parent.join("file"), "staged").unwrap();
+        std::fs::write(dir.path().join("first"), "staged").unwrap();
+        run(root, &["add", "--", "first", "parent/file"]).unwrap();
+        let index = run(root, &["ls-files", "--stage"]).unwrap();
+        std::fs::remove_file(parent.join("file")).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        std::fs::write(outside.path().join("file"), "keep").unwrap();
+        std::os::unix::fs::symlink(outside.path(), &parent).unwrap();
+
+        assert!(discard_all_changes(root).unwrap_err().contains("symlink"));
+        assert_eq!(run(root, &["ls-files", "--stage"]).unwrap(), index);
+        assert!(dir.path().join("first").is_file());
+        assert_eq!(std::fs::read_to_string(outside.path().join("file")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn pull_resolves_custom_tracking_and_rejects_a_conflicting_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "base",
+        ]).unwrap();
+        run(root, &["remote", "add", "origin", "."]).unwrap();
+        let key = "remote.origin.fetch";
+        let tracking = "refs/remotes/origin/topic";
+        run(root, &["config", "--replace-all", key, "+refs/heads/other:refs/remotes/origin/topic"]).unwrap();
+        run(root, &["update-ref", tracking, "HEAD"]).unwrap();
+
+        let upstream = PullUpstream {
+            local_branch: "main".into(),
+            remote: "origin".into(),
+            remote_branch: "topic".into(),
+        };
+        let unexpected_fetch = |_: &[&str]| panic!("unexpected fetch");
+        assert!(upstream.configure(root, unexpected_fetch).unwrap_err().contains("Conflicting fetch refspecs"));
+        assert_eq!(branch_upstream(root, "main"), None);
+
+        run(root, &["config", "--add", key, "+refs/heads/to*:refs/remotes/origin/custom/*"]).unwrap();
+        let custom = "refs/remotes/origin/custom/pic";
+        run(root, &["update-ref", custom, "HEAD"]).unwrap();
+        upstream.configure(root, unexpected_fetch).unwrap();
+        assert_eq!(branch_upstream(root, "main"), Some(("origin".into(), "topic".into())));
+        assert_eq!(run(root, &["rev-parse", "--symbolic-full-name", "@{upstream}"]).unwrap().trim(), custom);
+    }
+
+    #[test]
+    fn pull_rejects_fetch_destinations_outside_remote_tracking_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let commit = |message| {
+            run(root, &[
+                "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "commit", "--allow-empty", "-m", message,
+            ]).unwrap();
+        };
+        commit("base");
+        run(root, &["branch", "backup"]).unwrap();
+        let backup = run(root, &["rev-parse", "refs/heads/backup"]).unwrap();
+        commit("new tip");
+        run(root, &["remote", "add", "origin", "."]).unwrap();
+        run(root, &["symbolic-ref", "refs/remotes/origin/alias", "refs/heads/backup"]).unwrap();
+        let upstream = PullUpstream {
+            local_branch: "main".into(),
+            remote: "origin".into(),
+            remote_branch: "main".into(),
+        };
+
+        for destination in [
+            "refs/heads/backup", "refs/heads/missing", "refs/tags/main",
+            "refs/remotes/origin/alias",
+        ] {
+            let mapping = format!("+refs/heads/main:{destination}");
+            run(root, &["config", "--replace-all", "remote.origin.fetch", &mapping]).unwrap();
+            let refs = run(root, &["show-ref"]).unwrap();
+            let error = upstream.configure(root, |_| panic!("unsafe destination must prevent fetching"))
+                .unwrap_err();
+            assert!(error.contains("Unsafe upstream tracking ref"), "{error}");
+            assert_eq!(run(root, &["show-ref"]).unwrap(), refs);
+            assert_eq!(run(root, &["rev-parse", "refs/heads/backup"]).unwrap(), backup);
+            assert_eq!(branch_upstream(root, "main"), None);
+        }
+    }
+
+    #[test]
+    fn pull_on_unborn_branch_preserves_refs_and_configuration() {
+        let source = tempfile::tempdir().unwrap();
+        let source = source.path().to_str().unwrap();
+        run(source, &["init", "-b", "topic"]).unwrap();
+        run(source, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "remote tip",
+        ]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["remote", "add", "-t", "main", "origin", source]).unwrap();
+        let config = dir.path().join(".git/config");
+        let before = std::fs::read(&config).unwrap();
+        let refs = run(root, &["for-each-ref"]).unwrap();
+        let upstream = PullUpstream {
+            local_branch: "main".into(),
+            remote: "origin".into(),
+            remote_branch: "topic".into(),
+        };
+
+        let error = upstream.configure(root, |args| run(root, args)).unwrap_err();
+        assert!(error.contains("Make a commit"), "{error}");
+        assert_eq!(run(root, &["for-each-ref"]).unwrap(), refs);
+        assert_eq!(std::fs::read(config).unwrap(), before);
+        assert!(!dir.path().join(".git/FETCH_HEAD").exists());
+    }
+
+    #[test]
+    fn pull_rejects_shared_tracking_destinations_unless_the_other_source_is_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "base",
+        ]).unwrap();
+        run(root, &["remote", "add", "-t", "main", "origin", "."]).unwrap();
+        run(root, &["remote", "add", "mirror", "."]).unwrap();
+        run(root, &["config", "--replace-all", "remote.mirror.fetch",
+            "+refs/heads/archive/*:refs/remotes/origin/*",
+        ]).unwrap();
+        let before = std::fs::read(dir.path().join(".git/config")).unwrap();
+        let upstream = PullUpstream {
+            local_branch: "main".into(),
+            remote: "origin".into(),
+            remote_branch: "topic".into(),
+        };
+
+        let error = upstream.configure(root, |_| panic!("collision must prevent fetching"))
+            .unwrap_err();
+        assert!(error.contains("Remotes origin and mirror share the tracking ref"), "{error}");
+        assert_eq!(std::fs::read(dir.path().join(".git/config")).unwrap(), before);
+        let tracking = "refs/remotes/origin/topic";
+        assert!(run(root, &["show-ref", "--verify", tracking]).is_err());
+
+        run(root, &["config", "--add", "remote.mirror.fetch", "^refs/heads/archive/*"]).unwrap();
+        run(root, &["branch", "topic"]).unwrap();
+        upstream.configure(root, |args| run(root, args)).unwrap();
+        assert_eq!(branch_upstream(root, "main"), Some(("origin".into(), "topic".into())));
+        assert_eq!(
+            run(root, &["rev-parse", "--symbolic-full-name", "@{upstream}"]).unwrap().trim(),
+            tracking,
+        );
+    }
+
+    #[test]
+    fn pull_fallback_respects_non_forced_fetch_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let commit = |message| {
+            run(root, &[
+                "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "commit", "--allow-empty", "-m", message,
+            ]).unwrap();
+        };
+        commit("base");
+        run(root, &["switch", "-c", "topic"]).unwrap();
+        commit("remote change");
+        run(root, &["switch", "main"]).unwrap();
+        commit("local change");
+        let tracking = "refs/remotes/origin/custom-topic";
+        run(root, &["update-ref", tracking, "HEAD"]).unwrap();
+        let original = run(root, &["rev-parse", tracking]).unwrap();
+        run(root, &["remote", "add", "origin", "."]).unwrap();
+        run(root, &["config", "--replace-all", "remote.origin.fetch",
+            "refs/heads/topic:refs/remotes/origin/custom-topic",
+        ]).unwrap();
+
+        // Block branch configuration so setup falls back to the explicit fetch.
+        let lock = dir.path().join(".git/config.lock");
+        std::fs::File::create(&lock).unwrap();
+        let upstream = PullUpstream {
+            local_branch: "main".into(),
+            remote: "origin".into(),
+            remote_branch: "topic".into(),
+        };
+        let error = upstream.configure(root, |args| {
+            assert_eq!(args.last().copied(), Some("refs/heads/topic:refs/remotes/origin/custom-topic"));
+            std::fs::remove_file(&lock).unwrap();
+            run(root, args)
+        }).unwrap_err();
+        assert!(error.contains("non-fast-forward"), "{error}");
+        assert_eq!(run(root, &["rev-parse", tracking]).unwrap(), original);
+    }
+
+    #[test]
+    fn pull_ignores_excluded_sources_that_share_a_tracking_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "base",
+        ]).unwrap();
+        run(root, &["remote", "add", "origin", "."]).unwrap();
+        let key = "remote.origin.fetch";
+        let tracking = "refs/remotes/origin/shared/topic";
+        run(root, &["config", "--replace-all", key,
+            "+refs/heads/topic:refs/remotes/origin/shared/topic",
+        ]).unwrap();
+        run(root, &["config", "--add", key,
+            "+refs/heads/archive/*:refs/remotes/origin/shared/*",
+        ]).unwrap();
+        run(root, &["update-ref", tracking, "HEAD"]).unwrap();
+
+        let upstream = PullUpstream {
+            local_branch: "main".into(),
+            remote: "origin".into(),
+            remote_branch: "topic".into(),
+        };
+        let error = upstream.configure(root, |_| panic!("conflict should prevent fetching"))
+            .unwrap_err();
+        assert!(error.contains("Conflicting fetch refspecs"), "{error}");
+
+        run(root, &["config", "--add", key, "^refs/heads/archive/*"]).unwrap();
+        run(root, &["config", "--add", "branch.main.merge", "refs/heads/old-one"]).unwrap();
+        run(root, &["config", "--add", "branch.main.merge", "refs/heads/old-two"]).unwrap();
+        let old_remotes = ["old-one", "old-two"];
+        for old in old_remotes {
+            run(root, &["config", "--add", "branch.main.remote", old]).unwrap();
+        }
+        let before = std::fs::read(dir.path().join(".git/config")).unwrap();
+        let error = upstream.configure(root, |_| panic!("the tracking ref already exists")).unwrap_err();
+        assert!(error.contains("multiple values"), "{error}");
+        assert_eq!(std::fs::read(dir.path().join(".git/config")).unwrap(), before);
+        run(root, &["config", "--unset-all", "branch.main.remote"]).unwrap();
+
+        upstream.configure(root, |_| panic!("the tracking ref already exists")).unwrap();
+        assert_eq!(
+            run(root, &["config", "--get-all", "branch.main.merge"]).unwrap().trim(),
+            "refs/heads/topic",
+        );
+        assert_eq!(
+            run(root, &["rev-parse", "--symbolic-full-name", "@{upstream}"]).unwrap().trim(),
+            tracking,
+        );
+    }
+
+    #[test]
+    fn pull_rechecks_fetch_mapping_before_publishing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "base",
+        ]).unwrap();
+        run(root, &["remote", "add", "origin", "."]).unwrap();
+        let key = "remote.origin.fetch";
+        let tracking = "refs/remotes/origin/topic";
+        run(root, &["config", "--replace-all", key, "+refs/heads/main:refs/remotes/origin/main"]).unwrap();
+
+        let upstream = PullUpstream {
+            local_branch: "main".into(),
+            remote: "origin".into(),
+            remote_branch: "topic".into(),
+        };
+        let config = dir.path().join(".git/config");
+        let mut concurrent_config = Vec::new();
+        let error = upstream.configure(root, |_| {
+            run(root, &["update-ref", tracking, "HEAD"])?;
+            run(root, &["config", "--add", key, "+refs/heads/other:refs/remotes/origin/topic"])?;
+            concurrent_config = std::fs::read(&config).unwrap();
+            Ok(String::new())
+        }).unwrap_err();
+
+        assert!(error.contains("Conflicting fetch refspecs"), "{error}");
+        assert_eq!(std::fs::read(&config).unwrap(), concurrent_config);
+        assert_eq!(branch_upstream(root, "main"), None);
+        assert!(!dir.path().join(".git/config.lock").exists());
+    }
+
+    #[test]
+    fn pull_configures_tracking_outside_a_narrow_fetch_refspec() {
+        let remote_dir = tempfile::tempdir().unwrap();
+        let remote = remote_dir.path().to_str().unwrap();
+        run(remote, &["init", "-b", "main"]).unwrap();
+        let commit = |message| {
+            run(remote, &[
+                "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "commit", "--allow-empty", "-m", message,
+            ]).unwrap();
+        };
+        commit("base");
+        run(remote, &["switch", "-c", "topic"]).unwrap();
+        commit("topic");
+
+        let local_dir = tempfile::tempdir().unwrap();
+        let local = local_dir.path().to_str().unwrap();
+        run(local, &["clone", "--single-branch", "--branch", "main", "--", remote, "."]).unwrap();
+        run(local, &["branch", "--unset-upstream"]).unwrap();
+        let tracking_ref = "refs/remotes/origin/topic";
+        assert!(run(local, &["show-ref", "--verify", tracking_ref]).is_err());
+
+        let upstream = PullUpstream {
+            local_branch: "main".into(),
+            remote: "origin".into(),
+            remote_branch: "topic".into(),
+        };
+        for previous in ["old-one", "old-two"] {
+            run(local, &["config", "--add", "branch.main.remote", previous]).unwrap();
+        }
+        let config = local_dir.path().join(".git/config");
+        let before = std::fs::read(&config).unwrap();
+        let error = upstream.configure(local, |args| run(local, args)).unwrap_err();
+        assert!(error.contains("multiple values"), "{error}");
+        assert_eq!(std::fs::read(&config).unwrap(), before);
+        assert!(run(local, &["show-ref", "--verify", tracking_ref]).is_ok());
+        run(local, &["config", "--unset-all", "branch.main.remote"]).unwrap();
+
+        upstream.configure(local, |args| run(local, args)).unwrap();
+        run(local, &["pull", "--ff-only", "--", "origin", "topic"]).unwrap();
+
+        assert_eq!(branch_upstream(local, "main"), Some(("origin".into(), "topic".into())));
+        assert_eq!(run(local, &["rev-parse", "--symbolic-full-name", "@{upstream}"]).unwrap().trim(), tracking_ref);
+        assert_eq!(head_sha(local), head_sha(remote));
+    }
+
+    #[test]
+    fn invalid_utf8_filename_is_included_in_change_counts() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let blob = dir.path().join(".git/test-blob");
+        std::fs::write(&blob, b"test").unwrap();
+        let blob = run(root, &["hash-object", "-w", "--", blob.to_str().unwrap()]).unwrap();
+        // Write the raw path directly to the index so this also runs on filesystems
+        // that reject invalid UTF-8 names.
+        let mut child = git_command()
+            .args(["update-index", "-z", "--index-info"])
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut record = format!("100644 {}\t", blob.trim()).into_bytes();
+        record.extend_from_slice(b"invalid-\xff.txt\0");
+        child.stdin.take().unwrap().write_all(&record).unwrap();
+        assert!(child.wait().unwrap().success());
+
+        let repo = load_with_history(root, 10).unwrap();
+        assert_eq!(repo.non_utf8_changes, 1);
+        assert_eq!(repo.change_count(), 1);
+        assert_eq!(repo_summary(root).wip_count, 1);
+        assert!(repo.files.is_empty());
+    }
+
+    #[test]
+    fn discard_stops_when_the_index_cannot_be_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        std::fs::write(dir.path().join("staged"), "staged contents").unwrap();
+        run(root, &["add", "--", "staged"]).unwrap();
+        let lock = dir.path().join(".git/index.lock");
+        let _lock_file = std::fs::File::create(&lock).unwrap();
+        std::fs::write(dir.path().join("staged"), "edited after staging").unwrap();
+        std::fs::write(dir.path().join("untracked"), "keep this").unwrap();
+        assert!(discard_all_changes(root).unwrap_err().contains("tracked changes"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("untracked")).unwrap(), "keep this");
+        assert!(lock.exists());
+        assert_eq!(std::fs::read_to_string(dir.path().join("staged")).unwrap(), "edited after staging");
+        assert_eq!(run(root, &["show", ":staged"]).unwrap(), "staged contents");
+    }
+
+    #[test]
+    fn undo_redo_rejects_staged_gitlinks_even_when_submodules_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "base",
+        ]).unwrap();
+        let head = head_sha(root).unwrap();
+        run(root, &["config", "diff.ignoreSubmodules", "all"]).unwrap();
+        guard_undo_redo(root, &head, "main").unwrap();
+        run(root, &["update-index", "--add", "--cacheinfo", &format!("160000,{head},module")]).unwrap();
+
+        assert!(run(root, &["diff", "--cached", "--name-only"]).unwrap().is_empty());
+        assert!(guard_undo_redo(root, &head, "main").unwrap_err().contains("staged changes"));
+    }
+
+    #[test]
+    fn discard_respects_literal_paths_and_current_tracking_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init"]).unwrap();
+        for name in ["a[1]", "a1"] {
+            std::fs::write(dir.path().join(name), "base").unwrap();
+        }
+        run(root, &["add", "--all"]).unwrap();
+        for name in ["a[1]", "a1"] {
+            std::fs::write(dir.path().join(name), "edited").unwrap();
+        }
+        assert!(discard_file(root, "a[1]", true).is_err());
+        discard_file(root, "a[1]", false).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("a[1]")).unwrap(), "base");
+        assert_eq!(std::fs::read_to_string(dir.path().join("a1")).unwrap(), "edited");
+
+        std::fs::create_dir(dir.path().join(".git/sequencer")).unwrap();
+        assert!(guard_history_operation(root).is_err());
+        assert!(discard_all_changes(root).is_err());
     }
 
     #[test]
@@ -3713,6 +5000,11 @@ exit 1
 
         // Interactive rebase (drop second commit cleanly)
         let todo = vec![format!("drop {}", head_sha(root).unwrap())];
+        run(root, &["commit", "--allow-empty", "-m", "arrived after review"]).unwrap();
+        let changed = head_sha(root);
+        assert!(run_interactive_rebase(root, &first_sha, &todo).is_err());
+        assert_eq!(head_sha(root), changed);
+        run(root, &["reset", "--soft", "HEAD^"]).unwrap();
         run_interactive_rebase(root, &first_sha, &todo).unwrap();
         assert_eq!(head_sha(root).unwrap(), first_sha);
 
