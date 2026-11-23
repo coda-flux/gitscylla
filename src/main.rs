@@ -598,6 +598,24 @@ pub(crate) enum ToolbarPrompt {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToastVariant {
+    Success,
+    Error,
+    Info,
+    Loading,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ToastNotification {
+    pub(crate) id: u64,
+    pub(crate) variant: ToastVariant,
+    pub(crate) title: String,
+    pub(crate) content: String,
+    pub(crate) created_at: std::time::Instant,
+    pub(crate) duration_ms: u64,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Preferences {
     #[serde(default = "default_true")]
@@ -915,6 +933,8 @@ struct App {
     toolbar_prompt: Option<ToolbarPrompt>,
     upstream_branch_input: String,
     pending_intent_after_add_remote: Option<(String, UpstreamPromptIntent)>,
+    toasts: Vec<ToastNotification>,
+    next_toast_id: u64,
     ssh_keys: Vec<(String, String)>,
     ssh_key_name: String,
     gpg_sign: bool,
@@ -1145,6 +1165,8 @@ impl App {
             toolbar_prompt: None,
             upstream_branch_input: String::new(),
             pending_intent_after_add_remote: None,
+            toasts: Vec::new(),
+            next_toast_id: 1,
             ssh_keys: Vec::new(),
             ssh_key_name: "id_ed25519_gitscylla".into(),
             gpg_sign: false,
@@ -1291,6 +1313,46 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.notice = label.into();
         self.error = false;
+        match label {
+            "Push" | "Force push (with lease)" | "Set upstream & push" => {
+                let remote = self.primary_remote();
+                let branch = self.repo.branch.trim();
+                self.show_toast(
+                    ToastVariant::Loading,
+                    "Pushing…",
+                    format!("{branch} to {remote}"),
+                    30_000,
+                );
+            }
+            "Push tag" | "Push all tags" => {
+                let remote = self.primary_remote();
+                self.show_toast(
+                    ToastVariant::Loading,
+                    "Pushing Tags…",
+                    format!("Pushing tags to {remote}"),
+                    30_000,
+                );
+            }
+            "Pull" | "Pull (ff-only)" | "Pull (rebase)" => {
+                let remote = self.primary_remote();
+                let branch = self.repo.branch.trim();
+                self.show_toast(
+                    ToastVariant::Loading,
+                    "Pulling…",
+                    format!("{branch} from {remote}"),
+                    30_000,
+                );
+            }
+            "Fetch" | "Fetch All" | "Fetch remote" => {
+                self.show_toast(
+                    ToastVariant::Loading,
+                    "Fetching…",
+                    "Fetching latest changes from remote",
+                    30_000,
+                );
+            }
+            _ => {}
+        }
         let default_limit = if self.session.preferences.show_all_commits
             || !self.session.preferences.lazy_load_commits
         {
@@ -2301,7 +2363,260 @@ impl App {
         };
         self.start(label, self.repo.root.clone(), actual, true);
     }
+    pub(crate) fn show_toast(
+        &mut self,
+        variant: ToastVariant,
+        title: impl Into<String>,
+        content: impl Into<String>,
+        duration_ms: u64,
+    ) {
+        self.toasts.retain(|t| t.variant != ToastVariant::Loading);
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        self.toasts.push(ToastNotification {
+            id,
+            variant,
+            title: title.into(),
+            content: content.into(),
+            created_at: std::time::Instant::now(),
+            duration_ms,
+        });
+        if self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn record_action_toast(&mut self, label: &str, command: &str, out: &str) {
+        let branch = if self.repo.branch.trim().is_empty() {
+            "HEAD".to_string()
+        } else {
+            self.repo.branch.trim().to_string()
+        };
+        let remote = self.primary_remote();
+        let first_line = out.trim().lines().next().unwrap_or("").trim();
+        match label {
+            "Push" | "Force push (with lease)" | "Set upstream & push" => {
+                let detail = git::branch_upstream(&self.repo.root, &branch)
+                    .map(|(r, rb)| {
+                        if rb == branch {
+                            format!("{branch} to {r}")
+                        } else {
+                            format!("{branch} to {r}/{rb}")
+                        }
+                    })
+                    .unwrap_or_else(|| format!("{branch} to {remote}"));
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Pushed Successfully",
+                    detail,
+                    5_000,
+                );
+            }
+            "Push tag" | "Push all tags" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Pushed Successfully",
+                    format!("Tags pushed to {remote}"),
+                    5_000,
+                );
+            }
+            "Delete remote branch" | "Delete remote tag" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Deleted Successfully",
+                    format!("{label} on {remote}"),
+                    5_000,
+                );
+            }
+            "Pull" | "Pull (ff-only)" | "Pull (rebase)" => {
+                if out.contains("Already up to date") || out.contains("Already up-to-date") {
+                    self.show_toast(
+                        ToastVariant::Info,
+                        "Already Up to Date",
+                        format!("No merge necessary. Branch {branch} was not moved."),
+                        4_500,
+                    );
+                } else {
+                    let detail = git::branch_upstream(&self.repo.root, &branch)
+                        .map(|(r, rb)| format!("{r}/{rb} into {branch}"))
+                        .unwrap_or_else(|| format!("Updated {branch} from {remote}"));
+                    self.show_toast(
+                        ToastVariant::Success,
+                        "Pulled Successfully",
+                        detail,
+                        5_000,
+                    );
+                }
+            }
+            "Fetch" | "Fetch All" | "Fetch remote" => {
+                let detail = if first_line.is_empty() {
+                    format!("Fetched latest refs from {remote}")
+                } else {
+                    first_line.to_string()
+                };
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Fetched Successfully",
+                    detail,
+                    4_000,
+                );
+            }
+            "Set Upstream" => {
+                let detail = git::branch_upstream(&self.repo.root, &branch)
+                    .map(|(r, rb)| format!("{branch} to {r}/{rb}"))
+                    .unwrap_or_else(|| format!("{branch} to {remote}"));
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Upstream Set Successfully",
+                    detail,
+                    4_500,
+                );
+            }
+            "Commit" => {
+                let subj = self
+                    .repo
+                    .commits
+                    .first()
+                    .map(|c| c.subject.as_str())
+                    .unwrap_or("Created commit");
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Commits created successfully",
+                    format!("{branch}: {subj}"),
+                    4_000,
+                );
+            }
+            "Create branch" | "Create tag" | "Create annotated tag" | "Stash branch" => {
+                let created = command
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or(&branch)
+                    .to_string();
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Created Successfully",
+                    created,
+                    4_000,
+                );
+            }
+            "Checkout" | "Checkout branch" | "Checkout remote branch" | "Checkout commit"
+            | "Checkout tag" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Checkout Successful",
+                    format!("Checked out {branch}"),
+                    3_500,
+                );
+            }
+            "Merge" | "Merge branch" | "Fast-forward" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Merged Successfully",
+                    if first_line.is_empty() {
+                        format!("Merged into {branch}")
+                    } else {
+                        first_line.to_string()
+                    },
+                    4_500,
+                );
+            }
+            "Rebase" | "Rebase branch" | "Interactive rebase" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Rebase Successful",
+                    format!("Rebased {branch}"),
+                    4_500,
+                );
+            }
+            "Save stash" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Uncommitted Changes Stashed",
+                    format!("Saved working tree changes on {branch}"),
+                    4_000,
+                );
+            }
+            "Pop stash" | "Apply stash" | "Drop stash" | "Clear stashes" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    format!("{label} Successful"),
+                    if first_line.is_empty() {
+                        format!("Updated stashes on {branch}")
+                    } else {
+                        first_line.to_string()
+                    },
+                    4_000,
+                );
+            }
+            "Delete branch" | "Force delete branch" | "Delete tag" => {
+                let target = command.split_whitespace().last().unwrap_or("");
+                self.show_toast(
+                    ToastVariant::Success,
+                    format!("Deleted: {target}"),
+                    format!("{label} completed"),
+                    4_000,
+                );
+            }
+            "Rename branch" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Rename Successful",
+                    format!("Branch renamed to {branch}"),
+                    4_000,
+                );
+            }
+            "Cherry-pick" | "Cherry-pick (no commit)" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Cherry pick Successful",
+                    format!("Applied to {branch}"),
+                    4_000,
+                );
+            }
+            "Revert" | "Revert (no commit)" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Revert Successful",
+                    format!("Reverted on {branch}"),
+                    4_000,
+                );
+            }
+            "Reset Soft" | "Reset Mixed" | "Reset Hard" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Reset Successful",
+                    format!("{label} on {branch}"),
+                    4_000,
+                );
+            }
+            "Add remote" | "Edit remote URL" | "Remove remote" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    format!("{label} Successful"),
+                    format!("Updated remotes for repository"),
+                    4_000,
+                );
+            }
+            "Clone repository" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Cloned Successfully",
+                    self.repo.root.clone(),
+                    5_000,
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn poll(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let prev_toasts = self.toasts.len();
+        self.toasts.retain(|t| {
+            t.variant == ToastVariant::Loading
+                || now.duration_since(t.created_at).as_millis() < u128::from(t.duration_ms)
+        });
+        let changed = self.toasts.len() != prev_toasts;
         let result = self
             .task
             .as_ref()
@@ -2327,6 +2642,7 @@ impl App {
                 Ok((out, _)) => out.trim().lines().next().unwrap_or("Done").to_string(),
                 Err(err) => err.lines().next().unwrap_or("Failed").to_string(),
             };
+            let cmd_copy = command.clone();
             self.activity_log.push(ActivityEntry {
                 label: label.clone(),
                 command,
@@ -2429,6 +2745,7 @@ impl App {
                         }
                         self.session.active = self.repo.root.clone();
                         self.save();
+                        self.record_action_toast(&label, &cmd_copy, &out);
                         if should_push_now {
                             self.push_current_branch();
                         } else if label == "Add remote"
@@ -2458,9 +2775,40 @@ impl App {
                                 &["submodule", "update", "--init", "--recursive"],
                             );
                         }
+                    } else {
+                        self.record_action_toast(&label, &cmd_copy, &out);
                     }
                 }
                 Err(e) => {
+                    let err_title = if label.starts_with("Push") || label == "Force push (with lease)" {
+                        "Push Failed".to_string()
+                    } else if label.starts_with("Pull") {
+                        "Pull Failed".to_string()
+                    } else if label.starts_with("Fetch") {
+                        "Fetch Failed".to_string()
+                    } else if label.starts_with("Merge") {
+                        "Merge Failed".to_string()
+                    } else {
+                        format!("{label} Failed")
+                    };
+                    let err_summary: String = e
+                        .trim()
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    self.show_toast(
+                        ToastVariant::Error,
+                        err_title,
+                        if err_summary.is_empty() {
+                            e.clone()
+                        } else {
+                            err_summary
+                        },
+                        8_000,
+                    );
                     if label == "Opening repository" {
                         self.session.active = self.repo.root.clone();
                         if !self.real() {
@@ -2511,7 +2859,7 @@ impl App {
             }
             true
         } else {
-            false
+            changed
         }
     }
     fn dialog(&mut self, kind: &str, value: &str) {

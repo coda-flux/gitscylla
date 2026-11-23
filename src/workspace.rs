@@ -121,7 +121,7 @@ impl App {
                         return true;
                     };
                     let path = root.update(cx, |app, cx| {
-                        if app.task.is_some() && app.poll() {
+                        if (app.task.is_some() || !app.toasts.is_empty()) && app.poll() {
                             cx.notify();
                         }
                         if app.poll_bg_sync() {
@@ -10824,6 +10824,120 @@ impl Render for App {
             })
             .when(self.ui_tuner_open, |root| {
                 root.child(self.ui_tuner_popup(cx))
+            })
+            .when(!self.toasts.is_empty(), |root| {
+                let toasts = self.toasts.clone();
+                root.child(
+                    column()
+                        .id("notice-toast-container")
+                        .absolute()
+                        .left(px(16.))
+                        .bottom(px(36.))
+                        .gap_2()
+                        .children(toasts.into_iter().map(|toast| {
+                            let tid = toast.id;
+                            let is_error = toast.variant == crate::ToastVariant::Error;
+                            let (accent, badge) = match toast.variant {
+                                crate::ToastVariant::Success => (0x09944a, "✓"),
+                                crate::ToastVariant::Error => (0xd9413d, "✕"),
+                                crate::ToastVariant::Loading => (0x2d6cdf, "⟳"),
+                                crate::ToastVariant::Info => (0x2d6cdf, "i"),
+                            };
+                            div()
+                                .id(("notice-toast", tid as usize))
+                                .relative()
+                                .flex()
+                                .w(px(352.))
+                                .min_h(px(72.))
+                                .pl(px(38.))
+                                .rounded(px(4.))
+                                .overflow_hidden()
+                                .bg(rgb(0x22262e))
+                                .border_1()
+                                .border_color(rgb(0x3a4252))
+                                .shadow_lg()
+                                .when(!is_error, |card| {
+                                    card.cursor_pointer().on_click(cx.listener(
+                                        move |app, _, _, cx| {
+                                            app.toasts.retain(|t| t.id != tid);
+                                            cx.notify();
+                                        },
+                                    ))
+                                })
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(px(38.))
+                                        .bg(rgb(accent))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .size(px(20.))
+                                                .rounded_full()
+                                                .border_2()
+                                                .border_color(rgb(0xffffff))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    label(badge, 0xffffff)
+                                                        .text_size(px(11.5))
+                                                        .font_weight(gpui::FontWeight::BOLD),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    column()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .min_h(px(70.))
+                                        .px_3()
+                                        .py_2()
+                                        .gap_1()
+                                        .justify_center()
+                                        .child(
+                                            label(toast.title, 0xffffff)
+                                                .text_size(px(13.))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .truncate(),
+                                        )
+                                        .when(!toast.content.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(0xb4bece))
+                                                    .child(toast.content),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .pt_1p5()
+                                        .pr_2()
+                                        .flex_shrink_0()
+                                        .child(
+                                            simple(
+                                                ("close-toast-btn", tid as usize),
+                                                "✕",
+                                                cx,
+                                                move |app| {
+                                                    app.toasts.retain(|t| t.id != tid);
+                                                },
+                                            )
+                                            .w(px(20.))
+                                            .h(px(20.))
+                                            .px_0()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(MUTED)),
+                                        ),
+                                )
+                        })),
+                )
             })
             .when_some(self.modal(cx), |root, modal| {
                 root.child(
