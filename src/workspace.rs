@@ -11085,11 +11085,25 @@ impl Render for App {
                         .children(toasts.into_iter().map(|toast| {
                             let tid = toast.id;
                             let is_error = toast.variant == crate::ToastVariant::Error;
-                            let (accent, badge) = match toast.variant {
-                                crate::ToastVariant::Success => (0x09944a, "✓"),
-                                crate::ToastVariant::Error => (0xd9413d, "✕"),
-                                crate::ToastVariant::Loading => (0x2d6cdf, "⟳"),
-                                crate::ToastVariant::Info => (0x2d6cdf, "i"),
+                            let spinner_frame =
+                                ((toast.created_at.elapsed().as_millis() / 75) % 12) as usize;
+                            let (accent, icon_el) = match toast.variant {
+                                crate::ToastVariant::Success => (
+                                    0x09944a,
+                                    icons::icon("icons/toast-success.svg", 20., 0xffffff),
+                                ),
+                                crate::ToastVariant::Error => (
+                                    0xd9413d,
+                                    icons::icon("icons/toast-error.svg", 20., 0xffffff),
+                                ),
+                                crate::ToastVariant::Loading => (
+                                    0x2d6cdf,
+                                    icons::toast_spinner_icon(spinner_frame, 20., 0xffffff),
+                                ),
+                                crate::ToastVariant::Info => (
+                                    0x2d6cdf,
+                                    icons::icon("icons/toast-info.svg", 20., 0xffffff),
+                                ),
                             };
                             div()
                                 .id(("notice-toast", tid as usize))
@@ -11123,21 +11137,7 @@ impl Render for App {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(
-                                            div()
-                                                .size(px(20.))
-                                                .rounded_full()
-                                                .border_2()
-                                                .border_color(rgb(0xffffff))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    label(badge, 0xffffff)
-                                                        .text_size(px(11.5))
-                                                        .font_weight(gpui::FontWeight::BOLD),
-                                                ),
-                                        ),
+                                        .child(icon_el),
                                 )
                                 .child(
                                     column()

@@ -24,6 +24,24 @@ pub fn icon(name: &'static str, size: f32, color: u32) -> Svg {
         .text_color(rgb(color))
 }
 
+pub fn toast_spinner_icon(frame: usize, size: f32, color: u32) -> Svg {
+    let path = match frame % 12 {
+        0 => "icons/toast-spinner-0.svg",
+        1 => "icons/toast-spinner-1.svg",
+        2 => "icons/toast-spinner-2.svg",
+        3 => "icons/toast-spinner-3.svg",
+        4 => "icons/toast-spinner-4.svg",
+        5 => "icons/toast-spinner-5.svg",
+        6 => "icons/toast-spinner-6.svg",
+        7 => "icons/toast-spinner-7.svg",
+        8 => "icons/toast-spinner-8.svg",
+        9 => "icons/toast-spinner-9.svg",
+        10 => "icons/toast-spinner-10.svg",
+        _ => "icons/toast-spinner-11.svg",
+    };
+    icon(path, size, color)
+}
+
 fn svg_data(path: &str) -> Option<&'static str> {
     match path {
         "icons/undo.svg" => Some(
@@ -121,6 +139,51 @@ fn svg_data(path: &str) -> Option<&'static str> {
         ),
         "icons/code.svg" => Some(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg>"#,
+        ),
+        "icons/toast-success.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M8 12.3l2.6 2.6 5.4-5.6"/></svg>"#,
+        ),
+        "icons/toast-error.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M15 9l-6 6M9 9l6 6"/></svg>"#,
+        ),
+        "icons/toast-info.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M12 11.5v5"/><circle cx="12" cy="8" r="0.8" fill="currentColor"/></svg>"#,
+        ),
+        "icons/toast-spinner-0.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(0 18 18)"/></g></svg>"#,
+        ),
+        "icons/toast-spinner-1.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(30 18 18)"/></g></svg>"#,
+        ),
+        "icons/toast-spinner-2.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(60 18 18)"/></g></svg>"#,
+        ),
+        "icons/toast-spinner-3.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(90 18 18)"/></g></svg>"#,
+        ),
+        "icons/toast-spinner-4.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(120 18 18)"/></g></svg>"#,
+        ),
+        "icons/toast-spinner-5.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(150 18 18)"/></g></svg>"#,
+        ),
+        "icons/toast-spinner-6.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(180 18 18)"/></g></svg>"#,
+        ),
+        "icons/toast-spinner-7.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(210 18 18)"/></g></svg>"#,
+        ),
+        "icons/toast-spinner-8.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(240 18 18)"/></g></svg>"#,
+        ),
+        "icons/toast-spinner-9.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(270 18 18)"/></g></svg>"#,
+        ),
+        "icons/toast-spinner-10.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(300 18 18)"/></g></svg>"#,
+        ),
+        "icons/toast-spinner-11.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(330 18 18)"/></g></svg>"#,
         ),
         _ => None,
     }
