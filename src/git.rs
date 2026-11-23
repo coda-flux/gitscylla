@@ -492,15 +492,33 @@ pub fn discard_all_changes(root: &str) -> Result<String, String> {
         return Err("Reopen the repository before discarding changes.".into());
     }
     guard_history_operation(root)?;
+    // Keep paths ignored by the current rules protected during cleanup, even
+    // when restoring tracked files changes those rules.
+    let (ignored, _) = git_bytes(root, &[
+        "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z",
+    ])?;
+    let mut clean_args = vec![OsString::from("clean"), OsString::from("-fd")];
+    for path in ignored.split(|&byte| byte == 0).filter(|path| !path.is_empty()) {
+        let mut pattern = vec![b'/'];
+        for &byte in path {
+            if matches!(byte, b'*' | b'?' | b'[' | b']' | b'\\' | b' ') {
+                pattern.push(b'\\');
+            }
+            pattern.push(byte);
+        }
+        clean_args.push(OsString::from("-e"));
+        clean_args.push(os_string_from_git_path(pattern)?);
+    }
     let discard_error = |error| format!("Could not discard tracked changes: {error}");
-    if staged_review_head(root)?.is_some() {
-        guard_reset_obstructions(root, "HEAD", true).map_err(discard_error)?;
+    if let Some(head) = staged_review_head(root)? {
+        guard_reset_obstructions(root, &head, true).map_err(discard_error)?;
         run(root, &["reset", "--hard", "--no-recurse-submodules", "HEAD"]).map_err(discard_error)?;
     } else {
         discard_unborn_changes(root).map_err(discard_error)?;
     }
-    run(root, &["clean", "-fd"])
-        .map_err(|error| format!("Tracked changes were discarded. Cleanup failed: {error}"))
+    let (stdout, stderr) = git_bytes_with_index(root, &clean_args, None)
+        .map_err(|error| format!("Tracked changes were discarded. Cleanup failed: {error}"))?;
+    Ok(String::from_utf8_lossy(if stdout.is_empty() { &stderr } else { &stdout }).into_owned())
 }
 
 pub fn guard_reset_obstructions(root: &str, target: &str, ignored_only: bool) -> Result<(), String> {
@@ -761,7 +779,8 @@ pub fn is_own_git_repo_root(path: &str) -> bool {
 }
 
 pub fn current_branch(root: &str) -> Option<String> {
-    let (name, _) = git_output(root, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+    let (name, _) = git_bytes(root, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
+    let name = std::str::from_utf8(&name).ok()?;
     Some(name.strip_suffix('\n')?.strip_prefix("refs/heads/")?.to_owned())
 }
 
@@ -1468,12 +1487,12 @@ pub fn remote_url(root: &str, remote: &str) -> String {
 }
 
 fn load_ignored_files(root: &str) -> Vec<String> {
-    let Ok((out, _)) = git_output(root, &["status", "--porcelain=v1", "-z", "--ignored=matching", "--no-renames"]) else {
+    let Ok((out, _)) = git_bytes(root, &["status", "--porcelain=v1", "-z", "--ignored=matching", "--no-renames"]) else {
         return vec![];
     };
-    out.split('\0')
+    out.split(|&byte| byte == 0)
         .filter_map(|entry| {
-            let path = entry.strip_prefix("!! ")?;
+            let path = std::str::from_utf8(entry.strip_prefix(b"!! ")?).ok()?;
             (!path.is_empty()).then(|| path.to_string())
         })
         .collect()
@@ -2085,7 +2104,7 @@ pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
     if Path::new(root).canonicalize().ok()? != Path::new(top.strip_suffix('\n')?).canonicalize().ok()? {
         return None;
     }
-    let status = run_silent(&["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--branch"])?;
+    let status = run_silent(&["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none", "--branch"])?;
     let refs = run_silent(&[
         "for-each-ref",
         "--format=%(refname):%(objectname)",
@@ -2932,6 +2951,7 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
     if run(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
         args.push("HEAD");
     }
+    args.push("--");
     let (log, _) = git_output(root, &args)?;
     let fields: Vec<_> = log.split_terminator('\0').collect();
     if fields.len() % 13 != 0 {
@@ -2997,7 +3017,7 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
     let (commits, has_more_commits) = history(&root, limit)?;
     // File actions use a single literal path. Show both sides of a rename
     // so the staged deletion can be reviewed and unstaged independently.
-    let (status, _) = git_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall", "--no-renames"])?;
+    let (status, _) = git_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none"])?;
     let (mut files, non_utf8_changes) = parse_worktree_status(&status);
     let ignored_files = load_ignored_files(&root);
     for empty_dir in find_empty_untracked_dirs(&root, &ignored_files) {
@@ -3009,12 +3029,12 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
             });
         }
     }
-    let lines = |args: &[&str]| {
-        run(&root, args)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect::<Vec<_>>()
+    let lines = |args: &[&str]| -> Result<Vec<String>, String> {
+        let (stdout, _) = git_bytes(&root, args)?;
+        Ok(stdout.split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .filter_map(|line| std::str::from_utf8(line).ok().map(str::to_owned))
+            .collect())
     };
     let (stashes, stash_ids) = stash_entries(&root)?;
     Ok(Repo {
@@ -3025,15 +3045,15 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
         has_more_commits,
         files,
         non_utf8_changes,
-        branches: lines(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"]),
-        remote_branches: lines(&["for-each-ref", "--format=%(refname:lstrip=2)%09%(symref)", "refs/remotes"])
+        branches: lines(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])?,
+        remote_branches: lines(&["for-each-ref", "--format=%(refname:lstrip=2)%09%(symref)", "refs/remotes"])?
             .into_iter()
             .filter_map(|entry| entry.strip_suffix('\t').map(str::to_owned))
             .filter(|branch| branch.contains('/'))
             .collect(),
         ahead_behind: load_ahead_behind(&root),
-        remotes: lines(&["remote", "-v"]),
-        tags: lines(&["tag", "--list"]),
+        remotes: lines(&["remote", "-v"])?,
+        tags: lines(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/tags"])?,
         stashes,
         stash_ids,
         worktrees: parse_worktrees(&root),
@@ -4592,6 +4612,31 @@ exit 1
         assert_eq!(stats.get("café.txt"), Some(&(1, 0)));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_uses_ignore_rules_from_before_the_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let ignore = dir.path().join(".gitignore");
+        std::fs::write(&ignore, "# Base rules\n").unwrap();
+        run(root, &["add", "--", ".gitignore"]).unwrap();
+        run(root, &[
+            "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-m", "base",
+        ]).unwrap();
+        std::fs::write(&ignore, "/local.env\n").unwrap();
+        let ignored = dir.path().join("local.env");
+        let untracked = dir.path().join("scratch");
+        std::fs::write(&ignored, "keep").unwrap();
+        std::fs::write(&untracked, "discard").unwrap();
+
+        discard_all_changes(root).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "# Base rules\n");
+        assert_eq!(std::fs::read_to_string(&ignored).unwrap(), "keep");
+        assert!(!untracked.exists());
     }
 
     #[test]

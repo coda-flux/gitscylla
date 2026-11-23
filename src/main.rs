@@ -132,27 +132,6 @@ pub(crate) fn clone_repo_folder_name(source: &str) -> String {
         last.into()
     }
 }
-pub(crate) fn delete_orig_files_in_dir(root: &std::path::Path) -> usize {
-    let mut removed = 0;
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.file_name().is_some_and(|n| n == ".git") {
-            continue;
-        }
-        if path.is_dir() {
-            removed += delete_orig_files_in_dir(&path);
-        } else if path.extension().is_some_and(|e| e == "orig")
-            && std::fs::remove_file(&path).is_ok()
-        {
-            removed += 1;
-        }
-    }
-    removed
-}
-
 pub(crate) fn git_difftool_name(tool: &str) -> Option<&'static str> {
     match tool {
         "Visual Studio Code" => Some("vscode"),
@@ -2867,6 +2846,14 @@ impl App {
                 }
             });
             let is_commit = label == "Commit";
+            if is_commit && (reload_failed || r.is_ok()) {
+                if self.draft_before_amend.is_some() {
+                    self.cancel_amend();
+                } else {
+                    self.summary.clear();
+                    self.description.clear();
+                }
+            }
             let should_push_now = is_commit && std::mem::take(&mut self.push_after_commit);
             let log_detail = match &r {
                 Ok((out, _)) => out.trim().lines().next().unwrap_or("Done").to_string(),
@@ -2916,14 +2903,6 @@ impl App {
                         out.trim().into()
                     };
                     self.error = false;
-                    if label == "Commit" {
-                        if self.draft_before_amend.is_some() {
-                            self.cancel_amend();
-                        } else {
-                            self.summary.clear();
-                            self.description.clear();
-                        }
-                    }
                     if let Some(repo) = repo {
                         if self.repo.root != repo.root {
                             self.cancel_amend();
@@ -2987,13 +2966,6 @@ impl App {
                                 self.pending_intent_after_add_remote.take()
                             {
                                 self.open_set_upstream_prompt(&branch, intent);
-                            }
-                        } else if self.session.preferences.delete_orig_files
-                            && matches!(label.as_str(), "Merge" | "Resolve conflict")
-                        {
-                            let removed = delete_orig_files_in_dir(std::path::Path::new(&self.repo.root));
-                            if removed > 0 {
-                                self.notice = format!("{label} · Cleaned {removed} .orig file(s)");
                             }
                         } else if self.session.preferences.auto_update_submodules
                             && !self.repo.submodules.is_empty()
@@ -3078,7 +3050,7 @@ impl App {
                     self.notice = if is_commit && !reload_failed { "Commit failed".into() } else { e };
                     self.error = true;
                     // A failed merge may still have created conflicts in the worktree.
-                    if self.real() {
+                    if self.real() && git::is_own_git_repo_root(&self.repo.root) {
                         let limit = self.repo.commits.len().max(git::HISTORY_PAGE_SIZE);
                         if let Ok(repo) = git::load_with_history(&self.repo.root, limit) {
                             if self.repo.root != repo.root {
@@ -5392,24 +5364,5 @@ mod app_tests {
         assert_eq!(clone_repo_folder_name("git@github.com:org/project.git"), "project");
         assert_eq!(clone_repo_folder_name("/tmp/local-repo/"), "local-repo");
         assert_eq!(clone_repo_folder_name(""), "repository");
-    }
-
-    #[test]
-    fn deletes_orig_files_skipping_git_dir() {
-        let dir = std::env::temp_dir().join(format!("gitscylla-orig-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("a.rs.orig"), "backup").unwrap();
-        std::fs::write(dir.join("sub/b.py.orig"), "backup").unwrap();
-        std::fs::write(dir.join(".git/keep.orig"), "internal").unwrap();
-        std::fs::write(dir.join("keep.rs"), "code").unwrap();
-        let removed = delete_orig_files_in_dir(&dir);
-        assert_eq!(removed, 2);
-        assert!(!dir.join("a.rs.orig").exists());
-        assert!(!dir.join("sub/b.py.orig").exists());
-        assert!(dir.join(".git/keep.orig").exists());
-        assert!(dir.join("keep.rs").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
