@@ -398,12 +398,15 @@ impl App {
                 )
             })
             .collect();
+        let tab_bar_h = self.session.preferences.ui_metrics.tab_bar_h;
+        let toolbar_h = self.session.preferences.ui_metrics.toolbar_h;
+        let toolbar_font = self.session.preferences.ui_metrics.toolbar_font;
         let tab_bar_bg = 0x1e222a;
         let launchpad_active = self.tab == "Launchpad" && !self.settings;
         let tabs = div()
             .flex()
             .items_end()
-            .h(px(38.))
+            .h(px(tab_bar_h))
             .flex_shrink_0()
             .pl(px(76.))
             .pr_3()
@@ -733,7 +736,7 @@ impl App {
                 }))
                 .child(
                     label(title, if enabled { TEXT } else { MUTED })
-                        .text_size(px(10.5))
+                        .text_size(px(toolbar_font))
                         .whitespace_nowrap(),
                 )
                 .child(icons::icon(
@@ -753,9 +756,9 @@ impl App {
         if !self.settings && self.tab != "Launchpad" {
             bar = bar.child(
                 row()
-                    .h(px(48.))
+                    .h(px(toolbar_h))
                     .bg(rgb(HEADER))
-                    .px_3()
+                    .px(px(self.session.preferences.ui_metrics.panel_pad))
                     .gap_1()
                     .child(
                         column()
@@ -1338,7 +1341,7 @@ impl App {
                                             let target_dbl = target.clone();
                                             let target_rclick = target.clone();
                                             row()
-                                                .h(px(26.))
+                                                .h(px(self.session.preferences.ui_metrics.sidebar_row_h))
                                                 .w_full()
                                                 .flex_shrink_0()
                                                 .pl_2()
@@ -1687,8 +1690,9 @@ impl App {
                 let (rows, max_lanes) = compute_graph_lanes(&self.repo.commits);
                 std::rc::Rc::new(GraphCache { rows, max_lanes })
             });
+        let m = self.session.preferences.ui_metrics.clone();
         let max_lanes = graph_cache.max_lanes;
-        let lane_step: f32 = 16.;
+        let lane_step: f32 = m.graph_lane_step;
         let auto_graph_w: f32 = (56. + max_lanes.max(2) as f32 * lane_step).max(88.);
         let graph_w: f32 = if self.session.preferences.graph_col_width > 0.0 {
             self.session.preferences.graph_col_width.clamp(72., 320.)
@@ -1699,7 +1703,10 @@ impl App {
         let author_w: f32 = self.session.preferences.author_col_width.clamp(70., 280.);
         let date_w: f32 = self.session.preferences.date_col_width.clamp(70., 260.);
         let sha_w: f32 = self.session.preferences.sha_col_width.clamp(56., 160.);
-        let row_h: f32 = 26.;
+        let row_h: f32 = m.graph_row_h;
+        let node_sz: f32 = m.graph_node_size;
+        let subject_font: f32 = m.commit_subject_font;
+        let meta_font: f32 = m.commit_meta_font;
         let mid_y: f32 = row_h / 2.;
         let lane_x = move |lane: usize| 28. + lane.min(7) as f32 * lane_step;
 
@@ -1733,7 +1740,7 @@ impl App {
             }
         };
         let mut title = row()
-            .h(px(25.))
+            .h(px(m.graph_header_h))
             .flex_shrink_0()
             .bg(rgb(PANEL))
             .border_b_1()
@@ -2304,7 +2311,7 @@ impl App {
                                 .bg(rgb(node_color))
                         } else if is_root {
                             div()
-                                .size(px(18.))
+                                .size(px(node_sz))
                                 .rounded_full()
                                 .border_2()
                                 .border_color(rgb(node_color))
@@ -2312,7 +2319,7 @@ impl App {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(div().size(px(5.)).rounded_full().bg(rgb(TEXT)))
+                                .child(div().size(px((node_sz * 0.28).max(4.))).rounded_full().bg(rgb(TEXT)))
                         } else {
                             let avatar_seed = if !commit.author_email.is_empty() {
                                 commit.author_email.as_str()
@@ -2320,7 +2327,7 @@ impl App {
                                 commit.author.as_str()
                             };
                             div()
-                                .size(px(18.))
+                                .size(px(node_sz))
                                 .rounded_full()
                                 .overflow_hidden()
                                 .border_2()
@@ -2329,14 +2336,15 @@ impl App {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(identicon_avatar(avatar_seed, 14., true))
+                                .child(identicon_avatar(avatar_seed, (node_sz - 4.).max(8.), true))
                         };
+                        let hit_sz = (node_sz + 2.).max(20.);
                         let node_el = div()
                             .id(("graph-node", index))
                             .absolute()
-                            .left(px(node_x - 10.))
-                            .top(px(mid_y - 10.))
-                            .size(px(20.))
+                            .left(px(node_x - hit_sz / 2.))
+                            .top(px(mid_y - hit_sz / 2.))
+                            .size(px(hit_sz))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2543,13 +2551,13 @@ impl App {
                                         commit.subject.clone(),
                                         if commit.parents.len() > 1 { 0xa8b0be } else { TEXT },
                                     )
-                                        .text_size(px(12. * app.zoom_scale()))
+                                        .text_size(px(subject_font * app.zoom_scale()))
                                         .whitespace_nowrap(),
                                 )
                                 .when(!body_preview.is_empty(), |r| {
                                     r.child(
                                         label(body_preview, MUTED)
-                                            .text_size(px(11. * app.zoom_scale()))
+                                            .text_size(px(meta_font * app.zoom_scale()))
                                             .truncate(),
                                     )
                                 }),
@@ -2622,7 +2630,7 @@ impl App {
                                             .w(px(author_w + 3.))
                                             .flex_shrink_0()
                                             .pl_2()
-                                            .text_size(px(11.))
+                                            .text_size(px(meta_font * app.zoom_scale()))
                                             .truncate(),
                                     );
                                 }
@@ -2632,7 +2640,7 @@ impl App {
                                             .w(px(date_w + 3.))
                                             .flex_shrink_0()
                                             .pl_2()
-                                            .text_size(px(11.))
+                                            .text_size(px(meta_font * app.zoom_scale()))
                                             .truncate(),
                                     );
                                 }
@@ -2644,7 +2652,7 @@ impl App {
                                             .flex_shrink_0()
                                             .pl_2()
                                             .font_family("Menlo")
-                                            .text_size(px(11.)),
+                                            .text_size(px(meta_font * app.zoom_scale())),
                                     );
                                 }
                             }
@@ -3803,7 +3811,7 @@ impl App {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .px_3()
+                    .px(px(self.session.preferences.ui_metrics.panel_pad))
                     .child(
                         gpui::canvas(
                             {
@@ -3874,7 +3882,7 @@ impl App {
                         pane
                             .child(
                                 row()
-                                    .h(px(34.))
+                                    .h(px(self.session.preferences.ui_metrics.section_header_h))
                                     .flex_shrink_0()
                                     .border_b_1()
                                     .border_color(rgb(BORDER))
@@ -3968,7 +3976,7 @@ impl App {
                                                         if staged { "wip-s-row" } else { "wip-u-row" },
                                                         index,
                                                     ))
-                                                    .h(px(28.))
+                                                    .h(px(self.session.preferences.ui_metrics.file_row_h))
                                                     .w_full()
                                                     .flex_shrink_0()
                                                     .rounded_sm()
@@ -4270,7 +4278,7 @@ impl App {
                         col.child(
                             pane.child(
                                 row()
-                                    .h(px(34.))
+                                    .h(px(self.session.preferences.ui_metrics.section_header_h))
                                     .flex_shrink_0()
                                     .border_b_1()
                                     .border_color(rgb(BORDER))
@@ -4316,7 +4324,7 @@ impl App {
                                                 let target = full_path.to_string();
                                                 let ctx_target = target.clone();
                                                 row()
-                                                    .h(px(28.))
+                                                    .h(px(self.session.preferences.ui_metrics.file_row_h))
                                                     .w_full()
                                                     .flex_shrink_0()
                                                     .children(Self::tree_indent_guides(depth))
@@ -5233,8 +5241,11 @@ impl App {
                 self.session.preferences.word_wrap,
             ));
         let code_zoom = self.zoom_scale();
-        let code_font = 13.0 * code_zoom;
-        let code_row_h = (19.0 * code_zoom).round().max(12.0);
+        let code_font = self.session.preferences.ui_metrics.diff_font * code_zoom;
+        let code_font_scale = (self.session.preferences.ui_metrics.diff_font / 13.0) * code_zoom;
+        let code_row_h = (self.session.preferences.ui_metrics.diff_line_h * code_zoom)
+            .round()
+            .max(12.0);
         let content = column()
             .id("diff-scroll")
             .flex_1()
@@ -5242,8 +5253,7 @@ impl App {
             .overflow_scroll()
             .track_scroll(&self.diff_scroll)
             .font_family("Menlo")
-            .text_size(px(code_font))
-            .pt_2();
+            .text_size(px(code_font));
         let inspection = self
             .file_inspection
             .as_ref()
@@ -5412,7 +5422,6 @@ impl App {
                     .min_h_0()
                     .font_family("Menlo")
                     .text_size(px(code_font))
-                    .pt_2()
                     .into_any_element()
                 }
                 Ok(lines) => {
@@ -5548,7 +5557,7 @@ impl App {
                 let lines: std::rc::Rc<Vec<String>> =
                     std::rc::Rc::new(text.lines().map(str::to_string).collect());
                 let total_lines = lines.len();
-                let file_num_w = line_num_col_width(total_lines, code_zoom);
+                let file_num_w = line_num_col_width(total_lines, code_font_scale);
                 let show_file_nums = show_nums && self.file_view && self.file_inspection.is_none();
                 gpui::uniform_list(
                     "file-view-list",
@@ -5574,7 +5583,6 @@ impl App {
                                     .h(px(code_row_h))
                                     .w_full()
                                     .overflow_hidden()
-                                    .px_2()
                                     .when(is_search_hit, |r| {
                                         r.border_l_2().border_color(rgb(0xf5c542))
                                     })
@@ -5584,11 +5592,16 @@ impl App {
                                                 .w(px(file_num_w))
                                                 .flex_none()
                                                 .text_right()
-                                                .pr_3()
+                                                .pr_2()
                                                 .whitespace_nowrap()
                                                 .overflow_hidden(),
                                         )
                                     })
+                                    .child(
+                                        div()
+                                            .w(px((10.0 * code_zoom).round().max(8.0)))
+                                            .flex_none(),
+                                    )
                                     .child(
                                         div()
                                             .flex_1()
@@ -5614,7 +5627,6 @@ impl App {
                 .min_h_0()
                 .font_family("Menlo")
                 .text_size(px(code_font))
-                .pt_2()
                 .into_any_element()
             } else {
                 content
@@ -5623,7 +5635,7 @@ impl App {
                             let mut hl_state = syntax::HighlightState::Normal;
                             let text = result.as_ref().unwrap_or_else(|error| error);
                             let line_count = text.lines().count();
-                            let file_num_w = line_num_col_width(line_count, code_zoom);
+                            let file_num_w = line_num_col_width(line_count, code_font_scale);
                             text.lines()
                                 .enumerate()
                                 .map(move |(idx, line)| {
@@ -5635,18 +5647,22 @@ impl App {
                                     );
                                     row()
                                         .min_h(px(code_row_h))
-                                        .px_2()
                                         .when(show_nums && self.file_view && self.file_inspection.is_none(), |r| {
                                             r.child(
                                                 label((idx + 1).to_string(), MUTED)
                                                     .w(px(file_num_w))
                                                     .flex_none()
                                                     .text_right()
-                                                    .pr_3()
+                                                    .pr_2()
                                                     .whitespace_nowrap()
                                                     .overflow_hidden(),
                                             )
                                         })
+                                        .child(
+                                            div()
+                                                .w(px((10.0 * code_zoom).round().max(8.0)))
+                                                .flex_none(),
+                                        )
                                         .child(
                                             div()
                                                 .flex_1()
@@ -5856,17 +5872,17 @@ impl App {
             let list_el = gpui::list(self.comparison_list.clone(), move |index, _, cx| {
                 entity.update(cx, |app, cx| {
                     let z = app.zoom_scale();
+                    let diff_font = app.session.preferences.ui_metrics.diff_font;
                     app.comparison_row(&list_data, index, cx)
                         .w_full()
                         .font_family("Menlo")
-                        .text_size(px(13.0 * z))
+                        .text_size(px(diff_font * z))
                         .into_any_element()
                 })
             })
             .flex_1()
             .h_full()
-            .min_h_0()
-            .pt_2();
+            .min_h_0();
             let cur_top = self.comparison_list.logical_scroll_top().item_ix;
             let active_bucket = if total_rows > 0 {
                 (cur_top * bucket_count / total_rows).min(bucket_count.saturating_sub(1))
@@ -6340,6 +6356,7 @@ impl App {
                                             .flex_1()
                                             .min_w_0()
                                             .min_h_0()
+                                            .pt_2()
                                             .child(
                                                 gpui::canvas(
                                                     |_, _, _| (),
@@ -6644,7 +6661,9 @@ impl App {
             }
         };
         let z = self.zoom_scale();
-        let row_h = (19.0 * z).round().max(12.0);
+        let row_h = (self.session.preferences.ui_metrics.diff_line_h * z)
+            .round()
+            .max(12.0);
         let cell = |value: &ComparisonCell, addition: bool| {
             let stage = value.as_ref().and_then(|(number, _, changed)| {
                 (line_actionable && *changed)
@@ -6678,7 +6697,8 @@ impl App {
                     BACKGROUND
                 }))
                 .when(self.session.preferences.show_line_numbers, |r| {
-                    let num_w = line_num_col_width(data.max_line_no, z);
+                    let font_scale = (self.session.preferences.ui_metrics.diff_font / 13.0) * z;
+                    let num_w = line_num_col_width(data.max_line_no, font_scale);
                     if layout == DiffLayout::Inline {
                         let old_num = old
                             .as_ref()
@@ -7067,7 +7087,9 @@ impl App {
             .flex()
             .min_w_0()
             .cursor(CursorStyle::IBeam)
-            .text_size(px(12.5 * self.zoom_scale()));
+            .text_size(px(
+                self.session.preferences.ui_metrics.commit_input_font * self.zoom_scale(),
+            ));
         container = if multiline {
             container.flex_col().items_start().overflow_y_scroll()
         } else {
@@ -7213,6 +7235,10 @@ impl App {
         }
 
         // 2. Command Palette, dialogs, merge conflict editor, and modals.
+        if self.ui_tuner_open {
+            self.ui_tuner_open = false;
+            return true;
+        }
         if self.palette_open {
             self.palette_open = false;
             self.palette_query.clear();
@@ -9189,7 +9215,7 @@ impl Render for App {
                     .child(self.inspector(cx, px(width)))
                 })
         };
-        let base_font = 13.0 * self.zoom_scale();
+        let base_font = self.session.preferences.ui_metrics.ui_font * self.zoom_scale();
         column()
             .relative()
             .size_full()
@@ -9198,7 +9224,10 @@ impl Render for App {
             .text_size(px(base_font))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::keys))
-            .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, window, cx| {
+                if app.handle_tuner_mouse_move(event, window, cx) {
+                    return;
+                }
                 if let Some((start_x, initial_h, max_h)) = app.dragging_diff_hscroll {
                     if event.pressed_button != Some(gpui::MouseButton::Left) {
                         app.dragging_diff_hscroll = None;
@@ -9450,6 +9479,7 @@ impl Render for App {
                         }
                         cx.notify();
                     }
+                    app.handle_tuner_mouse_up(cx);
                     if app.dragging_text.take().is_some() {
                         cx.notify();
                     }
@@ -9472,9 +9502,9 @@ impl Render for App {
             })
             .child(
                 row()
-                    .h(px(26.))
+                    .h(px(self.session.preferences.ui_metrics.status_bar_h))
                     .flex_shrink_0()
-                    .px_3()
+                    .px(px(self.session.preferences.ui_metrics.panel_pad))
                     .gap_2()
                     .bg(rgb(PANEL))
                     .border_t_1()
@@ -9519,6 +9549,14 @@ impl Render for App {
                             13.,
                             if self.activity_open { TEAL } else { MUTED },
                         )),
+                    )
+                    .child(
+                        simple("status-ui-tuner", "UI", cx, |app| {
+                            app.ui_tuner_open = !app.ui_tuner_open;
+                        })
+                        .px_1p5()
+                        .text_size(px(11.))
+                        .text_color(rgb(if self.ui_tuner_open { TEAL } else { MUTED })),
                     )
                     .child(
                         simple("status-shortcuts", "", cx, |app| {
@@ -9918,6 +9956,9 @@ impl Render for App {
                                 .child(self.tab_context_menu(&menu, cx)),
                         ),
                 )
+            })
+            .when(self.ui_tuner_open, |root| {
+                root.child(self.ui_tuner_popup(cx))
             })
             .when_some(self.modal(cx), |root, modal| {
                 root.child(

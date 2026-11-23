@@ -2378,7 +2378,7 @@ impl App {
 
     pub(crate) fn palette_items(&self) -> Vec<PaletteEntry> {
         let q = self.palette_query.trim().to_lowercase();
-        let actions: [(&'static str, fn(&mut App)); 30] = [
+        let actions: [(&'static str, fn(&mut App)); 31] = [
             ("Fetch All", |app| {
                 let args = PullMode::FetchAll.args(app.session.preferences.auto_prune);
                 app.action("Fetch", &args);
@@ -2445,6 +2445,9 @@ impl App {
             }),
             ("Reopen Closed Tab", Self::reopen_closed_tab),
             ("Open Preferences", Self::open_preferences),
+            ("Customize UI Sizes (Live Sliders)", |app| {
+                app.ui_tuner_open = !app.ui_tuner_open;
+            }),
             ("Open Repository Management", |app| {
                 app.settings = false;
                 app.tab = "Launchpad".into();
@@ -3503,6 +3506,364 @@ impl App {
             );
         }
         col
+    }
+
+    pub(crate) fn handle_tuner_mouse_move(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some((key, left, width)) = self.dragging_slider {
+            if event.pressed_button != Some(gpui::MouseButton::Left) {
+                self.dragging_slider = None;
+                self.save();
+                return true;
+            }
+            let (min, max) = key.range();
+            let f = ((f32::from(event.position.x) - left) / width.max(1.0)).clamp(0.0, 1.0);
+            key.set(&mut self.session.preferences.ui_metrics, min + f * (max - min));
+            cx.notify();
+            return true;
+        }
+        if let Some((smx, smy, ix, iy)) = self.dragging_tuner_move {
+            if event.pressed_button != Some(gpui::MouseButton::Left) {
+                self.dragging_tuner_move = None;
+                return true;
+            }
+            let win_w = f32::from(window.viewport_size().width);
+            let win_h = f32::from(window.viewport_size().height);
+            self.ui_tuner_pos = (
+                (ix + f32::from(event.position.x) - smx).clamp(8., (win_w - 120.).max(8.)),
+                (iy + f32::from(event.position.y) - smy).clamp(36., (win_h - 60.).max(36.)),
+            );
+            cx.notify();
+            return true;
+        }
+        if let Some((smx, smy, iw, ih)) = self.dragging_tuner_resize {
+            if event.pressed_button != Some(gpui::MouseButton::Left) {
+                self.dragging_tuner_resize = None;
+                return true;
+            }
+            self.ui_tuner_size = (
+                (iw + f32::from(event.position.x) - smx).clamp(280., 680.),
+                (ih + f32::from(event.position.y) - smy).clamp(220., 800.),
+            );
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn handle_tuner_mouse_up(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut handled = false;
+        if self.dragging_slider.take().is_some() {
+            self.save();
+            handled = true;
+        }
+        if self.dragging_tuner_move.take().is_some()
+            || self.dragging_tuner_resize.take().is_some()
+        {
+            handled = true;
+        }
+        if handled {
+            cx.notify();
+        }
+        handled
+    }
+
+    pub(crate) fn ui_tuner_popup(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let (x, y) = self.ui_tuner_pos;
+        let (w, h) = self.ui_tuner_size;
+        let metrics = &self.session.preferences.ui_metrics;
+        let groups: &[(&str, &[crate::UiMetricKey])] = &[
+            (
+                "Typography",
+                &[
+                    crate::UiMetricKey::UiFont,
+                    crate::UiMetricKey::CommitSubjectFont,
+                    crate::UiMetricKey::CommitMetaFont,
+                    crate::UiMetricKey::DiffFont,
+                    crate::UiMetricKey::ToolbarFont,
+                    crate::UiMetricKey::CommitInputFont,
+                ],
+            ),
+            (
+                "Commit Graph",
+                &[
+                    crate::UiMetricKey::GraphRowH,
+                    crate::UiMetricKey::GraphNodeSize,
+                    crate::UiMetricKey::GraphLaneStep,
+                    crate::UiMetricKey::GraphHeaderH,
+                ],
+            ),
+            (
+                "Layout & Chrome",
+                &[
+                    crate::UiMetricKey::TabBarH,
+                    crate::UiMetricKey::ToolbarH,
+                    crate::UiMetricKey::StatusBarH,
+                    crate::UiMetricKey::SidebarRowH,
+                    crate::UiMetricKey::FileRowH,
+                ],
+            ),
+            (
+                "Spacing & Padding",
+                &[
+                    crate::UiMetricKey::SectionHeaderH,
+                    crate::UiMetricKey::PanelPad,
+                    crate::UiMetricKey::DiffLineH,
+                ],
+            ),
+        ];
+
+        let mut list = column().flex_1().min_h_0().id("ui-tuner-scroll").overflow_y_scroll().px_3().py_2().gap_3();
+        let mut slider_idx = 0usize;
+        for (group_title, keys) in groups {
+            let mut sec = column().gap_2().child(
+                label((*group_title).to_uppercase(), TEAL)
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD),
+            );
+            for &key in *keys {
+                let idx = slider_idx;
+                slider_idx += 1;
+                let val = key.get(metrics);
+                let def = key.default_val();
+                let (min, max) = key.range();
+                let frac = ((val - min) / (max - min).max(0.001)).clamp(0.0, 1.0);
+                let is_custom = (val - def).abs() > 0.05;
+                let track_bounds = std::rc::Rc::new(std::cell::Cell::new((0.0_f32, 240.0_f32)));
+                let tb_measure = track_bounds.clone();
+                let tb_click = track_bounds.clone();
+                let val_text = if (val.fract()).abs() < 0.05 {
+                    format!("{}px", val.round() as i32)
+                } else {
+                    format!("{val:.1}px")
+                };
+                sec = sec.child(
+                    column()
+                        .gap(px(4.))
+                        .child(
+                            row()
+                                .justify_between()
+                                .child(label(key.label(), TEXT).text_size(px(11.5)))
+                                .child(
+                                    row()
+                                        .gap_1p5()
+                                        .child(
+                                            label(val_text, if is_custom { TEAL } else { MUTED })
+                                                .font_family("Menlo")
+                                                .text_size(px(11.)),
+                                        )
+                                        .when(is_custom, |r| {
+                                            r.child(
+                                                simple(("tuner-reset", idx), "↺", cx, move |app| {
+                                                    key.set(
+                                                        &mut app.session.preferences.ui_metrics,
+                                                        def,
+                                                    );
+                                                    app.save();
+                                                })
+                                                .min_h(px(16.))
+                                                .h(px(16.))
+                                                .px_1()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(MUTED)),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            gpui::div()
+                                .id(("tuner-slider", idx))
+                                .relative()
+                                .h(px(16.))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let (left, width) = tb_click.get();
+                                        let w_safe = width.max(1.0);
+                                        let f = ((f32::from(ev.position.x) - left) / w_safe)
+                                            .clamp(0.0, 1.0);
+                                        key.set(
+                                            &mut app.session.preferences.ui_metrics,
+                                            min + f * (max - min),
+                                        );
+                                        app.dragging_slider = Some((key, left, w_safe));
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    gpui::canvas(
+                                        move |bounds, _, _| {
+                                            tb_measure.set((
+                                                f32::from(bounds.origin.x),
+                                                f32::from(bounds.size.width),
+                                            ));
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(4.))
+                                        .rounded_full()
+                                        .bg(rgb(0x2c3342))
+                                        .child(
+                                            gpui::div()
+                                                .h_full()
+                                                .w(gpui::relative(frac))
+                                                .rounded_full()
+                                                .bg(rgb(TEAL)),
+                                        ),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .absolute()
+                                        .left(gpui::relative(frac))
+                                        .ml(px(-6.))
+                                        .size(px(12.))
+                                        .rounded_full()
+                                        .bg(rgb(0xe8eef8))
+                                        .border_2()
+                                        .border_color(rgb(TEAL)),
+                                ),
+                        ),
+                );
+            }
+            list = list.child(sec);
+        }
+
+        gpui::div()
+            .id("ui-tuner-popup")
+            .occlude()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .h(px(h))
+            .flex()
+            .flex_col()
+            .bg(rgb(0x1b2029))
+            .border_1()
+            .border_color(rgb(0x414b5e))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, window, cx| {
+                app.handle_tuner_mouse_move(event, window, cx);
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    app.handle_tuner_mouse_up(cx);
+                }),
+            )
+            .on_scroll_wheel(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                row()
+                    .id("ui-tuner-header")
+                    .h(px(34.))
+                    .flex_shrink_0()
+                    .px_3()
+                    .gap_2()
+                    .bg(rgb(0x232936))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .cursor(gpui::CursorStyle::OpenHand)
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            app.dragging_tuner_move = Some((
+                                f32::from(ev.position.x),
+                                f32::from(ev.position.y),
+                                x,
+                                y,
+                            ));
+                            cx.notify();
+                        }),
+                    )
+                    .child(label("UI Size Tuner", TEXT).text_size(px(12.5)))
+                    .child(spacer())
+                    .child(outlined(
+                        simple("ui-tuner-reset-all", "Reset All", cx, |app| {
+                            app.session.preferences.ui_metrics = crate::UiMetrics::default();
+                            app.save();
+                        })
+                        .min_h(px(20.))
+                        .h(px(20.))
+                        .px_2()
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED)),
+                        false,
+                    ))
+                    .child(
+                        simple("ui-tuner-close", "×", cx, |app| {
+                            app.ui_tuner_open = false;
+                        })
+                        .min_h(px(20.))
+                        .h(px(20.))
+                        .px_1p5()
+                        .text_size(px(14.))
+                        .text_color(rgb(MUTED)),
+                    ),
+            )
+            .child(list)
+            .child(
+                row()
+                    .h(px(18.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .bg(rgb(0x181c24))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        label("Drag title to move · Drag corner to resize", MUTED)
+                            .text_size(px(10.)),
+                    )
+                    .child(spacer())
+                    .child(
+                        gpui::div()
+                            .id("ui-tuner-resize-grip")
+                            .size(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor(gpui::CursorStyle::ResizeUpLeftDownRight)
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child("◢")
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    app.dragging_tuner_resize = Some((
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                        w,
+                                        h,
+                                    ));
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            )
     }
 
     pub(crate) fn file_context_menu(

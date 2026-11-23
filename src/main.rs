@@ -269,6 +269,214 @@ fn default_staged_h() -> f32 {
     160.0
 }
 
+fn default_ui_font() -> f32 { 13.0 }
+fn default_commit_subject_font() -> f32 { 12.0 }
+fn default_commit_meta_font() -> f32 { 11.0 }
+fn default_diff_font() -> f32 { 13.0 }
+fn default_toolbar_font() -> f32 { 10.5 }
+fn default_commit_input_font() -> f32 { 12.5 }
+fn default_graph_row_h() -> f32 { 26.0 }
+fn default_graph_node_size() -> f32 { 18.0 }
+fn default_graph_lane_step() -> f32 { 16.0 }
+fn default_graph_header_h() -> f32 { 25.0 }
+fn default_tab_bar_h() -> f32 { 38.0 }
+fn default_toolbar_h() -> f32 { 48.0 }
+fn default_status_bar_h() -> f32 { 26.0 }
+fn default_sidebar_row_h() -> f32 { 26.0 }
+fn default_file_row_h() -> f32 { 28.0 }
+fn default_section_header_h() -> f32 { 34.0 }
+fn default_panel_pad() -> f32 { 12.0 }
+fn default_diff_line_h() -> f32 { 19.0 }
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct UiMetrics {
+    #[serde(default = "default_ui_font")]
+    pub(crate) ui_font: f32,
+    #[serde(default = "default_commit_subject_font")]
+    pub(crate) commit_subject_font: f32,
+    #[serde(default = "default_commit_meta_font")]
+    pub(crate) commit_meta_font: f32,
+    #[serde(default = "default_diff_font")]
+    pub(crate) diff_font: f32,
+    #[serde(default = "default_toolbar_font")]
+    pub(crate) toolbar_font: f32,
+    #[serde(default = "default_commit_input_font")]
+    pub(crate) commit_input_font: f32,
+    #[serde(default = "default_graph_row_h")]
+    pub(crate) graph_row_h: f32,
+    #[serde(default = "default_graph_node_size")]
+    pub(crate) graph_node_size: f32,
+    #[serde(default = "default_graph_lane_step")]
+    pub(crate) graph_lane_step: f32,
+    #[serde(default = "default_graph_header_h")]
+    pub(crate) graph_header_h: f32,
+    #[serde(default = "default_tab_bar_h")]
+    pub(crate) tab_bar_h: f32,
+    #[serde(default = "default_toolbar_h")]
+    pub(crate) toolbar_h: f32,
+    #[serde(default = "default_status_bar_h")]
+    pub(crate) status_bar_h: f32,
+    #[serde(default = "default_sidebar_row_h")]
+    pub(crate) sidebar_row_h: f32,
+    #[serde(default = "default_file_row_h")]
+    pub(crate) file_row_h: f32,
+    #[serde(default = "default_section_header_h")]
+    pub(crate) section_header_h: f32,
+    #[serde(default = "default_panel_pad")]
+    pub(crate) panel_pad: f32,
+    #[serde(default = "default_diff_line_h")]
+    pub(crate) diff_line_h: f32,
+}
+
+impl Default for UiMetrics {
+    fn default() -> Self {
+        Self {
+            ui_font: default_ui_font(),
+            commit_subject_font: default_commit_subject_font(),
+            commit_meta_font: default_commit_meta_font(),
+            diff_font: default_diff_font(),
+            toolbar_font: default_toolbar_font(),
+            commit_input_font: default_commit_input_font(),
+            graph_row_h: default_graph_row_h(),
+            graph_node_size: default_graph_node_size(),
+            graph_lane_step: default_graph_lane_step(),
+            graph_header_h: default_graph_header_h(),
+            tab_bar_h: default_tab_bar_h(),
+            toolbar_h: default_toolbar_h(),
+            status_bar_h: default_status_bar_h(),
+            sidebar_row_h: default_sidebar_row_h(),
+            file_row_h: default_file_row_h(),
+            section_header_h: default_section_header_h(),
+            panel_pad: default_panel_pad(),
+            diff_line_h: default_diff_line_h(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiMetricKey {
+    UiFont,
+    CommitSubjectFont,
+    CommitMetaFont,
+    DiffFont,
+    ToolbarFont,
+    CommitInputFont,
+    GraphRowH,
+    GraphNodeSize,
+    GraphLaneStep,
+    GraphHeaderH,
+    TabBarH,
+    ToolbarH,
+    StatusBarH,
+    SidebarRowH,
+    FileRowH,
+    SectionHeaderH,
+    PanelPad,
+    DiffLineH,
+}
+
+impl UiMetricKey {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::UiFont => "Base UI font",
+            Self::CommitSubjectFont => "Commit message font",
+            Self::CommitMetaFont => "Graph metadata & pill font",
+            Self::DiffFont => "Diff & file code font",
+            Self::ToolbarFont => "Toolbar label font",
+            Self::CommitInputFont => "Commit box input font",
+            Self::GraphRowH => "Commit row height",
+            Self::GraphNodeSize => "Graph avatar node size",
+            Self::GraphLaneStep => "Graph lane spacing",
+            Self::GraphHeaderH => "Graph header height",
+            Self::TabBarH => "Tab bar height",
+            Self::ToolbarH => "Toolbar height",
+            Self::StatusBarH => "Status bar height",
+            Self::SidebarRowH => "Sidebar row height",
+            Self::FileRowH => "File list row height",
+            Self::SectionHeaderH => "Pane header height",
+            Self::PanelPad => "Panel horizontal padding",
+            Self::DiffLineH => "Diff & file line height",
+        }
+    }
+
+    pub(crate) fn range(self) -> (f32, f32) {
+        match self {
+            Self::UiFont => (9.0, 18.0),
+            Self::CommitSubjectFont => (9.0, 18.0),
+            Self::CommitMetaFont => (8.5, 16.0),
+            Self::DiffFont => (9.0, 20.0),
+            Self::ToolbarFont => (8.0, 16.0),
+            Self::CommitInputFont => (9.0, 18.0),
+            Self::GraphRowH => (18.0, 44.0),
+            Self::GraphNodeSize => (12.0, 28.0),
+            Self::GraphLaneStep => (10.0, 30.0),
+            Self::GraphHeaderH => (18.0, 42.0),
+            Self::TabBarH => (26.0, 52.0),
+            Self::ToolbarH => (34.0, 68.0),
+            Self::StatusBarH => (18.0, 40.0),
+            Self::SidebarRowH => (18.0, 40.0),
+            Self::FileRowH => (18.0, 42.0),
+            Self::SectionHeaderH => (22.0, 46.0),
+            Self::PanelPad => (4.0, 24.0),
+            Self::DiffLineH => (13.0, 32.0),
+        }
+    }
+
+    pub(crate) fn default_val(self) -> f32 {
+        let d = UiMetrics::default();
+        self.get(&d)
+    }
+
+    pub(crate) fn get(self, m: &UiMetrics) -> f32 {
+        match self {
+            Self::UiFont => m.ui_font,
+            Self::CommitSubjectFont => m.commit_subject_font,
+            Self::CommitMetaFont => m.commit_meta_font,
+            Self::DiffFont => m.diff_font,
+            Self::ToolbarFont => m.toolbar_font,
+            Self::CommitInputFont => m.commit_input_font,
+            Self::GraphRowH => m.graph_row_h,
+            Self::GraphNodeSize => m.graph_node_size,
+            Self::GraphLaneStep => m.graph_lane_step,
+            Self::GraphHeaderH => m.graph_header_h,
+            Self::TabBarH => m.tab_bar_h,
+            Self::ToolbarH => m.toolbar_h,
+            Self::StatusBarH => m.status_bar_h,
+            Self::SidebarRowH => m.sidebar_row_h,
+            Self::FileRowH => m.file_row_h,
+            Self::SectionHeaderH => m.section_header_h,
+            Self::PanelPad => m.panel_pad,
+            Self::DiffLineH => m.diff_line_h,
+        }
+    }
+
+    pub(crate) fn set(self, m: &mut UiMetrics, val: f32) {
+        let (min, max) = self.range();
+        let v = (val * 2.0).round() / 2.0;
+        let v = v.clamp(min, max);
+        match self {
+            Self::UiFont => m.ui_font = v,
+            Self::CommitSubjectFont => m.commit_subject_font = v,
+            Self::CommitMetaFont => m.commit_meta_font = v,
+            Self::DiffFont => m.diff_font = v,
+            Self::ToolbarFont => m.toolbar_font = v,
+            Self::CommitInputFont => m.commit_input_font = v,
+            Self::GraphRowH => m.graph_row_h = v,
+            Self::GraphNodeSize => m.graph_node_size = v,
+            Self::GraphLaneStep => m.graph_lane_step = v,
+            Self::GraphHeaderH => m.graph_header_h = v,
+            Self::TabBarH => m.tab_bar_h = v,
+            Self::ToolbarH => m.toolbar_h = v,
+            Self::StatusBarH => m.status_bar_h = v,
+            Self::SidebarRowH => m.sidebar_row_h = v,
+            Self::FileRowH => m.file_row_h = v,
+            Self::SectionHeaderH => m.section_header_h = v,
+            Self::PanelPad => m.panel_pad = v,
+            Self::DiffLineH => m.diff_line_h = v,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RefContextMenu {
     pub(crate) kind: &'static str,
@@ -445,6 +653,8 @@ pub(crate) struct Preferences {
     pub(crate) ssh_key_path: String,
     #[serde(default)]
     pub(crate) ai: ai::AiConfig,
+    #[serde(default)]
+    pub(crate) ui_metrics: UiMetrics,
 }
 
 impl Default for Preferences {
@@ -492,6 +702,7 @@ impl Default for Preferences {
             staged_height: default_staged_h(),
             ssh_key_path: String::new(),
             ai: ai::AiConfig::default(),
+            ui_metrics: UiMetrics::default(),
         }
     }
 }
@@ -717,6 +928,12 @@ struct App {
     summary_scroll: ScrollHandle,
     description_scroll: ScrollHandle,
     reveal_cursor: std::rc::Rc<std::cell::Cell<bool>>,
+    ui_tuner_open: bool,
+    ui_tuner_pos: (f32, f32),
+    ui_tuner_size: (f32, f32),
+    dragging_tuner_move: Option<(f32, f32, f32, f32)>,
+    dragging_tuner_resize: Option<(f32, f32, f32, f32)>,
+    dragging_slider: Option<(UiMetricKey, f32, f32)>,
     dragging_graph_col: Option<GraphColumn>,
     hover_graph_col: Option<GraphColumn>,
     dragging_diff_ruler: Option<(f32, f32)>,
@@ -889,6 +1106,12 @@ impl App {
             summary_scroll: ScrollHandle::new(),
             description_scroll: ScrollHandle::new(),
             reveal_cursor: std::rc::Rc::new(std::cell::Cell::new(false)),
+            ui_tuner_open: false,
+            ui_tuner_pos: (460.0, 96.0),
+            ui_tuner_size: (360.0, 480.0),
+            dragging_tuner_move: None,
+            dragging_tuner_resize: None,
+            dragging_slider: None,
             dragging_graph_col: None,
             hover_graph_col: None,
             dragging_diff_ruler: None,
