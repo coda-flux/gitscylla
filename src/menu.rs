@@ -18,7 +18,6 @@ actions!(
 );
 
 pub(super) fn install(window: WindowHandle<App>, cx: &mut gpui::App) {
-    on_workspace_action::<Preferences>(window, cx, App::open_preferences);
     on_workspace_action::<OpenRepository>(window, cx, App::pick_open);
     on_workspace_action::<CloneRepository>(window, cx, |app| app.dialog("Clone repository", ""));
     on_workspace_action::<InitializeRepository>(window, cx, App::pick_init);
@@ -27,8 +26,10 @@ pub(super) fn install(window: WindowHandle<App>, cx: &mut gpui::App) {
     on_workspace_action::<ShowCommitGraph>(window, cx, App::working_tree);
     on_workspace_action::<CommandPalette>(window, cx, App::toggle_command_palette);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(move |_: &Minimize, cx| {
-        let _ = window.update(cx, |_, window, _| window.minimize_window());
+    cx.on_action(|_: &Minimize, cx| {
+        if let Some(active) = cx.active_window() {
+            let _ = active.update(cx, |_, window, _| window.minimize_window());
+        }
     });
 
     cx.bind_keys([
@@ -80,7 +81,7 @@ fn on_workspace_action<A: Action>(
 ) {
     cx.on_action(move |_: &A, cx| {
         let _ = window.update(cx, |app, window, cx| {
-            if !app.modal_focus.is_focused(window) {
+            if window.is_window_active() && !app.modal_focus.is_focused(window) {
                 run(app);
                 cx.notify();
             }

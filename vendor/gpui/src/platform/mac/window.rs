@@ -1353,6 +1353,26 @@ impl PlatformWindow for MacWindow {
             .detach();
     }
 
+    fn start_window_move(&self) {
+        let window = self.0.lock().native_window;
+        unsafe {
+            let app = NSApplication::sharedApplication(nil);
+            let event: id = msg_send![app, currentEvent];
+            if event != nil {
+                let _: () = msg_send![window, performWindowDragWithEvent: event];
+            }
+        }
+    }
+
+    fn restore_and_save_window_frame(&self, name: &str) {
+        let window = self.0.lock().native_window;
+        unsafe {
+            let name = NSString::alloc(nil).init_str(name).autorelease();
+            let _: BOOL = msg_send![window, setFrameUsingName: name];
+            let _: BOOL = msg_send![window, setFrameAutosaveName: name];
+        }
+    }
+
     fn toggle_fullscreen(&self) {
         let this = self.0.lock();
         let window = this.native_window;

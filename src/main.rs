@@ -3,6 +3,7 @@ mod git;
 mod icons;
 mod menu;
 mod panels;
+mod review;
 mod syntax;
 mod terminal;
 mod workspace;
@@ -4411,7 +4412,12 @@ impl App {
                             Some(warning) => format!("{target}\n\n{warning}"),
                             None => target,
                         };
-                        app.dialog(title, &format!("{heading}\n\n{}", review.trim()));
+                        let text = format!("{heading}\n\n{}", review.trim());
+                        review::with_workspace_fallback(
+                            review::show(title, &text, cx),
+                            &text,
+                            |text| app.dialog(title, text),
+                        );
                     }
                     Err(err) => app.finish_ai_generation(&format!("Could not review {target}"), Some(err)),
                 }
@@ -5024,7 +5030,7 @@ fn main() {
             )
             .expect("open GitScylla window");
         cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
+            if !cx.windows().iter().any(|window| window.downcast::<App>().is_some()) {
                 cx.quit();
             }
         })

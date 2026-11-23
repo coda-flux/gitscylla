@@ -1747,11 +1747,18 @@ impl Window {
         self.platform_window.show_window_menu(position)
     }
 
-    /// Tells the compositor to take control of window movement (Wayland and X11)
+    /// Starts a native drag from the current mouse-down event.
     ///
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {
         self.platform_window.start_window_move()
+    }
+
+    /// Restores and automatically saves a macOS window frame under a stable name.
+    #[cfg(target_os = "macos")]
+    pub fn restore_and_save_window_frame(&mut self, name: &str, cx: &mut App) {
+        self.platform_window.restore_and_save_window_frame(name);
+        self.bounds_changed(cx);
     }
 
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)

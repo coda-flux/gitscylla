@@ -30,6 +30,28 @@ pub(crate) fn spacer() -> Div {
     div().flex_1()
 }
 
+fn palette_shortcut_applies(
+    key: &gpui::Keystroke,
+    in_modal: bool,
+    palette_open: bool,
+    dialog_open: bool,
+) -> bool {
+    (key.modifiers.platform || key.modifiers.control)
+        && key.key.eq_ignore_ascii_case("p")
+        && if in_modal { palette_open } else { !dialog_open }
+}
+
+fn titlebar_drag_area(area: Div) -> Div {
+    area.on_mouse_down(gpui::MouseButton::Left, |event, window, cx| {
+        cx.stop_propagation();
+        match event.click_count {
+            1 if !window.is_fullscreen() => window.start_window_move(),
+            2 => window.toggle_fullscreen(),
+            _ => {}
+        }
+    })
+}
+
 pub(crate) fn button(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
@@ -622,7 +644,7 @@ impl App {
                             .child("+"),
                     ),
             )
-            .child(spacer())
+            .child(titlebar_drag_area(spacer().h_full()))
             .child(
                 div()
                     .h_full()
@@ -630,7 +652,7 @@ impl App {
                     .items_center()
                     .gap_2()
                     .child(
-                        row()
+                        titlebar_drag_area(row().h_full())
                             .gap_1p5()
                             .child(
                                 gpui::img("icons/gitscylla.png")
@@ -8371,9 +8393,11 @@ impl App {
     fn keys(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         let in_modal = self.modal_focus.is_focused(window);
+        let palette_shortcut =
+            palette_shortcut_applies(key, in_modal, self.palette_open, self.dialog.is_some());
         if in_modal {
             cx.stop_propagation();
-            if key.key == "escape" {
+            if palette_shortcut || key.key == "escape" {
                 self.dismiss_modal();
                 cx.notify();
                 return;
@@ -8392,6 +8416,12 @@ impl App {
                 }
                 return;
             }
+        }
+        if !in_modal && key.modifiers.control && !key.modifiers.platform && key.key == "`" {
+            self.open_or_toggle_terminal();
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
         if self.editing == Some(Field::Terminal) && self.terminal_open {
             if let Some(pty) = self.terminals.get(self.active_terminal) {
@@ -8442,37 +8472,31 @@ impl App {
                 }
             }
         }
-        if !in_modal && (key.modifiers.platform || key.modifiers.control) {
+        if palette_shortcut {
+            self.toggle_command_palette();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        'shortcut: {
+            if in_modal || !(key.modifiers.platform || key.modifiers.control) {
+                break 'shortcut;
+            }
             match key.key.as_str() {
                 "tab" if key.modifiers.control && !key.modifiers.platform => {
                     self.switch_repo_tab_by_offset(if key.modifiers.shift { -1 } else { 1 });
-                    cx.notify();
-                    return;
                 }
-                "`" if key.modifiers.control && !key.modifiers.platform => {
-                    self.open_or_toggle_terminal();
-                    cx.notify();
-                    return;
-                }
-                "," if self.dialog.is_none() => {
+                "," if key.modifiers.control && self.dialog.is_none() => {
                     self.open_preferences();
-                    cx.notify();
-                    return;
                 }
                 "r" | "R" if self.dialog.is_none() && self.real() => {
                     self.start("Refresh", self.repo.root.clone(), Vec::new(), true);
-                    cx.notify();
-                    return;
                 }
                 "n" | "N" if self.dialog.is_none() && self.editing.is_none() => {
                     self.dialog("Clone repository", "");
-                    cx.notify();
-                    return;
                 }
                 "i" | "I" if self.dialog.is_none() && self.editing.is_none() => {
                     self.pick_init();
-                    cx.notify();
-                    return;
                 }
                 "e" | "E" if key.modifiers.shift && self.dialog.is_none() && self.real() => {
                     let ed = self.session.preferences.external_editor.trim();
@@ -8484,71 +8508,49 @@ impl App {
                         self.notice = format!("Could not open editor: {err}");
                         self.error = true;
                     }
-                    cx.notify();
-                    return;
                 }
                 "j" | "J" if self.editing.is_none() && self.dialog.is_none() => {
                     self.sidebar_collapsed = !self.sidebar_collapsed;
-                    cx.notify();
-                    return;
                 }
                 "k" | "K" if self.editing.is_none() && self.dialog.is_none() => {
                     self.inspector_collapsed = !self.inspector_collapsed;
-                    cx.notify();
-                    return;
                 }
                 "w" | "W" if self.dialog.is_none() && !self.settings => {
                     if !self.file.is_empty() {
                         self.file.clear();
                         self.file_history_state = None;
                         self.blame_lines = None;
-                        cx.notify();
-                        return;
                     } else if self.tab != "Launchpad" && self.real() {
                         let current = self.repo.root.clone();
                         self.close_repo_tab(&current);
-                        cx.notify();
-                        return;
+                    } else {
+                        break 'shortcut;
                     }
                 }
                 "t" | "T" if self.dialog.is_none() && key.modifiers.shift => {
                     self.reopen_closed_tab();
-                    cx.notify();
-                    return;
                 }
                 "t" | "T" if self.dialog.is_none() => {
                     self.settings = false;
                     self.tab = "Launchpad".into();
                     self.refresh_repo_summaries();
-                    cx.notify();
-                    return;
                 }
-                "]" if key.modifiers.shift => {
+                "}" | "]" if key.key == "}" || key.modifiers.shift => {
                     self.switch_repo_tab_by_offset(1);
-                    cx.notify();
-                    return;
                 }
-                "[" if key.modifiers.shift => {
+                "{" | "[" if key.key == "{" || key.modifiers.shift => {
                     self.switch_repo_tab_by_offset(-1);
-                    cx.notify();
-                    return;
                 }
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
                     if self.editing.is_none() && self.dialog.is_none() =>
                 {
-                    if let Ok(n) = key.key.parse::<usize>() {
-                        self.switch_repo_tab_index(n - 1);
-                        cx.notify();
-                        return;
-                    }
+                    self.switch_repo_tab_index(usize::from(key.key.as_bytes()[0] - b'1'));
                 }
                 "enter"
                     if matches!(self.editing, Some(Field::Summary | Field::Description))
                         && self.can_commit() =>
                 {
                     self.commit();
-                    cx.notify();
-                    return;
                 }
                 "enter"
                     if self.editing == Some(Field::StashMessage)
@@ -8568,55 +8570,34 @@ impl App {
                     self.stash_message.clear();
                     self.stash_tab_active = false;
                     self.editing = None;
-                    cx.notify();
-                    return;
                 }
                 "=" | "+" => {
                     self.adjust_zoom(10);
-                    cx.notify();
-                    return;
                 }
                 "-" | "_" => {
                     self.adjust_zoom(-10);
-                    cx.notify();
-                    return;
                 }
                 "0" if self.editing.is_none() => {
                     self.set_zoom(100);
-                    cx.notify();
-                    return;
                 }
                 "o" | "O" if key.modifiers.alt => {
                     self.settings = false;
                     self.tab = "Launchpad".into();
                     self.refresh_repo_summaries();
-                    cx.notify();
-                    return;
                 }
                 "o" | "O" => self.pick_open(),
-                "p" | "P" if self.dialog.is_none() => {
-                    self.toggle_command_palette();
-                    cx.notify();
-                    return;
-                }
                 "b" | "B" => self.dialog("Create branch", ""),
                 "\\" if self.editing.is_none() => {
                     self.sidebar_collapsed = !self.sidebar_collapsed;
-                    cx.notify();
-                    return;
                 }
                 "f" | "F" if key.modifiers.alt => {
                     self.sidebar_collapsed = false;
                     self.editing = Some(Field::Filter);
                     self.cursor = self.ref_filter.len();
                     self.selection_anchor = self.cursor;
-                    cx.notify();
-                    return;
                 }
                 "f" | "F" if key.modifiers.shift => {
                     self.open_grep();
-                    cx.notify();
-                    return;
                 }
                 "f" | "F" => {
                     if !self.file.is_empty() {
@@ -8630,8 +8611,6 @@ impl App {
                         self.cursor = self.commit_search.len();
                         self.selection_anchor = self.cursor;
                     }
-                    cx.notify();
-                    return;
                 }
                 "l" | "L" => {
                     let args = PullMode::FetchAll.args(self.session.preferences.auto_prune);
@@ -8644,8 +8623,11 @@ impl App {
                 "z" | "Z" if self.editing.is_none() && key.modifiers.shift => self.perform_redo(),
                 "z" | "Z" if self.editing.is_none() => self.perform_undo(),
                 "enter" if self.can_commit() => self.commit(),
-                _ => {}
+                _ => break 'shortcut,
             }
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
         if !in_modal
             && key.modifiers.alt
@@ -8657,11 +8639,13 @@ impl App {
             match key.key.as_str() {
                 "down" if !self.file.is_empty() => {
                     self.jump_diff_hunk(true);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 "up" if !self.file.is_empty() => {
                     self.jump_diff_hunk(false);
+                    cx.stop_propagation();
                     cx.notify();
                     return;
                 }
@@ -8698,6 +8682,7 @@ impl App {
         }
         if key.key == "escape" {
             if self.handle_escape() {
+                cx.stop_propagation();
                 cx.notify();
             }
             return;
@@ -9520,7 +9505,7 @@ impl App {
         let details = commit_failed
             || matches!(
                 kind,
-                "Details" | "Stash preview" | "Commit review" | "Staged changes review"
+                "Details" | "Stash preview"
             );
         let output_rows = if commit_failed {
             terminal::command_output_rows(&dialog.value)
@@ -10331,6 +10316,12 @@ impl Render for App {
             .text_color(rgb(TEXT))
             .text_size(px(base_font))
             .track_focus(&self.focus)
+            .on_action(cx.listener(|app, _: &crate::menu::Preferences, window, cx| {
+                if !app.modal_focus.is_focused(window) {
+                    app.open_preferences();
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::keys))
             .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, window, cx| {
                 if app.handle_tuner_mouse_move(event, window, cx) {
@@ -11846,6 +11837,19 @@ fn comparison_rows(diff: &str, layout: DiffLayout) -> (Vec<ComparisonRow>, Vec<u
 #[cfg(test)]
 mod comparison_tests {
     use super::*;
+    #[test]
+    fn control_and_command_p_can_open_and_dismiss_the_palette() {
+        for chord in ["ctrl-p", "cmd-p"] {
+            let key = gpui::Keystroke::parse(chord).unwrap();
+            assert!(palette_shortcut_applies(&key, false, false, false), "{chord}");
+            assert!(palette_shortcut_applies(&key, true, true, false), "{chord}");
+            assert!(!palette_shortcut_applies(&key, true, false, true), "{chord}");
+        }
+        let bare_p = gpui::Keystroke::parse("p").unwrap();
+        assert!(!palette_shortcut_applies(&bare_p, false, false, false));
+        assert!(!palette_shortcut_applies(&bare_p, true, true, false));
+    }
+
     #[test]
     fn aligns_insertions_and_preserves_hunk_numbers() {
         let (rows, hunks) = comparison_rows(

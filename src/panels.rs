@@ -2398,7 +2398,7 @@ impl App {
             ("Cmd + T / Cmd + Option + O", "Open Launchpad / Repository Management"),
             ("Cmd + Shift + T", "Reopen Last Closed Tab"),
             ("Cmd + W", "Close Diff View or Active Tab"),
-            ("Ctrl + Tab / Cmd + Shift + [/]", "Switch Between Repository Tabs"),
+            ("Ctrl + Tab / Cmd + Shift + [ or ]", "Switch Between Repository Tabs"),
             ("Alt + ↑ / ↓", "Previous / Next Hunk in Diff View"),
             ("Cmd + Click (Graph)", "Compare Two Commits in Diff View"),
             ("Cmd + Enter", "Commit Staged Changes"),
@@ -2415,6 +2415,7 @@ impl App {
         ];
         column()
             .w(px(480.))
+            .max_h_full()
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
@@ -2423,6 +2424,7 @@ impl App {
             .gap_3()
             .child(
                 row()
+                    .flex_shrink_0()
                     .child(label("Keyboard Shortcuts", TEXT).text_size(px(18.)))
                     .child(spacer())
                     .child(simple("close-shortcuts", "×", cx, |app| {
@@ -2430,22 +2432,28 @@ impl App {
                     })),
             )
             .child(
-                column().gap_1().children(bindings.into_iter().map(|(k, desc)| {
-                    row()
-                        .h(px(26.))
-                        .px_2()
-                        .border_b_1()
-                        .border_color(rgb(0x2d323c))
-                        .child(label(desc, TEXT).flex_1())
-                        .child(
-                            label(k, TEAL)
-                                .font_family("Menlo")
-                                .text_size(px(12.))
-                                .px_2()
-                                .bg(rgb(BACKGROUND))
-                                .rounded_sm(),
-                        )
-                })),
+                column()
+                    .id("keyboard-shortcut-list")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .children(bindings.into_iter().map(|(k, desc)| {
+                        row()
+                            .h(px(26.))
+                            .flex_shrink_0()
+                            .px_2()
+                            .border_b_1()
+                            .border_color(rgb(0x2d323c))
+                            .child(label(desc, TEXT).flex_1())
+                            .child(
+                                label(k, TEAL)
+                                    .font_family("Menlo")
+                                    .text_size(px(12.))
+                                    .px_2()
+                                    .bg(rgb(BACKGROUND))
+                                    .rounded_sm(),
+                            )
+                    })),
             )
     }
 
