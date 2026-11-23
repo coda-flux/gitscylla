@@ -488,7 +488,8 @@ pub fn guard_reset_obstructions(root: &str, target: &str, ignored_only: bool) ->
     if ignored.is_empty() {
         return Ok(());
     }
-    let (tracked, _) = git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", target, "--"])?;
+    let (tree, _) = git_output(root, &["rev-parse", "--verify", "--end-of-options", &format!("{target}^{{tree}}")])?;
+    let (tracked, _) = git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", tree.trim_end(), "--"])?;
     let tracked: HashSet<_> = tracked.split(|byte| *byte == 0).filter(|path| !path.is_empty()).collect();
     let root = Path::new(root);
     let kind = if ignored_only { "ignored" } else { "untracked" };
@@ -698,9 +699,9 @@ pub fn guard_history_operation(root: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn guard_pull_target(root: &str, expected: &(Option<String>, Option<String>)) -> Result<(), String> {
+pub fn guard_history_target(root: &str, expected: &(Option<String>, Option<String>)) -> Result<(), String> {
     if (&current_branch(root), &head_sha(root)) != (&expected.0, &expected.1) {
-        return Err("The current branch or commit changed. Start the pull again.".into());
+        return Err("The current branch or commit changed. Review the repository and try again.".into());
     }
     Ok(())
 }
@@ -1031,11 +1032,8 @@ pub fn discard_file(root: &str, path: &str, untracked: bool) -> Result<String, S
             if !is_empty_dir_path(root, path) {
                 return Err(format!("{path} is no longer an empty directory"));
             }
-            match std::fs::remove_file(full.join(".DS_Store")) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.to_string()),
-            }
+            let metadata_path = format!("{path}.DS_Store");
+            run(root, &["--literal-pathspecs", "clean", "-f", "--", &metadata_path])?;
             std::fs::remove_dir(&full).map_err(|e| format!("Could not delete {path}: {e}"))?;
             return Ok(format!("Removed empty directory {path}"));
         }
@@ -1051,7 +1049,7 @@ pub fn discard_file(root: &str, path: &str, untracked: bool) -> Result<String, S
         }
         Ok(output)
     } else {
-        run(root, &["--literal-pathspecs", "restore", "--", path])
+        run(root, &["--literal-pathspecs", "restore", "--no-recurse-submodules", "--", path])
     }
 }
 
@@ -1095,7 +1093,7 @@ pub fn append_gitignore(root: &str, pattern: &str) -> Result<String, String> {
 }
 
 pub fn reflog(root: &str) -> Result<Vec<(String, String, String)>, String> {
-    let out = run(root, &["reflog", "-n", "50", "--format=%h%x1f%gd%x1f%gs"])?;
+    let out = run(root, &["reflog", "-n", "50", "--format=%H%x1f%gd%x1f%gs"])?;
     Ok(out
         .lines()
         .filter_map(|line| {
@@ -1423,7 +1421,7 @@ pub fn grep_files(root: &str, query: &str) -> Result<Vec<(String, usize, String)
     }
     let out = git_command_output(root, &["grep", "--no-color", "-z", "-n", "-I", "-i",
         "--max-count=5", "-F", "-e", q, "--"], None)?;
-    if out.status.code() == Some(1) {
+    if out.status.code() == Some(1) && out.stderr.is_empty() {
         return Ok(Vec::new());
     }
     if !out.status.success() {
@@ -1499,8 +1497,9 @@ pub fn run(path: &str, args: &[&str]) -> Result<String, String> {
     })
 }
 
-pub fn show_file(root: &str, revision: &str, path: &str) -> Result<String, String> {
-    git_output(root, &["show", &format!("{revision}:{path}")]).map(|(stdout, _)| stdout)
+#[cfg(test)]
+fn show_file(root: &str, revision: &str, path: &str) -> Result<String, String> {
+    show_file_bytes(root, revision, path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub struct ReviewDiff {
@@ -1903,12 +1902,12 @@ pub fn format_byte_size(bytes: u64) -> String {
 
 pub fn show_file_bytes(root: &str, revision: &str, path: &str) -> Result<Vec<u8>, String> {
     let spec = format!("{revision}:{path}");
-    git_bytes(root, &["show", &spec]).map(|(stdout, _)| stdout)
+    git_bytes(root, &["cat-file", "blob", "--", &spec]).map(|(stdout, _)| stdout)
 }
 
 pub fn object_size(root: &str, revision: &str, path: &str) -> Option<u64> {
     let spec = format!("{revision}:{path}");
-    let (stdout, _) = git_output(root, &["cat-file", "-s", &spec]).ok()?;
+    let (stdout, _) = git_output(root, &["cat-file", "-s", "--", &spec]).ok()?;
     stdout.trim().parse::<u64>().ok()
 }
 
@@ -3164,7 +3163,10 @@ fn apply_lines_patch(
     cached: bool,
     reverse: bool,
 ) -> Result<(), String> {
-    let lines: Vec<_> = diff.lines().collect();
+    if diff.contains('\u{fffd}') {
+        return Err("This patch may contain text that Git returned outside UTF-8".into());
+    }
+    let lines: Vec<_> = diff.split_terminator('\n').collect();
     let valid: std::collections::HashSet<usize> = selected
         .iter()
         .copied()
@@ -3188,15 +3190,25 @@ fn apply_lines_patch(
             hunks.push((start, end));
         }
     }
-    // Apply from bottom hunk to top hunk so line count changes never shift earlier hunk anchors.
-    hunks.sort_by(|a, b| b.0.cmp(&a.0));
+    hunks.sort_unstable();
     let header = lines
         .iter()
         .position(|l| l.starts_with("@@ "))
         .unwrap_or(0);
-    let file_header = lines[..header].join("\n");
+    if lines.iter().filter(|line| line.starts_with("diff --git ")).count() != 1
+        || lines[..header].iter().any(|line| {
+            ["old mode ", "new mode ", "rename from ", "copy from "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+    {
+        return Err("Apply this change as a whole file.".into());
+    }
+    let mut patch = lines[..header].join("\n");
+    patch.push('\n');
     let anchor_field = if reverse { 2 } else { 1 };
     let anchor_prefix = if reverse { '+' } else { '-' };
+    let mut offset = 0_isize;
 
     for (start, end) in hunks {
         if lines[start + 1..end]
@@ -3212,7 +3224,9 @@ fn apply_lines_patch(
             .trim_start_matches(anchor_prefix)
             .split(',')
             .next()
-            .ok_or("Invalid hunk")?;
+            .ok_or("Invalid hunk")?
+            .parse::<isize>()
+            .map_err(|_| "Invalid hunk start")?;
         let mut body = String::new();
         let (mut before, mut after) = (0, 0);
         for (i, line) in lines.iter().enumerate().take(end).skip(start + 1) {
@@ -3254,13 +3268,14 @@ fn apply_lines_patch(
             }
             body.push('\n');
         }
-        let patch = format!(
-            "{}\n@@ -{},{} +{},{} @@\n{}",
-            file_header, base, before, base, after, body
-        );
-        apply_patch(root, &patch, cached, reverse)?;
+        let (source_count, target_count) = if reverse { (after, before) } else { (before, after) };
+        let target = base + offset + isize::from(source_count == 0) - isize::from(target_count == 0);
+        let (old, new) = if reverse { (target, base) } else { (base, target) };
+        patch.push_str(&format!("@@ -{old},{before} +{new},{after} @@\n{body}"));
+        offset += target_count - source_count;
     }
-    Ok(())
+    // Git checks the whole patch before changing the index or working tree.
+    apply_patch(root, &patch, cached, reverse)
 }
 
 pub fn apply_hunk(root: &str, diff: &str, index: usize, reverse: bool) -> Result<(), String> {
@@ -3358,14 +3373,9 @@ fn apply_patch(root: &str, patch: &str, cached: bool, reverse: bool) -> Result<(
     let mut input = tempfile::tempfile().map_err(|e| e.to_string())?;
     input.write_all(patch.as_bytes()).map_err(|e| e.to_string())?;
     input.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    let out = git_command()
-        .arg("-C")
-        .arg(root)
-        .args(["-c", "core.quotepath=false"])
+    let out = git_in_directory(root)
+        .args(["-c", "apply.ignoreWhitespace=no"])
         .args(&options)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PAGER", "cat")
-        .env("GIT_EDITOR", "true")
         .stdin(Stdio::from(input))
         .output()
         .map_err(|e| e.to_string())?;
@@ -3380,13 +3390,41 @@ fn apply_patch(root: &str, patch: &str, cached: bool, reverse: bool) -> Result<(
     if out.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).into())
+        Err(git_failure(out.status, &String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr)))
     }
 }
 
 #[cfg(test)]
 mod line_tests {
     use super::*;
+
+    #[test]
+    fn stages_multiple_hunks_together_and_preserves_crlf() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_str().unwrap();
+        let file = directory.path().join("file.txt");
+        run(root, &["init"]).unwrap();
+        run(root, &["config", "core.autocrlf", "false"]).unwrap();
+        let base = (1..=30).map(|n| format!("{n}\r\n")).collect::<String>();
+        std::fs::write(&file, &base).unwrap();
+        run(root, &["add", "--", "file.txt"]).unwrap();
+        let edited = format!("first\r\n{base}").replace("30\r\n", "last\r\n");
+        std::fs::write(&file, &edited).unwrap();
+        let diff = run(root, &["diff", "--", "file.txt"]).unwrap();
+        let selected: Vec<_> = diff.lines().enumerate()
+            .filter_map(|(i, line)| matches!(line, "+first" | "+last").then_some(i))
+            .collect();
+        assert_eq!(selected.len(), 2);
+        let invalid = diff.replace(" 29\r\n", " missing context\r\n");
+        assert_ne!(invalid, diff);
+        assert!(stage_lines(root, &invalid, &selected).is_err());
+        assert_eq!(show_file(root, "", "file.txt").unwrap(), base);
+
+        stage_lines(root, &diff, &selected).unwrap();
+        let expected = format!("first\r\n{base}last\r\n");
+        assert_eq!(show_file(root, "", "file.txt").unwrap(), expected);
+    }
+
     #[test]
     fn stages_only_selected_addition_and_deletion() {
         let dir = std::env::temp_dir().join(format!("quiet-lines-{}", std::process::id()));
@@ -3983,9 +4021,9 @@ mod line_tests {
         run(root, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
             "commit", "--allow-empty", "-m", "base"]).unwrap();
         let pull_target = (current_branch(root), head_sha(root));
-        guard_pull_target(root, &pull_target).unwrap();
+        guard_history_target(root, &pull_target).unwrap();
         run(root, &["switch", "-c", "other"]).unwrap();
-        assert!(guard_pull_target(root, &pull_target).is_err());
+        assert!(guard_history_target(root, &pull_target).is_err());
 
         let stash = |message| {
             std::fs::write(dir.path().join("file"), message).unwrap();

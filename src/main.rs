@@ -821,6 +821,12 @@ struct RetryContext {
 
 type TaskResult = Result<(String, Result<Option<git::Repo>, String>), String>;
 
+struct AmendDraft {
+    summary: String,
+    description: String,
+    target: (Option<String>, Option<String>),
+}
+
 fn apply_history_result(
     result: TaskResult,
     direction: i8,
@@ -871,7 +877,7 @@ struct App {
     file: String,
     diff: String,
     ref_filter: String,
-    draft_before_amend: Option<(String, String)>,
+    draft_before_amend: Option<AmendDraft>,
     summary: String,
     description: String,
     notice: String,
@@ -1405,9 +1411,17 @@ impl App {
             default_limit
         };
         let discard_all = label == "Discard all changes";
+        let reset = matches!(label, "Reset Soft" | "Reset Mixed" | "Reset Hard");
         let hard_reset = label == "Reset Hard";
         let drop_commit = label == "Drop commit";
         let existing_repo = self.real() && self.repo.root == path && label != "Initialize repository";
+        let history_target = (reset || drop_commit || discard_all)
+            .then(|| (git::current_branch(&path), git::head_sha(&path)));
+        let amend_target = if label == "Commit" {
+            self.draft_before_amend.as_ref().map(|draft| draft.target.clone())
+        } else {
+            None
+        };
         let command_summary = if discard_all {
             "Discard tracked changes and clean untracked files".to_string()
         } else if args.is_empty() {
@@ -1443,22 +1457,35 @@ impl App {
                 if let Some(expected) = stash_snapshot {
                     git::guard_stash_snapshot(&path, &expected)?;
                 }
+                if let Some(expected) = &history_target {
+                    git::guard_history_target(&path, expected)?;
+                    git::guard_history_operation(&path)?;
+                }
+                if let Some(expected) = &amend_target {
+                    git::guard_history_target(&path, expected)?;
+                    git::guard_history_operation(&path)?;
+                }
                 if drop_commit {
                     git::guard_drop_commit(&path, args.last().ok_or("Missing commit to drop")?)?;
                 }
-                if hard_reset {
-                    git::guard_history_operation(&path)?;
-                    let target = args.last().ok_or("Missing reset target")?;
-                    git::guard_reset_obstructions(&path, target, false)?;
+                let mut args = args;
+                if reset {
+                    let target = args.last_mut().ok_or("Missing reset target")?;
+                    let revision = format!("{target}^{{commit}}");
+                    *target = git::run(&path, &["rev-parse", "--verify", "--end-of-options", &revision])?
+                        .trim_end().to_string();
+                    if hard_reset {
+                        git::guard_reset_obstructions(&path, target, false)?;
+                    }
                 }
                 if let Some(expected) = &pull_target {
-                    git::guard_pull_target(&path, expected)?;
+                    git::guard_history_target(&path, expected)?;
                 }
                 if let Some(upstream) = pull_upstream {
                     upstream.configure(&path, |args| git::run(&path, args))?;
                 }
                 if let Some(expected) = &pull_target {
-                    git::guard_pull_target(&path, expected)?;
+                    git::guard_history_target(&path, expected)?;
                 }
                 let out = if discard_all {
                     git::discard_all_changes(&path)?
@@ -1529,7 +1556,7 @@ impl App {
     }
 
     pub(crate) fn is_detached_head(&self) -> bool {
-        self.real() && (self.repo.branch.is_empty() || self.repo.branch == "HEAD")
+        self.real() && self.repo.branch == "Detached HEAD"
     }
 
     fn perform_undo(&mut self) {
@@ -1581,7 +1608,7 @@ impl App {
         };
         let mut args = args;
         if args[0] == "switch" {
-            args.splice(1..1, ["--no-overwrite-ignore".into(), "--no-guess".into()]);
+            args.splice(1..1, ["--no-overwrite-ignore".into(), "--no-guess".into(), "--no-recurse-submodules".into()]);
         }
         self.start_git_task(
             &format!("{verb} {}", entry.label), root, args, true, direction, None,
@@ -2493,7 +2520,7 @@ impl App {
             actual.insert(0, "--literal-pathspecs".into());
         }
         if actual.first().is_some_and(|arg| arg == "switch") {
-            actual.splice(1..1, ["--no-overwrite-ignore".into(), "--no-guess".into()]);
+            actual.splice(1..1, ["--no-overwrite-ignore".into(), "--no-guess".into(), "--no-recurse-submodules".into()]);
         }
         self.start(label, self.repo.root.clone(), actual, true);
     }
@@ -3979,6 +4006,7 @@ impl App {
                     "--literal-pathspecs",
                     "diff",
                     "--no-ext-diff",
+                    "--no-textconv",
                     "--no-color",
                     &unified,
                 ];
@@ -4136,8 +4164,8 @@ impl App {
         if self.ai_busy {
             return;
         }
-        let diff = git::run(&self.repo.root, &["diff", "HEAD", "--no-color"])
-            .or_else(|_| git::run(&self.repo.root, &["diff", "--no-color"]))
+        let diff = git::run(&self.repo.root, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--"])
+            .or_else(|_| git::run(&self.repo.root, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--"]))
             .unwrap_or_default();
         if diff.trim().is_empty() {
             self.notice = "No working-tree diff found to generate a stash message".into();
@@ -4186,11 +4214,11 @@ impl App {
         if self.ai_busy {
             return;
         }
-        let staged = git::run(&self.repo.root, &["diff", "--cached", "--no-color"]).unwrap_or_default();
+        let staged = git::run(&self.repo.root, &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--"]).unwrap_or_default();
         let diff = if !staged.trim().is_empty() {
             staged
         } else {
-            git::run(&self.repo.root, &["diff", "--no-color"]).unwrap_or_default()
+            git::run(&self.repo.root, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--"]).unwrap_or_default()
         };
         if diff.trim().is_empty() {
             self.notice = "No staged or unstaged diff found to generate a commit message".into();
@@ -4476,19 +4504,24 @@ impl App {
             self.cancel_amend();
             return;
         }
+        let branch = git::current_branch(&self.repo.root);
         match git::run(
             &self.repo.root,
-            &["show", "-s", "--format=%s%x00%b", "HEAD"],
+            &["show", "-s", "--format=%H%x00%s%x00%b", "HEAD"],
         ) {
             Ok(message) => {
-                if let Some((summary, description)) = message.split_once('\0') {
-                    self.draft_before_amend = Some((
-                        std::mem::replace(&mut self.summary, summary.into()),
-                        std::mem::replace(
+                let mut parts = message.splitn(3, '\0');
+                if let (Some(head), Some(summary), Some(description)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    self.draft_before_amend = Some(AmendDraft {
+                        summary: std::mem::replace(&mut self.summary, summary.into()),
+                        description: std::mem::replace(
                             &mut self.description,
                             description.trim_end_matches('\n').into(),
                         ),
-                    ));
+                        target: (branch, Some(head.to_owned())),
+                    });
                 }
             }
             Err(error) => {
@@ -4499,9 +4532,9 @@ impl App {
     }
 
     fn cancel_amend(&mut self) {
-        if let Some((summary, description)) = self.draft_before_amend.take() {
-            self.summary = summary;
-            self.description = description;
+        if let Some(draft) = self.draft_before_amend.take() {
+            self.summary = draft.summary;
+            self.description = draft.description;
         }
     }
 
@@ -4589,7 +4622,7 @@ impl App {
             }
             "Run maintenance" => self.action("Maintenance", &["maintenance", "run", "--auto"]),
             "Restore file version" if !v.is_empty() && !d.extra.is_empty() => {
-                self.action("Restore file", &["checkout", &d.extra, "--", v])
+                self.action("Restore file", &["checkout", "--no-recurse-submodules", &d.extra, "--", v])
             }
             "Rebase onto branch" => {
                 self.action("Rebase branch", &["rebase", "--no-update-refs", "--no-autostash", "--", v])
@@ -4830,7 +4863,7 @@ impl App {
                                 return Err("Reopen the repository before retrying.".into());
                             }
                             if let Some(expected) = &pull_target {
-                                git::guard_pull_target(&path, expected)?;
+                                git::guard_history_target(&path, expected)?;
                             }
                             let run = |args: &[&str]| {
                                 git::run_with_credentials(
@@ -4841,7 +4874,7 @@ impl App {
                                 upstream.configure(&path, run)?;
                             }
                             if let Some(expected) = &pull_target {
-                                git::guard_pull_target(&path, expected)?;
+                                git::guard_history_target(&path, expected)?;
                             }
                             let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
                             let output = run(&arg_refs)?;
@@ -4869,6 +4902,15 @@ impl App {
             }
             "Clone repository" => {
                 let dest = d.extra.clone();
+                let Some(parent) = std::path::Path::new(&dest).parent()
+                    .filter(|parent| parent.is_absolute() && parent.is_dir())
+                    .and_then(std::path::Path::to_str)
+                    .map(str::to_owned)
+                else {
+                    self.notice = "Choose an existing folder for the clone destination.".into();
+                    self.error = true;
+                    return;
+                };
                 let source = v.to_string();
                 let shallow = d.shallow_clone;
                 let sparse = d.sparse_checkout;
@@ -4888,7 +4930,7 @@ impl App {
                 args_owned.push(dest.clone());
                 let retry_ctx = Some(RetryContext {
                     label: "Clone repository".into(),
-                    path: env!("CARGO_MANIFEST_DIR").into(),
+                    path: parent.clone(),
                     args: args_owned.clone(),
                     reload: true,
                     load_path: dest.clone(),
@@ -4900,7 +4942,7 @@ impl App {
                 std::thread::spawn(move || {
                     let result = (|| {
                         let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
-                        let output = git::run(env!("CARGO_MANIFEST_DIR"), &arg_refs)?;
+                        let output = git::run(&parent, &arg_refs)?;
                         Ok((output, git::load(&dest).map(Some)))
                     })();
                     let _ = tx.send(result);

@@ -2764,7 +2764,7 @@ impl App {
                             .border_b_1()
                             .border_color(rgb(0x2d323c))
                             .child(
-                                label(sha.clone(), TEAL)
+                                label(sha.chars().take(7).collect::<String>(), TEAL)
                                     .font_family("Menlo")
                                     .text_size(px(12.))
                                     .w(px(64.)),
