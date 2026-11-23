@@ -3207,9 +3207,11 @@ impl App {
         let mut commands: Vec<&str> = match kind {
             "Branch actions" => vec![
                 "Checkout branch",
+                "Push",
+                "Set Upstream",
+                "Set upstream & push",
                 "Compare against current branch",
                 "Fast-forward current branch",
-                "Set upstream & push",
                 solo_label,
                 hide_label,
                 "Copy branch name",
@@ -3347,9 +3349,17 @@ impl App {
                         "Fast-forward current branch" => {
                             app.action("Fast-forward", &["merge", "--ff-only", &val])
                         }
+                        "Push" => {
+                            app.push_branch(&val, false);
+                        }
+                        "Set Upstream" => {
+                            app.open_set_upstream_prompt(
+                                &val,
+                                crate::UpstreamPromptIntent::SetUpstreamOnly,
+                            );
+                        }
                         "Set upstream & push" => {
-                            let remote = app.primary_remote();
-                            app.action("Push", &["push", "--set-upstream", &remote, &val]);
+                            app.open_set_upstream_prompt(&val, crate::UpstreamPromptIntent::Push);
                         }
                         "Solo branch" | "Stop soloing" => app.solo_branch(&val),
                         "Hide branch" | "Unhide branch" => app.toggle_hide_branch(&val),

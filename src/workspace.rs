@@ -922,8 +922,203 @@ impl App {
                         },
                     )),
             );
+            if let Some(prompt) = self.toolbar_prompt.clone() {
+                bar = bar.child(self.toolbar_prompt_banner(prompt, cx));
+            }
         }
         bar
+    }
+
+    fn toolbar_prompt_banner(
+        &self,
+        prompt: crate::ToolbarPrompt,
+        cx: &Context<Self>,
+    ) -> Div {
+        match prompt {
+            crate::ToolbarPrompt::NoRemote { op } => {
+                let msg = match op {
+                    "pull" => "There are no remotes to pull from, would you like to add one?",
+                    "fetch" => "There are no remotes to fetch from, would you like to add one?",
+                    _ => "There are no remotes to push to, would you like to add one?",
+                };
+                column().w_full().child(
+                    row()
+                        .id("toolbar-prompt-no-remote")
+                        .w_full()
+                        .min_h(px(38.))
+                        .px_4()
+                        .py_1p5()
+                        .gap_3()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(0x233149))
+                        .border_b_1()
+                        .border_color(rgb(0x3b537d))
+                        .child(label(msg, TEXT).text_size(px(12.5)))
+                        .child(
+                            simple("prompt-add-remote-yes", "Yes", cx, |app| {
+                                app.toolbar_prompt = None;
+                                app.dialog("Add remote", "origin");
+                            })
+                            .h(px(26.))
+                            .px_3()
+                            .rounded(px(3.))
+                            .bg(rgb(0x2d6cdf))
+                            .hover(|s| s.bg(rgb(0x3b7bf0)))
+                            .text_size(px(12.))
+                            .text_color(rgb(0xffffff)),
+                        )
+                        .child(
+                            simple("prompt-add-remote-cancel", "Cancel", cx, |app| {
+                                app.toolbar_prompt = None;
+                                app.pending_intent_after_add_remote = None;
+                            })
+                            .h(px(26.))
+                            .px_3()
+                            .rounded(px(3.))
+                            .bg(rgb(0xd9413d))
+                            .hover(|s| s.bg(rgb(0xe6534f)))
+                            .text_size(px(12.))
+                            .text_color(rgb(0xffffff)),
+                        ),
+                )
+            }
+            crate::ToolbarPrompt::SetUpstream {
+                local_branch,
+                remote,
+                remote_dropdown_open,
+                error,
+                ..
+            } => {
+                let msg = format!(
+                    "What remote/branch should \"{local_branch}\" push to and pull from?"
+                );
+                let remotes = self.remote_names();
+                let placeholder_str: &'static str = "branch";
+                let mut container = column()
+                    .w_full()
+                    .bg(rgb(0x233149))
+                    .border_b_1()
+                    .border_color(rgb(0x3b537d))
+                    .child(
+                        row()
+                            .id("toolbar-prompt-set-upstream")
+                            .w_full()
+                            .min_h(px(40.))
+                            .px_4()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .justify_center()
+                            .child(label(msg, TEXT).text_size(px(12.5)))
+                            .child(
+                                simple("upstream-remote-select", "", cx, |app| {
+                                    if let Some(crate::ToolbarPrompt::SetUpstream {
+                                        remote_dropdown_open,
+                                        ..
+                                    }) = &mut app.toolbar_prompt
+                                    {
+                                        *remote_dropdown_open = !*remote_dropdown_open;
+                                    }
+                                })
+                                .h(px(28.))
+                                .min_w(px(110.))
+                                .px_2p5()
+                                .rounded(px(3.))
+                                .bg(rgb(0x181c24))
+                                .border_1()
+                                .border_color(rgb(0x3f4656))
+                                .hover(|s| s.border_color(rgb(0x5b657a)))
+                                .justify_between()
+                                .gap_2()
+                                .child(label(remote.clone(), TEXT).text_size(px(12.)))
+                                .child(icons::icon("icons/caret-down.svg", 11., MUTED)),
+                            )
+                            .child(
+                                label("/", TEXT)
+                                    .text_size(px(14.))
+                                    .px_1(),
+                            )
+                            .child(
+                                div().w(px(180.)).child(self.input(
+                                    Field::UpstreamBranch,
+                                    placeholder_str,
+                                    &self.upstream_branch_input,
+                                    cx,
+                                )),
+                            )
+                            .when_some(error, |r, err| {
+                                r.child(
+                                    label(err, 0xe87b7b)
+                                        .text_size(px(11.5))
+                                        .whitespace_nowrap(),
+                                )
+                            })
+                            .child(
+                                simple("upstream-prompt-submit", "Submit", cx, |app| {
+                                    app.submit_toolbar_prompt();
+                                })
+                                .h(px(28.))
+                                .px_3()
+                                .rounded(px(3.))
+                                .bg(rgb(0x09944a))
+                                .hover(|s| s.bg(rgb(0x10b35a)))
+                                .text_size(px(12.))
+                                .text_color(rgb(0xffffff)),
+                            )
+                            .child(
+                                simple("upstream-prompt-cancel", "Cancel", cx, |app| {
+                                    app.toolbar_prompt = None;
+                                    if app.editing == Some(Field::UpstreamBranch) {
+                                        app.editing = None;
+                                    }
+                                })
+                                .h(px(28.))
+                                .px_3()
+                                .rounded(px(3.))
+                                .bg(rgb(0xd9413d))
+                                .hover(|s| s.bg(rgb(0xe6534f)))
+                                .text_size(px(12.))
+                                .text_color(rgb(0xffffff)),
+                            ),
+                    );
+                if remote_dropdown_open && remotes.len() > 1 {
+                    container = container.child(
+                        row()
+                            .w_full()
+                            .px_4()
+                            .pb_1p5()
+                            .gap_1p5()
+                            .items_center()
+                            .justify_center()
+                            .child(label("Select remote:", MUTED).text_size(px(11.5)))
+                            .children(remotes.into_iter().enumerate().map(|(i, r_name)| {
+                                let is_sel = r_name == remote;
+                                let picked = r_name.clone();
+                                simple(("upstream-remote-opt", i), r_name, cx, move |app| {
+                                    if let Some(crate::ToolbarPrompt::SetUpstream {
+                                        remote: cur_r,
+                                        remote_dropdown_open: open,
+                                        ..
+                                    }) = &mut app.toolbar_prompt
+                                    {
+                                        *cur_r = picked.clone();
+                                        *open = false;
+                                    }
+                                })
+                                .h(px(22.))
+                                .px_2()
+                                .rounded(px(3.))
+                                .bg(rgb(if is_sel { SELECTED } else { 0x181c24 }))
+                                .border_1()
+                                .border_color(rgb(if is_sel { TEAL } else { 0x3f4656 }))
+                                .text_size(px(11.5))
+                            })),
+                    );
+                }
+                container
+            }
+        }
     }
 
     pub(crate) fn v_resize_handle(
@@ -7379,6 +7574,7 @@ impl App {
             Field::GrepQuery => Some(self.grep_query.as_str()),
             Field::FileFilter => Some(self.file_filter.as_str()),
             Field::StashMessage => Some(self.stash_message.as_str()),
+            Field::UpstreamBranch => Some(self.upstream_branch_input.as_str()),
             Field::AiEndpoint => Some(self.session.preferences.ai.endpoint.as_str()),
             Field::AiModel => Some(self.session.preferences.ai.model.as_str()),
             Field::AiApiKey => Some(self.session.preferences.ai.api_key.as_str()),
@@ -7736,6 +7932,7 @@ impl App {
             | self.ref_menu.take().is_some()
             | self.tab_menu.take().is_some()
             | self.diff_line_menu.take().is_some()
+            | self.toolbar_prompt.take().is_some()
             | self.hovered_tab.take().is_some()
             | self.hovered_commit.take().is_some()
             | std::mem::take(&mut self.actions_open)
@@ -7744,6 +7941,10 @@ impl App {
             | std::mem::take(&mut self.pull_menu_open)
             | std::mem::take(&mut self.graph_columns_open);
         if had_menu {
+            self.pending_intent_after_add_remote = None;
+            if self.editing == Some(Field::UpstreamBranch) {
+                self.editing = None;
+            }
             if self.editing == Some(Field::BranchSearch) {
                 self.editing = None;
                 self.branch_search.clear();
@@ -8435,6 +8636,7 @@ impl App {
                 Field::GrepQuery => Some(&mut self.grep_query),
                 Field::FileFilter => Some(&mut self.file_filter),
                 Field::StashMessage => Some(&mut self.stash_message),
+                Field::UpstreamBranch => Some(&mut self.upstream_branch_input),
                 Field::AiEndpoint => Some(&mut self.session.preferences.ai.endpoint),
                 Field::AiModel => Some(&mut self.session.preferences.ai.model),
                 Field::AiApiKey => Some(&mut self.session.preferences.ai.api_key),
@@ -8508,6 +8710,11 @@ impl App {
                         cx.notify();
                         return;
                     }
+                }
+                if !command && key.key == "enter" && field == Field::UpstreamBranch {
+                    self.submit_toolbar_prompt();
+                    cx.notify();
+                    return;
                 }
                 if !command && key.key == "enter" && field == Field::Summary {
                     self.editing = Some(Field::Description);

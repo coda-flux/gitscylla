@@ -576,6 +576,28 @@ pub(crate) struct DiffLineContextMenu {
     pub(crate) y: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpstreamPromptIntent {
+    Push,
+    ForcePush,
+    Pull(PullMode),
+    SetUpstreamOnly,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ToolbarPrompt {
+    NoRemote {
+        op: &'static str,
+    },
+    SetUpstream {
+        local_branch: String,
+        remote: String,
+        remote_dropdown_open: bool,
+        intent: UpstreamPromptIntent,
+        error: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Preferences {
     #[serde(default = "default_true")]
@@ -890,6 +912,9 @@ struct App {
     commit_signoff: bool,
     commit_no_gpg_sign: bool,
     push_after_commit: bool,
+    toolbar_prompt: Option<ToolbarPrompt>,
+    upstream_branch_input: String,
+    pending_intent_after_add_remote: Option<(String, UpstreamPromptIntent)>,
     ssh_keys: Vec<(String, String)>,
     ssh_key_name: String,
     gpg_sign: bool,
@@ -1117,6 +1142,9 @@ impl App {
             commit_signoff: false,
             commit_no_gpg_sign: false,
             push_after_commit: false,
+            toolbar_prompt: None,
+            upstream_branch_input: String::new(),
+            pending_intent_after_add_remote: None,
             ssh_keys: Vec::new(),
             ssh_key_name: "id_ed25519_gitscylla".into(),
             gpg_sign: false,
@@ -1321,10 +1349,36 @@ impl App {
     }
 
     pub(crate) fn execute_specific_pull_mode(&mut self, mode: PullMode) {
+        if !self.real() {
+            return;
+        }
         if self.is_detached_head() && mode != PullMode::FetchAll {
             self.notice = "Pull is not available while HEAD is detached; use Fetch All instead".into();
             self.error = true;
             return;
+        }
+        if self.remote_names().is_empty() {
+            let op = if mode == PullMode::FetchAll {
+                "fetch"
+            } else {
+                "pull"
+            };
+            if mode != PullMode::FetchAll {
+                let branch = self.repo.branch.trim().to_string();
+                if !branch.is_empty() && branch != "HEAD" {
+                    self.pending_intent_after_add_remote =
+                        Some((branch, UpstreamPromptIntent::Pull(mode)));
+                }
+            }
+            self.toolbar_prompt = Some(ToolbarPrompt::NoRemote { op });
+            return;
+        }
+        if mode != PullMode::FetchAll {
+            let branch = self.repo.branch.trim().to_string();
+            if git::branch_upstream(&self.repo.root, &branch).is_none() {
+                self.open_set_upstream_prompt(&branch, UpstreamPromptIntent::Pull(mode));
+                return;
+            }
         }
         let args = mode.args(self.session.preferences.auto_prune);
         self.action(mode.action_name(), &args);
@@ -2377,6 +2431,14 @@ impl App {
                         self.save();
                         if should_push_now {
                             self.push_current_branch();
+                        } else if label == "Add remote"
+                            && self.pending_intent_after_add_remote.is_some()
+                        {
+                            if let Some((branch, intent)) =
+                                self.pending_intent_after_add_remote.take()
+                            {
+                                self.open_set_upstream_prompt(&branch, intent);
+                            }
                         } else if self.session.preferences.delete_orig_files
                             && matches!(label.as_str(), "Merge" | "Resolve conflict")
                         {
@@ -2493,20 +2555,177 @@ impl App {
         }
     }
 
+    pub(crate) fn remote_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for line in &self.repo.remotes {
+            if let Some(name) = line.split_whitespace().next() {
+                if !name.is_empty() && !names.iter().any(|n| n == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        if let Some(pos) = names.iter().position(|n| n == "origin") {
+            if pos > 0 {
+                let origin = names.remove(pos);
+                names.insert(0, origin);
+            }
+        }
+        names
+    }
+
     pub(crate) fn primary_remote(&self) -> String {
-        self.repo
-            .remotes
-            .iter()
-            .filter_map(|line| line.split_whitespace().next())
-            .find(|&name| name == "origin")
-            .or_else(|| {
-                self.repo
-                    .remotes
-                    .first()
-                    .and_then(|line| line.split_whitespace().next())
-            })
-            .unwrap_or("origin")
-            .to_string()
+        self.remote_names()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "origin".to_string())
+    }
+
+    pub(crate) fn open_set_upstream_prompt(
+        &mut self,
+        branch: &str,
+        intent: UpstreamPromptIntent,
+    ) {
+        if !self.real() {
+            return;
+        }
+        let branch = branch.trim().to_string();
+        if branch.is_empty() || branch == "HEAD" {
+            return;
+        }
+        let remotes = self.remote_names();
+        if remotes.is_empty() {
+            let op = match intent {
+                UpstreamPromptIntent::Pull(_) => "pull",
+                _ => "push",
+            };
+            self.pending_intent_after_add_remote = Some((branch, intent));
+            self.toolbar_prompt = Some(ToolbarPrompt::NoRemote { op });
+            return;
+        }
+        let (default_remote, default_branch) =
+            git::branch_upstream(&self.repo.root, &branch).unwrap_or_else(|| {
+                (
+                    remotes
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "origin".to_string()),
+                    branch.clone(),
+                )
+            });
+        let remote = if remotes.iter().any(|r| r == &default_remote) {
+            default_remote
+        } else {
+            remotes[0].clone()
+        };
+        self.upstream_branch_input = default_branch;
+        self.cursor = self.upstream_branch_input.len();
+        self.selection_anchor = 0;
+        self.editing = Some(Field::UpstreamBranch);
+        self.toolbar_prompt = Some(ToolbarPrompt::SetUpstream {
+            local_branch: branch,
+            remote,
+            remote_dropdown_open: false,
+            intent,
+            error: None,
+        });
+    }
+
+    pub(crate) fn submit_toolbar_prompt(&mut self) {
+        let Some(ToolbarPrompt::SetUpstream {
+            local_branch,
+            remote,
+            remote_dropdown_open: _,
+            intent,
+            ..
+        }) = self.toolbar_prompt.clone()
+        else {
+            return;
+        };
+        let target_branch = if self.upstream_branch_input.trim().is_empty() {
+            local_branch.clone()
+        } else {
+            self.upstream_branch_input.trim().to_string()
+        };
+        if !git::is_valid_branch_name(&target_branch) {
+            if let Some(ToolbarPrompt::SetUpstream { error, .. }) = &mut self.toolbar_prompt {
+                *error = Some("The given branch name is not valid".into());
+            }
+            return;
+        }
+        self.toolbar_prompt = None;
+        if self.editing == Some(Field::UpstreamBranch) {
+            self.editing = None;
+        }
+        let _ = git::set_branch_upstream(&self.repo.root, &local_branch, &remote, &target_branch);
+        let refspec = format!("refs/heads/{local_branch}:refs/heads/{target_branch}");
+        match intent {
+            UpstreamPromptIntent::Push => {
+                self.action("Push", &["push", "--set-upstream", &remote, &refspec]);
+            }
+            UpstreamPromptIntent::ForcePush => {
+                self.action(
+                    "Force push (with lease)",
+                    &[
+                        "push",
+                        "--force-with-lease",
+                        "--set-upstream",
+                        &remote,
+                        &refspec,
+                    ],
+                );
+            }
+            UpstreamPromptIntent::Pull(mode) => {
+                let flag = match mode {
+                    PullMode::PullFfOnly => "--ff-only",
+                    PullMode::PullRebase => "--rebase",
+                    _ => "--no-rebase",
+                };
+                self.action(
+                    mode.action_name(),
+                    &["pull", flag, &remote, &target_branch],
+                );
+            }
+            UpstreamPromptIntent::SetUpstreamOnly => {
+                self.action(
+                    "Set Upstream",
+                    &["config", &format!("branch.{local_branch}.remote"), &remote],
+                );
+            }
+        }
+    }
+
+    pub(crate) fn push_branch(&mut self, branch: &str, force_with_lease: bool) {
+        if !self.real() {
+            return;
+        }
+        let branch = branch.trim().to_string();
+        if branch.is_empty() || branch == "HEAD" {
+            return;
+        }
+        if let Some((remote, remote_branch)) = git::branch_upstream(&self.repo.root, &branch) {
+            let refspec = format!("refs/heads/{branch}:refs/heads/{remote_branch}");
+            if force_with_lease {
+                self.action(
+                    "Force push (with lease)",
+                    &[
+                        "push",
+                        "--force-with-lease",
+                        "--set-upstream",
+                        &remote,
+                        &refspec,
+                    ],
+                );
+            } else {
+                self.action("Push", &["push", "--set-upstream", &remote, &refspec]);
+            }
+        } else {
+            let intent = if force_with_lease {
+                UpstreamPromptIntent::ForcePush
+            } else {
+                UpstreamPromptIntent::Push
+            };
+            self.open_set_upstream_prompt(&branch, intent);
+        }
     }
 
     pub(crate) fn push_current_branch(&mut self) {
@@ -2514,17 +2733,7 @@ impl App {
             return;
         }
         let branch = self.repo.branch.trim().to_string();
-        let has_upstream = git::run(
-            &self.repo.root,
-            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        )
-        .is_ok();
-        if !has_upstream && !branch.is_empty() && branch != "HEAD" && !self.repo.remotes.is_empty() {
-            let remote = self.primary_remote();
-            self.action("Push", &["push", "--set-upstream", &remote, &branch]);
-        } else {
-            self.action("Push", &["push"]);
-        }
+        self.push_branch(&branch, false);
     }
 
     fn pick_open(&mut self) {
@@ -3592,20 +3801,7 @@ impl App {
             }
             "Force push (with lease)" => {
                 let branch = self.repo.branch.trim().to_string();
-                let has_upstream = git::run(
-                    &self.repo.root,
-                    &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-                )
-                .is_ok();
-                if !has_upstream && !branch.is_empty() && branch != "HEAD" {
-                    let remote = self.primary_remote();
-                    self.action(
-                        "Force push (with lease)",
-                        &["push", "--force-with-lease", "--set-upstream", &remote, &branch],
-                    );
-                } else {
-                    self.action("Force push (with lease)", &["push", "--force-with-lease"]);
-                }
+                self.push_branch(&branch, true);
             }
             "Add to .gitignore" if !v.is_empty() => {
                 if self.real() {
@@ -3659,8 +3855,7 @@ impl App {
                 self.action("Edit remote URL", &["remote", "set-url", "--", v, &d.extra])
             }
             "Set upstream & push" if !v.is_empty() => {
-                let remote = self.primary_remote();
-                self.action("Set upstream & push", &["push", "-u", &remote, v]);
+                self.open_set_upstream_prompt(v, UpstreamPromptIntent::Push);
             }
             "Save stash" => {
                 let scope = if d.stash_staged_only {
@@ -3924,6 +4119,7 @@ pub(crate) enum Field {
     GrepQuery,
     FileFilter,
     StashMessage,
+    UpstreamBranch,
     AiEndpoint,
     AiModel,
     AiApiKey,

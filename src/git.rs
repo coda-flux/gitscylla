@@ -127,6 +127,118 @@ pub fn head_sha(root: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub fn branch_upstream(root: &str, branch: &str) -> Option<(String, String)> {
+    let branch = branch.trim();
+    if branch.is_empty() || branch == "HEAD" {
+        return None;
+    }
+    if let Ok(up) = run(
+        root,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            &format!("{branch}@{{u}}"),
+        ],
+    ) {
+        let up = up.trim();
+        if let Some((remote, remote_branch)) = up.split_once('/') {
+            if !remote.is_empty() && !remote_branch.is_empty() {
+                return Some((remote.to_string(), remote_branch.to_string()));
+            }
+        }
+    }
+    let remote = run(root, &["config", "--get", &format!("branch.{branch}.remote")])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != ".")?;
+    let merge = run(root, &["config", "--get", &format!("branch.{branch}.merge")])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let remote_branch = merge
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&merge)
+        .trim()
+        .to_string();
+    if remote_branch.is_empty() {
+        None
+    } else {
+        Some((remote, remote_branch))
+    }
+}
+
+pub fn is_valid_branch_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    run(".", &["check-ref-format", "--branch", trimmed]).is_ok()
+}
+
+pub fn set_branch_upstream(
+    root: &str,
+    local_branch: &str,
+    remote: &str,
+    remote_branch: &str,
+) -> Result<(), String> {
+    let local_branch = local_branch.trim();
+    let remote = remote.trim();
+    let remote_branch = remote_branch.trim();
+    if local_branch.is_empty() || remote.is_empty() || remote_branch.is_empty() {
+        return Err("Branch and remote names cannot be empty".into());
+    }
+    let target = format!("{remote}/{remote_branch}");
+    if run(
+        root,
+        &[
+            "branch",
+            &format!("--set-upstream-to={target}"),
+            local_branch,
+        ],
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    // If the remote-tracking ref doesn't exist locally yet,
+    // create the remote-tracking ref at the local branch tip (if HEAD/branch exists) and set config.
+    let local_ref = format!("refs/heads/{local_branch}");
+    let remote_ref = format!("refs/remotes/{remote}/{remote_branch}");
+    if run(root, &["rev-parse", "--verify", &local_ref]).is_ok() {
+        let _ = run(root, &["update-ref", &remote_ref, &local_ref]);
+        let _ = run(
+            root,
+            &["remote", "set-branches", "--add", remote, remote_branch],
+        );
+        if run(
+            root,
+            &[
+                "branch",
+                &format!("--set-upstream-to={target}"),
+                local_branch,
+            ],
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    run(
+        root,
+        &["config", &format!("branch.{local_branch}.remote"), remote],
+    )?;
+    run(
+        root,
+        &[
+            "config",
+            &format!("branch.{local_branch}.merge"),
+            &format!("refs/heads/{remote_branch}"),
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn repo_summary(path: &str) -> RepoSummary {
     let branch = run(path, &["symbolic-ref", "--short", "HEAD"])
         .unwrap_or_else(|_| "HEAD".into())
@@ -2362,6 +2474,15 @@ mod line_tests {
         assert!(run(root, &["show", ":file.txt"])
             .unwrap()
             .starts_with("1\n2\nALPHA\nBETA\n3\n"));
+        assert!(branch_upstream(root, "main").is_none());
+        assert!(is_valid_branch_name("feature/upstream-test"));
+        assert!(!is_valid_branch_name("bad..name"));
+        run(root, &["remote", "add", "origin", "https://example.invalid/repo.git"]).unwrap();
+        set_branch_upstream(root, "main", "origin", "main").unwrap();
+        assert_eq!(
+            branch_upstream(root, "main"),
+            Some(("origin".to_string(), "main".to_string()))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
