@@ -2438,8 +2438,9 @@ impl App {
                                 let after_occ = row_graph.after.get(i).copied().unwrap_or(false);
                                 let handled_by_incoming =
                                     i != lane && row_graph.incoming.contains(&i);
-                                let starts_from_outgoing =
-                                    i != lane && row_graph.edges.contains(&i) && !before_occ;
+                                let starts_from_outgoing = i != lane
+                                    && row_graph.edges.contains(&i)
+                                    && (!before_occ || handled_by_incoming);
                                 let has_top =
                                     (!handled_by_incoming && before_occ) || (index == 0 && i == lane);
                                 let has_bot = !starts_from_outgoing && after_occ;
@@ -2496,43 +2497,64 @@ impl App {
                                             }
                                         }
 
-                                        // 2. Smooth cubic Bezier incoming branch curves (top_y -> node).
+                                        // 2. Smooth equal-axis circular-arc incoming branch curves (top_y -> node).
+                                        const KAPPA: f32 = 0.55228475;
                                         for &(x_from, color) in &incoming_curves {
-                                            let dx = x_from - node_x;
+                                            let dx = node_x - x_from;
+                                            let adx = dx.abs();
+                                            let sign = dx.signum();
+                                            let r = adx.min(half_h);
+                                            let k = r * KAPPA;
                                             let mut pb = gpui::PathBuilder::stroke(stroke_w);
                                             pb.move_to(gpui::point(px(ox + x_from), px(top_y)));
-                                            pb.cubic_bezier_to(
-                                                gpui::point(px(ox + node_x), px(mid)),
-                                                gpui::point(
+                                            if half_h > r + 0.01 {
+                                                pb.line_to(gpui::point(
                                                     px(ox + x_from),
-                                                    px(mid - half_h * 0.45),
-                                                ),
+                                                    px(mid - r),
+                                                ));
+                                            }
+                                            pb.cubic_bezier_to(
+                                                gpui::point(px(ox + x_from + sign * r), px(mid)),
+                                                gpui::point(px(ox + x_from), px(mid - r + k)),
                                                 gpui::point(
-                                                    px(ox + node_x + dx * 0.55),
+                                                    px(ox + x_from + sign * (r - k)),
                                                     px(mid),
                                                 ),
                                             );
+                                            if adx > r + 0.01 {
+                                                pb.line_to(gpui::point(px(ox + node_x), px(mid)));
+                                            }
                                             if let Ok(path) = pb.build() {
                                                 window.paint_path(path, rgb(color));
                                             }
                                         }
 
-                                        // 3. Smooth cubic Bezier outgoing branch/merge curves (node -> bot_y).
+                                        // 3. Smooth equal-axis circular-arc outgoing branch/merge curves (node -> bot_y).
                                         for &(x_to, color) in &outgoing_curves {
                                             let dx = x_to - node_x;
+                                            let adx = dx.abs();
+                                            let sign = dx.signum();
+                                            let r = adx.min(half_h);
+                                            let k = r * KAPPA;
                                             let mut pb = gpui::PathBuilder::stroke(stroke_w);
                                             pb.move_to(gpui::point(px(ox + node_x), px(mid)));
+                                            if adx > r + 0.01 {
+                                                pb.line_to(gpui::point(
+                                                    px(ox + x_to - sign * r),
+                                                    px(mid),
+                                                ));
+                                            }
                                             pb.cubic_bezier_to(
-                                                gpui::point(px(ox + x_to), px(bot_y)),
+                                                gpui::point(px(ox + x_to), px(mid + r)),
                                                 gpui::point(
-                                                    px(ox + node_x + dx * 0.55),
+                                                    px(ox + x_to - sign * (r - k)),
                                                     px(mid),
                                                 ),
-                                                gpui::point(
-                                                    px(ox + x_to),
-                                                    px(mid + half_h * 0.45),
-                                                ),
+                                                gpui::point(px(ox + x_to), px(mid + r - k)),
                                             );
+                                            if half_h > r + 0.01 {
+                                                pb.line_to(gpui::point(px(ox + x_to), px(bot_y)));
+                                            }
                                             if let Ok(path) = pb.build() {
                                                 window.paint_path(path, rgb(color));
                                             }
