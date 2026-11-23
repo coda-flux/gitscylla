@@ -7273,7 +7273,9 @@ impl App {
                             if app.task.is_some() {
                                 return;
                             }
-                            match git::discard_hunk(&app.repo.root, &app.diff, hunk) {
+                            match app.current_action_diff()
+                                .and_then(|current| git::discard_hunk(&app.repo.root, &current, hunk))
+                            {
                                 Ok(()) => {
                                     app.start(
                                         "Revert Hunk",
@@ -7299,13 +7301,7 @@ impl App {
                                 if app.task.is_some() {
                                     return;
                                 }
-                                let result = app.load_file_diff(false).and_then(|current| {
-                                    if current != app.diff {
-                                        return Err(
-                                            "The diff changed. Reopen the file and try again."
-                                                .into(),
-                                        );
-                                    }
+                                let result = app.current_action_diff().and_then(|current| {
                                     git::discard_hunk(&app.repo.root, &current, hunk)
                                 });
                                 match result {
@@ -7335,12 +7331,7 @@ impl App {
                             if app.task.is_some() {
                                 return;
                             }
-                            let result = app.load_file_diff(false).and_then(|current| {
-                                if current != app.diff {
-                                    return Err(
-                                        "The diff changed. Reopen the file and try again.".into()
-                                    );
-                                }
+                            let result = app.current_action_diff().and_then(|current| {
                                 git::apply_hunk(&app.repo.root, &current, hunk, reverse)
                             });
                             match result {
@@ -7740,11 +7731,13 @@ impl App {
                                         if app.task.is_some() {
                                             return;
                                         }
-                                        let res = if reverse {
-                                            git::unstage_line(&app.repo.root, &app.diff, target)
-                                        } else {
-                                            git::stage_line(&app.repo.root, &app.diff, target)
-                                        };
+                                        let res = app.current_action_diff().and_then(|current| {
+                                            if reverse {
+                                                git::unstage_line(&app.repo.root, &current, target)
+                                            } else {
+                                                git::stage_line(&app.repo.root, &current, target)
+                                            }
+                                        });
                                         match res {
                                             Ok(()) => {
                                                 app.diff_line_selection = None;
@@ -11130,19 +11123,13 @@ impl Render for App {
                                                     if app.task.is_some() {
                                                         return;
                                                     }
-                                                    let res = if reverse {
-                                                        git::unstage_lines(
-                                                            &app.repo.root,
-                                                            &app.diff,
-                                                            &targets_primary,
-                                                        )
-                                                    } else {
-                                                        git::stage_lines(
-                                                            &app.repo.root,
-                                                            &app.diff,
-                                                            &targets_primary,
-                                                        )
-                                                    };
+                                                    let res = app.current_action_diff().and_then(|current| {
+                                                        if reverse {
+                                                            git::unstage_lines(&app.repo.root, &current, &targets_primary)
+                                                        } else {
+                                                            git::stage_lines(&app.repo.root, &current, &targets_primary)
+                                                        }
+                                                    });
                                                     match res {
                                                         Ok(()) => {
                                                             app.diff_line_selection = None;
@@ -11172,10 +11159,7 @@ impl Render for App {
                                                         if app.task.is_some() {
                                                             return;
                                                         }
-                                                        let res = app.load_file_diff(false).and_then(|current| {
-                                                            if current != app.diff {
-                                                                return Err("The diff changed. Reopen the file and try again.".into());
-                                                            }
+                                                        let res = app.current_action_diff().and_then(|current| {
                                                             if let [single] = targets_discard.as_slice() {
                                                                 git::discard_line(&app.repo.root, &current, *single)
                                                             } else {

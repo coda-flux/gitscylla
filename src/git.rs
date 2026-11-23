@@ -235,10 +235,12 @@ pub fn git_version() -> String {
 }
 
 pub fn head_sha(root: &str) -> Option<String> {
-    run(root, &["rev-parse", "--verify", "HEAD"])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    head_of_ref(root, "HEAD")
+}
+
+pub fn head_of_ref(root: &str, reference: &str) -> Option<String> {
+    git_output(root, &["rev-parse", "--verify", "--end-of-options", reference])
+        .ok().map(|(id, _)| id.trim_end().to_owned())
 }
 
 pub fn branch_upstream(root: &str, branch: &str) -> Option<(String, String)> {
@@ -464,6 +466,9 @@ pub fn is_valid_branch_name(name: &str) -> bool {
 }
 
 pub fn discard_all_changes(root: &str) -> Result<String, String> {
+    if !is_own_git_repo_root(root) {
+        return Err("Reopen the repository before discarding changes.".into());
+    }
     guard_history_operation(root)?;
     let discard_error = |error| format!("Could not discard tracked changes: {error}");
     if staged_review_head(root)?.is_some() {
@@ -1486,6 +1491,69 @@ fn parse_submodules(root: &str) -> Vec<String> {
         .collect();
     paths.dedup();
     paths
+}
+
+// Desktop actions name the refs they intend to touch. Keep repository
+// defaults from extending those actions to tags, submodules, or local refs.
+fn network_command(path: &str, args: &[&str], config: &[&str]) -> Result<Command, String> {
+    let mut cmd = git_in_directory(path);
+    let operation = args.first().copied().unwrap_or("");
+    if matches!(operation, "fetch" | "pull" | "push" | "clone" | "submodule") {
+        // Git's credential prompt and failure diagnostics are parsed by the app.
+        cmd.env("LC_ALL", "C");
+    }
+
+    if matches!(operation, "fetch" | "pull") {
+        let remotes = git_output(path, &["remote"])?.0;
+        let explicit_remote = args.iter().position(|arg| *arg == "--")
+            .and_then(|index| args.get(index + 1)).copied();
+        let branch_remote = if operation == "pull" && explicit_remote.is_none() {
+            current_branch(path).and_then(|branch| {
+                git_output(path, &["config", "--get", &format!("branch.{branch}.remote")])
+                    .ok().map(|(remote, _)| remote.trim_end_matches('\n').to_owned())
+            })
+        } else {
+            None
+        };
+        let selected_remote = explicit_remote.or(branch_remote.as_deref());
+        for remote in remotes.lines().filter(|remote| selected_remote.is_none_or(|name| name == *remote)) {
+            // Fetch normally updates remote-tracking refs. A mirror or a
+            // custom refspec can force-update or prune local branches and tags.
+            if !args.contains(&"--refmap=") {
+                let mappings = fetch_refspecs(path, &format!("remote.{remote}.fetch"))?;
+                for refspec in mappings.split_terminator('\0').filter(|spec| !spec.starts_with('^')) {
+                    if let Some((_, destination)) = refspec.split_once(':') {
+                        if !destination.is_empty() && !destination.starts_with("refs/remotes/") {
+                            return Err(format!("The fetch mapping for {remote} can modify {destination} outside the remote-tracking refs."));
+                        }
+                    }
+                }
+            }
+            cmd.args(["-c", &format!("remote.{remote}.pruneTags=false")]);
+        }
+        cmd.args(["-c", "fetch.pruneTags=false"]);
+    }
+    if operation == "pull" {
+        cmd.args(["-c", "rebase.updateRefs=false"]);
+    }
+
+    cmd.args(config);
+    if let Some((operation, rest)) = args.split_first() {
+        cmd.arg(operation);
+        match *operation {
+            "push" => { cmd.args(["--no-follow-tags", "--recurse-submodules=no"]); }
+            "pull" => { cmd.args(["--no-autostash", "--no-recurse-submodules"]); }
+            "fetch" => { cmd.arg("--no-recurse-submodules"); }
+            _ => {}
+        }
+        cmd.args(rest);
+    }
+    Ok(cmd)
+}
+
+pub fn run_network_action(path: &str, args: &[&str]) -> Result<String, String> {
+    let mut cmd = network_command(path, args, &[])?;
+    network_output(path, args, &mut cmd)
 }
 
 pub fn run(path: &str, args: &[&str]) -> Result<String, String> {
@@ -2605,18 +2673,20 @@ esac
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     }
 
-    let mut cmd = git_in_directory(path);
     // Limit storage on the explicit retry to the helper the user selected.
-    cmd.args(["-c", "credential.helper="]);
+    let mut config = vec!["-c", "credential.helper="];
     if save_to_keychain {
-        cmd.args(["-c", "credential.helper=osxkeychain"]);
+        config.extend(["-c", "credential.helper=osxkeychain"]);
     }
-    cmd.args(args)
-        .env("LC_ALL", "C")
-        .env("GIT_ASKPASS", &script_path)
+    let mut cmd = network_command(path, args, &config)?;
+    cmd.env("GIT_ASKPASS", &script_path)
         .env("GITSCYLLA_ORIGIN", origin)
         .env("GITSCYLLA_USER", username)
         .env("GITSCYLLA_PASS", password);
+    network_output(path, args, &mut cmd)
+}
+
+fn network_output(path: &str, args: &[&str], cmd: &mut Command) -> Result<String, String> {
     let started = std::time::Instant::now();
     let out = cmd.output().map_err(|e| e.to_string());
     let o = out?;
@@ -2758,19 +2828,25 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
         "log",
         "--exclude=refs/stash",
         "--all",
+        "-z",
+        "--no-color",
+        "--decorate=short",
         "--topo-order",
         "--date=format:%b %d, %Y at %H:%M",
         &count,
-        "--format=%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%ar%x1f%ad%x1f%cn%x1f%cr%x1f%G?%x1f%GS%x1f%b%x00",
+        "--format=%H%x00%P%x00%D%x00%s%x00%an%x00%ae%x00%ar%x00%ad%x00%cn%x00%cr%x00%G?%x00%GS%x00%b",
     ];
     if run(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
         args.push("HEAD");
     }
     let (log, _) = git_output(root, &args)?;
-    let mut commits: Vec<_> = log
-        .split('\0')
+    let fields: Vec<_> = log.split_terminator('\0').collect();
+    if fields.len() % 13 != 0 {
+        return Err("Git returned an incomplete history record.".into());
+    }
+    let mut commits: Vec<_> = fields.chunks_exact(13)
         .filter_map(|record| {
-            let mut fields = record.trim_start_matches('\n').splitn(13, '\x1f');
+            let mut fields = record.iter().copied();
             Some(Commit {
                 id: fields.next()?.into(),
                 parents: fields
@@ -4011,6 +4087,55 @@ mod line_tests {
         assert_eq!(blame[1].summary, "Update greeting");
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn network_actions_keep_push_and_pruning_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let bare = dir.path().join("remote.git");
+        let work = dir.path().join("work");
+        let bare = bare.to_str().unwrap();
+        let work = work.to_str().unwrap();
+        run(root, &["init", "--bare", "-b", "main", bare]).unwrap();
+        run_network_action(root, &["clone", "--", bare, work]).unwrap();
+        run(work, &["config", "user.name", "Test"]).unwrap();
+        run(work, &["config", "user.email", "test@example.com"]).unwrap();
+        run(work, &["commit", "--allow-empty", "-m", "Initial"]).unwrap();
+        run(work, &["tag", "-a", "local", "-m", "Local release"]).unwrap();
+        run(work, &["config", "push.followTags", "true"]).unwrap();
+        run_network_action(work, &["push", "--set-upstream", "--", "origin",
+            "refs/heads/main:refs/heads/main"]).unwrap();
+        assert!(head_of_ref(bare, "refs/heads/main").is_some());
+        assert!(head_of_ref(bare, "refs/tags/local").is_none());
+
+        run(work, &["config", "fetch.pruneTags", "true"]).unwrap();
+        run(work, &["config", "remote.origin.pruneTags", "true"]).unwrap();
+        run_network_action(work, &["fetch", "--all", "--prune"]).unwrap();
+        assert!(head_of_ref(work, "refs/tags/local").is_some());
+        run_network_action(work, &["pull", "--ff-only"]).unwrap();
+
+        run(work, &["config", "--add", "remote.origin.fetch",
+            "+refs/heads/*:refs/heads/*"]).unwrap();
+        assert!(run_network_action(work, &["fetch", "--", "origin"])
+            .unwrap_err().contains("outside the remote-tracking refs"));
+        assert!(run_network_action(work, &["pull", "--ff-only"]).is_err());
+    }
+
+    #[test]
+    fn history_preserves_commit_text_with_field_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let subject = "subject\u{1f}with a separator";
+        run(root, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", subject, "-m", "body"]).unwrap();
+        let (commits, has_more) = history(root, 1).unwrap();
+        assert!(!has_more);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].subject, subject);
+        assert_eq!(commits[0].author, "Test");
+        assert_eq!(commits[0].body, "body\n");
     }
 
     #[test]

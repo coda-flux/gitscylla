@@ -78,11 +78,11 @@ impl PullMode {
                 if auto_prune {
                     vec!["fetch", "--all", "--prune"]
                 } else {
-                    vec!["fetch", "--all"]
+                    vec!["fetch", "--all", "--no-prune"]
                 }
             }
             Self::PullMerge => vec!["pull", "--no-rebase"],
-            Self::PullFfOnly => vec!["pull", "--ff-only"],
+            Self::PullFfOnly => vec!["pull", "--ff-only", "--no-rebase"],
             Self::PullRebase => vec!["pull", "--rebase"],
         }
     }
@@ -1431,6 +1431,11 @@ impl App {
         };
         let pull_target = args.first().is_some_and(|arg| arg == "pull")
             .then(|| (Some(self.repo.branch.clone()), git::head_sha(&path)));
+        let undo_entry = match undo_direction {
+            -1 => self.undo_stack.last(),
+            1 => self.redo_stack.last(),
+            _ => None,
+        }.cloned();
         let stash_snapshot = match args.as_slice() {
             [tool, operation, ..] if tool == "stash"
                 && matches!(operation.as_str(), "apply" | "pop" | "drop" | "clear" | "branch") =>
@@ -1453,6 +1458,20 @@ impl App {
             let result = (|| {
                 if existing_repo && !git::is_own_git_repo_root(&path) {
                     return Err("The repository moved or is unavailable. Reopen it before continuing.".into());
+                }
+                if let Some(entry) = undo_entry {
+                    let (head, branch, target_head, target_branch) = if undo_direction < 0 {
+                        (&entry.after_head, &entry.after_branch, &entry.prev_head, &entry.prev_branch)
+                    } else {
+                        (&entry.prev_head, &entry.prev_branch, &entry.after_head, &entry.after_branch)
+                    };
+                    git::guard_undo_redo(&path, head, branch)?;
+                    if target_branch != branch && target_branch != "Detached HEAD" {
+                        let target_ref = format!("refs/heads/{target_branch}");
+                        if git::head_of_ref(&path, &target_ref).as_ref() != Some(target_head) {
+                            return Err(format!("Branch {target_branch} moved or was deleted."));
+                        }
+                    }
                 }
                 if let Some(expected) = stash_snapshot {
                     git::guard_stash_snapshot(&path, &expected)?;
@@ -1482,7 +1501,7 @@ impl App {
                     git::guard_history_target(&path, expected)?;
                 }
                 if let Some(upstream) = pull_upstream {
-                    upstream.configure(&path, |args| git::run(&path, args))?;
+                    upstream.configure(&path, |args| git::run_network_action(&path, args))?;
                 }
                 if let Some(expected) = &pull_target {
                     git::guard_history_target(&path, expected)?;
@@ -1492,7 +1511,12 @@ impl App {
                 } else if args.is_empty() {
                     String::new()
                 } else {
-                    git::run(&path, &args.iter().map(String::as_str).collect::<Vec<_>>())?
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    if matches!(args.first(), Some(&("fetch" | "pull" | "push" | "submodule"))) {
+                        git::run_network_action(&path, &args)?
+                    } else {
+                        git::run(&path, &args)?
+                    }
                 };
                 let repo = if reload {
                     git::load_with_history(&path, limit).map(Some)
@@ -1595,16 +1619,14 @@ impl App {
             vec!["switch".into(), "--detach".into(), target_head.clone()]
         } else if target_branch != expected_branch {
             let target_ref = format!("refs/heads/{target_branch}");
-            if !git::run(&root, &["rev-parse", "--verify", &target_ref])
-                .is_ok_and(|head| head.trim() == target_head)
-            {
+            if git::head_of_ref(&root, &target_ref).as_ref() != Some(target_head) {
                 self.notice = format!("Branch {target_branch} moved or was deleted.");
                 self.error = true;
                 return;
             }
             vec!["switch".into(), "--".into(), target_branch.clone()]
         } else {
-            vec!["reset".into(), "--mixed".into(), target_head.clone()]
+            vec!["reset".into(), "--mixed".into(), "--no-recurse-submodules".into(), target_head.clone()]
         };
         let mut args = args;
         if args[0] == "switch" {
@@ -1740,7 +1762,10 @@ impl App {
                 return;
             };
             let loaded = match prev_fp {
-                Some(ref old) if old != &fp => git::load_with_history(&root, limit).ok(),
+                Some(ref old) if old != &fp => match git::load_with_history(&root, limit) {
+                    Ok(repo) => Some(repo),
+                    Err(_) => return, // Keep the old fingerprint so the next poll retries.
+                },
                 _ => None,
             };
             let _ = tx.send((root, fp, loaded));
@@ -2352,7 +2377,7 @@ impl App {
             return;
         }
         let spec = format!("{ref_name}^{{commit}}");
-        match git::run(&self.repo.root, &["rev-parse", "--verify", &spec]) {
+        match git::run(&self.repo.root, &["rev-parse", "--verify", "--end-of-options", &spec]) {
             Ok(sha) => {
                 let sha = sha.trim().to_string();
                 self.compare_commit_with_head(&sha);
@@ -2439,7 +2464,7 @@ impl App {
             return;
         }
         let target_spec = format!("{ref_name}^{{commit}}");
-        if let Ok(sha) = git::run(&self.repo.root, &["rev-parse", &target_spec]) {
+        if let Ok(sha) = git::run(&self.repo.root, &["rev-parse", "--verify", "--end-of-options", &target_spec]) {
             let sha = sha.trim();
             if let Some(idx) = self.repo.commits.iter().position(|c| c.id == sha) {
                 self.select_commit(idx);
@@ -2482,6 +2507,9 @@ impl App {
     }
 
     fn action(&mut self, label: &str, args: &[&str]) {
+        if self.task.is_some() {
+            return;
+        }
         if !self.real() {
             self.notice = "Open a repository to use Git actions".into();
             return;
@@ -3246,10 +3274,12 @@ impl App {
                     _ => "--no-rebase",
                 };
                 let remote_ref = format!("refs/heads/{target_branch}");
-                let args = ["pull", flag, "--", &remote, &remote_ref]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect();
+                let mut args = vec!["pull", flag];
+                if mode == PullMode::PullFfOnly {
+                    args.push("--no-rebase");
+                }
+                args.extend(["--", &remote, &remote_ref]);
+                let args = args.into_iter().map(str::to_string).collect();
                 self.start_git_task(
                     mode.action_name(),
                     self.repo.root.clone(),
@@ -3973,6 +4003,14 @@ impl App {
             self.show_selected_file();
         }
     }
+    fn current_action_diff(&self) -> Result<String, String> {
+        let current = self.load_file_diff(false)?;
+        if current != self.diff {
+            return Err("The diff changed. Reopen the file and try again.".into());
+        }
+        Ok(current)
+    }
+
     fn load_file_diff(&self, ignore_whitespace: bool) -> Result<String, String> {
         let context_lines = match self.session.diff_layout {
             DiffLayout::Hunks => self.session.preferences.diff_context_lines.max(1),
@@ -4942,7 +4980,7 @@ impl App {
                 std::thread::spawn(move || {
                     let result = (|| {
                         let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
-                        let output = git::run(&parent, &arg_refs)?;
+                        let output = git::run_network_action(&parent, &arg_refs)?;
                         Ok((output, git::load(&dest).map(Some)))
                     })();
                     let _ = tx.send(result);
@@ -5196,9 +5234,9 @@ mod app_tests {
     fn pull_mode_defaults_and_args() {
         assert_eq!(PullMode::default(), PullMode::PullMerge);
         assert_eq!(PullMode::FetchAll.args(true), vec!["fetch", "--all", "--prune"]);
-        assert_eq!(PullMode::FetchAll.args(false), vec!["fetch", "--all"]);
+        assert_eq!(PullMode::FetchAll.args(false), vec!["fetch", "--all", "--no-prune"]);
         assert_eq!(PullMode::PullMerge.args(true), vec!["pull", "--no-rebase"]);
-        assert_eq!(PullMode::PullFfOnly.args(true), vec!["pull", "--ff-only"]);
+        assert_eq!(PullMode::PullFfOnly.args(true), vec!["pull", "--ff-only", "--no-rebase"]);
         assert_eq!(PullMode::PullRebase.args(true), vec!["pull", "--rebase"]);
     }
 
