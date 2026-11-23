@@ -2278,6 +2278,7 @@ impl App {
                         if app.hide_tags_in_graph {
                             ref_pills.retain(|p| p.kind != RefPillKind::Tag);
                         }
+                        let extra_refs = ref_pills.len().saturating_sub(2);
                         let has_refs = !ref_pills.is_empty();
                         let is_node_hovered =
                             matches!(app.hovered_commit, Some((i, _, _)) if i == index);
@@ -2504,6 +2505,19 @@ impl App {
                                                 )
                                         },
                                     ))
+                                    .when(extra_refs > 0, |cell| {
+                                        cell.child(
+                                            label(format!("+{extra_refs}"), TEXT)
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .py(px(1.))
+                                                .rounded_sm()
+                                                .bg(rgb(0x2b3446))
+                                                .border_1()
+                                                .border_color(rgb(0x414d63))
+                                                .text_size(px(10.5)),
+                                        )
+                                    })
                                     .child(div().flex_1().h(px(2.)).bg(rgb(node_color)))
                                 })
                                 .when_some(inferred_branch, |cell, bname| {
@@ -2535,6 +2549,14 @@ impl App {
                                     )
                                 }),
                         );
+                        let show_inline_date = !show_date
+                            && !commit.date.is_empty()
+                            && (index == 0
+                                || app
+                                    .repo
+                                    .commits
+                                    .get(index.saturating_sub(1))
+                                    .is_some_and(|prev| prev.date != commit.date));
                         let mut rail_opt = Some(rail);
                         let mut msg_cell_opt = Some(
                             row()
@@ -2543,6 +2565,7 @@ impl App {
                                 .h_full()
                                 .gap_2()
                                 .pl_3()
+                                .pr_2()
                                 .border_l_1()
                                 .border_color(rgb(0x282d36))
                                 .overflow_hidden()
@@ -2559,6 +2582,18 @@ impl App {
                                         label(body_preview, MUTED)
                                             .text_size(px(meta_font * app.zoom_scale()))
                                             .truncate(),
+                                    )
+                                })
+                                .when(show_inline_date, |r| {
+                                    r.child(spacer()).child(
+                                        label(commit.date.clone(), MUTED)
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded_sm()
+                                            .bg(rgb(0x232936))
+                                            .text_size(px((meta_font - 0.5).max(8.5) * app.zoom_scale()))
+                                            .whitespace_nowrap(),
                                     )
                                 }),
                         );
@@ -5307,7 +5342,6 @@ impl App {
                                     syntax_on,
                                     &mut hl_state,
                                 );
-                                let badge_color = author_color(&bl.author);
                                 let summary_trunc: String = if bl.summary.chars().count() > 28 {
                                     format!("{}…", bl.summary.chars().take(27).collect::<String>())
                                 } else {
@@ -5347,15 +5381,23 @@ impl App {
                                                 )
                                                 .child(
                                                     div()
-                                                        .w(px(14.))
+                                                        .w(px(16.))
                                                         .flex_none()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
                                                         .when(first_in_group, |d| {
                                                             d.child(
                                                                 div()
-                                                                    .w(px(12.))
-                                                                    .h(px(12.))
+                                                                    .size(px(14.))
                                                                     .rounded_full()
-                                                                    .bg(rgb(badge_color)),
+                                                                    .overflow_hidden()
+                                                                    .bg(rgb(0xf0f2f5))
+                                                                    .child(identicon_avatar(
+                                                                        &bl.author,
+                                                                        14.,
+                                                                        true,
+                                                                    )),
                                                             )
                                                         }),
                                                 )
@@ -5453,7 +5495,6 @@ impl App {
                             syntax_on,
                             &mut hl_state,
                         );
-                        let badge_color = author_color(&bl.author);
                         let summary_trunc: String = if bl.summary.chars().count() > 28 {
                             format!("{}…", bl.summary.chars().take(27).collect::<String>())
                         } else {
@@ -5486,15 +5527,23 @@ impl App {
                                         )
                                         .child(
                                             div()
-                                                .w(px(14.))
+                                                .w(px(16.))
                                                 .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .when(first_in_group, |d| {
                                                     d.child(
                                                         div()
-                                                            .w(px(12.))
-                                                            .h(px(12.))
+                                                            .size(px(14.))
                                                             .rounded_full()
-                                                            .bg(rgb(badge_color)),
+                                                            .overflow_hidden()
+                                                            .bg(rgb(0xf0f2f5))
+                                                            .child(identicon_avatar(
+                                                                &bl.author,
+                                                                14.,
+                                                                true,
+                                                            )),
                                                     )
                                                 }),
                                         )
@@ -5981,14 +6030,6 @@ impl App {
                 .overflow_y_scroll()
                 .children(hist.entries.iter().enumerate().map(|(idx, entry)| {
                     let is_sel = idx == selected_idx;
-                    let badge_color = author_color(&entry.author);
-                    let initial = entry
-                        .author
-                        .chars()
-                        .next()
-                        .unwrap_or('?')
-                        .to_ascii_uppercase()
-                        .to_string();
                     row()
                         .id(("fh-commit", idx))
                         .px_3()
@@ -6008,17 +6049,12 @@ impl App {
                         )
                         .child(
                             div()
-                                .w(px(22.))
-                                .h(px(22.))
+                                .size(px(22.))
                                 .rounded_full()
+                                .overflow_hidden()
                                 .flex_none()
-                                .bg(rgb(badge_color))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.))
-                                .text_color(rgb(0x101318))
-                                .child(initial),
+                                .bg(rgb(0xf0f2f5))
+                                .child(identicon_avatar(&entry.author, 22., true)),
                         )
                         .child(
                             column()
@@ -6704,6 +6740,7 @@ impl App {
                 old_inline_bg.clone()
             };
             row()
+                .relative()
                 .h_full()
                 .flex_1()
                 .min_w_0()
@@ -6713,10 +6750,36 @@ impl App {
                 } else if changed {
                     0x492f38
                 } else if blank {
-                    0x232832
+                    0x1e222b
                 } else {
                     BACKGROUND
                 }))
+                .when(blank, |r| {
+                    r.child(
+                        gpui::canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let x0 = f32::from(bounds.origin.x);
+                                let y0 = f32::from(bounds.origin.y);
+                                let w = f32::from(bounds.size.width);
+                                let h = f32::from(bounds.size.height);
+                                let step = 8.0_f32;
+                                let mut offset = -h;
+                                while offset < w + h {
+                                    let mut pb = gpui::PathBuilder::stroke(px(1.0));
+                                    pb.move_to(gpui::point(px(x0 + offset), px(y0 + h)));
+                                    pb.line_to(gpui::point(px(x0 + offset + h), px(y0)));
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, rgb(0x2c3240));
+                                    }
+                                    offset += step;
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                })
                 .when(self.session.preferences.show_line_numbers, |r| {
                     let font_scale = (self.session.preferences.ui_metrics.diff_font / 13.0) * z;
                     let num_w = line_num_col_width(data.max_line_no, font_scale);
@@ -10016,14 +10079,6 @@ impl Render for App {
 
 fn is_staged(file: &git::File) -> bool {
     file.index != ' ' && file.index != '?'
-}
-
-fn author_color(author: &str) -> u32 {
-    const PALETTE: [u32; 6] = [0x376b6d, 0x3b5998, 0x5d4a8a, 0x3d6e4c, 0x7c5a2b, 0x7a3e4d];
-    let hash = author
-        .bytes()
-        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
-    PALETTE[hash % PALETTE.len()]
 }
 
 fn identicon_avatar(seed: &str, size_px: f32, circular: bool) -> Div {
