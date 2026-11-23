@@ -857,6 +857,8 @@ struct Task {
 #[derive(Default)]
 struct Dialog {
     remote_branch_target: Option<Result<(String, String, String), String>>,
+    ref_snapshot: Option<(String, Option<String>)>,
+    discard_file_snapshot: Option<Result<git::DiscardFileSnapshot, String>>,
     stash_snapshot: Option<Vec<String>>,
     history_target: Option<(String, Option<String>)>,
     repository: Option<String>,
@@ -2154,7 +2156,7 @@ impl App {
         }
     }
 
-    fn solo_branch(&mut self, branch: &str) {
+    fn solo_branch(&mut self, branch: &str, remote: bool) {
         if !self.real() {
             return;
         }
@@ -2165,7 +2167,7 @@ impl App {
             return;
         }
         let limit = self.repo.commits.len().max(2000);
-        match git::branch_commit_ids(&self.repo.root, branch, limit) {
+        match git::branch_commit_ids(&self.repo.root, &Self::branch_ref(branch, remote), limit) {
             Ok(ids) => {
                 self.solo_branch = Some((branch.to_string(), ids));
                 self.notice = format!("Soloing branch {branch}");
@@ -2178,7 +2180,12 @@ impl App {
         }
     }
 
-    fn toggle_hide_branch(&mut self, branch: &str) {
+    fn branch_ref(branch: &str, remote: bool) -> String {
+        let namespace = if remote { "remotes" } else { "heads" };
+        format!("refs/{namespace}/{branch}")
+    }
+
+    fn toggle_hide_branch(&mut self, branch: &str, remote: bool) {
         if !self.real() {
             return;
         }
@@ -2188,7 +2195,7 @@ impl App {
             return;
         }
         let limit = self.repo.commits.len().max(2000);
-        match git::branch_exclusive_commit_ids(&self.repo.root, branch, limit) {
+        match git::branch_exclusive_commit_ids(&self.repo.root, &Self::branch_ref(branch, remote), limit) {
             Ok(ids) => {
                 self.hidden_branches.insert(branch.to_string(), ids);
                 self.notice = format!("Hid branch {branch}");
@@ -2213,7 +2220,7 @@ impl App {
         let limit = self.repo.commits.len().max(2000);
         let mut count = 0usize;
         for branch in branches {
-            if let Ok(ids) = git::branch_exclusive_commit_ids(&self.repo.root, &branch, limit) {
+            if let Ok(ids) = git::branch_exclusive_commit_ids(&self.repo.root, &Self::branch_ref(&branch, remote), limit) {
                 self.hidden_branches.insert(branch, ids);
                 count += 1;
             }
@@ -3133,8 +3140,21 @@ impl App {
                 .ok_or("The tracking branch has disappeared. Fetch before trying again.")?;
             Ok((remote, source, tip))
         });
+        let reference = match kind {
+            "Delete branch" | "Force delete branch" => Some(format!("refs/heads/{value}")),
+            "Delete tag" | "Delete tag from remote" => Some(format!("refs/tags/{value}")),
+            _ => None,
+        };
+        let ref_snapshot = reference.map(|reference| {
+            let tip = git::head_of_ref(&self.repo.root, &reference);
+            (reference, tip)
+        });
+        let discard_file_snapshot = (kind == "Discard file changes")
+            .then(|| git::DiscardFileSnapshot::read(&self.repo.root, value));
         self.dialog = Some(Dialog {
             history_target,
+            ref_snapshot,
+            discard_file_snapshot,
             stash_snapshot,
             remote_branch_target,
             repository: Some(self.repo.root.clone()),
@@ -4657,6 +4677,13 @@ impl App {
             self.error = true;
             return;
         }
+        if let Some((reference, tip)) = &d.ref_snapshot {
+            if tip.is_none() || git::head_of_ref(&self.repo.root, reference) != *tip {
+                self.notice = "The branch or tag changed. Reopen the confirmation.".into();
+                self.error = true;
+                return;
+            }
+        }
         let v = match d.kind.as_str() {
             "Discard file changes" | "Restore file version" | "Remove worktree" => d.value.as_str(),
             _ => d.value.trim(),
@@ -4688,7 +4715,9 @@ impl App {
                 self.action("Restore file", &["restore", "--staged", "--worktree", "--overlay", "--no-recurse-submodules", &format!("--source={}", d.extra), "--", v])
             }
             "Rebase onto branch" => {
-                self.action("Rebase branch", &["rebase", "--no-update-refs", "--no-autostash", "--", v])
+                let reference = Self::branch_ref(v, false);
+                let target = if self.repo.branches.iter().any(|branch| branch == v) { &reference } else { v };
+                self.action("Rebase branch", &["rebase", "--no-update-refs", "--no-autostash", "--", target])
             }
             "Delete branch" => self.action("Delete branch", &["branch", "-d", "--", v]),
             "Force delete branch" => self.action("Force delete branch", &["branch", "-D", "--", v]),
@@ -4728,8 +4757,10 @@ impl App {
             }
             "Delete tag" if !v.is_empty() => self.action("Delete tag", &["tag", "-d", "--", v]),
             "Delete tag from remote" if !v.is_empty() && !d.extra.is_empty() => {
-                let refspec = format!(":refs/tags/{v}");
-                self.action("Delete remote tag", &["push", "--", &d.extra, &refspec]);
+                if let Some((reference, Some(tip))) = &d.ref_snapshot {
+                    let lease = format!("--force-with-lease={reference}:{tip}");
+                    self.action("Delete remote tag", &["push", &lease, "--delete", "--", &d.extra, reference]);
+                }
             }
             "Push tag" if !v.is_empty() => {
                 let remote = self.primary_remote();
@@ -4910,7 +4941,10 @@ impl App {
             "Discard file changes" if !v.is_empty() => {
                 if self.real() {
                     let untracked = d.extra == "untracked";
-                    match git::discard_file(&self.repo.root, v, untracked) {
+                    let result = d.discard_file_snapshot
+                        .unwrap_or_else(|| Err("Reopen the discard confirmation.".into()))
+                        .and_then(|snapshot| snapshot.discard(&self.repo.root, v, untracked));
+                    match result {
                         Ok(_) => self.action("Discard file", &[]),
                         Err(error) => {
                             self.notice = error;
@@ -5320,6 +5354,7 @@ mod app_tests {
         let dir = std::env::temp_dir().join(format!("quiet-ignore-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.to_str().unwrap();
+        git::run(root, &["init"]).unwrap();
         git::append_gitignore(root, "*.log").unwrap();
         git::append_gitignore(root, "*.log").unwrap();
         git::append_gitignore(root, ".DS_Store").unwrap();

@@ -3435,7 +3435,13 @@ impl App {
                     app.ref_menu = None;
                     match name {
                         "Checkout branch" => app.action("Checkout", &["switch", "--", &val]),
-                        "Compare against current branch" => app.compare_ref_with_head(&val),
+                        "Compare against current branch" => {
+                            let reference = match kind {
+                                "Tag actions" => format!("refs/tags/{val}"),
+                                _ => Self::branch_ref(&val, kind == "Remote branch actions"),
+                            };
+                            app.compare_ref_with_head(&reference);
+                        }
                         "Fast-forward current branch" => {
                             app.action("Fast-forward", &["merge", "--ff-only", "--no-overwrite-ignore", "--", &format!("refs/heads/{val}")])
                         }
@@ -3451,8 +3457,8 @@ impl App {
                         "Set upstream & push" => {
                             app.open_set_upstream_prompt(&val, crate::UpstreamPromptIntent::Push);
                         }
-                        "Solo branch" | "Stop soloing" => app.solo_branch(&val),
-                        "Hide branch" | "Unhide branch" => app.toggle_hide_branch(&val),
+                        "Solo branch" | "Stop soloing" => app.solo_branch(&val, kind == "Remote branch actions"),
+                        "Hide branch" | "Unhide branch" => app.toggle_hide_branch(&val, kind == "Remote branch actions"),
                         "Copy branch name" => {
                             cx.write_to_clipboard(ClipboardItem::new_string(val.clone()));
                             app.notice = format!("Copied branch name: {val}");
@@ -3485,25 +3491,33 @@ impl App {
                         "Merge remote branch" => {
                             app.action("Merge", &["merge", "--no-edit", "--no-overwrite-ignore", "--", &format!("refs/remotes/{val}")])
                         }
-                        "Fetch remote" => {
-                            let remote = val.split('/').next().unwrap_or(&val).to_string();
-                            app.action("Fetch remote", &["fetch", "--", &remote]);
-                        }
-                        "Edit remote URL" => {
-                            let remote = val.split('/').next().unwrap_or(&val).to_string();
-                            let url = git::remote_url(&app.repo.root, &remote);
-                            app.dialog("Edit remote URL", &remote);
-                            if let Some(d) = &mut app.dialog {
-                                d.extra = url;
+                        "Fetch remote" | "Edit remote URL" | "Remove remote" => {
+                            let remote = if kind == "Remote branch actions" {
+                                match git::remote_branch_target(&app.repo.root, &val) {
+                                    Ok((remote, _)) => remote,
+                                    Err(error) => {
+                                        app.notice = error;
+                                        app.error = true;
+                                        cx.notify();
+                                        return;
+                                    }
+                                }
+                            } else {
+                                val.clone()
+                            };
+                            if name == "Fetch remote" {
+                                app.action(name, &["fetch", "--", &remote]);
+                            } else {
+                                app.dialog(name, &remote);
+                                if name == "Edit remote URL" {
+                                    let url = git::remote_url(&app.repo.root, &remote);
+                                    if let Some(d) = &mut app.dialog {
+                                        d.extra = url;
+                                    }
+                                }
                             }
                         }
-                        "Delete remote branch" => {
-                            app.dialog("Delete remote branch", &val);
-                        }
-                        "Remove remote" => {
-                            let remote = val.split('/').next().unwrap_or(&val);
-                            app.dialog("Remove remote", remote);
-                        }
+                        "Delete remote branch" => app.dialog("Delete remote branch", &val),
                         "Checkout tag" => {
                             let tag_ref = format!("refs/tags/{val}");
                             app.action("Checkout tag", &["switch", "--detach", &tag_ref]);

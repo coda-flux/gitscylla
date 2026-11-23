@@ -9585,7 +9585,7 @@ impl App {
                         }
                         "Solo branch" => {
                             app.dialog = None;
-                            app.solo_branch(&value);
+                            app.solo_branch(&value, remote_branch_actions);
                         }
                         "Copy branch name" => {
                             app.dialog = None;

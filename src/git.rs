@@ -239,7 +239,7 @@ pub fn head_sha(root: &str) -> Option<String> {
 }
 
 pub fn head_of_ref(root: &str, reference: &str) -> Option<String> {
-    git_output(root, &["rev-parse", "--verify", "--end-of-options", reference])
+    git_output(root, &["show-ref", "--verify", "--hash", "--", reference])
         .ok().map(|(id, _)| id.trim_end().to_owned())
 }
 
@@ -795,6 +795,9 @@ pub fn is_empty_dir_path(root: &str, rel_path: &str) -> bool {
 }
 
 pub fn ensure_gitkeep_in_empty_dir(root: &str, rel_path: &str) -> Result<String, String> {
+    if !is_own_git_repo_root(root) {
+        return Err("Reopen the repository before creating .gitkeep.".into());
+    }
     if !is_empty_dir_path(root, rel_path) {
         return Err(format!("{rel_path} is no longer an empty directory"));
     }
@@ -1049,6 +1052,43 @@ pub fn generate_ssh_key(name: &str) -> Result<String, String> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub struct DiscardFileSnapshot {
+    index: Vec<u8>,
+    worktree: Option<(u64, u64, u64, i64, i64, i64, i64)>,
+}
+
+impl DiscardFileSnapshot {
+    pub fn read(root: &str, path: &str) -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+
+        let relative = Path::new(path.trim_end_matches('/'));
+        if relative.as_os_str().is_empty()
+            || !relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+            || !is_own_git_repo_root(root)
+        {
+            return Err("Reopen the repository and select a file before discarding changes.".into());
+        }
+        let (index, _) = git_bytes(root, &["--literal-pathspecs", "ls-files", "--stage", "-z", "--", path])?;
+        let worktree = match Path::new(root).join(relative).symlink_metadata() {
+            Ok(meta) => Some((
+                meta.dev(), meta.ino(), meta.len(),
+                meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
+        };
+        Ok(Self { index, worktree })
+    }
+
+    pub fn discard(&self, root: &str, path: &str, untracked: bool) -> Result<String, String> {
+        if &Self::read(root, path)? != self {
+            return Err("The file changed. Reopen the discard confirmation.".into());
+        }
+        discard_file(root, path, untracked)
+    }
+}
+
 pub fn discard_file(root: &str, path: &str, untracked: bool) -> Result<String, String> {
     if !is_own_git_repo_root(root) {
         return Err("Reopen the repository before discarding changes.".into());
@@ -1092,6 +1132,9 @@ pub fn literal_ignore_pattern(path: &str) -> String {
 }
 
 pub fn append_gitignore(root: &str, pattern: &str) -> Result<String, String> {
+    if !is_own_git_repo_root(root) {
+        return Err("Reopen the repository before editing .gitignore.".into());
+    }
     if pattern.is_empty() || pattern.contains(['\r', '\n', '\0']) {
         return Err("Enter one nonempty ignore pattern.".into());
     }
@@ -1313,7 +1356,7 @@ fn load_ahead_behind(root: &str) -> std::collections::HashMap<String, (usize, us
 
 pub fn branch_commit_ids(root: &str, branch: &str, limit: usize) -> Result<std::collections::HashSet<String>, String> {
     let count = format!("--max-count={limit}");
-    let out = run(root, &["rev-list", &count, branch])?;
+    let out = run(root, &["rev-list", &count, "--end-of-options", branch, "--"])?;
     Ok(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
 }
 
@@ -1323,8 +1366,7 @@ pub fn branch_exclusive_commit_ids(
     limit: usize,
 ) -> Result<std::collections::HashSet<String>, String> {
     let count = format!("--max-count={limit}");
-    let excl_local = format!("--exclude=refs/heads/{branch}");
-    let excl_remote = format!("--exclude=refs/remotes/{branch}");
+    let exclude = format!("--exclude={branch}");
     let out = run(
         root,
         &[
@@ -1332,10 +1374,10 @@ pub fn branch_exclusive_commit_ids(
             &count,
             branch,
             "--not",
-            &excl_local,
-            &excl_remote,
+            &exclude,
             "--exclude=refs/stash",
             "--all",
+            "--",
         ],
     )?;
     Ok(out
@@ -1347,7 +1389,8 @@ pub fn branch_exclusive_commit_ids(
 
 pub fn compare_revisions(root: &str, from: &str, to: &str) -> Result<String, String> {
     let range = format!("{from}..{to}");
-    run(root, &["diff", "--stat", "--no-color", &range])
+    let (out, _) = git_output(root, &["diff", "--stat", "--no-color", "--no-ext-diff", "--no-textconv", &range, "--"])?;
+    Ok(out)
 }
 
 /// Convert a Git remote URL (SSH or HTTPS) and commit SHA into a web commit URL (local string transform, no network).
@@ -1425,7 +1468,7 @@ pub fn remote_url(root: &str, remote: &str) -> String {
 }
 
 fn load_ignored_files(root: &str) -> Vec<String> {
-    let Ok(out) = run(root, &["status", "--porcelain=v1", "-z", "--ignored=matching"]) else {
+    let Ok((out, _)) = git_output(root, &["status", "--porcelain=v1", "-z", "--ignored=matching", "--no-renames"]) else {
         return vec![];
     };
     out.split('\0')
@@ -1539,6 +1582,11 @@ fn network_command(path: &str, args: &[&str], config: &[&str]) -> Result<Command
         let remotes = git_output(path, &["remote"])?.0;
         let explicit_remote = args.iter().position(|arg| *arg == "--")
             .and_then(|index| args.get(index + 1)).copied();
+        if let Some(remote) = explicit_remote {
+            if !remotes.lines().any(|name| name == remote) {
+                return Err(format!("The remote {remote} is no longer configured."));
+            }
+        }
         let branch_remote = if operation == "pull" && explicit_remote.is_none() {
             current_branch(path).and_then(|branch| {
                 git_output(path, &["config", "--get", &format!("branch.{branch}.remote")])
@@ -1571,6 +1619,9 @@ fn network_command(path: &str, args: &[&str], config: &[&str]) -> Result<Command
     }
 
     cmd.args(config);
+    if operation == "submodule" {
+        cmd.arg("--literal-pathspecs");
+    }
     if let Some((operation, rest)) = args.split_first() {
         cmd.arg(operation);
         match *operation {
@@ -2871,6 +2922,8 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
         "--decorate=short",
         "--no-show-signature",
         "--no-notes",
+        "--no-patch",
+        "--no-graph",
         "--topo-order",
         "--date=format:%b %d, %Y at %H:%M",
         &count,
@@ -4199,6 +4252,29 @@ mod line_tests {
         let current_lease = format!("--force-with-lease={source}:{new_tip}");
         run_network_action(work, &["push", &current_lease, "--delete", "--", &remote, source]).unwrap();
         assert!(head_of_ref(bare, source).is_none());
+    }
+
+    #[test]
+    fn exact_ref_lookup_and_discard_reject_stale_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        let file = dir.path().join("note");
+        std::fs::write(&file, "original").unwrap();
+        run(root, &["add", "--", "note"]).unwrap();
+        run(root, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-m", "Initial"]).unwrap();
+        run(root, &["tag", "refs/heads/missing"]).unwrap();
+        assert!(head_of_ref(root, "refs/heads/missing").is_none());
+        assert!(head_of_ref(root, "refs/tags/refs/heads/missing").is_some());
+
+        std::fs::write(&file, "first edit").unwrap();
+        let snapshot = DiscardFileSnapshot::read(root, "note").unwrap();
+        std::fs::write(&file, "newer edit with more text").unwrap();
+        assert!(snapshot.discard(root, "note", false).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "newer edit with more text");
+        DiscardFileSnapshot::read(root, "note").unwrap().discard(root, "note", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
     }
 
     #[test]
