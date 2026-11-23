@@ -2010,7 +2010,12 @@ fn git_bytes(path: &str, args: &[&str]) -> Result<(Vec<u8>, Vec<u8>), String> {
         cmd.env("GIT_SSH_COMMAND", build_ssh_command(&selected_key));
     }
     let started = std::time::Instant::now();
-    let o = cmd.output().map_err(|e| e.to_string())?;
+    let o = if args.first() == Some(&"commit") {
+        crate::terminal::capture_command(cmd)
+    } else {
+        cmd.output()
+    }
+    .map_err(|e| e.to_string())?;
     record_console(
         path,
         args,
@@ -2024,7 +2029,12 @@ fn git_bytes(path: &str, args: &[&str]) -> Result<(Vec<u8>, Vec<u8>), String> {
     } else {
         let out = String::from_utf8_lossy(&o.stdout);
         let err = String::from_utf8_lossy(&o.stderr);
-        Err(format!("{out}{err}").trim().to_string())
+        let output = format!("{out}{err}");
+        if output.trim().is_empty() {
+            Err(format!("Git exited with {}", o.status))
+        } else {
+            Err(output.trim_end().to_string())
+        }
     }
 }
 pub const HISTORY_PAGE_SIZE: usize = 300;
@@ -2876,6 +2886,46 @@ mod line_tests {
             commit_remote_url("https://bitbucket.org/team/app.git", "999aaa").as_deref(),
             Some("https://bitbucket.org/team/app/commits/999aaa")
         );
+    }
+
+    #[test]
+    fn failed_pre_commit_preserves_staging_and_terminal_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("gitscylla-hook-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let git = |args: &[&str]| run(dir.to_str().unwrap(), args);
+        git(&["init", "-b", "main"]).unwrap();
+        git(&["config", "user.name", "Tester"]).unwrap();
+        git(&["config", "user.email", "tester@example.invalid"]).unwrap();
+        git(&["config", "commit.gpgsign", "false"]).unwrap();
+        git(&["config", "core.hooksPath", "hooks"]).unwrap();
+        std::fs::create_dir(dir.join("hooks")).unwrap();
+        let hook = dir.join("hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            r#"#!/bin/sh
+if [ -t 2 ]; then
+    printf '\033[31mLint failed\033[0m\n'
+fi
+printf 'Fix example.txt and retry\n' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("example.txt"), "staged").unwrap();
+        git(&["add", "example.txt"]).unwrap();
+
+        let error = git(&["commit", "-m", "Try commit"]).unwrap_err();
+        let rows = crate::terminal::command_output_rows(&error);
+        assert_eq!(rows[0].spans[0].text, "Lint failed");
+        assert_ne!(rows[0].spans[0].fg, crate::terminal::DEFAULT_FG);
+        assert_eq!(rows[1].spans[0].text, "Fix example.txt and retry");
+        assert!(git(&["rev-parse", "--verify", "HEAD"]).is_err());
+        assert_eq!(git(&["diff", "--cached", "--name-only"]).unwrap().trim(), "example.txt");
+        git(&["commit", "--no-verify", "-m", "Try commit"]).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

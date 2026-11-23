@@ -1,5 +1,5 @@
 use std::{
-    io::Write,
+    io::{self, Read, Write},
     os::unix::io::FromRawFd,
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
@@ -58,6 +58,7 @@ pub struct TerminalScreen {
     grid: Vec<Vec<Cell>>,
     alt_grid: Option<(Vec<Vec<Cell>>, usize, usize)>,
     scrollback: Vec<Vec<Cell>>,
+    scrollback_limit: usize,
     pub cursor_row: usize,
     pub cursor_col: usize,
     pub cursor_visible: bool,
@@ -81,6 +82,7 @@ impl TerminalScreen {
             grid: vec![vec![Cell::default(); cols]; rows],
             alt_grid: None,
             scrollback: Vec::new(),
+            scrollback_limit: 500,
             cursor_row: 0,
             cursor_col: 0,
             cursor_visible: true,
@@ -235,7 +237,7 @@ impl TerminalScreen {
             let removed = self.grid.remove(self.scroll_top);
             if self.alt_grid.is_none() && self.scroll_top == 0 {
                 self.scrollback.push(removed);
-                if self.scrollback.len() > 500 {
+                if self.scrollback.len() > self.scrollback_limit {
                     self.scrollback.remove(0);
                 }
             }
@@ -474,8 +476,16 @@ impl TerminalScreen {
     }
 
     pub fn snapshot(&self, focused: bool) -> Vec<RenderRow> {
-        let mut out = Vec::with_capacity(self.rows);
-        for (r, row) in self.grid.iter().enumerate() {
+        self.render_rows(self.grid.iter(), focused)
+    }
+
+    fn render_rows<'a>(
+        &self,
+        rows: impl Iterator<Item = &'a Vec<Cell>>,
+        focused: bool,
+    ) -> Vec<RenderRow> {
+        let mut out = Vec::new();
+        for (r, row) in rows.enumerate() {
             let last_non_empty = row
                 .iter()
                 .rposition(|c| c.ch != ' ' || c.bg.is_some())
@@ -511,6 +521,81 @@ impl TerminalScreen {
         }
         out
     }
+}
+
+const COMMAND_COLUMNS: u16 = 120;
+
+// Give hooks terminal output streams so tools can detect colour support.
+pub fn capture_command(mut cmd: Command) -> io::Result<std::process::Output> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    let mut master = -1;
+    let mut slave = -1;
+    let mut size = libc::winsize {
+        ws_row: 24,
+        ws_col: COMMAND_COLUMNS,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    if unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    // Both ends must close on exec, including in concurrently spawned commands.
+    for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    cmd.env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave));
+    let mut child = cmd.spawn()?;
+    drop(cmd);
+
+    let mut output = Vec::new();
+    let read = master.read_to_end(&mut output);
+    drop(master);
+    let status = child.wait()?;
+    // Some systems report the closed PTY slave as EIO instead of EOF.
+    if let Err(error) = read {
+        if error.raw_os_error() != Some(libc::EIO) {
+            return Err(error);
+        }
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: output,
+        stderr: Vec::new(),
+    })
+}
+
+pub fn command_output_rows(output: &str) -> Vec<RenderRow> {
+    let mut terminal = TerminalScreen::new(24, COMMAND_COLUMNS.into());
+    terminal.scrollback_limit = usize::MAX;
+    for byte in output.bytes() {
+        if byte == b'\n' {
+            terminal.process_byte(b'\r');
+        }
+        terminal.process_byte(byte);
+    }
+    let mut rows = terminal.render_rows(terminal.scrollback.iter().chain(&terminal.grid), false);
+    while rows.last().is_some_and(|row| row.spans.is_empty()) {
+        rows.pop();
+    }
+    rows
 }
 
 fn ansi_color(idx: usize, bright: bool) -> u32 {

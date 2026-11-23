@@ -9482,7 +9482,13 @@ impl App {
         let worktree_actions = kind == "Worktree actions";
         let commit_actions = kind == "Commit actions";
         let stash_actions = kind == "Stash actions";
-        let details = matches!(kind, "Details" | "Stash preview");
+        let commit_failed = kind == "Commit Failed";
+        let details = commit_failed || matches!(kind, "Details" | "Stash preview");
+        let output_rows = if commit_failed {
+            terminal::command_output_rows(&dialog.value)
+        } else {
+            Vec::new()
+        };
         let valid = (!input || !dialog.value.trim().is_empty() || kind == "Save stash")
             && (!extra_required || !dialog.extra.trim().is_empty());
         let form = form.child(label(dialog.kind.clone(), TEXT).text_size(px(18.)));
@@ -9654,7 +9660,9 @@ impl App {
             "Reset Hard" => "Reset Hard",
             _ => "Continue",
         };
-        let modal_w = if matches!(
+        let modal_w = if commit_failed {
+            px(700.)
+        } else if matches!(
             kind,
             "Clone repository"
                 | "Git Credentials"
@@ -9951,7 +9959,27 @@ impl App {
                                 .font_family("Menlo")
                                 .text_size(px(12.))
                         })
-                        .child(match kind {
+                        .when(commit_failed, |d| {
+                            d.overflow_scroll().children(output_rows.iter().map(|output_row| {
+                                let columns: usize = output_row
+                                    .spans
+                                    .iter()
+                                    .map(|span| span.text.chars().count())
+                                    .sum();
+                                row()
+                                    .min_w(px(columns as f32 * 7.25))
+                                    .h(px(16.))
+                                    .whitespace_nowrap()
+                                    .children(output_row.spans.iter().map(|span| {
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(rgb(span.fg))
+                                            .when_some(span.bg, |el, bg| el.bg(rgb(bg)))
+                                            .child(span.text.clone())
+                                    }))
+                            }))
+                        })
+                        .when(!commit_failed, |d| d.child(match kind {
                             "Checkout commit" => format!(
                                 "Check out {} with a detached HEAD? New commits won’t belong to a branch until you create one.",
                                 dialog.value
@@ -9993,10 +10021,16 @@ impl App {
                                 &dialog.extra[..dialog.extra.len().min(7)]
                             ),
                             _ => dialog.value.clone(),
-                        }),
+                        })),
                 )
             });
-        let copy_text = (!input && !dialog.value.trim().is_empty()).then(|| dialog.value.clone());
+        let copy_text = if commit_failed {
+            Some(output_rows.iter().map(|row| {
+                row.spans.iter().map(|span| span.text.as_str()).collect::<String>()
+            }).collect::<Vec<_>>().join("\n"))
+        } else {
+            (!input && !dialog.value.trim().is_empty()).then(|| dialog.value.clone())
+        };
         let footer = row()
             .px_5()
             .py_3()
@@ -10008,8 +10042,10 @@ impl App {
                 r.child(outlined(
                     button("dialog-copy-text", "Copy Text", cx, move |app, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(text_to_copy.clone()));
-                        app.notice = "Copied to clipboard".into();
-                        app.error = false;
+                        if !commit_failed {
+                            app.notice = "Copied to clipboard".into();
+                            app.error = false;
+                        }
                     })
                     .px_3()
                     .h(px(30.))
@@ -10510,7 +10546,12 @@ impl Render for App {
                     )
                     .when(self.error, |bar| {
                         bar.child(simple("error-details", "Details", cx, |app| {
-                            app.dialog("Details", &app.notice.clone())
+                            if app.notice == "Commit failed" {
+                                app.dialog("Commit Failed", &app.commit_failure_output.clone());
+                                app.editing = None;
+                            } else {
+                                app.dialog("Details", &app.notice.clone());
+                            }
                         }))
                     })
                     .child(spacer())

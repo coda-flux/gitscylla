@@ -931,6 +931,7 @@ struct App {
     commit_signoff: bool,
     commit_no_gpg_sign: bool,
     push_after_commit: bool,
+    commit_failure_output: String,
     toolbar_prompt: Option<ToolbarPrompt>,
     upstream_branch_input: String,
     pending_intent_after_add_remote: Option<(String, UpstreamPromptIntent)>,
@@ -1164,6 +1165,7 @@ impl App {
             commit_signoff: false,
             commit_no_gpg_sign: false,
             push_after_commit: false,
+            commit_failure_output: String::new(),
             toolbar_prompt: None,
             upstream_branch_input: String::new(),
             pending_intent_after_add_remote: None,
@@ -2657,8 +2659,11 @@ impl App {
                 retry_ctx,
                 ..
             } = self.task.take().unwrap();
+            let is_commit = label == "Commit";
+            let should_push_now = is_commit && std::mem::take(&mut self.push_after_commit);
             let log_detail = match &r {
                 Ok((out, _)) => out.trim().lines().next().unwrap_or("Done").to_string(),
+                Err(_) if is_commit => "Commit failed".into(),
                 Err(err) => err.lines().next().unwrap_or("Failed").to_string(),
             };
             let cmd_copy = command.clone();
@@ -2712,7 +2717,6 @@ impl App {
                             self.description.clear();
                         }
                     }
-                    let should_push_now = label == "Commit" && std::mem::take(&mut self.push_after_commit);
                     if let Some(repo) = repo {
                         if self.repo.root != repo.root {
                             self.cancel_amend();
@@ -2810,14 +2814,20 @@ impl App {
                     } else {
                         format!("{label} Failed")
                     };
-                    let err_summary: String = e
-                        .trim()
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .take(2)
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let err_summary: String = if is_commit {
+                        self.commit_failure_output.clone_from(&e);
+                        self.dialog("Commit Failed", &e);
+                        self.editing = None;
+                        "See commit output for details.".into()
+                    } else {
+                        e.trim()
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
                     self.show_toast(
                         ToastVariant::Error,
                         err_title,
@@ -2836,7 +2846,7 @@ impl App {
                     } else if matches!(label.as_str(), "Pop stash" | "Apply stash") {
                         self.dialog("Details", &e);
                     }
-                    if git::needs_http_auth(&e) {
+                    if !is_commit && git::needs_http_auth(&e) {
                         if let Some(mut ctx) = retry_ctx {
                             if let Some(url) = git::extract_auth_url(&e) {
                                 ctx.url_hint = url;
@@ -2854,7 +2864,7 @@ impl App {
                             self.selection_anchor = 0;
                         }
                     }
-                    self.notice = e;
+                    self.notice = if is_commit { "Commit failed".into() } else { e };
                     self.error = true;
                     // A failed merge may still have created conflicts in the worktree.
                     if self.real() {
