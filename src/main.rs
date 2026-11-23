@@ -815,6 +815,7 @@ struct RetryContext {
     reload: bool,
     load_path: String,
     url_hint: String,
+    pull_target: Option<(Option<String>, Option<String>)>,
     pull_upstream: Option<git::PullUpstream>,
 }
 
@@ -846,6 +847,7 @@ struct Task {
 }
 #[derive(Default)]
 struct Dialog {
+    stash_snapshot: Option<Vec<String>>,
     history_target: Option<(String, Option<String>)>,
     repository: Option<String>,
     kind: String,
@@ -1281,8 +1283,7 @@ impl App {
             .to_string();
         let is_git_dir = |p: &str| {
             !p.is_empty()
-                && std::path::Path::new(p).exists()
-                && git::run(p, &["rev-parse", "--git-dir"]).is_ok()
+                && git::is_own_git_repo_root(p)
         };
         app.session.open_tabs.retain(|p| is_git_dir(p));
         if !app.session.preferences.remember_tabs {
@@ -1414,6 +1415,16 @@ impl App {
         } else {
             format!("git {}", args.join(" "))
         };
+        let pull_target = args.first().is_some_and(|arg| arg == "pull")
+            .then(|| (Some(self.repo.branch.clone()), git::head_sha(&path)));
+        let stash_snapshot = match args.as_slice() {
+            [tool, operation, ..] if tool == "stash"
+                && matches!(operation.as_str(), "apply" | "pop" | "drop" | "clear" | "branch") =>
+            {
+                Some(self.repo.stash_ids.clone())
+            }
+            _ => None,
+        };
         let retry_ctx = args.first().is_some_and(|arg| matches!(arg.as_str(), "fetch" | "pull" | "push" | "submodule")).then(|| RetryContext {
             label: label.into(),
             path: path.clone(),
@@ -1421,12 +1432,16 @@ impl App {
             reload,
             load_path: path.clone(),
             url_hint: String::new(),
+            pull_target: pull_target.clone(),
             pull_upstream: pull_upstream.clone(),
         });
         std::thread::spawn(move || {
             let result = (|| {
                 if existing_repo && !git::is_own_git_repo_root(&path) {
                     return Err("The repository moved or is unavailable. Reopen it before continuing.".into());
+                }
+                if let Some(expected) = stash_snapshot {
+                    git::guard_stash_snapshot(&path, &expected)?;
                 }
                 if drop_commit {
                     git::guard_drop_commit(&path, args.last().ok_or("Missing commit to drop")?)?;
@@ -1436,8 +1451,14 @@ impl App {
                     let target = args.last().ok_or("Missing reset target")?;
                     git::guard_reset_obstructions(&path, target, false)?;
                 }
+                if let Some(expected) = &pull_target {
+                    git::guard_pull_target(&path, expected)?;
+                }
                 if let Some(upstream) = pull_upstream {
                     upstream.configure(&path, |args| git::run(&path, args))?;
+                }
+                if let Some(expected) = &pull_target {
+                    git::guard_pull_target(&path, expected)?;
                 }
                 let out = if discard_all {
                     git::discard_all_changes(&path)?
@@ -1560,7 +1581,7 @@ impl App {
         };
         let mut args = args;
         if args[0] == "switch" {
-            args.insert(1, "--no-overwrite-ignore".into());
+            args.splice(1..1, ["--no-overwrite-ignore".into(), "--no-guess".into()]);
         }
         self.start_git_task(
             &format!("{verb} {}", entry.label), root, args, true, direction, None,
@@ -2452,6 +2473,17 @@ impl App {
             args.iter().map(|s| s.to_string()).collect()
         };
         let mut actual = actual;
+        if actual.first().is_some_and(|arg| arg == "stash") {
+            if let Some((selector, commit)) = &self.selected_stash {
+                if actual.iter().skip(2).any(|arg| arg == selector)
+                    && self.repo.stash_id(selector) != Some(commit.id.as_str())
+                {
+                    self.notice = "The selected stash changed. Reopen it before continuing.".into();
+                    self.error = true;
+                    return;
+                }
+            }
+        }
         if label == "Unstage all" && self.repo.has_head {
             actual = ["reset", "HEAD", "--", "."].map(String::from).to_vec();
         }
@@ -2461,7 +2493,7 @@ impl App {
             actual.insert(0, "--literal-pathspecs".into());
         }
         if actual.first().is_some_and(|arg| arg == "switch") {
-            actual.insert(1, "--no-overwrite-ignore".into());
+            actual.splice(1..1, ["--no-overwrite-ignore".into(), "--no-guess".into()]);
         }
         self.start(label, self.repo.root.clone(), actual, true);
     }
@@ -2761,7 +2793,7 @@ impl App {
                 &mut self.redo_stack,
             );
             let r = r.map_err(|error| {
-                if reload_failed && undo_direction != 0 {
+                if reload_failed {
                     format!("{label} succeeded, but repository refresh failed: {error}")
                 } else {
                     error
@@ -2913,7 +2945,7 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    let err_title = if reload_failed && undo_direction != 0 {
+                    let err_title = if reload_failed {
                         "Repository Refresh Failed".to_string()
                     } else if label.starts_with("Push") || label == "Force push (with lease)" {
                         "Push Failed".to_string()
@@ -2926,7 +2958,7 @@ impl App {
                     } else {
                         format!("{label} Failed")
                     };
-                    let err_summary: String = if is_commit {
+                    let err_summary: String = if is_commit && !reload_failed {
                         self.commit_failure_output.clone_from(&e);
                         self.dialog("Commit Failed", &e);
                         self.editing = None;
@@ -2976,7 +3008,7 @@ impl App {
                             self.selection_anchor = 0;
                         }
                     }
-                    self.notice = if is_commit { "Commit failed".into() } else { e };
+                    self.notice = if is_commit && !reload_failed { "Commit failed".into() } else { e };
                     self.error = true;
                     // A failed merge may still have created conflicts in the worktree.
                     if self.real() {
@@ -3028,8 +3060,12 @@ impl App {
         );
         let history_target = matches!(kind, "Reset Hard" | "Reset Mixed" | "Reset Soft" | "Drop commit")
             .then(|| (self.repo.branch.clone(), git::head_sha(&self.repo.root)));
+        let stash_snapshot = matches!(kind,
+            "Apply stash" | "Pop stash" | "Drop stash" | "Clear all stashes" | "Create branch from stash")
+            .then(|| self.repo.stash_ids.clone());
         self.dialog = Some(Dialog {
             history_target,
+            stash_snapshot,
             repository: Some(self.repo.root.clone()),
             kind: kind.into(),
             value: value.into(),
@@ -3367,7 +3403,12 @@ impl App {
         self.file_inspection = None;
         self.file_history_state = None;
         self.blame_lines = None;
-        match git::stash_commit(&self.repo.root, stash_ref) {
+        let Some(stash_id) = self.repo.stash_id(stash_ref) else {
+            self.notice = "This stash is unavailable. Refresh the repository and try again.".into();
+            self.error = true;
+            return;
+        };
+        match git::stash_commit(&self.repo.root, stash_id) {
             Ok(commit) => {
                 let (paths, statuses) =
                     git::stash_paths_and_statuses(&self.repo.root, &commit.id).unwrap_or_default();
@@ -4515,6 +4556,11 @@ impl App {
                 return;
             }
         }
+        if d.stash_snapshot.as_ref().is_some_and(|expected| expected != &self.repo.stash_ids) {
+            self.notice = "The stash list changed. Review it and try the action again.".into();
+            self.error = true;
+            return;
+        }
         let v = match d.kind.as_str() {
             "Discard file changes" | "Restore file version" | "Remove worktree" => d.value.as_str(),
             _ => d.value.trim(),
@@ -4768,6 +4814,7 @@ impl App {
                     let username = v.to_string();
                     let password = d.extra.clone();
                     let save = d.save_credentials;
+                    let pull_target = ctx.pull_target.clone();
                     let url = ctx.url_hint.clone();
                     let label = ctx.label.clone();
                     let path = ctx.path.clone();
@@ -4782,6 +4829,9 @@ impl App {
                             if args_owned.first().is_some_and(|arg| arg != "clone") && !git::is_own_git_repo_root(&path) {
                                 return Err("Reopen the repository before retrying.".into());
                             }
+                            if let Some(expected) = &pull_target {
+                                git::guard_pull_target(&path, expected)?;
+                            }
                             let run = |args: &[&str]| {
                                 git::run_with_credentials(
                                     &path, args, &username, &password, save, &url,
@@ -4789,6 +4839,9 @@ impl App {
                             };
                             if let Some(upstream) = pull_upstream {
                                 upstream.configure(&path, run)?;
+                            }
+                            if let Some(expected) = &pull_target {
+                                git::guard_pull_target(&path, expected)?;
                             }
                             let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
                             let output = run(&arg_refs)?;
@@ -4840,6 +4893,7 @@ impl App {
                     reload: true,
                     load_path: dest.clone(),
                     url_hint: source.clone(),
+                    pull_target: None,
                     pull_upstream: None,
                 });
                 let (tx, rx) = mpsc::channel();

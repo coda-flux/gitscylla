@@ -914,15 +914,11 @@ impl App {
                                 app.error = true;
                                 return;
                             }
-                            match git::run(
-                                &app.repo.root,
-                                &["config", "user.name", &app.identity_name],
-                            )
-                            .and_then(|_| {
-                                git::run(
-                                    &app.repo.root,
-                                    &["config", "user.email", &app.identity_email],
-                                )
+                            match git::edit_local_config_atomically(&app.repo.root, || {
+                                Ok(vec![
+                                    ["", "user.name", &app.identity_name],
+                                    ["", "user.email", &app.identity_email],
+                                ])
                             }) {
                                 Ok(_) => {
                                     app.notice = "Author saved for this repository".into();
@@ -1892,22 +1888,17 @@ impl App {
                                 app.error = true;
                                 return;
                             }
-                            let res = git::run(
-                                &app.repo.root,
-                                &["config", "commit.gpgsign", if app.gpg_sign { "true" } else { "false" }],
-                            )
-                            .and_then(|_| {
-                                git::run(&app.repo.root, &["config", "gpg.format", &app.gpg_format])
-                            })
-                            .and_then(|_| {
-                                if app.gpg_signing_key.trim().is_empty() {
-                                    Ok(String::new())
-                                } else {
-                                    git::run(
-                                        &app.repo.root,
-                                        &["config", "user.signingkey", app.gpg_signing_key.trim()],
-                                    )
+                            let res = git::edit_local_config_atomically(&app.repo.root, || {
+                                let enabled = if app.gpg_sign { "true" } else { "false" };
+                                let mut edits = vec![
+                                    ["", "commit.gpgsign", enabled],
+                                    ["", "gpg.format", app.gpg_format.as_str()],
+                                ];
+                                let key = app.gpg_signing_key.trim();
+                                if !key.is_empty() {
+                                    edits.push(["", "user.signingkey", key]);
                                 }
+                                Ok(edits)
                             });
                             match res {
                                 Ok(_) => {
@@ -3213,7 +3204,7 @@ impl App {
                             if k.is_empty() || !app.real() {
                                 return;
                             }
-                            match git::run(&app.repo.root, &["config", "--local", &k, &v]) {
+                            match git::run(&app.repo.root, &["config", "--local", "--", &k, &v]) {
                                 Ok(_) => {
                                     app.config_key_input.clear();
                                     app.config_val_input.clear();
@@ -3255,7 +3246,7 @@ impl App {
                                     }
                                     match git::run(
                                         &app.repo.root,
-                                        &["config", "--local", "--unset", &key_unset],
+                                        &["config", "--local", "--unset", "--", &key_unset],
                                     ) {
                                         Ok(_) => {
                                             app.open_git_config();

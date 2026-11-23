@@ -100,6 +100,7 @@ pub struct Repo {
     pub remotes: Vec<String>,
     pub tags: Vec<String>,
     pub stashes: Vec<String>,
+    pub stash_ids: Vec<String>,
     pub worktrees: Vec<Worktree>,
     pub submodules: Vec<String>,
     pub ignored_files: Vec<String>,
@@ -109,6 +110,11 @@ pub struct Repo {
 }
 
 impl Repo {
+    pub fn stash_id(&self, selector: &str) -> Option<&str> {
+        let index: usize = selector.strip_prefix("stash@{")?.strip_suffix('}')?.parse().ok()?;
+        self.stash_ids.get(index).map(String::as_str)
+    }
+
     pub fn change_count(&self) -> usize {
         self.files.len() + self.non_utf8_changes
     }
@@ -379,6 +385,9 @@ pub(crate) fn edit_local_config_atomically<'a>(
 ) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
 
+    if !is_own_git_repo_root(root) {
+        return Err("Reopen the repository before editing Git config.".into());
+    }
     let (path, _) = git_bytes(root, &["rev-parse", "--path-format=absolute", "--git-path", "config"])?;
     let config = Path::new(OsStr::from_bytes(path.strip_suffix(b"\n").unwrap_or(&path)));
     let config = config.canonicalize().map_err(|error| error.to_string())?;
@@ -400,7 +409,7 @@ pub(crate) fn edit_local_config_atomically<'a>(
             if !option.is_empty() {
                 args.push(OsStr::new(option));
             }
-            args.extend([OsStr::new(key), OsStr::new(value)]);
+            args.extend([OsStr::new("--"), OsStr::new(key), OsStr::new(value)]);
             git_bytes_with_index(root, &args, None)?;
         }
         std::fs::rename(&replacement, &config).map_err(|error| error.to_string())
@@ -685,6 +694,13 @@ pub fn guard_history_operation(root: &str) -> Result<(), String> {
         if git_dir.join(marker).try_exists().map_err(|error| error.to_string())? {
             return Err("Finish or abort the Git operation in progress first.".into());
         }
+    }
+    Ok(())
+}
+
+pub fn guard_pull_target(root: &str, expected: &(Option<String>, Option<String>)) -> Result<(), String> {
+    if (&current_branch(root), &head_sha(root)) != (&expected.0, &expected.1) {
+        return Err("The current branch or commit changed. Start the pull again.".into());
     }
     Ok(())
 }
@@ -1903,6 +1919,7 @@ pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
     let run_silent = |args: &[&str]| -> Option<String> {
         let mut cmd = git_command();
         cmd.current_dir(root)
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(["-c", "core.quotepath=false"])
             .args(args);
@@ -1912,7 +1929,7 @@ pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
         }
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let status = run_silent(&["status", "--porcelain=v1", "-uall", "--branch"])?;
+    let status = run_silent(&["status", "--porcelain=v1", "-z", "-uall", "--branch"])?;
     let refs = run_silent(&[
         "for-each-ref",
         "--format=%(refname):%(objectname)",
@@ -1922,10 +1939,11 @@ pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
         "refs/stash",
     ])
     .unwrap_or_default();
+    let stash_ids = run_silent(&["stash", "list", "--format=%H"]).unwrap_or_default();
     let head = run_silent(&["rev-parse", "--verify", "HEAD"]).unwrap_or_else(|| "UNBORN".into());
     let git_dir = run_silent(&["rev-parse", "--git-dir"])
         .map(|s| {
-            let p = std::path::PathBuf::from(s.trim());
+            let p = std::path::PathBuf::from(s.strip_suffix('\n').unwrap_or(&s));
             if p.is_absolute() {
                 p
             } else {
@@ -1961,14 +1979,34 @@ pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
         .unwrap_or_default();
     let empty_dirs = find_empty_untracked_dirs(root, &[]).join("\0");
     Some(format!(
-        "{}\x1e{}\x1e{}\x1e{}\x1e{}\x1e{}",
+        "{}\x1e{}\x1e{}\x1e{}\x1e{}\x1e{}\x1e{}",
         head.trim(),
         ops,
         open_meta,
         status,
         refs,
+        stash_ids,
         empty_dirs
     ))
+}
+
+fn stash_entries(root: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let (out, _) = git_output(root, &["stash", "list", "--no-color", "--format=%H%x09%gs"])?;
+    out.lines()
+        .enumerate()
+        .map(|(index, line)| line.split_once('\t')
+            .map(|(id, subject)| (format!("stash@{{{index}}}: {subject}"), id.to_owned()))
+            .ok_or_else(|| "Git returned an invalid stash entry.".to_string()))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|entries| entries.into_iter().unzip())
+}
+
+pub fn guard_stash_snapshot(root: &str, expected: &[String]) -> Result<(), String> {
+    let (_, current) = stash_entries(root)?;
+    if current != expected {
+        return Err("The stash list changed. Review it and try the action again.".into());
+    }
+    Ok(())
 }
 
 pub fn stash_commit(root: &str, stash_ref: &str) -> Result<Commit, String> {
@@ -2500,7 +2538,7 @@ pub fn extract_auth_url(error: &str) -> Option<String> {
         if let Some(start) = error.find(prefix) {
             let rest = &error[start..];
             let end = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']'))
+                .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'))
                 .unwrap_or(rest.len());
             let url = rest[..end].trim_end_matches(['.', ':', ';']);
             if !url.is_empty() {
@@ -2511,6 +2549,19 @@ pub fn extract_auth_url(error: &str) -> Option<String> {
     None
 }
 
+fn http_credential_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    if host.is_empty() || host.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(format!("{scheme}://{host}"))
+}
+
 pub fn run_with_credentials(
     path: &str,
     args: &[&str],
@@ -2519,13 +2570,35 @@ pub fn run_with_credentials(
     save_to_keychain: bool,
     url: &str,
 ) -> Result<String, String> {
-    use std::io::Write;
-    if [username, password, url].iter().any(|field| field.contains(['\r', '\n', '\0'])) {
+    if [username, password].iter().any(|field| field.contains(['\r', '\n', '\0'])) {
         return Err("Invalid line break or null character in Git credentials.".into());
     }
+    let origin = http_credential_origin(url)
+        .ok_or("Git did not identify the HTTP server requesting credentials.")?;
     let directory = private_git_tempdir()?;
     let script_path = directory.path().join("askpass");
-    let script = "#!/bin/sh\ncase \"$1\" in\n  *sername*|*USER*) printf '%s\\n' \"$GITSCYLLA_USER\" ;;\n  *) printf '%s\\n' \"$GITSCYLLA_PASS\" ;;\nesac\n";
+    let script = r#"#!/bin/sh
+case "$1" in
+  "Username for '"*) kind=user ;;
+  "Password for '"*) kind=pass ;;
+  *) exit 1 ;;
+esac
+url=${1#*\'}
+url=${url%%\'*}
+case "$url" in
+  http://*|https://*) ;;
+  *) exit 1 ;;
+esac
+scheme=${url%%://*}
+authority=${url#*://}
+authority=${authority%%[/?#]*}
+host=${authority##*@}
+[ "$scheme://$host" = "$GITSCYLLA_ORIGIN" ] || exit 1
+case "$kind" in
+  user) printf '%s\n' "$GITSCYLLA_USER" ;;
+  pass) printf '%s\n' "$GITSCYLLA_PASS" ;;
+esac
+"#;
     std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -2533,19 +2606,18 @@ pub fn run_with_credentials(
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     }
 
-    let mut cmd = git_command();
-    cmd.arg("-C")
-        .arg(path)
-        .args(["-c", "core.quotepath=false"])
-        .args(args)
+    let mut cmd = git_in_directory(path);
+    // Limit storage on the explicit retry to the helper the user selected.
+    cmd.args(["-c", "credential.helper="]);
+    if save_to_keychain {
+        cmd.args(["-c", "credential.helper=osxkeychain"]);
+    }
+    cmd.args(args)
+        .env("LC_ALL", "C")
         .env("GIT_ASKPASS", &script_path)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PAGER", "cat")
-        .env("GIT_EDITOR", "true")
+        .env("GITSCYLLA_ORIGIN", origin)
         .env("GITSCYLLA_USER", username)
-        .env("GITSCYLLA_PASS", password)
-        .env_remove("VISUAL")
-        .env_remove("EDITOR");
+        .env("GITSCYLLA_PASS", password);
     let started = std::time::Instant::now();
     let out = cmd.output().map_err(|e| e.to_string());
     let o = out?;
@@ -2558,27 +2630,6 @@ pub fn run_with_credentials(
         started.elapsed().as_millis() as u64,
     );
     if o.status.success() {
-        if save_to_keychain && !url.trim().is_empty() {
-            if let Ok(mut child) = git_command()
-                .current_dir(path)
-                .args(["credential", "approve"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = write!(
-                        stdin,
-                        "url={}\nusername={}\npassword={}\n\n",
-                        url.trim(),
-                        username,
-                        password
-                    );
-                }
-                let _ = child.wait();
-            }
-        }
         let stdout = String::from_utf8_lossy(&o.stdout);
         let stderr = String::from_utf8_lossy(&o.stderr);
         Ok(if stdout.trim().is_empty() {
@@ -2589,7 +2640,7 @@ pub fn run_with_credentials(
     } else {
         let out = String::from_utf8_lossy(&o.stdout);
         let err = String::from_utf8_lossy(&o.stderr);
-        Err(format!("{out}{err}").trim().to_string())
+        Err(git_failure(o.status, &out, &err))
     }
 }
 
@@ -2620,42 +2671,58 @@ fn git_bytes_with_index(
     } else {
         let out = String::from_utf8_lossy(&o.stdout);
         let err = String::from_utf8_lossy(&o.stderr);
-        let output = format!("{out}{err}");
-        if output.trim().is_empty() {
-            Err(format!("Git exited with {}", o.status))
-        } else {
-            Err(output.trim_end().to_string())
-        }
+        Err(git_failure(o.status, &out, &err))
     }
 }
-fn git_command_output(
-    path: &str,
-    args: &[impl AsRef<OsStr>],
-    index: Option<&Path>,
-) -> Result<std::process::Output, String> {
+
+fn git_failure(status: std::process::ExitStatus, stdout: &str, stderr: &str) -> String {
+    let output = [stderr.trim_end(), stdout.trim_end()]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if output.is_empty() {
+        format!("Git exited with {status}")
+    } else {
+        output
+    }
+}
+
+fn git_in_directory(path: &str) -> Command {
     let mut cmd = git_command();
     cmd.arg("-C")
         .arg(path)
         .args(["-c", "core.quotepath=false"])
-        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
         .env_remove("VISUAL")
         .env_remove("EDITOR");
+    let selected_key = SELECTED_SSH_KEY
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if !selected_key.is_empty()
+        || (std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none())
+    {
+        cmd.env("GIT_SSH_COMMAND", build_ssh_command(&selected_key));
+    }
+    cmd
+}
+
+fn git_command_output(
+    path: &str,
+    args: &[impl AsRef<OsStr>],
+    index: Option<&Path>,
+) -> Result<std::process::Output, String> {
+    let mut cmd = git_in_directory(path);
+    cmd.args(args);
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index).env("GIT_OPTIONAL_LOCKS", "0");
         if args.first().is_some_and(|arg| arg.as_ref() == "diff") {
             // Match Git's rename-limit diagnostic independently of the user's locale.
             cmd.env("LC_ALL", "C");
         }
-    }
-    let selected_key = SELECTED_SSH_KEY
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    if !selected_key.is_empty() || std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        cmd.env("GIT_SSH_COMMAND", build_ssh_command(&selected_key));
     }
     let started = std::time::Instant::now();
     let o = if args.first().is_some_and(|arg| arg.as_ref() == "commit") {
@@ -2779,6 +2846,7 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
             .map(str::to_string)
             .collect::<Vec<_>>()
     };
+    let (stashes, stash_ids) = stash_entries(&root)?;
     Ok(Repo {
         pending_operation: pending_operation(&root),
         has_head: run(&root, &["rev-parse", "--verify", "HEAD"]).is_ok(),
@@ -2788,14 +2856,16 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
         files,
         non_utf8_changes,
         branches: lines(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"]),
-        remote_branches: lines(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/remotes"])
+        remote_branches: lines(&["for-each-ref", "--format=%(refname:lstrip=2)%09%(symref)", "refs/remotes"])
             .into_iter()
-            .filter(|b| b.contains('/') && !b.ends_with("/HEAD"))
+            .filter_map(|entry| entry.strip_suffix('\t').map(str::to_owned))
+            .filter(|branch| branch.contains('/'))
             .collect(),
         ahead_behind: load_ahead_behind(&root),
         remotes: lines(&["remote", "-v"]),
         tags: lines(&["tag", "--list"]),
-        stashes: lines(&["stash", "list"]),
+        stashes,
+        stash_ids,
         worktrees: parse_worktrees(&root),
         submodules: parse_submodules(&root),
         ignored_files,
@@ -3903,6 +3973,33 @@ mod line_tests {
         assert_eq!(blame[1].summary, "Update greeting");
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn stale_stash_indices_and_pull_targets_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "base"]).unwrap();
+        let pull_target = (current_branch(root), head_sha(root));
+        guard_pull_target(root, &pull_target).unwrap();
+        run(root, &["switch", "-c", "other"]).unwrap();
+        assert!(guard_pull_target(root, &pull_target).is_err());
+
+        let stash = |message| {
+            std::fs::write(dir.path().join("file"), message).unwrap();
+            run(root, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+                "stash", "push", "-u", "-m", message]).unwrap();
+        };
+        stash("first");
+        let repo = load(root).unwrap();
+        let original = repo.stash_id("stash@{0}").unwrap();
+        assert_eq!(repo.stashes, ["stash@{0}: On other: first"]);
+        guard_stash_snapshot(root, &repo.stash_ids).unwrap();
+        stash("second");
+        assert!(guard_stash_snapshot(root, &repo.stash_ids).is_err());
+        assert_eq!(stash_commit(root, original).unwrap().subject, "first");
     }
 
     #[test]
