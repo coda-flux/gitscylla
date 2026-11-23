@@ -7020,13 +7020,17 @@ impl App {
                                                     move |bounds, _, window, _| {
                                                         let entity = scroll_entity.clone();
                                                         window.on_mouse_event(
-                                                            move |ev: &gpui::ScrollWheelEvent, phase, _, cx| {
+                                                            move |ev: &gpui::ScrollWheelEvent, phase, window, cx| {
                                                                 if phase != gpui::DispatchPhase::Capture
                                                                     || !bounds.contains(&ev.position)
                                                                 {
                                                                     return;
                                                                 }
                                                                 let stop = entity.update(cx, |app, cx| {
+                                                                    // Capture runs before the modal receives the wheel event.
+                                                                    if app.modal_focus.is_focused(window) {
+                                                                        return false;
+                                                                    }
                                                                     let is_diff_list = !app.file_view
                                                                         && app.blame_lines.is_none()
                                                                         && app.file_inspection.is_none()
@@ -8141,7 +8145,9 @@ impl App {
                     app.selection_anchor = idx;
                     app.dragging_text = Some((field, text_layout.clone(), false));
                 }
-                app.focus.focus(window);
+                if !app.modal_focus.is_focused(window) {
+                    app.focus.focus(window);
+                }
                 cx.notify();
             }),
         )
@@ -8206,10 +8212,34 @@ impl App {
                     app.selection_anchor = idx;
                     app.dragging_text = Some((field, text_layout.clone(), masked));
                 }
-                app.focus.focus(window);
+                if !app.modal_focus.is_focused(window) {
+                    app.focus.focus(window);
+                }
                 cx.notify();
             }),
         )
+    }
+
+    fn dismiss_modal(&mut self) {
+        if self.palette_open {
+            self.palette_open = false;
+            self.palette_query.clear();
+        } else {
+            // Match the rendering order when one modal opens another.
+            let _ = std::mem::take(&mut self.shortcuts_open)
+                || self.reflog_entries.take().is_some()
+                || self.interactive_rebase.take().is_some()
+                || self.stats_contributors.take().is_some()
+                || std::mem::take(&mut self.gitflow_open)
+                || std::mem::take(&mut self.lfs_open)
+                || std::mem::take(&mut self.bisect_open)
+                || self.git_config_entries.take().is_some()
+                || std::mem::take(&mut self.grep_open)
+                || std::mem::take(&mut self.actions_open)
+                || self.merge.take().is_some()
+                || self.dialog.take().is_some();
+        }
+        self.editing = None;
     }
 
     fn handle_escape(&mut self) -> bool {
@@ -8239,36 +8269,8 @@ impl App {
             return true;
         }
 
-        // 2. Command Palette, dialogs, merge conflict editor, and modals.
         if self.ui_tuner_open {
             self.ui_tuner_open = false;
-            return true;
-        }
-        if self.palette_open {
-            self.palette_open = false;
-            self.palette_query.clear();
-            self.editing = None;
-            return true;
-        }
-        if self.dialog.take().is_some() {
-            self.editing = None;
-            return true;
-        }
-        if self.merge.take().is_some() {
-            self.editing = None;
-            return true;
-        }
-        let had_modal = std::mem::take(&mut self.shortcuts_open)
-            | self.reflog_entries.take().is_some()
-            | self.interactive_rebase.take().is_some()
-            | self.stats_contributors.take().is_some()
-            | std::mem::take(&mut self.gitflow_open)
-            | std::mem::take(&mut self.lfs_open)
-            | std::mem::take(&mut self.bisect_open)
-            | self.git_config_entries.take().is_some()
-            | std::mem::take(&mut self.grep_open);
-        if had_modal {
-            self.editing = None;
             return true;
         }
 
@@ -8366,8 +8368,31 @@ impl App {
         false
     }
 
-    fn keys(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn keys(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        let in_modal = self.modal_focus.is_focused(window);
+        if in_modal {
+            cx.stop_propagation();
+            if key.key == "escape" {
+                self.dismiss_modal();
+                cx.notify();
+                return;
+            }
+            if (key.modifiers.platform || key.modifiers.control)
+                && matches!(key.key.as_str(), "c" | "C")
+                && self.editing.is_none()
+            {
+                if let Some(dialog) = &self.dialog {
+                    if !dialog.value.trim().is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(dialog.value.clone()));
+                        self.notice = "Copied dialog text to clipboard".into();
+                        self.error = false;
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+        }
         if self.editing == Some(Field::Terminal) && self.terminal_open {
             if let Some(pty) = self.terminals.get(self.active_terminal) {
                 if key.modifiers.platform && key.key == "v" {
@@ -8417,18 +8442,7 @@ impl App {
                 }
             }
         }
-        if key.modifiers.platform || key.modifiers.control {
-            if matches!(key.key.as_str(), "c" | "C") && self.editing.is_none() {
-                if let Some(d) = &self.dialog {
-                    if !d.value.trim().is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(d.value.clone()));
-                        self.notice = "Copied dialog text to clipboard".into();
-                        self.error = false;
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
+        if !in_modal && (key.modifiers.platform || key.modifiers.control) {
             match key.key.as_str() {
                 "tab" if key.modifiers.control && !key.modifiers.platform => {
                     self.switch_repo_tab_by_offset(if key.modifiers.shift { -1 } else { 1 });
@@ -8633,7 +8647,8 @@ impl App {
                 _ => {}
             }
         }
-        if key.modifiers.alt
+        if !in_modal
+            && key.modifiers.alt
             && !key.modifiers.platform
             && !key.modifiers.control
             && self.editing.is_none()
@@ -8687,7 +8702,8 @@ impl App {
             }
             return;
         }
-        if self.editing.is_none()
+        if !in_modal
+            && self.editing.is_none()
             && !self.settings
             && !self.file.is_empty()
             && self.dialog.is_none()
@@ -8711,7 +8727,8 @@ impl App {
                 _ => {}
             }
         }
-        if self.editing.is_none()
+        if !in_modal
+            && self.editing.is_none()
             && !self.settings
             && self.tab != "Launchpad"
             && self.file.is_empty()
@@ -8756,7 +8773,8 @@ impl App {
                 _ => {}
             }
         }
-        if self.editing.is_none()
+        if !in_modal
+            && self.editing.is_none()
             && !self.settings
             && self.tab != "Launchpad"
             && self.dialog.is_none()
@@ -10284,6 +10302,28 @@ impl Render for App {
                 })
         };
         let base_font = self.session.preferences.ui_metrics.ui_font * self.zoom_scale();
+        let modal = self.modal(cx);
+        if modal.is_some() {
+            if !self.modal_focus.is_focused(window) {
+                self.dragging_text = None;
+                self.modal_focus.focus(window);
+            }
+            let editing_modal = match self.editing {
+                Some(Field::PaletteQuery) => self.palette_open,
+                Some(Field::GitFlowName) => self.gitflow_open,
+                Some(Field::ConfigKey | Field::ConfigVal) => self.git_config_entries.is_some(),
+                Some(Field::GrepQuery) => self.grep_open,
+                Some(Field::Merge) => self.merge.is_some(),
+                Some(Field::Value | Field::Extra) => self.dialog.is_some(),
+                _ => false,
+            };
+            if !editing_modal {
+                self.editing = None;
+            }
+        } else if self.modal_focus.is_focused(window) {
+            self.editing = None;
+            self.focus.focus(window);
+        }
         column()
             .relative()
             .size_full()
@@ -11316,10 +11356,11 @@ impl Render for App {
                         })),
                 )
             })
-            .when_some(self.modal(cx), |root, modal| {
-                root.child(
+            .when_some(modal, |root, modal| {
+                root.child(gpui::deferred(
                     div()
                         .id("modal-backdrop")
+                        .track_focus(&self.modal_focus)
                         .occlude()
                         .absolute()
                         .inset_0()
@@ -11336,15 +11377,8 @@ impl Render for App {
                         .on_scroll_wheel(|_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .child(
-                            div()
-                                .occlude()
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(modal),
-                        ),
-                )
+                        .child(modal),
+                ))
             })
     }
 }

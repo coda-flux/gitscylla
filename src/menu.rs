@@ -79,9 +79,11 @@ fn on_workspace_action<A: Action>(
     run: fn(&mut App),
 ) {
     cx.on_action(move |_: &A, cx| {
-        let _ = window.update(cx, |app, _, cx| {
-            run(app);
-            cx.notify();
+        let _ = window.update(cx, |app, window, cx| {
+            if !app.modal_focus.is_focused(window) {
+                run(app);
+                cx.notify();
+            }
         });
     });
 }
