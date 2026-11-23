@@ -2076,21 +2076,25 @@ impl App {
                     };
                     match item {
                         GraphListItem::Wip => {
+                            let has_below_wip =
+                                !app.repo.commits.is_empty() || !app.repo.stashes.is_empty();
                             let wip_graph = row()
                                 .relative()
                                 .w(px(graph_w + 3.))
                                 .h_full()
                                 .flex_shrink_0()
                                 .overflow_hidden()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(x0 - 1.))
-                                        .top(px(mid_y))
-                                        .bottom_0()
-                                        .w(px(2.))
-                                        .bg(rgb(TEAL)),
-                                )
+                                .when(has_below_wip, |r| {
+                                    r.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(x0 - 1.))
+                                            .top(px(mid_y))
+                                            .bottom_0()
+                                            .w(px(2.))
+                                            .bg(rgb(TEAL)),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .absolute()
@@ -2306,7 +2310,7 @@ impl App {
                                         div()
                                             .absolute()
                                             .left(px(x0 - 1.))
-                                            .top(px(mid_y))
+                                            .top_0()
                                             .bottom_0()
                                             .w(px(2.))
                                             .bg(rgb(TEAL)),
@@ -2403,149 +2407,156 @@ impl App {
                                 .flex_shrink_0()
                                 .overflow_hidden();
 
-                            // Vertical rails entering from above and continuing below.
-                            // Skip straight stubs where a curved incoming/outgoing corner owns that half-rail.
-                            for (i, &occupied) in row_graph.before.iter().enumerate().take(8) {
+                            let (mut ref_pills, is_head_commit) = parse_ref_pills(&commit.refs);
+                            if app.hide_tags_in_graph {
+                                ref_pills.retain(|p| p.kind != RefPillKind::Tag);
+                            }
+                            let extra_refs = ref_pills.len().saturating_sub(2);
+                            let has_refs = !ref_pills.is_empty();
+                            let is_node_hovered =
+                                matches!(app.hovered_commit, Some((i, _, _)) if i == index);
+                            let is_selected_commit = app.selected == Some(index);
+                            let inferred_branch =
+                                if !has_refs && (is_node_hovered || is_selected_commit) {
+                                    row_graph.branch_name.clone()
+                                } else {
+                                    None
+                                };
+                            let draw_ref_line = has_refs || inferred_branch.is_some();
+                            let ref_line_dim = !has_refs;
+
+                            // Precompute vector segments for smooth anti-aliased Bezier graph rendering.
+                            let lane_count = row_graph
+                                .before
+                                .len()
+                                .max(row_graph.after.len())
+                                .max(lane + 1)
+                                .min(8);
+                            let mut straight_rails: Vec<(f32, bool, bool, u32)> = Vec::new();
+                            for i in 0..lane_count {
+                                let before_occ = row_graph.before.get(i).copied().unwrap_or(false);
+                                let after_occ = row_graph.after.get(i).copied().unwrap_or(false);
                                 let handled_by_incoming =
                                     i != lane && row_graph.incoming.contains(&i);
-                                if !handled_by_incoming
-                                    && (occupied || (index == 0 && i == lane))
-                                {
-                                    rail = rail.child(
-                                        div()
-                                            .absolute()
-                                            .left(px(lane_x(i) - 1.))
-                                            .top_0()
-                                            .w(px(2.))
-                                            .h(px(mid_y))
-                                            .bg(rgb(lane_color(i))),
-                                    );
+                                let starts_from_outgoing =
+                                    i != lane && row_graph.edges.contains(&i) && !before_occ;
+                                let has_top =
+                                    (!handled_by_incoming && before_occ) || (index == 0 && i == lane);
+                                let has_bot = !starts_from_outgoing && after_occ;
+                                if has_top || has_bot {
+                                    straight_rails.push((
+                                        lane_x(i),
+                                        has_top,
+                                        has_bot,
+                                        if index == 0 && i == lane && !before_occ {
+                                            TEAL
+                                        } else {
+                                            lane_color(i)
+                                        },
+                                    ));
                                 }
                             }
-                            for (i, &occupied) in row_graph.after.iter().enumerate().take(8) {
-                                let starts_from_outgoing = i != lane
-                                    && row_graph.edges.contains(&i)
-                                    && !row_graph.before.get(i).copied().unwrap_or(false);
-                                if !starts_from_outgoing && occupied {
-                                    rail = rail.child(
-                                        div()
-                                            .absolute()
-                                            .left(px(lane_x(i) - 1.))
-                                            .top(px(mid_y))
-                                            .w(px(2.))
-                                            .h(px(mid_y))
-                                            .bg(rgb(lane_color(i))),
-                                    );
-                                }
-                            }
-                        if index == 0 && row_graph.before.is_empty() {
-                            rail = rail.child(
-                                div()
-                                    .absolute()
-                                    .left(px(node_x - 1.))
-                                    .top_0()
-                                    .w(px(2.))
-                                    .h(px(mid_y))
-                                    .bg(rgb(TEAL)),
-                            );
-                        }
-                        // Incoming branch convergence connectors with rounded corners (side lane -> commit lane).
-                        let corner_r = px(8.);
-                        for from_lane in &row_graph.incoming {
-                            if *from_lane != lane {
-                                let x_from = lane_x(*from_lane);
-                                let color = lane_color(*from_lane);
-                                if *from_lane > lane {
-                                    rail = rail.child(
-                                        div()
-                                            .absolute()
-                                            .left(px(node_x))
-                                            .top_0()
-                                            .w(px((x_from + 1.) - node_x))
-                                            .h(px(mid_y + 1.))
-                                            .border_b_2()
-                                            .border_r_2()
-                                            .border_color(rgb(color))
-                                            .rounded_br(corner_r),
-                                    );
-                                } else {
-                                    rail = rail.child(
-                                        div()
-                                            .absolute()
-                                            .left(px(x_from - 1.))
-                                            .top_0()
-                                            .w(px(node_x - (x_from - 1.)))
-                                            .h(px(mid_y + 1.))
-                                            .border_b_2()
-                                            .border_l_2()
-                                            .border_color(rgb(color))
-                                            .rounded_bl(corner_r),
-                                    );
-                                }
-                            }
-                        }
-                        // Outgoing branch/merge connectors with rounded corners (commit lane -> parent lane).
-                        for target in &row_graph.edges {
-                            if *target != lane {
-                                let x_to = lane_x(*target);
-                                let color = lane_color(*target);
-                                if *target > lane {
-                                    rail = rail.child(
-                                        div()
-                                            .absolute()
-                                            .left(px(node_x))
-                                            .top(px(mid_y - 1.))
-                                            .w(px((x_to + 1.) - node_x))
-                                            .h(px(mid_y + 1.))
-                                            .border_t_2()
-                                            .border_r_2()
-                                            .border_color(rgb(color))
-                                            .rounded_tr(corner_r),
-                                    );
-                                } else {
-                                    rail = rail.child(
-                                        div()
-                                            .absolute()
-                                            .left(px(x_to - 1.))
-                                            .top(px(mid_y - 1.))
-                                            .w(px(node_x - (x_to - 1.)))
-                                            .h(px(mid_y + 1.))
-                                            .border_t_2()
-                                            .border_l_2()
-                                            .border_color(rgb(color))
-                                            .rounded_tl(corner_r),
-                                    );
-                                }
-                            }
-                        }
+                            let incoming_curves: Vec<(f32, u32)> = row_graph
+                                .incoming
+                                .iter()
+                                .copied()
+                                .filter(|&from_lane| from_lane != lane)
+                                .map(|from_lane| (lane_x(from_lane), lane_color(from_lane)))
+                                .collect();
+                            let outgoing_curves: Vec<(f32, u32)> = row_graph
+                                .edges
+                                .iter()
+                                .copied()
+                                .filter(|&target| target != lane)
+                                .map(|target| (lane_x(target), lane_color(target)))
+                                .collect();
 
-                        let (mut ref_pills, is_head_commit) = parse_ref_pills(&commit.refs);
-                        if app.hide_tags_in_graph {
-                            ref_pills.retain(|p| p.kind != RefPillKind::Tag);
-                        }
-                        let extra_refs = ref_pills.len().saturating_sub(2);
-                        let has_refs = !ref_pills.is_empty();
-                        let is_node_hovered =
-                            matches!(app.hovered_commit, Some((i, _, _)) if i == index);
-                        let is_selected_commit = app.selected == Some(index);
-                        let inferred_branch = if !has_refs && (is_node_hovered || is_selected_commit) {
-                            row_graph.branch_name.clone()
-                        } else {
-                            None
-                        };
-                        if has_refs || inferred_branch.is_some() {
-                            // Connector line from left edge of graph column into the commit node.
                             rail = rail.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(mid_y - 1.))
-                                    .w(px(node_x))
-                                    .h(px(2.))
-                                    .bg(rgb(node_color))
-                                    .when(!has_refs, |d| d.opacity(0.45)),
+                                gpui::canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        let ox = f32::from(bounds.origin.x);
+                                        let oy = f32::from(bounds.origin.y);
+                                        let h = f32::from(bounds.size.height);
+                                        let top_y = oy;
+                                        let mid = oy + h * 0.5;
+                                        let bot_y = oy + h;
+                                        let half_h = h * 0.5;
+                                        let stroke_w = px(2.0);
+
+                                        // 1. Continuous vertical rails (no seam at mid_y).
+                                        for &(lx, has_top, has_bot, color) in &straight_rails {
+                                            let y0 = if has_top { top_y } else { mid };
+                                            let y1 = if has_bot { bot_y } else { mid };
+                                            let mut pb = gpui::PathBuilder::stroke(stroke_w);
+                                            pb.move_to(gpui::point(px(ox + lx), px(y0)));
+                                            pb.line_to(gpui::point(px(ox + lx), px(y1)));
+                                            if let Ok(path) = pb.build() {
+                                                window.paint_path(path, rgb(color));
+                                            }
+                                        }
+
+                                        // 2. Smooth cubic Bezier incoming branch curves (top_y -> node).
+                                        for &(x_from, color) in &incoming_curves {
+                                            let dx = x_from - node_x;
+                                            let mut pb = gpui::PathBuilder::stroke(stroke_w);
+                                            pb.move_to(gpui::point(px(ox + x_from), px(top_y)));
+                                            pb.cubic_bezier_to(
+                                                gpui::point(px(ox + node_x), px(mid)),
+                                                gpui::point(
+                                                    px(ox + x_from),
+                                                    px(mid - half_h * 0.45),
+                                                ),
+                                                gpui::point(
+                                                    px(ox + node_x + dx * 0.55),
+                                                    px(mid),
+                                                ),
+                                            );
+                                            if let Ok(path) = pb.build() {
+                                                window.paint_path(path, rgb(color));
+                                            }
+                                        }
+
+                                        // 3. Smooth cubic Bezier outgoing branch/merge curves (node -> bot_y).
+                                        for &(x_to, color) in &outgoing_curves {
+                                            let dx = x_to - node_x;
+                                            let mut pb = gpui::PathBuilder::stroke(stroke_w);
+                                            pb.move_to(gpui::point(px(ox + node_x), px(mid)));
+                                            pb.cubic_bezier_to(
+                                                gpui::point(px(ox + x_to), px(bot_y)),
+                                                gpui::point(
+                                                    px(ox + node_x + dx * 0.55),
+                                                    px(mid),
+                                                ),
+                                                gpui::point(
+                                                    px(ox + x_to),
+                                                    px(mid + half_h * 0.45),
+                                                ),
+                                            );
+                                            if let Ok(path) = pb.build() {
+                                                window.paint_path(path, rgb(color));
+                                            }
+                                        }
+
+                                        // 4. Horizontal ref connector from left edge to commit node.
+                                        if draw_ref_line {
+                                            let mut pb = gpui::PathBuilder::stroke(stroke_w);
+                                            pb.move_to(gpui::point(px(ox), px(mid)));
+                                            pb.line_to(gpui::point(px(ox + node_x), px(mid)));
+                                            if let Ok(path) = pb.build() {
+                                                let col = if ref_line_dim {
+                                                    rgba((node_color << 8) | 0x73)
+                                                } else {
+                                                    rgb(node_color).into()
+                                                };
+                                                window.paint_path(path, col);
+                                            }
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
                             );
-                        }
 
                         // Commit node: small solid dot for merge commits, dark ring for root, avatar ring for normal.
                         let is_merge = commit.parents.len() > 1;
