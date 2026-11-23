@@ -856,6 +856,7 @@ struct Task {
 }
 #[derive(Default)]
 struct Dialog {
+    remote_branch_target: Option<Result<(String, String, String), String>>,
     stash_snapshot: Option<Vec<String>>,
     history_target: Option<(String, Option<String>)>,
     repository: Option<String>,
@@ -3125,9 +3126,17 @@ impl App {
         let stash_snapshot = matches!(kind,
             "Apply stash" | "Pop stash" | "Drop stash" | "Clear all stashes" | "Create branch from stash")
             .then(|| self.repo.stash_ids.clone());
+        let remote_branch_target = (kind == "Delete remote branch").then(|| {
+            let (remote, source) = git::remote_branch_target(&self.repo.root, value)?;
+            let tracking = format!("refs/remotes/{value}");
+            let tip = git::head_of_ref(&self.repo.root, &tracking)
+                .ok_or("The tracking branch has disappeared. Fetch before trying again.")?;
+            Ok((remote, source, tip))
+        });
         self.dialog = Some(Dialog {
             history_target,
             stash_snapshot,
+            remote_branch_target,
             repository: Some(self.repo.root.clone()),
             kind: kind.into(),
             value: value.into(),
@@ -3140,14 +3149,23 @@ impl App {
         }
     }
     pub(crate) fn checkout_remote_branch(&mut self, remote_ref: &str) {
-        let short = remote_ref
-            .split_once('/')
-            .map(|(_, b)| b)
-            .unwrap_or(remote_ref);
-        if self.repo.branches.iter().any(|b| b == short) {
-            self.action("Checkout branch", &["switch", "--", short]);
-        } else {
-            self.action("Checkout remote branch", &["switch", "--track", "--", &format!("refs/remotes/{remote_ref}")]);
+        let (remote, source) = match git::remote_branch_target(&self.repo.root, remote_ref) {
+            Ok(target) => target,
+            Err(error) => {
+                self.notice = error;
+                self.error = true;
+                return;
+            }
+        };
+        let branch = source.trim_start_matches("refs/heads/");
+        let tracking = format!("refs/remotes/{remote_ref}");
+        match git::branch_upstream(&self.repo.root, branch) {
+            Some((upstream_remote, upstream_branch))
+                if upstream_remote == remote && upstream_branch == branch =>
+            {
+                self.action("Checkout branch", &["switch", "--", branch]);
+            }
+            _ => self.action("Checkout remote branch", &["switch", "--track", "-c", branch, "--", &tracking]),
         }
     }
 
@@ -4675,8 +4693,23 @@ impl App {
             "Delete branch" => self.action("Delete branch", &["branch", "-d", "--", v]),
             "Force delete branch" => self.action("Force delete branch", &["branch", "-D", "--", v]),
             "Delete remote branch" if !v.is_empty() => {
-                if let Some((remote, branch)) = v.split_once('/') {
-                    self.action("Delete remote branch", &["push", "--delete", "--", remote, &format!("refs/heads/{branch}")]);
+                match d.remote_branch_target {
+                    Some(Ok((remote, source, tip))) => {
+                        if git::remote_branch_target(&self.repo.root, v).as_ref()
+                            != Ok(&(remote.clone(), source.clone()))
+                        {
+                            self.notice = "The remote branch mapping changed. Reopen the confirmation.".into();
+                            self.error = true;
+                            return;
+                        }
+                        let lease = format!("--force-with-lease={source}:{tip}");
+                        self.action("Delete remote branch", &["push", &lease, "--delete", "--", &remote, &source]);
+                    }
+                    Some(Err(error)) => {
+                        self.notice = error;
+                        self.error = true;
+                    }
+                    None => {}
                 }
             }
             "Push all tags" => {

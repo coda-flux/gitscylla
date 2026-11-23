@@ -457,6 +457,28 @@ fn map_fetch_ref(pattern: &str, destination: &str, reference: &str) -> Option<St
     }
 }
 
+pub fn remote_branch_target(root: &str, tracking_name: &str) -> Result<(String, String), String> {
+    let tracking_ref = format!("refs/remotes/{tracking_name}");
+    let mut target: Option<(String, String)> = None;
+    let (remotes, _) = git_output(root, &["remote"])?;
+    for remote in remotes.lines() {
+        let refspecs = fetch_refspecs(root, &format!("remote.{remote}.fetch"))?;
+        for source in fetch_mappings(&refspecs)
+            .filter_map(|(_, from, to)| map_fetch_ref(to, from, &tracking_ref))
+            .filter(|source| !fetch_source_is_excluded(&refspecs, source))
+        {
+            let candidate = (remote.to_owned(), source);
+            if target.as_ref().is_some_and(|previous| previous != &candidate) {
+                return Err(format!("Several remote refs map to {tracking_name}."));
+            }
+            target = Some(candidate);
+        }
+    }
+    target
+        .filter(|(_, source)| source.starts_with("refs/heads/"))
+        .ok_or_else(|| format!("No remote branch maps to {tracking_name}."))
+}
+
 pub fn is_valid_branch_name(name: &str) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -1503,6 +1525,16 @@ fn network_command(path: &str, args: &[&str], config: &[&str]) -> Result<Command
         cmd.env("LC_ALL", "C");
     }
 
+    if operation == "push" {
+        let remote = args.iter().position(|arg| *arg == "--")
+            .and_then(|index| args.get(index + 1)).copied()
+            .ok_or("Choose a remote before pushing.")?;
+        let (remotes, _) = git_output(path, &["remote"])?;
+        if !remotes.lines().any(|name| name == remote) {
+            return Err(format!("The remote {remote} is no longer configured."));
+        }
+        cmd.args(["-c", &format!("remote.{remote}.mirror=false")]);
+    }
     if matches!(operation, "fetch" | "pull") {
         let remotes = git_output(path, &["remote"])?.0;
         let explicit_remote = args.iter().position(|arg| *arg == "--")
@@ -4116,6 +4148,7 @@ mod line_tests {
         run(work, &["commit", "--allow-empty", "-m", "Initial"]).unwrap();
         run(work, &["tag", "-a", "local", "-m", "Local release"]).unwrap();
         run(work, &["config", "push.followTags", "true"]).unwrap();
+        run(work, &["config", "remote.origin.mirror", "true"]).unwrap();
         run_network_action(work, &["push", "--set-upstream", "--", "origin",
             "refs/heads/main:refs/heads/main"]).unwrap();
         assert!(head_of_ref(bare, "refs/heads/main").is_some());
@@ -4132,6 +4165,40 @@ mod line_tests {
         assert!(run_network_action(work, &["fetch", "--", "origin"])
             .unwrap_err().contains("outside the remote-tracking refs"));
         assert!(run_network_action(work, &["pull", "--ff-only"]).is_err());
+    }
+
+    #[test]
+    fn remote_branch_actions_use_the_fetch_mapping_and_a_delete_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let bare = dir.path().join("remote.git");
+        let work = dir.path().join("work");
+        let bare = bare.to_str().unwrap();
+        let work = work.to_str().unwrap();
+        run(root, &["init", "--bare", "-b", "main", bare]).unwrap();
+        run(root, &["init", "-b", "main", work]).unwrap();
+        run(work, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "Initial"]).unwrap();
+        run(work, &["remote", "add", "team/origin", bare]).unwrap();
+        run(work, &["config", "--replace-all", "remote.team/origin.fetch",
+            "+refs/heads/releases/*:refs/remotes/builds/*"]).unwrap();
+        let source = "refs/heads/releases/v1";
+        run_network_action(work, &["push", "--", "team/origin", &format!("HEAD:{source}")]).unwrap();
+        run_network_action(work, &["fetch", "--", "team/origin"]).unwrap();
+        let (remote, branch) = remote_branch_target(work, "builds/v1").unwrap();
+        assert_eq!(remote, "team/origin");
+        assert_eq!(branch, source);
+        let old_tip = head_of_ref(work, "refs/remotes/builds/v1").unwrap();
+        run(work, &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "--allow-empty", "-m", "New tip"]).unwrap();
+        run_network_action(work, &["push", "--", &remote, &format!("HEAD:{source}")]).unwrap();
+        let stale_lease = format!("--force-with-lease={source}:{old_tip}");
+        assert!(run_network_action(work, &["push", &stale_lease, "--delete", "--", &remote, source]).is_err());
+        let new_tip = head_sha(work).unwrap();
+        assert_eq!(head_of_ref(bare, source).as_deref(), Some(new_tip.as_str()));
+        let current_lease = format!("--force-with-lease={source}:{new_tip}");
+        run_network_action(work, &["push", &current_lease, "--delete", "--", &remote, source]).unwrap();
+        assert!(head_of_ref(bare, source).is_none());
     }
 
     #[test]

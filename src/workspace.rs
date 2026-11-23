@@ -9593,17 +9593,26 @@ impl App {
                             app.notice = format!("Copied branch name: {value}");
                             app.error = false;
                         }
-                        "Edit remote URL" => {
-                            let remote = value.split('/').next().unwrap_or(&value).to_string();
-                            let url = git::remote_url(&app.repo.root, &remote);
-                            app.dialog("Edit remote URL", &remote);
-                            if let Some(d) = &mut app.dialog {
-                                d.extra = url;
+                        "Edit remote URL" | "Remove remote" => {
+                            match git::remote_branch_target(&app.repo.root, &value) {
+                                Ok((remote, _)) => {
+                                    app.dialog(name, &remote);
+                                    if name == "Edit remote URL" {
+                                        let url = git::remote_url(&app.repo.root, &remote);
+                                        if let Some(d) = &mut app.dialog {
+                                            d.extra = url;
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    app.dialog = None;
+                                    app.notice = error;
+                                    app.error = true;
+                                }
                             }
                         }
-                        "Remove remote" => {
-                            let remote = value.split('/').next().unwrap_or(&value);
-                            app.dialog("Remove remote", remote);
+                        "Merge branch" | "Rebase onto branch" if remote_branch_actions => {
+                            app.dialog(name, &format!("refs/remotes/{value}"));
                         }
                         "Compare with HEAD" => {
                             app.dialog = None;
