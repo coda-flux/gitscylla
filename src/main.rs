@@ -950,17 +950,60 @@ struct App {
     last_sync_check: std::time::Instant,
     bg_sync_rx: Option<mpsc::Receiver<(String, String, Option<git::Repo>)>>,
 }
+fn session_file_path() -> std::path::PathBuf {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    if manifest_dir.exists() {
+        return manifest_dir.join("session.json");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let dir = std::path::Path::new(&home)
+            .join("Library")
+            .join("Application Support")
+            .join("GitScylla");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("session.json");
+    }
+    std::path::PathBuf::from("session.json")
+}
+
+fn ensure_macos_gui_path() {
+    let current = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<String> = current
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut extras = vec![
+        "/opt/homebrew/bin".to_string(),
+        "/opt/homebrew/sbin".to_string(),
+        "/usr/local/bin".to_string(),
+        "/usr/bin".to_string(),
+        "/bin".to_string(),
+        "/usr/sbin".to_string(),
+        "/sbin".to_string(),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        extras.push(format!("{home}/.cargo/bin"));
+        extras.push(format!("{home}/.local/bin"));
+    }
+    for extra in extras {
+        if !parts.iter().any(|p| p == &extra) {
+            parts.push(extra);
+        }
+    }
+    std::env::set_var("PATH", parts.join(":"));
+}
+
 impl App {
     fn new(
         cx: &mut Context<Self>,
         shot: Option<String>,
         shot_diff: Option<(String, String)>,
     ) -> Self {
-        let session: Session =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/session.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
+        let session: Session = std::fs::read_to_string(session_file_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         git::set_selected_ssh_key(&session.preferences.ssh_key_path);
         let mut app = Self {
             repo: git::Repo::default(),
@@ -1168,7 +1211,7 @@ impl App {
     }
     fn save(&self) {
         let _ = std::fs::write(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/session.json"),
+            session_file_path(),
             serde_json::to_string_pretty(&self.session).unwrap(),
         );
     }
@@ -3954,6 +3997,7 @@ fn set_macos_app_icon() {
 }
 
 fn main() {
+    ensure_macos_gui_path();
     let args: Vec<_> = std::env::args().collect();
     let shot = args
         .iter()
