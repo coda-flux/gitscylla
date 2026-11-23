@@ -1,4 +1,8 @@
-use std::{path::Path, process::Command};
+use std::{
+    ffi::{OsStr, OsString},
+    path::Path,
+    process::Command,
+};
 #[derive(Clone, Default, Debug)]
 pub struct Commit {
     pub id: String,
@@ -953,6 +957,176 @@ pub fn run(path: &str, args: &[&str]) -> Result<String, String> {
 
 pub fn show_file(root: &str, revision: &str, path: &str) -> Result<String, String> {
     git_output(root, &["show", &format!("{revision}:{path}")]).map(|(stdout, _)| stdout)
+}
+
+pub struct ReviewDiff {
+    pub patch: String,
+    pub rename_warning: Option<String>,
+}
+
+pub fn staged_review_diff(root: &str, path: Option<&str>) -> Result<ReviewDiff, String> {
+    staged_review_diff_with(root, path, || {}, || {})
+}
+
+fn staged_review_head(root: &str) -> Result<Option<String>, String> {
+    match git_output(root, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+        Ok((head, _)) => Ok(Some(head.trim().to_owned())),
+        Err(err) => {
+            let (target, _) = git_output(root, &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])
+                .map_err(|_| err.clone())?;
+            let check = git_command_output(
+                root,
+                &["show-ref", "--exists", "--", target.trim_end_matches('\n')],
+                None,
+            )?;
+            match check.status.code() {
+                Some(2) => Ok(None),
+                Some(129) => Err(
+                    "Reviewing staged changes before the first commit requires Git 2.43 or later. Update Git and try again."
+                        .into(),
+                ),
+                _ => Err(err),
+            }
+        }
+    }
+}
+
+fn staged_review_base(root: &str, head: Option<&str>) -> Result<String, String> {
+    match head {
+        Some(head) => run(root, &["rev-parse", "--verify", &format!("{head}^{{tree}}")]),
+        None => run(root, &["hash-object", "-t", "tree", "/dev/null"]),
+    }
+}
+
+fn staged_review_index(
+    root: &str,
+    index_override: Option<&Path>,
+) -> Result<std::path::PathBuf, String> {
+    let (mut index, _) = git_bytes_with_index(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        index_override,
+    )?;
+    if index.last() == Some(&b'\n') {
+        index.pop();
+    }
+    os_string_from_git_path(index).map(Into::into)
+}
+
+fn staged_review_diff_with(
+    root: &str,
+    path: Option<&str>,
+    after_base_resolution: impl FnOnce(),
+    after_rename_discovery: impl FnOnce(),
+) -> Result<ReviewDiff, String> {
+    let index = staged_review_index(root, None)?;
+    let mut after_base_resolution = Some(after_base_resolution);
+    let mut retries = 0;
+    let (base, _snapshot, snapshot_index) = loop {
+        let head = staged_review_head(root)?;
+        let base = staged_review_base(root, head.as_deref())?;
+        if let Some(after_base_resolution) = after_base_resolution.take() {
+            after_base_resolution();
+        }
+        let snapshot = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let snapshot_index = snapshot.path().join("index");
+        // Git publishes index updates by replacing the file. Copying it keeps both
+        // commands on the same version, including indexes with unmerged entries.
+        match std::fs::copy(&index, &snapshot_index) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("Could not snapshot the Git index: {err}")),
+        }
+        if staged_review_head(root)? == head {
+            break (base, snapshot, snapshot_index);
+        }
+        if retries == 2 {
+            return Err("HEAD kept changing while capturing the staged changes. Try again.".into());
+        }
+        retries += 1;
+    };
+    let snapshot_diff = |args: &[OsString]| {
+        git_bytes_with_index(root, args, Some(&snapshot_index))
+    };
+    let mut args: Vec<OsString> = [
+        "diff",
+        "--cached",
+        "--ignore-submodules=none",
+        "--find-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        base.trim(),
+    ]
+    .map(OsString::from)
+    .into();
+
+    let mut rename_warning = None;
+    if let Some(path) = path {
+        // Git needs both paths to detect the rename in a path-filtered diff.
+        let mut rename_args = args.clone();
+        rename_args.extend(["--name-status", "-z", "--diff-filter=R", "--"].map(OsString::from));
+        let (renames, stderr) = snapshot_diff(&rename_args)?;
+        rename_warning = skipped_rename_warning(&stderr);
+        after_rename_discovery();
+        args.push("--".into());
+        args.push(exact_diff_pathspec(path.as_bytes())?);
+        let mut fields = renames.split(|&byte| byte == 0);
+        while let (Some(_status), Some(source), Some(destination)) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            let other = if destination == path.as_bytes() {
+                source
+            } else if source == path.as_bytes() {
+                destination
+            } else {
+                continue;
+            };
+            args.push(exact_diff_pathspec(other)?);
+            break;
+        }
+    } else {
+        args.push("--".into());
+    }
+    let (stdout, stderr) = snapshot_diff(&args)?;
+    Ok(ReviewDiff {
+        patch: String::from_utf8_lossy(&stdout).into_owned(),
+        rename_warning: rename_warning.or_else(|| skipped_rename_warning(&stderr)),
+    })
+}
+
+fn skipped_rename_warning(stderr: &[u8]) -> Option<String> {
+    let stderr = String::from_utf8_lossy(stderr);
+    stderr
+        .contains("exhaustive rename detection was skipped")
+        .then(|| stderr.trim().to_owned())
+}
+
+fn exact_diff_pathspec(path: &[u8]) -> Result<OsString, String> {
+    let mut pathspec = b":(top,glob)".to_vec();
+    for (index, &byte) in path.iter().enumerate() {
+        // Force glob matching even for plain names, which Git would treat
+        // as directory prefixes. Escape metacharacters to keep the match literal.
+        if index == 0 || matches!(byte, b'\\' | b'*' | b'?' | b'[' | b']') {
+            pathspec.push(b'\\');
+        }
+        pathspec.push(byte);
+    }
+    os_string_from_git_path(pathspec)
+}
+
+fn os_string_from_git_path(path: Vec<u8>) -> Result<OsString, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(OsString::from_vec(path))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(path)
+            .map(OsString::from)
+            .map_err(|err| format!("Git path is not valid UTF-8: {err}"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1992,38 +2166,15 @@ pub fn build_ssh_command(key_path: &str) -> String {
 }
 
 fn git_bytes(path: &str, args: &[&str]) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(path)
-        .args(["-c", "core.quotepath=false"])
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PAGER", "cat")
-        .env("GIT_EDITOR", "true")
-        .env_remove("VISUAL")
-        .env_remove("EDITOR");
-    let selected_key = SELECTED_SSH_KEY
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    if !selected_key.is_empty() || std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        cmd.env("GIT_SSH_COMMAND", build_ssh_command(&selected_key));
-    }
-    let started = std::time::Instant::now();
-    let o = if args.first() == Some(&"commit") {
-        crate::terminal::capture_command(cmd)
-    } else {
-        cmd.output()
-    }
-    .map_err(|e| e.to_string())?;
-    record_console(
-        path,
-        args,
-        &o.stdout,
-        &o.stderr,
-        o.status.code().unwrap_or(-1),
-        started.elapsed().as_millis() as u64,
-    );
+    git_bytes_with_index(path, args, None)
+}
+
+fn git_bytes_with_index(
+    path: &str,
+    args: &[impl AsRef<OsStr>],
+    index: Option<&Path>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let o = git_command_output(path, args, index)?;
     if o.status.success() {
         Ok((o.stdout, o.stderr))
     } else {
@@ -2037,6 +2188,58 @@ fn git_bytes(path: &str, args: &[&str]) -> Result<(Vec<u8>, Vec<u8>), String> {
         }
     }
 }
+fn git_command_output(
+    path: &str,
+    args: &[impl AsRef<OsStr>],
+    index: Option<&Path>,
+) -> Result<std::process::Output, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(path)
+        .args(["-c", "core.quotepath=false"])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_EDITOR", "true")
+        .env_remove("VISUAL")
+        .env_remove("EDITOR");
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index).env("GIT_OPTIONAL_LOCKS", "0");
+        if args.first().is_some_and(|arg| arg.as_ref() == "diff") {
+            // Match Git's rename-limit diagnostic independently of the user's locale.
+            cmd.env("LC_ALL", "C");
+        }
+    }
+    let selected_key = SELECTED_SSH_KEY
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if !selected_key.is_empty() || std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", build_ssh_command(&selected_key));
+    }
+    let started = std::time::Instant::now();
+    let o = if args.first().is_some_and(|arg| arg.as_ref() == "commit") {
+        crate::terminal::capture_command(cmd)
+    } else {
+        cmd.output()
+    }
+    .map_err(|e| e.to_string())?;
+    let display_args: Vec<_> = args
+        .iter()
+        .map(|arg| arg.as_ref().to_string_lossy())
+        .collect();
+    let display_args: Vec<_> = display_args.iter().map(|arg| arg.as_ref()).collect();
+    record_console(
+        path,
+        &display_args,
+        &o.stdout,
+        &o.stderr,
+        o.status.code().unwrap_or(-1),
+        started.elapsed().as_millis() as u64,
+    );
+    Ok(o)
+}
+
 pub const HISTORY_PAGE_SIZE: usize = 300;
 
 pub fn load(path: &str) -> Result<Repo, String> {
@@ -2731,6 +2934,378 @@ mod line_tests {
             Some(("origin".to_string(), "main".to_string()))
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn staged_rename_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let original = "first line\nold value\nthird line\nfourth line\nfifth line\nsixth line\n";
+        run(root, &["init"]).unwrap();
+        std::fs::write(dir.path().join("before.txt"), original).unwrap();
+        run(root, &["add", "before.txt"]).unwrap();
+        run(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "Initial file",
+            ],
+        )
+        .unwrap();
+        run(root, &["mv", "before.txt", "after [1].txt"]).unwrap();
+        std::fs::write(
+            dir.path().join("after [1].txt"),
+            original.replace("old value", "new value"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("unrelated.txt"), "unrelated change\n").unwrap();
+        run(root, &["add", "--all"]).unwrap();
+
+        dir
+    }
+
+    #[test]
+    fn staged_review_shows_edits_to_a_renamed_file() {
+        let dir = staged_rename_fixture();
+        let root = dir.path().to_str().unwrap();
+        let diff = staged_review_diff(root, Some("after [1].txt")).unwrap().patch;
+        assert!(diff.contains("rename from before.txt\n"));
+        assert!(diff.contains("rename to after [1].txt\n"));
+        assert!(diff.contains("\n-old value\n+new value\n"));
+        assert!(!diff.contains("\n+first line\n"));
+        assert!(!diff.contains("unrelated.txt"));
+    }
+
+    #[test]
+    fn staged_review_warns_when_git_skips_modified_rename_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init"]).unwrap();
+
+        for name in ["alpha", "beta"] {
+            let lines = format!("{name} unchanged context\n").repeat(10);
+            std::fs::write(
+                dir.path().join(format!("{name}.txt")),
+                format!("{lines}old value\n"),
+            )
+            .unwrap();
+        }
+        run(root, &["add", "--all"]).unwrap();
+        run(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "Original files",
+            ],
+        )
+        .unwrap();
+
+        for name in ["alpha", "beta"] {
+            let source = dir.path().join(format!("{name}.txt"));
+            let contents = std::fs::read_to_string(&source).unwrap();
+            std::fs::remove_file(source).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{name}-moved.txt")),
+                contents.replace("old value", "new value"),
+            )
+            .unwrap();
+        }
+        run(root, &["add", "--all"]).unwrap();
+
+        run(root, &["config", "diff.renameLimit", "1"]).unwrap();
+        for path in [Some("alpha-moved.txt"), Some("alpha.txt"), None] {
+            let diff = staged_review_diff(root, path).unwrap();
+            let warning = diff.rename_warning.unwrap();
+            assert!(warning.contains("exhaustive rename detection was skipped"));
+            assert!(warning.contains("diff.renameLimit"));
+            assert!(!diff.patch.contains("rename from"));
+            assert!(!diff.patch.contains(&warning));
+            if path.is_some() {
+                assert!(!diff.patch.contains("beta"));
+            }
+        }
+
+        run(root, &["config", "diff.renameLimit", "10"]).unwrap();
+        let diff = staged_review_diff(root, Some("alpha-moved.txt")).unwrap();
+        assert!(diff.rename_warning.is_none());
+        assert!(diff.patch.contains("rename from alpha.txt\n"));
+        assert!(diff.patch.contains("\n-old value\n+new value\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_review_preserves_non_utf8_index_path() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = staged_rename_fixture();
+        let root = dir.path().canonicalize().unwrap();
+        // Git reports the configured path even on filesystems that cannot create it.
+        let index = root.join(OsStr::from_bytes(b"index-\xff\n"));
+        let resolved = staged_review_index(root.to_str().unwrap(), Some(&index)).unwrap();
+        assert_eq!(resolved.as_os_str().as_bytes(), index.as_os_str().as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_review_preserves_non_utf8_rename_source() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = staged_rename_fixture();
+        let root = dir.path().to_str().unwrap();
+        // Replace the base tree through a separate index so this also works on
+        // filesystems that reject non-UTF-8 names.
+        let base_index = dir.path().join(".git").join("test-base-index");
+        git_bytes_with_index(root, &["read-tree", "HEAD"], Some(&base_index)).unwrap();
+        let blob = run(root, &["rev-parse", "HEAD:before.txt"]).unwrap();
+        let mut cache_entry = format!("100644,{},", blob.trim()).into_bytes();
+        cache_entry.extend(b"before-\xff.txt");
+        git_bytes_with_index(
+            root,
+            &[
+                OsStr::new("update-index"),
+                OsStr::new("--add"),
+                OsStr::new("--cacheinfo"),
+                OsStr::from_bytes(&cache_entry),
+            ],
+            Some(&base_index),
+        )
+        .unwrap();
+        git_bytes_with_index(
+            root,
+            &["update-index", "--force-remove", "before.txt"],
+            Some(&base_index),
+        )
+        .unwrap();
+        git_bytes_with_index(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "Use raw source name",
+            ],
+            Some(&base_index),
+        )
+        .unwrap();
+
+        let diff = staged_review_diff(root, Some("after [1].txt")).unwrap().patch;
+        assert!(diff.contains("rename from "));
+        assert!(diff.contains("rename to after [1].txt\n"));
+        assert!(diff.contains("\n-old value\n+new value\n"));
+        assert!(!diff.contains("unrelated.txt"));
+    }
+
+    #[test]
+    fn staged_review_uses_original_index_when_rename_is_restaged() {
+        let dir = staged_rename_fixture();
+        let root = dir.path().to_str().unwrap();
+        let diff = staged_review_diff_with(root, Some("after [1].txt"), || {}, || {
+            std::fs::write(dir.path().join("before.txt"), "unrelated replacement\n").unwrap();
+            std::fs::write(dir.path().join("after [1].txt"), "restaged destination\n").unwrap();
+            run(root, &["add", "--all"]).unwrap();
+        })
+        .unwrap()
+        .patch;
+
+        assert!(diff.contains("rename from before.txt\n"));
+        assert!(diff.contains("rename to after [1].txt\n"));
+        assert!(diff.contains("\n-old value\n+new value\n"));
+        assert!(!diff.contains("unrelated replacement"));
+        assert!(!diff.contains("restaged destination"));
+        let live_diff = staged_review_diff(root, None).unwrap().patch;
+        assert!(live_diff.contains("unrelated replacement"));
+        assert!(live_diff.contains("restaged destination"));
+    }
+
+    #[test]
+    fn staged_review_uses_original_tree_when_head_moves() {
+        let dir = staged_rename_fixture();
+        let root = dir.path().to_str().unwrap();
+        let diff = staged_review_diff_with(root, Some("after [1].txt"), || {}, || {
+            let tree = run(root, &["write-tree"]).unwrap();
+            let commit = run(
+                root,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit-tree",
+                    tree.trim(),
+                    "-p",
+                    "HEAD",
+                    "-m",
+                    "Move HEAD",
+                ],
+            )
+            .unwrap();
+            run(root, &["update-ref", "HEAD", commit.trim()]).unwrap();
+        })
+        .unwrap()
+        .patch;
+
+        assert!(diff.contains("rename from before.txt\n"));
+        assert!(diff.contains("rename to after [1].txt\n"));
+        assert!(diff.contains("\n-old value\n+new value\n"));
+        assert!(staged_review_diff(root, None).unwrap().patch.is_empty());
+    }
+
+    #[test]
+    fn staged_review_retries_when_head_moves_before_index_capture() {
+        assert_staged_review_retries_when_head_moves(Some("after [1].txt"));
+    }
+
+    #[test]
+    fn all_staged_review_retries_when_head_moves_before_index_capture() {
+        assert_staged_review_retries_when_head_moves(None);
+    }
+
+    fn assert_staged_review_retries_when_head_moves(selected_path: Option<&str>) {
+        let dir = staged_rename_fixture();
+        let root = dir.path().to_str().unwrap();
+        let path = "after [1].txt";
+        let diff = staged_review_diff_with(
+            root,
+            selected_path,
+            || {
+                run(
+                    root,
+                    &[
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "commit",
+                        "--no-gpg-sign",
+                        "-m",
+                        "Commit the rename",
+                    ],
+                )
+                .unwrap();
+                let file = dir.path().join(path);
+                let committed = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(file, committed.replace("new value", "still staged")).unwrap();
+                run(root, &["add", "--", path]).unwrap();
+            },
+            || {},
+        )
+        .unwrap()
+        .patch;
+
+        assert!(diff.contains("\n-new value\n+still staged\n"));
+        assert!(!diff.contains("before.txt"));
+        assert!(!diff.contains("unrelated.txt"));
+    }
+
+    #[test]
+    fn staged_review_of_replaced_file_excludes_directory_children() {
+        let dir = staged_rename_fixture();
+        let root = dir.path().to_str().unwrap();
+        let replaced = dir.path().join("before.txt");
+        std::fs::remove_file(dir.path().join("after [1].txt")).unwrap();
+        std::fs::create_dir(&replaced).unwrap();
+        std::fs::write(replaced.join("child.txt"), "new child\n").unwrap();
+        run(root, &["add", "--all"]).unwrap();
+
+        let diff = staged_review_diff(root, Some("before.txt")).unwrap().patch;
+        assert!(diff.contains("deleted file mode"));
+        assert!(diff.contains("\n-old value\n"));
+        assert!(!diff.contains("child.txt"));
+        assert!(!diff.contains("unrelated.txt"));
+    }
+
+    #[test]
+    fn staged_review_uses_empty_tree_on_unborn_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init"]).unwrap();
+        std::fs::write(dir.path().join("first.txt"), "first change\n").unwrap();
+        run(root, &["add", "first.txt"]).unwrap();
+
+        let diff = staged_review_diff(root, Some("first.txt")).unwrap().patch;
+        assert!(diff.contains("new file mode"));
+        assert!(diff.contains("\n+first change\n"));
+    }
+
+    #[test]
+    fn staged_review_rejects_a_branch_ref_with_a_missing_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["-c", "init.defaultRefFormat=files", "init", "--object-format=sha1", "-b", "main"])
+            .unwrap();
+        std::fs::write(dir.path().join("first.txt"), "first change\n").unwrap();
+        run(root, &["add", "--", "first.txt"]).unwrap();
+        std::fs::write(
+            dir.path().join(".git/refs/heads/main"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+
+        assert!(staged_review_head(root).is_err());
+        assert!(staged_review_diff(root, Some("first.txt")).is_err());
+        assert!(staged_review_diff(root, None).is_err());
+    }
+
+    #[test]
+    fn staged_review_shows_submodule_updates_when_configured_to_ignore_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "--object-format=sha1"]).unwrap();
+        let old = "0123456789abcdef0123456789abcdef01234567";
+        let new = "fedcba9876543210fedcba9876543210fedcba98";
+        let stage_gitlink = |commit| {
+            run(root, &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},module")])
+                .unwrap();
+        };
+        stage_gitlink(old);
+        run(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "Add submodule",
+            ],
+        )
+        .unwrap();
+        stage_gitlink(new);
+        run(root, &["config", "diff.ignoreSubmodules", "all"]).unwrap();
+        assert!(run(root, &["diff", "--cached"]).unwrap().is_empty());
+
+        for path in [None, Some("module")] {
+            let diff = staged_review_diff(root, path).unwrap().patch;
+            assert!(diff.contains(&format!("-Subproject commit {old}\n")));
+            assert!(diff.contains(&format!("+Subproject commit {new}\n")));
+        }
     }
 
     #[test]

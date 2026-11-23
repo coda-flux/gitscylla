@@ -4178,6 +4178,129 @@ impl App {
         .detach();
     }
 
+    pub(crate) fn review_commit_ai(&mut self, commit_index: usize, cx: &mut Context<Self>) {
+        let Some(commit) = self.repo.commits.get(commit_index) else {
+            return;
+        };
+        let sha = commit.id.clone();
+        let short: String = sha.chars().take(7).collect();
+        let context = format!(
+            "Commit: {sha}\nCommit message:\n{}\n\n{}",
+            commit.subject,
+            commit.body.trim()
+        );
+        self.review_changes_ai(
+            "Commit review",
+            format!("commit {short}"),
+            "this Git commit",
+            context,
+            move |root| {
+                git::run(
+                    root,
+                    &[
+                        "show",
+                        "--format=",
+                        "--diff-merges=first-parent",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--no-color",
+                        &sha,
+                        "--",
+                    ],
+                )
+                .map(|patch| git::ReviewDiff {
+                    patch,
+                    rename_warning: None,
+                })
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn review_staged_ai(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        let context = path.as_ref().map_or_else(
+            || "All staged changes".to_string(),
+            |path| format!("Staged file: {path}"),
+        );
+        self.review_changes_ai(
+            "Staged changes review",
+            path.as_ref().map_or_else(
+                || "staged changes".to_string(),
+                |path| format!("staged changes to {path}"),
+            ),
+            "these staged Git changes",
+            context,
+            move |root| git::staged_review_diff(root, path.as_deref()),
+            cx,
+        );
+    }
+
+    fn review_changes_ai(
+        &mut self,
+        title: &'static str,
+        target: String,
+        subject: &'static str,
+        context: String,
+        load_diff: impl FnOnce(&str) -> Result<git::ReviewDiff, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.real() || self.ai_busy {
+            return;
+        }
+        if !self.session.preferences.ai.enabled {
+            self.settings = true;
+            self.prefs_section = "AI";
+            self.notice = format!("Enable and configure AI in Preferences → AI to review {target}");
+            self.error = false;
+            cx.notify();
+            return;
+        }
+        let cfg = self.session.preferences.ai.clone();
+        let root = self.repo.root.clone();
+        self.start_ai_generation(&format!("Reviewing {target}…"));
+        cx.notify();
+        cx.spawn(async move |app, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let diff = load_diff(&root)?;
+                    let limitation = diff.rename_warning.map(|warning| {
+                        format!("Review input is incomplete. Modified renames may appear as additions or deletions.\n{warning}")
+                    });
+                    if diff.patch.trim().is_empty() {
+                        return Err(limitation.unwrap_or_else(|| "There are no changes to review.".into()));
+                    }
+                    let context = match &limitation {
+                        Some(warning) => format!("{context}\n\n{warning}"),
+                        None => context,
+                    };
+                    let instructions = ai::combine_instructions(&cfg.global_instructions, "");
+                    let prompt = ai::build_review_prompt(subject, &context, &diff.patch, &instructions);
+                    let review = ai::call_review_ai(&cfg, &prompt, &root)?;
+                    if review.trim().is_empty() {
+                        return Err("The AI returned an empty review.".into());
+                    }
+                    Ok((review, limitation))
+                })
+                .await;
+            let _ = app.update(cx, |app, cx| {
+                match result {
+                    Ok((review, limitation)) => {
+                        app.finish_ai_generation(&format!("Reviewed {target}"), None);
+                        let heading = match limitation {
+                            Some(warning) => format!("{target}\n\n{warning}"),
+                            None => target,
+                        };
+                        app.dialog(title, &format!("{heading}\n\n{}", review.trim()));
+                    }
+                    Err(err) => app.finish_ai_generation(&format!("Could not review {target}"), Some(err)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn toggle_amend(&mut self) {
         if !self.real() || !self.repo.has_head || self.task.is_some() {
             return;

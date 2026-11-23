@@ -1050,6 +1050,27 @@ impl App {
                         app.save();
                     },
                 ))
+                .when(is_agent, |content| {
+                    content.child(
+                        column()
+                            .gap_1()
+                            .child(checkbox(
+                                "pref-ai-allow-agent-reviews",
+                                prefs.ai.allow_agent_reviews,
+                                "Allow coding agents for AI reviews",
+                                cx,
+                                |app| {
+                                    let ai = &mut app.session.preferences.ai;
+                                    ai.allow_agent_reviews = !ai.allow_agent_reviews;
+                                    app.save();
+                                },
+                            ))
+                            .child(
+                                label("Coding agents can use tools with the permissions you give them.", MUTED)
+                                    .text_size(px(11.)),
+                            ),
+                    )
+                })
                 .child(
                     column()
                         .gap_1p5()
@@ -1400,20 +1421,22 @@ impl App {
                                 )
                             })
                     })
-                    .child(
-                        column()
-                            .gap_1()
-                            .child(label("Extra CLI Arguments (optional)", MUTED).text_size(px(12.)))
-                            .child(
-                                self.input(
-                                    Field::AiAgentArgs,
-                                    "e.g. --max-turns 1",
-                                    &prefs.ai.agent_args,
-                                    cx,
-                                )
-                                .w(px(420.)),
-                            ),
-                    )
+                    .when(prefs.ai.provider == ai::AiProvider::CustomAgent, |col| {
+                        col.child(
+                            column()
+                                .gap_1()
+                                .child(label("Extra CLI Arguments (optional)", MUTED).text_size(px(12.)))
+                                .child(
+                                    self.input(
+                                        Field::AiAgentArgs,
+                                        "Add read-only flags if your CLI supports them",
+                                        &prefs.ai.agent_args,
+                                        cx,
+                                    )
+                                    .w(px(420.)),
+                                ),
+                        )
+                    })
                 })
                 .child(
                     column()
@@ -2283,13 +2306,14 @@ impl App {
             ))
             .child(
                 column()
-                    .id("prefs-content")
+                    .id(if self.prefs_section == "AI" { "prefs-ai-content" } else { "prefs-content" })
                     .flex_1()
+                    .h_full()
                     .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_6()
-                    .child(content),
+                    .child(content.flex_shrink_0()),
             )
     }
 
@@ -4013,6 +4037,19 @@ impl App {
                     app.toggle_blame();
                 }))
             })
+            .when(is_wip && staged && self.real(), |col| {
+                let path = path.clone();
+                col.child(f_item(
+                    "fctx-review-staged",
+                    if self.ai_busy {
+                        "✦ AI request in progress…".into()
+                    } else {
+                        "✦ Review staged changes".into()
+                    },
+                    cx,
+                    move |app, _, cx| app.review_staged_ai(Some(path.clone()), cx),
+                ))
+            })
             .when_some(commit_sha, |col, sha| {
                 col.child(sep()).child(f_item(
                     "fctx-restore",
@@ -4216,6 +4253,20 @@ impl App {
             .rounded_lg()
             .shadow_lg()
             .py_2()
+            .when(self.real(), |col| {
+                let index = menu.commit_index;
+                col.child(ctx_item(
+                    "ctx-review-commit",
+                    if self.ai_busy {
+                        "✦ AI request in progress…".into()
+                    } else {
+                        "✦ Review this commit".into()
+                    },
+                    cx,
+                    move |app, _, cx| app.review_commit_ai(index, cx),
+                ))
+                .child(sep())
+            })
             .when(menu.commit_index == 0 && self.real(), |col| {
                 col.child(ctx_item(
                     "ctx-edit-msg",

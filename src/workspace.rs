@@ -4232,6 +4232,20 @@ impl App {
                                         )),
                                     )
                                     .child(spacer())
+                                    .when(staged && staged_count > 0 && self.real(), |header| {
+                                        header.child(outlined(
+                                            button(
+                                                "review-staged",
+                                                "✦ Review",
+                                                cx,
+                                                |app, _, cx| app.review_staged_ai(None, cx),
+                                            )
+                                            .mr_1()
+                                            .flex_shrink_0()
+                                            .text_color(rgb(if self.ai_busy { MUTED } else { TEXT })),
+                                            false,
+                                        ))
+                                    })
                                     .when(has_files, |header| {
                                         header.child(outlined(
                                             simple(
@@ -9483,7 +9497,11 @@ impl App {
         let commit_actions = kind == "Commit actions";
         let stash_actions = kind == "Stash actions";
         let commit_failed = kind == "Commit Failed";
-        let details = commit_failed || matches!(kind, "Details" | "Stash preview");
+        let details = commit_failed
+            || matches!(
+                kind,
+                "Details" | "Stash preview" | "Commit review" | "Staged changes review"
+            );
         let output_rows = if commit_failed {
             terminal::command_output_rows(&dialog.value)
         } else {
@@ -9669,9 +9687,7 @@ impl App {
                 | "Add remote"
                 | "Edit remote URL"
                 | "Add worktree"
-                | "Details"
-                | "Stash preview"
-        ) {
+        ) || details {
             px(540.)
         } else {
             px(460.)
