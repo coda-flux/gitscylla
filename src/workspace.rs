@@ -47,6 +47,7 @@ pub(crate) fn button(
         .child(text.into())
         .on_click(cx.listener(move |app, _, window, cx| {
             app.editing = None;
+            app.hovered_tab = None;
             run(app, window, cx);
             cx.notify();
         }))
@@ -210,12 +211,12 @@ impl App {
             None if forward => 0,
             None => len - 1,
         };
-        let row_idx = data.hunks[next];
-        self.comparison_hunk = Some(next);
-        self.comparison_list.scroll_to(gpui::ListOffset {
-            item_ix: row_idx,
-            offset_in_item: px(0.),
-        });
+        self.scroll_to_diff_hunk(next, data.hunks[next]);
+    }
+
+    fn scroll_to_diff_hunk(&mut self, index: usize, row: usize) {
+        self.comparison_hunk = Some(index);
+        self.comparison_list.scroll_to_item_at_fraction(row, 2. / 3.);
     }
 
     fn jump_diff_search(&mut self, forward: bool) {
@@ -5475,11 +5476,7 @@ impl App {
                                 };
                                 app.file_view = false;
                                 app.file_inspection = None;
-                                app.comparison_hunk = Some(index);
-                                app.comparison_list.scroll_to(gpui::ListOffset {
-                                    item_ix: hunks[index],
-                                    offset_in_item: px(0.),
-                                });
+                                app.scroll_to_diff_hunk(index, hunks[index]);
                             })
                             .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
                                 if *hovered {
@@ -7682,6 +7679,8 @@ impl App {
                                         },
                                     )
                                     .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.hovered_diff_line_btn = None;
+                                        cx.notify();
                                         if app.task.is_some() {
                                             return;
                                         }
@@ -7694,7 +7693,6 @@ impl App {
                                             Ok(()) => {
                                                 app.diff_line_selection = None;
                                                 app.hovered_diff_line = None;
-                                                app.hovered_diff_line_btn = None;
                                                 app.action(tooltip_text, &[]);
                                             }
                                             Err(error) => {
@@ -7702,7 +7700,6 @@ impl App {
                                                 app.error = true;
                                             }
                                         }
-                                        cx.notify();
                                     }))
                                     .child(
                                         label(symbol, 0xffffff)

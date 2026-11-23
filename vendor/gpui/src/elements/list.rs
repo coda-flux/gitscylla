@@ -64,6 +64,7 @@ struct StateInner {
     last_padding: Option<Edges<Pixels>>,
     items: SumTree<ListItem>,
     logical_scroll_top: Option<ListOffset>,
+    pending_item_alignment: Option<(usize, f32)>,
     alignment: ListAlignment,
     overdraw: Pixels,
     reset: bool,
@@ -219,6 +220,7 @@ impl ListState {
             last_padding: None,
             items: SumTree::default(),
             logical_scroll_top: None,
+            pending_item_alignment: None,
             alignment,
             overdraw,
             scroll_handler: None,
@@ -247,6 +249,7 @@ impl ListState {
             state.reset = true;
             state.measuring_behavior.reset();
             state.logical_scroll_top = None;
+            state.pending_item_alignment = None;
             state.scrollbar_drag_start_height = None;
             state.items.summary().count
         };
@@ -347,6 +350,7 @@ impl ListState {
     /// Scroll the list to the given offset
     pub fn scroll_to(&self, mut scroll_top: ListOffset) {
         let state = &mut *self.0.borrow_mut();
+        state.pending_item_alignment = None;
         let item_count = state.items.summary().count;
         if scroll_top.item_ix >= item_count {
             scroll_top.item_ix = item_count;
@@ -354,6 +358,14 @@ impl ListState {
         }
 
         state.logical_scroll_top = Some(scroll_top);
+    }
+
+    /// Position an item's top at a fraction of the viewport height on the next layout.
+    pub fn scroll_to_item_at_fraction(&self, index: usize, fraction: f32) {
+        let mut state = self.0.borrow_mut();
+        if index < state.items.summary().count {
+            state.pending_item_alignment = Some((index, fraction.clamp(0., 1.)));
+        }
     }
 
     /// Scroll the list to the given item, such that the item is fully visible.
@@ -793,6 +805,22 @@ impl StateInner {
                     self.layout_all_items(bounds.size.width, render_item, window, cx);
                 }
                 _ => {}
+            }
+
+            if let Some((mut item_ix, fraction)) = self.pending_item_alignment.take() {
+                // Measure the preceding rows at the current width so wrapped rows
+                // contribute their actual heights, even when they were off screen.
+                let mut offset = padding.top - bounds.size.height * fraction;
+                let available_space = size(bounds.size.width.into(), AvailableSpace::MinContent);
+                while offset < px(0.) && item_ix > 0 {
+                    item_ix -= 1;
+                    let mut element = render_item(item_ix, window, cx);
+                    offset += element.layout_as_root(available_space, window, cx).height;
+                }
+                self.logical_scroll_top = Some(ListOffset {
+                    item_ix,
+                    offset_in_item: offset.max(px(0.)),
+                });
             }
 
             let mut layout_response = self.layout_items(
