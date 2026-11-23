@@ -2635,11 +2635,7 @@ impl App {
             t.variant == ToastVariant::Loading
                 || now.duration_since(t.created_at).as_millis() < u128::from(t.duration_ms)
         });
-        let has_loading_toast = self
-            .toasts
-            .iter()
-            .any(|t| t.variant == ToastVariant::Loading);
-        let changed = self.toasts.len() != prev_toasts || has_loading_toast;
+        let changed = self.toasts.len() != prev_toasts || !self.toasts.is_empty();
         let result = self
             .task
             .as_ref()

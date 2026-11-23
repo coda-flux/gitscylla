@@ -11105,6 +11105,14 @@ impl Render for App {
                                     icons::icon("icons/toast-info.svg", 20., 0xffffff),
                                 ),
                             };
+                            let is_loading = toast.variant == crate::ToastVariant::Loading;
+                            let remaining_frac = if is_loading || toast.duration_ms == 0 {
+                                None
+                            } else {
+                                let elapsed_ms = toast.created_at.elapsed().as_secs_f32() * 1000.0;
+                                let total_ms = (toast.duration_ms as f32).max(1.0);
+                                Some((1.0 - (elapsed_ms / total_ms)).clamp(0.0, 1.0))
+                            };
                             div()
                                 .id(("notice-toast", tid as usize))
                                 .relative()
@@ -11139,6 +11147,23 @@ impl Render for App {
                                         .justify_center()
                                         .child(icon_el),
                                 )
+                                .when_some(remaining_frac, |card, frac| {
+                                    card.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(38.))
+                                            .right_0()
+                                            .bottom_0()
+                                            .h(px(3.))
+                                            .bg(rgb(0x171a21))
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui::relative(frac))
+                                                    .bg(rgb(accent)),
+                                            ),
+                                    )
+                                })
                                 .child(
                                     column()
                                         .flex_1()
