@@ -1004,6 +1004,7 @@ struct App {
     diff_scroll_axis: Option<(bool, std::time::Instant)>,
     pending_diff_scroll: Option<gpui::ListOffset>,
     ai_busy: bool,
+    ai_generation_toast: Option<u64>,
     ai_show_key: bool,
     ai_fetching_models: bool,
     ai_fetched_models: Vec<String>,
@@ -1238,6 +1239,7 @@ impl App {
             diff_scroll_axis: None,
             pending_diff_scroll: None,
             ai_busy: false,
+            ai_generation_toast: None,
             ai_show_key: false,
             ai_fetching_models: false,
             ai_fetched_models: Vec::new(),
@@ -2391,7 +2393,19 @@ impl App {
         content: impl Into<String>,
         duration_ms: u64,
     ) {
-        self.toasts.retain(|t| t.variant != ToastVariant::Loading);
+        self.toasts.retain(|t| {
+            t.variant != ToastVariant::Loading || Some(t.id) == self.ai_generation_toast
+        });
+        self.push_toast(variant, title, content, duration_ms);
+    }
+
+    fn push_toast(
+        &mut self,
+        variant: ToastVariant,
+        title: impl Into<String>,
+        content: impl Into<String>,
+        duration_ms: u64,
+    ) -> u64 {
         let id = self.next_toast_id;
         self.next_toast_id += 1;
         self.toasts.push(ToastNotification {
@@ -2405,6 +2419,7 @@ impl App {
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
         }
+        id
     }
 
     fn record_action_toast(&mut self, label: &str, command: &str, out: &str) {
@@ -3919,6 +3934,32 @@ impl App {
         .detach();
     }
 
+    fn start_ai_generation(&mut self, title: &str) {
+        self.ai_busy = true;
+        self.notice = title.into();
+        self.error = false;
+        self.ai_generation_toast = Some(self.push_toast(ToastVariant::Loading, title, "", 0));
+    }
+
+    fn finish_ai_generation(&mut self, title: &str, error: Option<String>) {
+        self.ai_busy = false;
+        if let Some(id) = self.ai_generation_toast.take() {
+            self.toasts.retain(|toast| toast.id != id);
+        }
+        self.error = error.is_some();
+        self.notice = error.unwrap_or_else(|| title.into());
+        if self.error {
+            let detail = self
+                .notice
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("");
+            self.push_toast(ToastVariant::Error, title, detail.to_string(), 8_000);
+        } else {
+            self.push_toast(ToastVariant::Success, title, "", 4_000);
+        }
+    }
+
     pub(crate) fn generate_stash_message_ai(&mut self, cx: &mut Context<Self>) {
         if !self.real() {
             return;
@@ -3945,26 +3986,22 @@ impl App {
         let root = self.repo.root.clone();
         let instructions = ai::combine_instructions(&cfg.global_instructions, "");
         let prompt = ai::build_stash_message_prompt(&diff, &instructions);
-        self.ai_busy = true;
-        self.notice = "Generating stash message…".into();
-        self.error = false;
+        self.start_ai_generation("Generating stash message…");
+        cx.notify();
         cx.spawn(async move |app, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { ai::call_ai(&cfg, &prompt, Some(&root)) })
                 .await;
             let _ = app.update(cx, |app, cx| {
-                app.ai_busy = false;
                 match res {
                     Ok(raw) => {
                         let (summary, _) = ai::parse_tagged_response(&raw);
                         app.stash_message = summary;
-                        app.notice = "Generated stash message".into();
-                        app.error = false;
+                        app.finish_ai_generation("Generated stash message", None);
                     }
                     Err(err) => {
-                        app.notice = err;
-                        app.error = true;
+                        app.finish_ai_generation("Could not generate stash message", Some(err));
                     }
                 }
                 cx.notify();
@@ -4031,27 +4068,23 @@ impl App {
             &prior_author_messages,
             &instructions,
         );
-        self.ai_busy = true;
-        self.notice = "Generating commit message…".into();
-        self.error = false;
+        self.start_ai_generation("Generating commit message…");
+        cx.notify();
         cx.spawn(async move |app, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { ai::call_ai(&cfg, &prompt, Some(&root)) })
                 .await;
             let _ = app.update(cx, |app, cx| {
-                app.ai_busy = false;
                 match res {
                     Ok(raw) => {
                         let (summary, body) = ai::parse_tagged_response(&raw);
                         app.summary = summary;
                         app.description = body;
-                        app.notice = "Generated commit message".into();
-                        app.error = false;
+                        app.finish_ai_generation("Generated commit message", None);
                     }
                     Err(err) => {
-                        app.notice = err;
-                        app.error = true;
+                        app.finish_ai_generation("Could not generate commit message", Some(err));
                     }
                 }
                 cx.notify();
