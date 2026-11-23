@@ -256,6 +256,12 @@ pub struct AiConfig {
     pub commit_instructions: String,
     #[serde(default)]
     pub explain_instructions: String,
+    #[serde(default = "default_ai_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_ai_timeout_secs() -> u64 {
+    60
 }
 
 fn default_ai_endpoint() -> String {
@@ -279,11 +285,20 @@ impl Default for AiConfig {
             global_instructions: String::new(),
             commit_instructions: String::new(),
             explain_instructions: String::new(),
+            timeout_secs: default_ai_timeout_secs(),
         }
     }
 }
 
 impl AiConfig {
+    pub fn effective_timeout_secs(&self) -> u64 {
+        if self.timeout_secs == 0 {
+            default_ai_timeout_secs()
+        } else {
+            self.timeout_secs.clamp(1, 3600)
+        }
+    }
+
     pub fn select_provider(&mut self, provider: AiProvider) {
         self.provider = provider;
         if provider.is_agent() {
@@ -405,9 +420,15 @@ pub fn models_list_url(provider: AiProvider, endpoint: &str) -> String {
     }
 }
 
-fn get_json_curl(url: &str, headers: &[(&str, String)]) -> Result<String, String> {
+fn get_json_curl(
+    url: &str,
+    headers: &[(&str, String)],
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let secs = timeout_secs.clamp(1, 3600);
+    let secs_str = secs.to_string();
     let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "--max-time", "20", url]);
+    cmd.args(["-sS", "--max-time", &secs_str, url]);
     for (name, value) in headers {
         cmd.args(["-H", &format!("{name}: {value}")]);
     }
@@ -415,6 +436,11 @@ fn get_json_curl(url: &str, headers: &[(&str, String)]) -> Result<String, String
         .output()
         .map_err(|e| format!("Failed to run curl to fetch models: {e}"))?;
     if !output.status.success() {
+        if output.status.code() == Some(28) {
+            return Err(format!(
+                "Fetching models timed out after {secs} seconds (increase Response Timeout in Preferences → AI)."
+            ));
+        }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
             format!("Failed to fetch models (exit {})", output.status)
@@ -695,7 +721,10 @@ pub fn fetch_available_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
         }
         _ => {}
     }
-    match get_json_curl(&url, &headers).and_then(|body| parse_models_list(cfg.provider, &body)) {
+    let timeout_secs = cfg.effective_timeout_secs();
+    match get_json_curl(&url, &headers, timeout_secs)
+        .and_then(|body| parse_models_list(cfg.provider, &body))
+    {
         Ok(list) => Ok(list),
         Err(primary_err) if cfg.provider == AiProvider::OpenAiCompatible => {
             // Fallback for local Ollama servers (/api/tags) if /v1/models fails.
@@ -706,7 +735,7 @@ pub fn fetch_available_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
                 .trim_end_matches("/chat/completions")
                 .trim_end_matches("/v1");
             let ollama_url = format!("{root}/api/tags");
-            get_json_curl(&ollama_url, &[])
+            get_json_curl(&ollama_url, &[], timeout_secs)
                 .and_then(|body| parse_models_list(cfg.provider, &body))
                 .map_err(|_| primary_err)
         }
@@ -787,12 +816,19 @@ pub fn parse_tagged_response(raw: &str) -> (String, String) {
     }
 }
 
-fn post_json_curl(url: &str, headers: &[(&str, String)], payload: &str) -> Result<String, String> {
+fn post_json_curl(
+    url: &str,
+    headers: &[(&str, String)],
+    payload: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let secs = timeout_secs.clamp(1, 3600);
+    let secs_str = secs.to_string();
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
         "--max-time",
-        "60",
+        &secs_str,
         "-X",
         "POST",
         url,
@@ -820,6 +856,11 @@ fn post_json_curl(url: &str, headers: &[(&str, String)], payload: &str) -> Resul
         .wait_with_output()
         .map_err(|e| format!("AI request failed: {e}"))?;
     if !output.status.success() {
+        if output.status.code() == Some(28) {
+            return Err(format!(
+                "AI request timed out after {secs} seconds (increase Response Timeout in Preferences → AI)."
+            ));
+        }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
             format!("AI request failed (exit {})", output.status)
@@ -932,7 +973,7 @@ pub fn call_openai_compatible(cfg: &AiConfig, prompt: &str) -> Result<String, St
         headers.push(("HTTP-Referer", "https://gitscylla.local".into()));
         headers.push(("X-Title", "GitScylla".into()));
     }
-    let body = post_json_curl(&url, &headers, &payload)?;
+    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs())?;
     parse_openai_response(&body)
 }
 
@@ -964,7 +1005,7 @@ fn call_anthropic(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
         ("x-api-key", key),
         ("anthropic-version", "2023-06-01".to_string()),
     ];
-    let body = post_json_curl(&url, &headers, &payload)?;
+    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs())?;
     parse_anthropic_response(&body)
 }
 
@@ -991,8 +1032,58 @@ fn call_google(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
     })
     .to_string();
     let headers = [("x-goog-api-key", key)];
-    let body = post_json_curl(&url, &headers, &payload)?;
+    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs())?;
     parse_google_response(&body)
+}
+
+fn wait_child_with_timeout(
+    mut child: std::process::Child,
+    timeout_secs: u64,
+    binary: &str,
+) -> Result<(std::process::ExitStatus, String, String), String> {
+    use std::io::Read;
+    let secs = timeout_secs.clamp(1, 3600);
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).trim().to_string()
+    });
+    let started = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Ok((status, stdout, stderr));
+            }
+            Ok(None) => {
+                if started.elapsed() >= limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Coding agent `{binary}` timed out after {secs} seconds (increase Response Timeout in Preferences → AI)."
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("Coding agent `{binary}` failed: {e}"));
+            }
+        }
+    }
 }
 
 fn call_coding_agent(
@@ -1069,18 +1160,15 @@ fn call_coding_agent(
                 .map_err(|e| format!("Failed to send prompt to `{binary}`: {e}"))?;
         }
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Coding agent `{binary}` failed: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if !output.status.success() {
+    let (status, stdout, stderr) =
+        wait_child_with_timeout(child, cfg.effective_timeout_secs(), &binary)?;
+    if !status.success() {
         return Err(if !stderr.is_empty() {
             format!("`{binary}` failed: {stderr}")
         } else if !stdout.is_empty() {
             format!("`{binary}` failed: {stdout}")
         } else {
-            format!("`{binary}` exited with {}", output.status)
+            format!("`{binary}` exited with {status}")
         });
     }
     if stdout.is_empty() {
@@ -1160,7 +1248,19 @@ mod tests {
             agent_command: "/bin/cat".into(),
             ..Default::default()
         };
+        assert_eq!(cfg.effective_timeout_secs(), 60);
         assert_eq!(call_ai(&cfg, "<summary>Echo test</summary>", None).unwrap(), "<summary>Echo test</summary>");
+
+        let slow_cfg = AiConfig {
+            enabled: true,
+            provider: AiProvider::CustomAgent,
+            agent_command: "/bin/sleep".into(),
+            agent_args: "5".into(),
+            timeout_secs: 1,
+            ..Default::default()
+        };
+        let timeout_err = call_ai(&slow_cfg, "test", None).unwrap_err();
+        assert!(timeout_err.contains("timed out after 1 seconds"));
 
         assert_eq!(
             models_list_url(AiProvider::OpenAi, "https://api.openai.com/v1"),

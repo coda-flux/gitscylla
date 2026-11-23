@@ -7580,6 +7580,7 @@ impl App {
             Field::AiApiKey => Some(self.session.preferences.ai.api_key.as_str()),
             Field::AiAgentCmd => Some(self.session.preferences.ai.agent_command.as_str()),
             Field::AiAgentArgs => Some(self.session.preferences.ai.agent_args.as_str()),
+            Field::AiTimeout => Some(self.prefs_ai_timeout_text.as_str()),
             Field::AiGlobalInstructions => {
                 Some(self.session.preferences.ai.global_instructions.as_str())
             }
@@ -8642,6 +8643,7 @@ impl App {
                 Field::AiApiKey => Some(&mut self.session.preferences.ai.api_key),
                 Field::AiAgentCmd => Some(&mut self.session.preferences.ai.agent_command),
                 Field::AiAgentArgs => Some(&mut self.session.preferences.ai.agent_args),
+                Field::AiTimeout => Some(&mut self.prefs_ai_timeout_text),
                 Field::AiGlobalInstructions => {
                     Some(&mut self.session.preferences.ai.global_instructions)
                 }
@@ -8710,6 +8712,20 @@ impl App {
                         cx.notify();
                         return;
                     }
+                }
+                if !command && key.key == "enter" && field == Field::AiTimeout {
+                    let parsed = self
+                        .prefs_ai_timeout_text
+                        .trim()
+                        .parse::<u64>()
+                        .unwrap_or(60)
+                        .clamp(1, 3600);
+                    self.session.preferences.ai.timeout_secs = parsed;
+                    self.prefs_ai_timeout_text = parsed.to_string();
+                    self.editing = None;
+                    self.save();
+                    cx.notify();
+                    return;
                 }
                 if !command && key.key == "enter" && field == Field::UpstreamBranch {
                     self.submit_toolbar_prompt();
@@ -8926,6 +8942,12 @@ impl App {
                     value.replace_range(selection, &text);
                     if field == Field::PaletteQuery {
                         self.palette_selected = 0;
+                    }
+                    if field == Field::AiTimeout {
+                        if let Ok(parsed) = self.prefs_ai_timeout_text.trim().parse::<u64>() {
+                            self.session.preferences.ai.timeout_secs = parsed.clamp(1, 3600);
+                            self.save();
+                        }
                     }
                 }
             }

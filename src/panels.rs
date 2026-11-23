@@ -1416,6 +1416,55 @@ impl App {
                     )
                 })
                 .child(
+                    column()
+                        .gap_1p5()
+                        .child(label("Response Timeout (seconds)", MUTED).text_size(px(12.)))
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    self.input(
+                                        Field::AiTimeout,
+                                        "60",
+                                        &self.prefs_ai_timeout_text,
+                                        cx,
+                                    )
+                                    .w(px(96.)),
+                                )
+                                .children([15u64, 30, 60, 120, 180, 300].into_iter().map(
+                                    |preset| {
+                                        let active =
+                                            prefs.ai.effective_timeout_secs() == preset;
+                                        outlined(
+                                            simple(
+                                                ("ai-timeout-preset", preset as usize),
+                                                format!("{preset}s"),
+                                                cx,
+                                                move |app| {
+                                                    app.session.preferences.ai.timeout_secs =
+                                                        preset;
+                                                    app.prefs_ai_timeout_text =
+                                                        preset.to_string();
+                                                    app.save();
+                                                },
+                                            )
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(if active { TEXT } else { MUTED })),
+                                            active,
+                                        )
+                                    },
+                                )),
+                        )
+                        .child(
+                            label(
+                                "Maximum time to wait for an AI API response or CLI coding agent before cancelling (1–3600 seconds).",
+                                MUTED,
+                            )
+                            .text_size(px(11.)),
+                        ),
+                )
+                .child(
                     row()
                         .gap_2()
                         .child(outlined(

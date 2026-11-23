@@ -914,6 +914,7 @@ struct App {
     repo_mgmt_sections: HashSet<&'static str>,
     prefs_section: &'static str,
     prefs_initial_commits_text: String,
+    prefs_ai_timeout_text: String,
     git_version: String,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
@@ -1146,6 +1147,7 @@ impl App {
             ]),
             prefs_section: "General",
             prefs_initial_commits_text: "2000".into(),
+            prefs_ai_timeout_text: "60".into(),
             git_version: git::git_version(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -1242,6 +1244,12 @@ impl App {
             bg_sync_rx: None,
         };
         app.prefs_initial_commits_text = app.session.preferences.initial_commits.to_string();
+        app.prefs_ai_timeout_text = app
+            .session
+            .preferences
+            .ai
+            .effective_timeout_secs()
+            .to_string();
         let is_git_dir = |p: &str| {
             !p.is_empty()
                 && std::path::Path::new(p).exists()
@@ -4473,6 +4481,7 @@ pub(crate) enum Field {
     AiApiKey,
     AiAgentCmd,
     AiAgentArgs,
+    AiTimeout,
     AiGlobalInstructions,
     AiCommitInstructions,
     AiExplainInstructions,
