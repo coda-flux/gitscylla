@@ -814,28 +814,138 @@ pub fn build_stash_message_prompt(diff: &str, instructions: &str) -> String {
         .replace("${instructions}", instructions)
 }
 
-fn extract_tag(raw: &str, tag: &str) -> Option<String> {
+fn extract_tag<'a>(raw: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = raw.find(&open)? + open.len();
     let end = raw[start..].find(&close)? + start;
-    Some(raw[start..end].trim().to_string())
+    Some(&raw[start..end])
 }
 
-pub fn parse_tagged_response(raw: &str) -> (String, String) {
+fn tagged_response_parts(raw: &str) -> Option<(&str, &str)> {
     let summary = extract_tag(raw, "summary");
     let body = extract_tag(raw, "body");
     match (summary, body) {
-        (Some(s), Some(b)) => (s, b),
-        (Some(s), None) => (s, String::new()),
-        (None, Some(b)) => (String::new(), b),
-        (None, None) => {
-            let trimmed = raw.trim();
-            let mut lines = trimmed.lines();
-            let first = lines.next().unwrap_or("").trim().to_string();
-            let rest = lines.collect::<Vec<_>>().join("\n").trim().to_string();
-            (first, rest)
+        (None, None) => None,
+        _ => Some((summary.unwrap_or(""), body.unwrap_or(""))),
+    }
+}
+
+pub fn parse_tagged_response(raw: &str) -> (String, String) {
+    if let Some((summary, body)) = tagged_response_parts(raw) {
+        return (summary.trim().to_string(), body.trim().to_string());
+    }
+
+    let mut lines = raw.trim().lines();
+    let summary = lines.next().unwrap_or("").trim().to_string();
+    let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+    (summary, body)
+}
+
+fn is_list_item(line: &str) -> bool {
+    line.trim_start().split_once(char::is_whitespace).is_some_and(|(marker, _)| {
+        matches!(marker, "-" | "*" | "+")
+            || marker.strip_suffix(['.', ')']).is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    })
+}
+
+fn is_structured_line(line: &str) -> bool {
+    if line.starts_with("    ") || line.starts_with('\t') || line.ends_with("  ") {
+        return true;
+    }
+
+    let line = line.trim_start();
+    line.starts_with('>')
+        || line.split_once(char::is_whitespace).is_some_and(|(marker, _)| {
+            matches!(marker, "#" | "##" | "###" | "####" | "#####" | "######")
+        })
+}
+
+fn is_trailer_line(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(token, _)| {
+        !token.is_empty() && token.chars().all(|c| c.is_alphanumeric() || c == '-')
+    })
+}
+
+pub fn parse_commit_message_response(raw: &str) -> (String, String) {
+    let (summary, mut body) = tagged_response_parts(raw).unwrap_or_else(|| {
+        let trimmed = raw.trim_start();
+        trimmed.split_once('\n').unwrap_or((trimmed, ""))
+    });
+    while let Some((line, rest)) = body.split_once('\n') {
+        if !line.trim().is_empty() {
+            break;
         }
+        body = rest;
+    }
+    while let Some((rest, line)) = body.rsplit_once('\n') {
+        if !line.trim().is_empty() {
+            break;
+        }
+        body = rest.strip_suffix('\r').unwrap_or(rest);
+    }
+    if body.trim().is_empty() {
+        return (summary.trim().to_string(), String::new());
+    }
+
+    let lines: Vec<_> = body.split_inclusive('\n').collect();
+    let trailing_block_start = lines.iter().rposition(|line| line.trim().is_empty())
+        .map_or(0, |index| index + 1);
+    let trailing_block = &lines[trailing_block_start..];
+    let trailer_start = if trailing_block.first().is_some_and(|line| is_trailer_line(line))
+        && trailing_block.iter().all(|line| is_trailer_line(line) || line.starts_with([' ', '\t']))
+    {
+        trailing_block_start
+    } else {
+        lines.len()
+    };
+
+    let mut result = String::new();
+    let mut paragraph = Vec::new();
+    let mut fence = None;
+    let mut list = false;
+    for (index, segment) in lines.into_iter().enumerate() {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        let was_fenced = fence.is_some();
+        if let Some(marker @ ('`' | '~')) = trimmed.chars().next() {
+            let count = trimmed.bytes().take_while(|&byte| byte == marker as u8).count();
+            if count >= 3 {
+                match fence {
+                    None => fence = Some((marker, count)),
+                    Some((opening, width)) if marker == opening && count >= width
+                        && trimmed[count..].trim().is_empty() =>
+                    {
+                        fence = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let fenced = was_fenced || fence.is_some();
+        list = !fenced && !trimmed.is_empty()
+            && (is_list_item(line) || (list && line.starts_with([' ', '\t'])));
+        if fenced || list || trimmed.is_empty() || is_structured_line(line) || index >= trailer_start {
+            append_commit_paragraph(&mut result, &mut paragraph);
+            result.push_str(segment);
+        } else {
+            paragraph.push(segment);
+        }
+    }
+    append_commit_paragraph(&mut result, &mut paragraph);
+    (summary.trim().to_string(), result)
+}
+
+fn append_commit_paragraph(result: &mut String, lines: &mut Vec<&str>) {
+    if let Some(last) = lines.last() {
+        result.push_str(&lines.iter().map(|line| line.trim()).collect::<Vec<_>>().join(" "));
+        if last.ends_with('\n') {
+            result.push('\n');
+        }
+        lines.clear();
     }
 }
 
@@ -1465,6 +1575,64 @@ mod tests {
         let (summary, body) = parse_tagged_response(raw);
         assert_eq!(summary, "Fix diff line-number wrapping");
         assert_eq!(body, "Scale gutter width dynamically.");
+    }
+
+    #[test]
+    fn normalizes_crlf_in_untagged_responses() {
+        let raw = "Fix wrapping\r\n\r\nFirst line.\r\nSecond line.\r\n";
+        assert_eq!(
+            parse_tagged_response(raw),
+            ("Fix wrapping".into(), "First line.\nSecond line.".into())
+        );
+    }
+
+    #[test]
+    fn unwraps_colon_led_commit_prose() {
+        let raw = "Fix wrapping\n\nNote: keep this\non one line.";
+        assert_eq!(parse_commit_message_response(raw).1, "Note: keep this on one line.");
+    }
+
+    #[test]
+    fn unwraps_commit_prose_adjacent_to_lists_and_fences() {
+        let raw = "Fix wrapping\n\nKeep prose on\none line.\n- First item\n  continued\n- Second item\n```text\nfirst\nsecond\n```\nWrap this\ntoo.";
+        assert_eq!(
+            parse_commit_message_response(raw).1,
+            "Keep prose on one line.\n- First item\n  continued\n- Second item\n```text\nfirst\nsecond\n```\nWrap this too."
+        );
+    }
+
+    #[test]
+    fn unwraps_generated_commit_prose_and_preserves_paragraphs() {
+        let raw = "<summary>Fix wrapping</summary>\r\n<body>Keep prose on\r\n one line.\r\n\nKeep this separate.\r\n</body>";
+        assert_eq!(
+            parse_commit_message_response(raw),
+            ("Fix wrapping".into(), "Keep prose on one line.\n\nKeep this separate.".into())
+        );
+        assert_eq!(parse_commit_message_response("Fix wrapping").1, "");
+    }
+
+    #[test]
+    fn preserves_adjacent_bullets_and_their_indentation() {
+        let body = "- First item  \n  with a continuation\n- Second item\n1. Numbered item";
+        let raw = format!("<summary>Update options</summary><body>\n{body}\n</body>");
+        assert_eq!(parse_commit_message_response(&raw).1, body);
+    }
+
+    #[test]
+    fn preserves_adjacent_git_trailers() {
+        let trailers = "Signed-off-by: A <a@example.com>\r\nCo-authored-by: B <b@example.com>\r\n continuation";
+        let raw = format!("Fix wrapping\n\nWrap this\nin the editor.\n\n{trailers}");
+        assert_eq!(
+            parse_commit_message_response(&raw).1,
+            format!("Wrap this in the editor.\n\n{trailers}")
+        );
+    }
+
+    #[test]
+    fn preserves_indented_and_fenced_examples() {
+        let body = "    first  \n    second\n\n```text\nfirst\n\nsecond\nthird\n```";
+        let raw = format!("<body>\n{body}\n</body>");
+        assert_eq!(parse_commit_message_response(&raw).1, body);
     }
 
     #[test]

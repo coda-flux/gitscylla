@@ -4199,7 +4199,7 @@ impl App {
             let _ = app.update(cx, |app, cx| {
                 match res {
                     Ok(raw) => {
-                        let (summary, body) = ai::parse_tagged_response(&raw);
+                        let (summary, body) = ai::parse_commit_message_response(&raw);
                         app.summary = summary;
                         app.description = body;
                         app.finish_ai_generation("Generated commit message", None);
