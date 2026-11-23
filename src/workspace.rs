@@ -5937,7 +5937,6 @@ impl App {
             let entity = cx.entity();
             let data = data.clone();
             let total_rows = data.rows.len();
-            let bucket_count = data.ruler_buckets.len().max(1);
             let list_data = data.clone();
             let list_el = gpui::list(self.comparison_list.clone(), move |index, _, cx| {
                 entity.update(cx, |app, cx| {
@@ -5953,59 +5952,170 @@ impl App {
             .flex_1()
             .h_full()
             .min_h_0();
-            let cur_top = self.comparison_list.logical_scroll_top().item_ix;
-            let active_bucket = if total_rows > 0 {
-                (cur_top * bucket_count / total_rows).min(bucket_count.saturating_sub(1))
-            } else {
-                0
-            };
-            let overview_ruler = column()
-                .w(px(12.))
+            let rb_measure = self.diff_ruler_bounds.clone();
+            let rb_click = self.diff_ruler_bounds.clone();
+            let spans = std::rc::Rc::new(data.ruler_spans.clone());
+            let list_for_ruler = self.comparison_list.clone();
+            let overview_ruler = div()
+                .id("diff-overview-ruler")
+                .relative()
+                .w(px(16.))
                 .h_full()
                 .flex_none()
-                .bg(rgb(0x1a1e27))
+                .bg(rgb(0x161a22))
                 .border_l_1()
                 .border_color(rgb(BORDER))
-                .children(data.ruler_buckets.iter().copied().enumerate().map(|(b_idx, (target_row, color))| {
-                    let is_thumb = b_idx == active_bucket || b_idx == active_bucket + 1;
-                    let fill = if is_thumb && color == 0x1a1e27 {
-                        0x3c4557
-                    } else {
-                        color
-                    };
-                    div()
-                        .id(("diff-ruler", b_idx))
-                        .flex_1()
-                        .w_full()
-                        .bg(rgb(fill))
-                        .when(is_thumb, |d| d.border_l_2().border_color(rgb(0x8899b5)))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |app, _, window, cx| {
-                                cx.stop_propagation();
-                                let win_h = f32::from(window.viewport_size().height);
-                                let top_y = 172.0;
-                                let bottom_chrome = 28.0
-                                    + if app.activity_open {
-                                        app.session.preferences.activity_height.clamp(90., 420.)
-                                    } else {
-                                        0.0
-                                    };
-                                let bottom_y = (win_h - bottom_chrome).max(top_y + 40.0);
-                                app.dragging_diff_ruler = Some((top_y, bottom_y));
-                                let count = app.comparison_list.item_count();
-                                if count > 0 {
-                                    let clamped = target_row.min(count - 1);
-                                    app.comparison_list.scroll_to(gpui::ListOffset {
-                                        item_ix: clamped,
-                                        offset_in_item: px(0.),
-                                    });
+                .cursor_pointer()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let (top_y, bottom_y) = rb_click.get();
+                        let mouse_y = f32::from(ev.position.y);
+                        let ruler_h = (bottom_y - top_y).max(1.0);
+                        let row_h = (app.session.preferences.ui_metrics.diff_line_h
+                            * app.zoom_scale())
+                        .round()
+                        .max(12.0);
+                        let visible_rows = (ruler_h / row_h).max(1.0);
+                        let count = app.comparison_list.item_count() as f32;
+                        let effective_rows = count.max(visible_rows).max(1.0);
+                        let scale = ruler_h / effective_rows;
+                        let max_top = (count - visible_rows).max(0.0);
+                        let lens_rows = visible_rows.min(count.max(1.0));
+                        let cur_off = app.comparison_list.logical_scroll_top();
+                        let cur_top_f = cur_off.item_ix as f32
+                            + (f32::from(cur_off.offset_in_item) / row_h).clamp(0.0, 1.0);
+                        let cur_lens_top = top_y + cur_top_f * scale;
+                        let cur_lens_bot = top_y + (cur_top_f + lens_rows) * scale;
+                        let click_row = ((mouse_y - top_y) / scale).clamp(0.0, effective_rows);
+                        // Allow a small 4px grab margin around the lens for very long files.
+                        let grab_offset_rows =
+                            if mouse_y >= cur_lens_top - 4.0 && mouse_y <= cur_lens_bot + 4.0 {
+                                click_row - cur_top_f
+                            } else {
+                                let desired_top =
+                                    (click_row - visible_rows * 0.5).clamp(0.0, max_top);
+                                let item_ix = (desired_top.floor() as usize)
+                                    .min(app.comparison_list.item_count().saturating_sub(1));
+                                let offset_in_item = px((desired_top - item_ix as f32) * row_h);
+                                app.comparison_list.scroll_to(gpui::ListOffset {
+                                    item_ix,
+                                    offset_in_item,
+                                });
+                                click_row - desired_top
+                            };
+                        app.dragging_diff_ruler = Some((top_y, bottom_y, grab_offset_rows));
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            let top = f32::from(bounds.origin.y);
+                            let bot = top + f32::from(bounds.size.height);
+                            rb_measure.set((top, bot));
+                        },
+                        move |bounds, _, window, _| {
+                            let x0 = f32::from(bounds.origin.x);
+                            let top = f32::from(bounds.origin.y);
+                            let w = f32::from(bounds.size.width);
+                            let h = f32::from(bounds.size.height).max(1.0);
+                            let visible_rows_f = (h / code_row_h).max(1.0);
+                            let effective_rows = (total_rows as f32).max(visible_rows_f).max(1.0);
+                            let inner_x = x0 + 1.5;
+                            let inner_w = (w - 3.0).max(2.0);
+                            let cur_off = list_for_ruler.logical_scroll_top();
+                            let cur_top_f = cur_off.item_ix as f32
+                                + (f32::from(cur_off.offset_in_item) / code_row_h).clamp(0.0, 1.0);
+
+                            // 1. Paint exact per-span change markers (never merged across unchanged lines).
+                            for &(start_row, end_row, has_del, has_add) in spans.iter() {
+                                let y0 = top + (start_row as f32 / effective_rows) * h;
+                                let raw_h = ((end_row - start_row) as f32 / effective_rows) * h;
+                                let tick_h = if end_row - start_row == 1 {
+                                    (raw_h - 0.5).clamp(1.5, code_row_h.max(2.0))
+                                } else {
+                                    (raw_h - 0.5).max(2.0)
                                 }
-                                cx.notify();
-                            }),
-                        )
-                }));
+                                .min((top + h - y0).max(1.0));
+                                if has_del && has_add {
+                                    let half_w = inner_w * 0.5;
+                                    window.paint_quad(gpui::fill(
+                                        gpui::Bounds::new(
+                                            gpui::point(px(inner_x), px(y0)),
+                                            gpui::size(px(half_w), px(tick_h)),
+                                        ),
+                                        rgb(0xd85666),
+                                    ));
+                                    window.paint_quad(gpui::fill(
+                                        gpui::Bounds::new(
+                                            gpui::point(px(inner_x + half_w), px(y0)),
+                                            gpui::size(px(half_w), px(tick_h)),
+                                        ),
+                                        rgb(0x39b57a),
+                                    ));
+                                } else {
+                                    let col = if has_del { 0xd85666 } else { 0x39b57a };
+                                    window.paint_quad(gpui::fill(
+                                        gpui::Bounds::new(
+                                            gpui::point(px(inner_x), px(y0)),
+                                            gpui::size(px(inner_w), px(tick_h)),
+                                        ),
+                                        rgb(col),
+                                    ));
+                                }
+                            }
+
+                            // 2. Paint high-contrast visible range lens at exact 1:1 row scale (top = cur_top_f, bottom = cur_top_f + lens_rows).
+                            let scale = h / effective_rows;
+                            let lens_rows = if total_rows > 0 {
+                                visible_rows_f.min(total_rows as f32)
+                            } else {
+                                visible_rows_f
+                            };
+                            let lens_top = (top + cur_top_f * scale).clamp(top, top + h);
+                            let lens_bot =
+                                (top + (cur_top_f + lens_rows) * scale).clamp(lens_top, top + h);
+                            let lens_h = (lens_bot - lens_top).max(2.0);
+
+                            if total_rows as f32 > visible_rows_f {
+                                if lens_top > top + 0.5 {
+                                    window.paint_quad(gpui::fill(
+                                        gpui::Bounds::new(
+                                            gpui::point(px(x0), px(top)),
+                                            gpui::size(px(w), px(lens_top - top)),
+                                        ),
+                                        gpui::rgba(0x0a0d127a),
+                                    ));
+                                }
+                                if lens_bot < top + h - 0.5 {
+                                    window.paint_quad(gpui::fill(
+                                        gpui::Bounds::new(
+                                            gpui::point(px(x0), px(lens_bot)),
+                                            gpui::size(px(w), px((top + h) - lens_bot)),
+                                        ),
+                                        gpui::rgba(0x0a0d127a),
+                                    ));
+                                }
+                            }
+
+                            let lens_bounds = gpui::Bounds::new(
+                                gpui::point(px(x0), px(lens_top)),
+                                gpui::size(px(w), px(lens_h)),
+                            );
+                            window.paint_quad(gpui::quad(
+                                lens_bounds,
+                                px(2.),
+                                gpui::rgba(0x88b4ff2e),
+                                gpui::Edges::all(px(1.5)),
+                                rgb(0x7aa8f8),
+                                gpui::BorderStyle::Solid,
+                            ));
+                        },
+                    )
+                    .size_full(),
+                );
             div()
                 .flex()
                 .flex_row()
@@ -6427,11 +6537,10 @@ impl App {
                                                                     return;
                                                                 }
                                                                 let stop = entity.update(cx, |app, cx| {
-                                                                    if app.session.preferences.word_wrap
-                                                                        || max_hscroll <= 0.0
-                                                                    {
-                                                                        return false;
-                                                                    }
+                                                                    let is_diff_list = !app.file_view
+                                                                        && app.blame_lines.is_none()
+                                                                        && app.file_inspection.is_none()
+                                                                        && app.binary_file.is_none();
                                                                     let (raw_dx, raw_dy) = match ev.delta {
                                                                         gpui::ScrollDelta::Pixels(p) => {
                                                                             (f32::from(p.x), f32::from(p.y))
@@ -6441,18 +6550,23 @@ impl App {
                                                                         }
                                                                     };
                                                                     if ev.modifiers.shift {
-                                                                        let dx = if raw_dx.abs() > 0.01 {
-                                                                            raw_dx
-                                                                        } else {
-                                                                            raw_dy
-                                                                        };
-                                                                        if dx.abs() > 0.01 {
-                                                                            app.diff_hscroll =
-                                                                                (app.diff_hscroll - dx)
-                                                                                    .clamp(0.0, max_hscroll);
-                                                                            cx.notify();
+                                                                        if !app.session.preferences.word_wrap
+                                                                            && max_hscroll > 0.0
+                                                                        {
+                                                                            let dx = if raw_dx.abs() > 0.01 {
+                                                                                raw_dx
+                                                                            } else {
+                                                                                raw_dy
+                                                                            };
+                                                                            if dx.abs() > 0.01 {
+                                                                                app.diff_hscroll =
+                                                                                    (app.diff_hscroll - dx)
+                                                                                        .clamp(0.0, max_hscroll);
+                                                                                cx.notify();
+                                                                            }
+                                                                            return true;
                                                                         }
-                                                                        return true;
+                                                                        return false;
                                                                     }
                                                                     let now = std::time::Instant::now();
                                                                     if matches!(ev.touch_phase, gpui::TouchPhase::Started)
@@ -6463,20 +6577,26 @@ impl App {
                                                                     {
                                                                         app.diff_scroll_axis = None;
                                                                     }
-                                                                    let locked_horiz = match app.diff_scroll_axis {
-                                                                        Some((is_h, _)) => {
-                                                                            app.diff_scroll_axis = Some((is_h, now));
-                                                                            is_h
-                                                                        }
-                                                                        None => {
-                                                                            if raw_dx.abs() < 0.5 && raw_dy.abs() < 0.5
-                                                                            {
-                                                                                return false;
+                                                                    let can_hscroll = !app.session.preferences.word_wrap
+                                                                        && max_hscroll > 0.0;
+                                                                    let locked_horiz = if !can_hscroll {
+                                                                        false
+                                                                    } else {
+                                                                        match app.diff_scroll_axis {
+                                                                            Some((is_h, _)) => {
+                                                                                app.diff_scroll_axis = Some((is_h, now));
+                                                                                is_h
                                                                             }
-                                                                            let is_h =
-                                                                                raw_dx.abs() > raw_dy.abs() * 1.15;
-                                                                            app.diff_scroll_axis = Some((is_h, now));
-                                                                            is_h
+                                                                            None => {
+                                                                                if raw_dx.abs() < 0.5 && raw_dy.abs() < 0.5
+                                                                                {
+                                                                                    return false;
+                                                                                }
+                                                                                let is_h =
+                                                                                    raw_dx.abs() > raw_dy.abs() * 1.15;
+                                                                                app.diff_scroll_axis = Some((is_h, now));
+                                                                                is_h
+                                                                            }
                                                                         }
                                                                     };
                                                                     if matches!(ev.touch_phase, gpui::TouchPhase::Ended) {
@@ -6487,6 +6607,42 @@ impl App {
                                                                             app.diff_hscroll =
                                                                                 (app.diff_hscroll - raw_dx)
                                                                                     .clamp(0.0, max_hscroll);
+                                                                            cx.notify();
+                                                                        }
+                                                                        true
+                                                                    } else if is_diff_list && raw_dy.abs() > 0.01 {
+                                                                        let count = app.comparison_list.item_count();
+                                                                        if count > 0 {
+                                                                            let row_h = (app
+                                                                                .session
+                                                                                .preferences
+                                                                                .ui_metrics
+                                                                                .diff_line_h
+                                                                                * app.zoom_scale())
+                                                                            .round()
+                                                                            .max(12.0);
+                                                                            let (_, r_bot) = app.diff_ruler_bounds.get();
+                                                                            let (r_top, _) = app.diff_ruler_bounds.get();
+                                                                            let vp_h = (r_bot - r_top).max(row_h);
+                                                                            let max_px =
+                                                                                (count as f32 * row_h - vp_h).max(0.0);
+                                                                            let cur =
+                                                                                app.comparison_list.logical_scroll_top();
+                                                                            let cur_px = cur.item_ix as f32 * row_h
+                                                                                + f32::from(cur.offset_in_item);
+                                                                            let new_px =
+                                                                                (cur_px - raw_dy).clamp(0.0, max_px);
+                                                                            let item_ix = ((new_px / row_h).floor()
+                                                                                as usize)
+                                                                                .min(count - 1);
+                                                                            let offset_in_item =
+                                                                                px(new_px - item_ix as f32 * row_h);
+                                                                            app.comparison_list.scroll_to(
+                                                                                gpui::ListOffset {
+                                                                                    item_ix,
+                                                                                    offset_in_item,
+                                                                                },
+                                                                            );
                                                                             cx.notify();
                                                                         }
                                                                         true
@@ -6584,8 +6740,11 @@ impl App {
                 && !self.session.ignore_whitespace
                 && (self.selected.is_some() || self.file_history_state.is_some());
             let z = self.zoom_scale();
+            let row_h = (self.session.preferences.ui_metrics.diff_line_h * z)
+                .round()
+                .max(12.0);
             return row()
-                .h(px((24.0 * z).round().max(16.0)))
+                .h(px(row_h))
                 .flex_shrink_0()
                 .px_3()
                 .bg(rgb(SELECTED))
@@ -6918,6 +7077,43 @@ impl App {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         self.input_field(field, placeholder, value, masked, true, cx)
+    }
+
+    fn scroll_diff_to_ruler_y(
+        &mut self,
+        mouse_y: f32,
+        top_y: f32,
+        bottom_y: f32,
+        grab_offset_rows: f32,
+    ) {
+        let count = self.comparison_list.item_count();
+        if count == 0 {
+            return;
+        }
+        let ruler_h = (bottom_y - top_y).max(1.0);
+        let row_h = (self.session.preferences.ui_metrics.diff_line_h * self.zoom_scale())
+            .round()
+            .max(12.0);
+        let visible_rows = (ruler_h / row_h).max(1.0);
+        let count_f = count as f32;
+        let max_top = (count_f - visible_rows).max(0.0);
+        if max_top <= 0.0 {
+            self.comparison_list.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            return;
+        }
+        let effective_rows = count_f.max(visible_rows);
+        let scale = ruler_h / effective_rows;
+        let click_row = ((mouse_y - top_y) / scale).clamp(0.0, effective_rows);
+        let desired_top = (click_row - grab_offset_rows).clamp(0.0, max_top);
+        let item_ix = (desired_top.floor() as usize).min(count - 1);
+        let offset_in_item = px((desired_top - item_ix as f32) * row_h);
+        self.comparison_list.scroll_to(gpui::ListOffset {
+            item_ix,
+            offset_in_item,
+        });
     }
 
     fn field_text(&self, field: Field) -> Option<&str> {
@@ -9201,33 +9397,20 @@ impl Render for App {
                 .map(|s| syntax::expand_tabs(s, self.session.preferences.tab_size).chars().count())
                 .max()
                 .unwrap_or(0);
-            let total_rows = rows.len();
-            let bucket_count = total_rows.clamp(1, 96);
-            let mut ruler_buckets = Vec::with_capacity(bucket_count);
-            if total_rows > 0 {
-                for b in 0..bucket_count {
-                    let start = b * total_rows / bucket_count;
-                    let end = ((b + 1) * total_rows / bucket_count)
-                        .max(start + 1)
-                        .min(total_rows);
-                    let mut has_add = false;
-                    let mut has_del = false;
-                    for (l, r) in &rows[start..end] {
-                        if l.as_ref().is_some_and(|c| c.2) {
-                            has_del = true;
-                        }
-                        if r.as_ref().is_some_and(|c| c.2) {
-                            has_add = true;
-                        }
-                    }
-                    let color = match (has_del, has_add) {
-                        (true, true) => 0x5c7f67,
-                        (false, true) => 0x2f8a62,
-                        (true, false) => 0xb54856,
-                        (false, false) => 0x1a1e27,
-                    };
-                    ruler_buckets.push((start, color));
+            let mut ruler_spans: Vec<(usize, usize, bool, bool)> = Vec::new();
+            for (idx, (l, r)) in rows.iter().enumerate() {
+                let has_del = l.as_ref().is_some_and(|c| c.2);
+                let has_add = r.as_ref().is_some_and(|c| c.2);
+                if !has_del && !has_add {
+                    continue;
                 }
+                if let Some(last) = ruler_spans.last_mut() {
+                    if last.1 == idx && last.2 == has_del && last.3 == has_add {
+                        last.1 = idx + 1;
+                        continue;
+                    }
+                }
+                ruler_spans.push((idx, idx + 1, has_del, has_add));
             }
             self.comparison_list.reset(rows.len());
             if let Some(saved) = self.pending_diff_scroll.take() {
@@ -9246,7 +9429,7 @@ impl Render for App {
                 changes: diff_change_indices(comparison),
                 max_line_no,
                 max_line_chars,
-                ruler_buckets,
+                ruler_spans,
             }));
         }
         let win_w = f32::from(window.viewport_size().width);
@@ -9323,23 +9506,18 @@ impl Render for App {
                     cx.notify();
                     return;
                 }
-                if let Some((top_y, bottom_y)) = app.dragging_diff_ruler {
+                if let Some((top_y, bottom_y, grab_offset)) = app.dragging_diff_ruler {
                     if event.pressed_button != Some(gpui::MouseButton::Left) {
                         app.dragging_diff_ruler = None;
                         return;
                     }
-                    let count = app.comparison_list.item_count();
-                    if count > 0 {
-                        let frac = ((f32::from(event.position.y) - top_y)
-                            / (bottom_y - top_y).max(1.0))
-                            .clamp(0.0, 1.0);
-                        let target = ((frac * (count - 1) as f32).round() as usize).min(count - 1);
-                        app.comparison_list.scroll_to(gpui::ListOffset {
-                            item_ix: target,
-                            offset_in_item: px(0.),
-                        });
-                        cx.notify();
-                    }
+                    app.scroll_diff_to_ruler_y(
+                        f32::from(event.position.y),
+                        top_y,
+                        bottom_y,
+                        grab_offset,
+                    );
+                    cx.notify();
                     return;
                 }
                 if let Some((field, layout, masked)) = app.dragging_text.clone() {
@@ -10397,7 +10575,7 @@ pub(super) struct ComparisonData {
     changes: std::collections::HashMap<(bool, usize), usize>,
     max_line_no: usize,
     max_line_chars: usize,
-    ruler_buckets: Vec<(usize, u32)>,
+    ruler_spans: Vec<(usize, usize, bool, bool)>,
 }
 
 fn line_num_col_width(max_line: usize, zoom: f32) -> f32 {
