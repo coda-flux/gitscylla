@@ -1424,7 +1424,7 @@ pub fn grep_files(root: &str, query: &str) -> Result<Vec<(String, usize, String)
     if q.is_empty() {
         return Ok(vec![]);
     }
-    let out = git_command_output(root, &["grep", "--no-color", "-z", "-n", "-I", "-i",
+    let out = git_command_output(root, &["grep", "--no-color", "--no-column", "-z", "-n", "-I", "-i",
         "--max-count=5", "-F", "-e", q, "--"], None)?;
     if out.status.code() == Some(1) && out.stderr.is_empty() {
         return Ok(Vec::new());
@@ -1534,6 +1534,7 @@ fn network_command(path: &str, args: &[&str], config: &[&str]) -> Result<Command
         cmd.args(["-c", "fetch.pruneTags=false"]);
     }
     if operation == "pull" {
+        guard_history_operation(path)?;
         cmd.args(["-c", "rebase.updateRefs=false"]);
     }
 
@@ -1996,7 +1997,12 @@ pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
         }
         Some(String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let status = run_silent(&["status", "--porcelain=v1", "-z", "-uall", "--branch"])?;
+    // A missing worktree must never be mistaken for its containing repository.
+    let top = run_silent(&["rev-parse", "--show-toplevel"])?;
+    if Path::new(root).canonicalize().ok()? != Path::new(top.strip_suffix('\n')?).canonicalize().ok()? {
+        return None;
+    }
+    let status = run_silent(&["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--branch"])?;
     let refs = run_silent(&[
         "for-each-ref",
         "--format=%(refname):%(objectname)",
@@ -2761,7 +2767,7 @@ fn git_in_directory(path: &str) -> Command {
     let mut cmd = git_command();
     cmd.arg("-C")
         .arg(path)
-        .args(["-c", "core.quotepath=false"])
+        .args(["-c", "core.quotepath=false", "-c", "submodule.recurse=false"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
@@ -2831,6 +2837,8 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
         "-z",
         "--no-color",
         "--decorate=short",
+        "--no-show-signature",
+        "--no-notes",
         "--topo-order",
         "--date=format:%b %d, %Y at %H:%M",
         &count,
@@ -2902,7 +2910,9 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
     let root = worktree_root(path)?;
     let branch = current_branch(&root).unwrap_or_else(|| "Detached HEAD".into());
     let (commits, has_more_commits) = history(&root, limit)?;
-    let (status, _) = git_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall"])?;
+    // File actions use a single literal path. Show both sides of a rename
+    // so the staged deletion can be reviewed and unstaged independently.
+    let (status, _) = git_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall", "--no-renames"])?;
     let (mut files, non_utf8_changes) = parse_worktree_status(&status);
     let ignored_files = load_ignored_files(&root);
     for empty_dir in find_empty_untracked_dirs(&root, &ignored_files) {
@@ -3194,9 +3204,11 @@ mod tests {
             .contains("changed"));
         run(p, &["mv", "renamed.txt", "a file.txt"]).unwrap();
         let r = load(p).unwrap();
-        assert_eq!(r.files.len(), 1);
+        assert_eq!(r.files.len(), 2);
         assert_eq!(r.files[0].path, "a file.txt");
-        assert_eq!(r.files[0].index, 'R');
+        assert_eq!(r.files[0].index, 'A');
+        assert_eq!(r.files[1].path, "renamed.txt");
+        assert_eq!(r.files[1].index, 'D');
         assert!(run(p, &["switch", "nonexistent-branch"]).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }

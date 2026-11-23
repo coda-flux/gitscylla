@@ -1501,6 +1501,7 @@ impl App {
                     git::guard_history_target(&path, expected)?;
                 }
                 if let Some(upstream) = pull_upstream {
+                    git::guard_history_operation(&path)?;
                     upstream.configure(&path, |args| git::run_network_action(&path, args))?;
                 }
                 if let Some(expected) = &pull_target {
@@ -2355,7 +2356,7 @@ impl App {
         if !self.real() {
             return;
         }
-        match git::run(&self.repo.root, &["diff", "--stat", "--no-color", commit_id]) {
+        match git::run(&self.repo.root, &["diff", "--stat", "--no-ext-diff", "--no-textconv", "--no-color", commit_id, "--"]) {
             Ok(out) => {
                 let short = &commit_id[..commit_id.len().min(7)];
                 let body = if out.trim().is_empty() {
@@ -3113,7 +3114,10 @@ impl App {
                 | "Merge branch"
                 | "Git Credentials"
         );
-        let history_target = matches!(kind, "Reset Hard" | "Reset Mixed" | "Reset Soft" | "Drop commit")
+        let history_target = matches!(
+            kind,
+            "Reset Hard" | "Reset Mixed" | "Reset Soft" | "Drop commit" | "Discard all changes"
+        )
             .then(|| (self.repo.branch.clone(), git::head_sha(&self.repo.root)));
         let stash_snapshot = matches!(kind,
             "Apply stash" | "Pop stash" | "Drop stash" | "Clear all stashes" | "Create branch from stash")
@@ -4060,7 +4064,7 @@ impl App {
         if revision.is_some() {
             args.extend(["show", "--format=", "--diff-merges=first-parent"]);
         } else {
-            args.push("diff");
+            args.extend(["diff", "--no-renames"]);
             if self.staged_diff {
                 args.push("--cached");
             }
@@ -4620,7 +4624,7 @@ impl App {
             return;
         }
         if let Some((branch, head)) = &d.history_target {
-            if head.is_none() || git::head_sha(&self.repo.root) != *head ||
+            if (head.is_none() && d.kind != "Discard all changes") || git::head_sha(&self.repo.root) != *head ||
                 git::current_branch(&self.repo.root).as_deref().unwrap_or("Detached HEAD") != branch {
                 self.notice = "The current branch or commit changed. Reopen the action to review it.".into();
                 self.error = true;
@@ -4660,7 +4664,7 @@ impl App {
             }
             "Run maintenance" => self.action("Maintenance", &["maintenance", "run", "--auto"]),
             "Restore file version" if !v.is_empty() && !d.extra.is_empty() => {
-                self.action("Restore file", &["checkout", "--no-recurse-submodules", &d.extra, "--", v])
+                self.action("Restore file", &["restore", "--staged", "--worktree", "--overlay", "--no-recurse-submodules", &format!("--source={}", d.extra), "--", v])
             }
             "Rebase onto branch" => {
                 self.action("Rebase branch", &["rebase", "--no-update-refs", "--no-autostash", "--", v])
@@ -4909,6 +4913,7 @@ impl App {
                                 )
                             };
                             if let Some(upstream) = pull_upstream {
+                                git::guard_history_operation(&path)?;
                                 upstream.configure(&path, run)?;
                             }
                             if let Some(expected) = &pull_target {
