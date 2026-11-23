@@ -2059,6 +2059,8 @@ impl App {
         }
         if self.repo.has_more_commits {
             visible_items.push(GraphListItem::LoadMore);
+        } else if self.real() && !self.repo.has_head && self.repo.commits.is_empty() {
+            visible_items.push(GraphListItem::EmptyRepo);
         }
         let visible_items = std::rc::Rc::new(visible_items);
         let total_items = visible_items.len();
@@ -2222,6 +2224,54 @@ impl App {
                                 }
                             }
                             out.push(wip_row.into_any_element());
+                        }
+                        GraphListItem::EmptyRepo => {
+                            out.push(
+                                row()
+                                    .id("graph-empty-repo")
+                                    .h(px(row_h))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .px_4()
+                                    .gap_3()
+                                    .bg(rgb(0x1f2530))
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(icons::icon("icons/folder.svg", 13., TEAL))
+                                    .child(
+                                        label(
+                                            "This repository has no commits yet — stage files or create an initial commit to start branching.",
+                                            MUTED,
+                                        )
+                                        .text_size(px(11.5))
+                                        .truncate(),
+                                    )
+                                    .child(spacer())
+                                    .child(outlined(
+                                        simple(
+                                            "create-initial-commit",
+                                            "Create Initial Commit",
+                                            cx,
+                                            |app| {
+                                                app.action(
+                                                    "Commit",
+                                                    &[
+                                                        "commit",
+                                                        "--allow-empty",
+                                                        "-m",
+                                                        "Initial commit",
+                                                    ],
+                                                );
+                                            },
+                                        )
+                                        .h(px(22.))
+                                        .px_2p5()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(GREEN)),
+                                        false,
+                                    ))
+                                    .into_any_element(),
+                            );
                         }
                         GraphListItem::Stash(s_idx) => {
                             let Some(stash) = app.repo.stashes.get(s_idx) else {
@@ -3175,6 +3225,8 @@ impl App {
                                     "Unstage folder",
                                     &["reset", "HEAD", "--", &action_path],
                                 );
+                            } else if git::is_empty_dir_path(&app.repo.root, &action_path) {
+                                app.stage_file_or_empty_dir(&action_path);
                             } else {
                                 app.action("Stage folder", &["add", "--", &action_path]);
                             }
@@ -4163,7 +4215,7 @@ impl App {
                                                             &["reset", "--mixed", "HEAD"],
                                                         );
                                                     } else {
-                                                        app.action("Stage all", &["add", "--all"]);
+                                                        app.stage_all_changes_with_empty_dirs();
                                                     }
                                                 },
                                             )
@@ -4268,25 +4320,83 @@ impl App {
                                                                 },
                                                             ))
                                                             .child(
-                                                                label(glyph, glyph_color)
-                                                                    .w(px(12.))
-                                                                    .flex_none(),
+                                                                if file.path.ends_with('/') {
+                                                                    icons::icon(
+                                                                        "icons/folder.svg",
+                                                                        12.,
+                                                                        GREEN,
+                                                                    )
+                                                                    .into_any_element()
+                                                                } else {
+                                                                    label(glyph, glyph_color)
+                                                                        .w(px(12.))
+                                                                        .flex_none()
+                                                                        .into_any_element()
+                                                                },
                                                             )
-                                                            .child(if let Some((dir_part, base)) = display_name.rsplit_once('/') {
-                                                                row()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .overflow_hidden()
-                                                                    .whitespace_nowrap()
-                                                                    .child(label(format!("{dir_part}/"), MUTED))
-                                                                    .child(label(base.to_string(), TEXT))
-                                                            } else {
-                                                                row()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .overflow_hidden()
-                                                                    .whitespace_nowrap()
-                                                                    .child(label(display_name, TEXT))
+                                                            .child({
+                                                                let is_dir_entry =
+                                                                    display_name.ends_with('/');
+                                                                let clean_disp = display_name
+                                                                    .trim_end_matches('/');
+                                                                if let Some((dir_part, base)) =
+                                                                    clean_disp.rsplit_once('/')
+                                                                {
+                                                                    let suffix = if is_dir_entry {
+                                                                        "/"
+                                                                    } else {
+                                                                        ""
+                                                                    };
+                                                                    row()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .gap_1p5()
+                                                                        .overflow_hidden()
+                                                                        .whitespace_nowrap()
+                                                                        .child(
+                                                                            row()
+                                                                                .min_w_0()
+                                                                                .overflow_hidden()
+                                                                                .whitespace_nowrap()
+                                                                                .child(label(
+                                                                                    format!("{dir_part}/"),
+                                                                                    MUTED,
+                                                                                ))
+                                                                                .child(label(
+                                                                                    format!("{base}{suffix}"),
+                                                                                    TEXT,
+                                                                                )),
+                                                                        )
+                                                                        .when(is_dir_entry, |r| {
+                                                                            r.child(
+                                                                                label("empty", MUTED)
+                                                                                    .text_size(px(10.))
+                                                                                    .px_1()
+                                                                                    .rounded_sm()
+                                                                                    .bg(rgb(0x232934)),
+                                                                            )
+                                                                        })
+                                                                } else {
+                                                                    row()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .gap_1p5()
+                                                                        .overflow_hidden()
+                                                                        .whitespace_nowrap()
+                                                                        .child(label(
+                                                                            display_name,
+                                                                            TEXT,
+                                                                        ))
+                                                                        .when(is_dir_entry, |r| {
+                                                                            r.child(
+                                                                                label("empty", MUTED)
+                                                                                    .text_size(px(10.))
+                                                                                    .px_1()
+                                                                                    .rounded_sm()
+                                                                                    .bg(rgb(0x232934)),
+                                                                            )
+                                                                        })
+                                                                }
                                                             }),
                                                     )
                                                     .when(is_hovered, |r| {
@@ -4350,14 +4460,7 @@ impl App {
                                                                                 ],
                                                                             );
                                                                         } else {
-                                                                            app.action(
-                                                                                "Stage file",
-                                                                                &[
-                                                                                    "add",
-                                                                                    "--",
-                                                                                    &stage_target,
-                                                                                ],
-                                                                            );
+                                                                            app.stage_file_or_empty_dir(&stage_target);
                                                                         }
                                                                         cx.notify();
                                                                     },
@@ -4558,35 +4661,31 @@ impl App {
                                                     .w_full()
                                                     .flex_shrink_0()
                                                     .children(Self::tree_indent_guides(depth))
-                                                    .when(!is_dir, |r| {
-                                                        r.on_mouse_down(
-                                                            gpui::MouseButton::Right,
-                                                            cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
-                                                                app.commit_menu = None;
-                                                                app.file_menu = Some(FileContextMenu {
-                                                                    path: ctx_target.clone(),
-                                                                    staged: false,
-                                                                    untracked: true,
-                                                                    commit_sha: None,
-                                                                    x: f32::from(event.position.x),
-                                                                    y: f32::from(event.position.y),
-                                                                });
-                                                                cx.notify();
-                                                            }),
-                                                        )
-                                                    })
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Right,
+                                                        cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                                                            app.commit_menu = None;
+                                                            app.file_menu = Some(FileContextMenu {
+                                                                path: ctx_target.clone(),
+                                                                staged: false,
+                                                                untracked: true,
+                                                                commit_sha: None,
+                                                                x: f32::from(event.position.x),
+                                                                y: f32::from(event.position.y),
+                                                            });
+                                                            cx.notify();
+                                                        }),
+                                                    )
                                                     .child(
                                                         simple(
                                                             ("ignored-file", index),
                                                             "",
                                                             cx,
                                                             move |app| {
-                                                                if !is_dir {
-                                                                    app.select_file(
-                                                                        target.clone(),
-                                                                        false,
-                                                                    );
-                                                                }
+                                                                app.select_file(
+                                                                    target.clone(),
+                                                                    false,
+                                                                );
                                                             },
                                                         )
                                                         .min_w_0()
@@ -6122,6 +6221,133 @@ impl App {
                                             },
                                         )
                                         .text_color(rgb(GREEN)),
+                                        false,
+                                    ))
+                                }),
+                        ),
+                )
+                .into_any_element()
+        } else if self.file.ends_with('/')
+            || (self.real()
+                && std::path::Path::new(&self.repo.root)
+                    .join(self.file.trim_end_matches('/'))
+                    .is_dir())
+        {
+            let dir_rel = self.file.trim_end_matches('/').to_string();
+            let dir_display = format!("{dir_rel}/");
+            let is_empty_dir = self.real() && git::is_empty_dir_path(&self.repo.root, &dir_rel);
+            let dir_for_stage = dir_display.clone();
+            let dir_for_keep = dir_display.clone();
+            let dir_for_finder = dir_rel.clone();
+            let dir_for_delete = dir_display.clone();
+            div()
+                .id("empty-dir-scroll")
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .child(
+                    column()
+                        .max_w(px(540.))
+                        .items_center()
+                        .gap_3()
+                        .p_6()
+                        .rounded_lg()
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(icons::icon("icons/folder.svg", 30., TEAL))
+                        .child(
+                            label(
+                                if is_empty_dir {
+                                    "Empty Directory"
+                                } else {
+                                    "Directory"
+                                },
+                                TEXT,
+                            )
+                            .text_size(px(15.)),
+                        )
+                        .child(
+                            label(dir_display, TEAL)
+                                .font_family("Menlo")
+                                .text_size(px(12.5)),
+                        )
+                        .child(
+                            label(
+                                if is_empty_dir {
+                                    "Git tracks file contents rather than empty folders. Add a .gitkeep placeholder file to stage and track this directory in Git."
+                                } else {
+                                    "This path is a directory in the working tree."
+                                },
+                                MUTED,
+                            )
+                            .text_size(px(12.)),
+                        )
+                        .child(
+                            row()
+                                .gap_2()
+                                .pt_1()
+                                .flex_wrap()
+                                .justify_center()
+                                .when(is_empty_dir, |r| {
+                                    r.child(outlined(
+                                        simple(
+                                            "dir-stage-gitkeep",
+                                            "Add .gitkeep & Stage",
+                                            cx,
+                                            move |app| {
+                                                app.create_gitkeep_in_dir(&dir_for_stage, true);
+                                            },
+                                        )
+                                        .text_color(rgb(GREEN)),
+                                        false,
+                                    ))
+                                    .child(outlined(
+                                        simple(
+                                            "dir-create-gitkeep",
+                                            "Create .gitkeep",
+                                            cx,
+                                            move |app| {
+                                                app.create_gitkeep_in_dir(&dir_for_keep, false);
+                                            },
+                                        ),
+                                        false,
+                                    ))
+                                })
+                                .child(outlined(
+                                    button(
+                                        "dir-show-finder",
+                                        "Show in Finder",
+                                        cx,
+                                        move |app, _, cx| {
+                                            let full = std::path::Path::new(&app.repo.root)
+                                                .join(&dir_for_finder);
+                                            cx.reveal_path(&full);
+                                        },
+                                    ),
+                                    false,
+                                ))
+                                .when(is_empty_dir, |r| {
+                                    r.child(outlined(
+                                        simple(
+                                            "dir-delete-empty",
+                                            "Delete Empty Directory",
+                                            cx,
+                                            move |app| {
+                                                app.dialog(
+                                                    "Discard file changes",
+                                                    &dir_for_delete,
+                                                );
+                                                if let Some(d) = &mut app.dialog {
+                                                    d.extra = "untracked".into();
+                                                }
+                                            },
+                                        )
+                                        .text_color(rgb(0xe87b7b)),
                                         false,
                                     ))
                                 }),
@@ -11140,6 +11366,7 @@ fn parse_ref_pills(refs: &str) -> (Vec<RefPill>, bool) {
 #[derive(Clone, Copy)]
 enum GraphListItem {
     Wip,
+    EmptyRepo,
     Stash(usize),
     Commit(usize),
     LoadMore,
@@ -11591,6 +11818,22 @@ mod comparison_tests {
         assert!(!rows_collapsed
             .iter()
             .any(|r| matches!(r, FileTreeRow::File { name, .. } if name == "a.rs" || name == "mod.rs")));
+
+        // Trailing-slash empty directory entries render cleanly under their parent folder
+        let with_empty = ["src/empty_dir/", "root_empty/"];
+        let empty_rows = flatten_file_tree(&with_empty, "wip-u", &std::collections::HashSet::new(), false);
+        assert!(matches!(
+            &empty_rows[0],
+            FileTreeRow::Folder { label, depth: 0, file_count: 1, .. } if label == "src"
+        ));
+        assert!(matches!(
+            &empty_rows[1],
+            FileTreeRow::File { name, path, depth: 1, .. } if name == "empty_dir/" && path == "src/empty_dir/"
+        ));
+        assert!(matches!(
+            &empty_rows[2],
+            FileTreeRow::File { name, path, depth: 0, .. } if name == "root_empty/" && path == "root_empty/"
+        ));
     }
 }
 
@@ -11691,11 +11934,21 @@ fn flatten_file_tree(
 ) -> Vec<FileTreeRow> {
     let mut root = FileTreeNode::default();
     for (orig_index, &path) in paths.iter().enumerate() {
-        let mut parts = path.split('/').peekable();
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_dir_entry = path.ends_with('/');
+        let mut parts = trimmed.split('/').peekable();
         let mut cur = &mut root;
         while let Some(seg) = parts.next() {
             if parts.peek().is_none() {
-                cur.files.push((seg.to_owned(), path.to_owned(), orig_index));
+                let leaf_name = if is_dir_entry {
+                    format!("{seg}/")
+                } else {
+                    seg.to_owned()
+                };
+                cur.files.push((leaf_name, path.to_owned(), orig_index));
             } else {
                 cur = cur.dirs.entry(seg.to_owned()).or_default();
             }

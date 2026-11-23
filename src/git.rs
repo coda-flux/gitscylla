@@ -239,12 +239,189 @@ pub fn set_branch_upstream(
     Ok(())
 }
 
+pub fn is_own_git_repo_root(path: &str) -> bool {
+    let candidate = Path::new(path);
+    if candidate.join(".git").exists() {
+        return true;
+    }
+    let Ok(toplevel) = run(path, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let top_trimmed = toplevel.trim();
+    if top_trimmed.is_empty() {
+        return false;
+    }
+    match (
+        std::fs::canonicalize(candidate),
+        std::fs::canonicalize(Path::new(top_trimmed)),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => Path::new(top_trimmed) == candidate,
+    }
+}
+
+pub fn is_empty_dir_path(root: &str, rel_path: &str) -> bool {
+    let trimmed = rel_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let full = Path::new(root).join(trimmed);
+    let Ok(meta) = std::fs::symlink_metadata(&full) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    std::fs::read_dir(&full)
+        .ok()
+        .is_some_and(|mut it| it.next().is_none())
+}
+
+pub fn ensure_gitkeep_in_empty_dir(root: &str, rel_path: &str) -> Result<String, String> {
+    let trimmed = rel_path.trim_matches('/');
+    if trimmed.is_empty() {
+        return Err("Directory path is empty".into());
+    }
+    let dir_path = Path::new(root).join(trimmed);
+    std::fs::create_dir_all(&dir_path).map_err(|e| e.to_string())?;
+    let keep_rel = format!("{trimmed}/.gitkeep");
+    let keep_full = dir_path.join(".gitkeep");
+    if !keep_full.exists() {
+        std::fs::write(&keep_full, "").map_err(|e| e.to_string())?;
+    }
+    Ok(keep_rel)
+}
+
+pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<String> {
+    const MAX_DIRS_VISITED: usize = 2500;
+    const MAX_DEPTH: usize = 8;
+    let root_path = Path::new(root);
+    if !root_path.is_dir() {
+        return Vec::new();
+    }
+    let ignored_dirs: Vec<&str> = ignored_files
+        .iter()
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut visited = 0usize;
+    let mut candidates = Vec::new();
+
+    fn walk(
+        root_path: &Path,
+        cur: &Path,
+        depth: usize,
+        visited: &mut usize,
+        ignored_dirs: &[&str],
+        candidates: &mut Vec<String>,
+    ) {
+        if depth > MAX_DEPTH || *visited >= MAX_DIRS_VISITED {
+            return;
+        }
+        let Ok(read_dir) = std::fs::read_dir(cur) else {
+            return;
+        };
+        let mut entries = Vec::new();
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            if name == ".DS_Store" {
+                continue;
+            }
+            entries.push(entry);
+        }
+        if entries.is_empty() {
+            if depth > 0 {
+                if let Ok(rel) = cur.strip_prefix(root_path) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if !rel_str.is_empty() {
+                        candidates.push(format!("{rel_str}/"));
+                    }
+                }
+            }
+            return;
+        }
+        for entry in entries {
+            if *visited >= MAX_DIRS_VISITED {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if matches!(
+                name_str,
+                ".git" | "target" | "node_modules" | ".build" | ".next" | "dist" | "__pycache__"
+            ) {
+                continue;
+            }
+            let child_path = entry.path();
+            let Ok(rel) = child_path.strip_prefix(root_path) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if ignored_dirs
+                .iter()
+                .any(|ig| rel_str == *ig || rel_str.starts_with(&format!("{ig}/")))
+            {
+                continue;
+            }
+            // Skip nested git repositories / submodules
+            if child_path.join(".git").exists() {
+                continue;
+            }
+            *visited += 1;
+            walk(
+                root_path,
+                &child_path,
+                depth + 1,
+                visited,
+                ignored_dirs,
+                candidates,
+            );
+        }
+    }
+
+    walk(
+        root_path,
+        root_path,
+        0,
+        &mut visited,
+        &ignored_dirs,
+        &mut candidates,
+    );
+    if candidates.is_empty() {
+        return candidates;
+    }
+    // Filter out any candidate directories that match .gitignore rules via a single silent git check-ignore call.
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["-c", "core.quotepath=false", "check-ignore", "-z", "--"])
+        .args(candidates.iter().map(|s| s.as_str()));
+    if let Ok(out) = cmd.output() {
+        let ignored_set: std::collections::HashSet<String> = String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("{}/", s.trim_end_matches('/')))
+            .collect();
+        candidates.retain(|c| !ignored_set.contains(c));
+    }
+    candidates.sort();
+    candidates
+}
+
 pub fn repo_summary(path: &str) -> RepoSummary {
     let branch = run(path, &["symbolic-ref", "--short", "HEAD"])
         .unwrap_or_else(|_| "HEAD".into())
         .trim()
         .to_string();
-    let wip_count = run(path, &["status", "--porcelain=v1", "-z"])
+    let wip_count = run(path, &["status", "--porcelain=v1", "-z", "-uall"])
         .map(|status| status.split('\0').filter(|e| e.len() >= 3).count())
         .unwrap_or(0);
     RepoSummary { branch, wip_count }
@@ -1032,13 +1209,15 @@ pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
             format!("{}:{secs}", m.len())
         })
         .unwrap_or_default();
+    let empty_dirs = find_empty_untracked_dirs(root, &[]).join("\0");
     Some(format!(
-        "{}\x1e{}\x1e{}\x1e{}\x1e{}",
+        "{}\x1e{}\x1e{}\x1e{}\x1e{}\x1e{}",
         head.trim(),
         ops,
         open_meta,
         status,
-        refs
+        refs,
+        empty_dirs
     ))
 }
 
@@ -1860,7 +2039,7 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
         .trim()
         .to_string();
     let (commits, has_more_commits) = history(&root, limit)?;
-    let status = run(&root, &["status", "--porcelain=v1", "-z"])?;
+    let status = run(&root, &["status", "--porcelain=v1", "-z", "-uall"])?;
     let mut entries = status.split('\0');
     let mut files = vec![];
     while let Some(e) = entries.next() {
@@ -1875,6 +2054,16 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
         });
         if b[0] == b'R' || b[0] == b'C' {
             entries.next();
+        }
+    }
+    let ignored_files = load_ignored_files(&root);
+    for empty_dir in find_empty_untracked_dirs(&root, &ignored_files) {
+        if !files.iter().any(|f| f.path == empty_dir) {
+            files.push(File {
+                path: empty_dir,
+                index: '?',
+                work: '?',
+            });
         }
     }
     let lines = |args: &[&str]| {
@@ -1902,7 +2091,7 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
         stashes: lines(&["stash", "list"]),
         worktrees: parse_worktrees(&root),
         submodules: parse_submodules(&root),
-        ignored_files: load_ignored_files(&root),
+        ignored_files,
         is_bisecting: is_bisecting(&root),
         root,
     })
@@ -2853,6 +3042,56 @@ mod line_tests {
         let todo = vec![format!("drop {}", head_sha(root).unwrap())];
         run_interactive_rebase(root, &first_sha, &todo).unwrap();
         assert_eq!(head_sha(root).unwrap(), first_sha);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_and_tracks_empty_directories_and_expands_untracked_folders() {
+        let base = std::env::temp_dir().join(format!("gitscylla-emptydir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.to_str().unwrap();
+
+        run(root, &["init", "-b", "main"]).unwrap();
+        assert!(is_own_git_repo_root(root));
+
+        // An empty directory inside the repo is not its own git repo root
+        let empty_sub = base.join("src").join("empty_folder");
+        std::fs::create_dir_all(&empty_sub).unwrap();
+        assert!(!is_own_git_repo_root(empty_sub.to_str().unwrap()));
+
+        // A non-empty untracked directory should expand to individual files with -uall
+        let non_empty_sub = base.join("pkg").join("nested");
+        std::fs::create_dir_all(&non_empty_sub).unwrap();
+        std::fs::write(non_empty_sub.join("mod.rs"), "pub fn ok() {}\n").unwrap();
+
+        // An ignored empty directory should not be listed as an untracked empty directory
+        std::fs::write(base.join(".gitignore"), "ignored_empty/\n").unwrap();
+        std::fs::create_dir_all(base.join("ignored_empty")).unwrap();
+
+        let repo = load(root).unwrap();
+        let paths: Vec<&str> = repo.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"pkg/nested/mod.rs"));
+        assert!(!paths.contains(&"pkg/"));
+        assert!(paths.contains(&"src/empty_folder/"));
+        assert!(!paths.contains(&"ignored_empty/"));
+        assert!(is_empty_dir_path(root, "src/empty_folder/"));
+
+        // Creating .gitkeep makes the empty directory stageable in Git
+        let keep_rel = ensure_gitkeep_in_empty_dir(root, "src/empty_folder/").unwrap();
+        assert_eq!(keep_rel, "src/empty_folder/.gitkeep");
+        assert!(!is_empty_dir_path(root, "src/empty_folder/"));
+        run(root, &["add", "--", &keep_rel]).unwrap();
+        let repo_after = load(root).unwrap();
+        assert!(repo_after
+            .files
+            .iter()
+            .any(|f| f.path == "src/empty_folder/.gitkeep" && f.index == 'A'));
+        assert!(!repo_after
+            .files
+            .iter()
+            .any(|f| f.path == "src/empty_folder/"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

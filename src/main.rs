@@ -1894,16 +1894,27 @@ impl App {
                             app.settings = false;
                             app.dialog = None;
                             app.palette_open = false;
-                            if git::run(&path_str, &["rev-parse", "--is-inside-work-tree"]).is_ok()
-                            {
+                            if git::is_own_git_repo_root(&path_str) {
                                 app.open(path_str);
                             } else {
-                                app.dialog(
-                                    "Initialize existing folder",
-                                    &format!(
+                                let is_empty_folder = std::fs::read_dir(&path_str)
+                                    .ok()
+                                    .is_some_and(|mut it| {
+                                        it.all(|e| {
+                                            e.ok()
+                                                .is_some_and(|ent| ent.file_name() == ".DS_Store")
+                                        })
+                                    });
+                                let msg = if is_empty_folder {
+                                    format!(
+                                        "\"{path_str}\" is an empty directory. Initialize a new Git repository here?"
+                                    )
+                                } else {
+                                    format!(
                                         "\"{path_str}\" is not a Git repository yet. Initialize a new Git repository here?"
-                                    ),
-                                );
+                                    )
+                                };
+                                app.dialog("Initialize existing folder", &msg);
                                 if let Some(d) = &mut app.dialog {
                                     d.extra = path_str;
                                 }
@@ -3495,11 +3506,100 @@ impl App {
         }
     }
 
+    pub(crate) fn stage_file_or_empty_dir(&mut self, path: &str) {
+        if !self.real() {
+            return;
+        }
+        if path.ends_with('/') || git::is_empty_dir_path(&self.repo.root, path) {
+            match git::ensure_gitkeep_in_empty_dir(&self.repo.root, path) {
+                Ok(keep_rel) => {
+                    if self.file == path {
+                        self.file = keep_rel.clone();
+                    }
+                    self.show_toast(
+                        ToastVariant::Info,
+                        "Added .gitkeep to Empty Directory",
+                        format!("Created {keep_rel} so Git can track this folder"),
+                        4_000,
+                    );
+                    self.action("Stage file", &["add", "--", &keep_rel]);
+                }
+                Err(err) => {
+                    self.notice = err;
+                    self.error = true;
+                }
+            }
+        } else {
+            self.action("Stage file", &["add", "--", path]);
+        }
+    }
+
+    pub(crate) fn stage_all_changes_with_empty_dirs(&mut self) {
+        if !self.real() {
+            return;
+        }
+        let empty_dirs: Vec<String> = self
+            .repo
+            .files
+            .iter()
+            .filter(|f| f.path.ends_with('/') || git::is_empty_dir_path(&self.repo.root, &f.path))
+            .map(|f| f.path.clone())
+            .collect();
+        for dir in &empty_dirs {
+            if let Ok(keep_rel) = git::ensure_gitkeep_in_empty_dir(&self.repo.root, dir) {
+                if self.file == *dir {
+                    self.file = keep_rel;
+                }
+            }
+        }
+        self.action("Stage all", &["add", "--all"]);
+    }
+
+    pub(crate) fn create_gitkeep_in_dir(&mut self, path: &str, stage: bool) {
+        if !self.real() {
+            return;
+        }
+        match git::ensure_gitkeep_in_empty_dir(&self.repo.root, path) {
+            Ok(keep_rel) => {
+                self.file = keep_rel.clone();
+                if stage {
+                    self.staged_diff = true;
+                    self.show_toast(
+                        ToastVariant::Success,
+                        "Staged Empty Directory",
+                        format!("Created and staged {keep_rel}"),
+                        4_000,
+                    );
+                    self.action("Stage file", &["add", "--", &keep_rel]);
+                } else {
+                    self.staged_diff = false;
+                    self.show_toast(
+                        ToastVariant::Info,
+                        "Created .gitkeep",
+                        format!("Added {keep_rel} in working directory"),
+                        3_500,
+                    );
+                    self.action("Refresh", &[]);
+                }
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
     fn show_selected_file(&mut self) {
         self.file_view = true;
         self.file_inspection = None;
         self.blame_lines = None;
-        let full_path = std::path::Path::new(&self.repo.root).join(&self.file);
+        let full_path =
+            std::path::Path::new(&self.repo.root).join(self.file.trim_end_matches('/'));
+        if self.file.ends_with('/') || full_path.is_dir() {
+            self.binary_file = None;
+            self.file_contents = None;
+            return;
+        }
         let is_working_tree = self.selected_stash.is_none()
             && self.active_file_revision().is_none()
             && !self.staged_diff;
@@ -3581,6 +3681,16 @@ impl App {
     }
     pub(crate) fn reload_current_diff(&mut self) {
         if !self.real() || self.file.is_empty() {
+            return;
+        }
+        let dir_check =
+            std::path::Path::new(&self.repo.root).join(self.file.trim_end_matches('/'));
+        if self.file.ends_with('/') || dir_check.is_dir() {
+            self.binary_file = None;
+            self.comparison_data = None;
+            self.comparison_hunk = None;
+            self.diff.clear();
+            self.whitespace_diff = None;
             return;
         }
         let had_data = self.comparison_data.is_some();

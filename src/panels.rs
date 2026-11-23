@@ -3935,10 +3935,18 @@ impl App {
         let untracked = menu.untracked;
         let commit_sha = menu.commit_sha.clone();
         let is_wip = commit_sha.is_none();
-        let ext = path
-            .rsplit_once('.')
-            .map(|(_, e)| e.to_string())
-            .filter(|e| !e.is_empty() && !e.contains('/'));
+        let is_dir = path.ends_with('/')
+            || (self.real()
+                && std::path::Path::new(&self.repo.root)
+                    .join(path.trim_end_matches('/'))
+                    .is_dir());
+        let ext = (!is_dir)
+            .then(|| {
+                path.rsplit_once('.')
+                    .map(|(_, e)| e.to_string())
+                    .filter(|e| !e.is_empty() && !e.contains('/'))
+            })
+            .flatten();
         let sep = || gpui::div().h(px(1.)).my_1().mx_2().bg(rgb(0x343a46));
         fn f_item(
             btn_id: &'static str,
@@ -3960,6 +3968,7 @@ impl App {
         let p_hist = path.clone();
         let p_blame = path.clone();
         let p_stage = path.clone();
+        let p_keep = path.clone();
         let p_discard = path.clone();
         let p_restore = path.clone();
         let p_copy = path.clone();
@@ -3974,21 +3983,32 @@ impl App {
             .rounded_lg()
             .shadow_lg()
             .py_2()
-            .child(f_item("fctx-diff", "Open Diff".into(), cx, move |app, _, _| {
-                app.select_file(p_diff.clone(), staged);
-            }))
-            .child(f_item("fctx-view", "Open File View".into(), cx, move |app, _, _| {
-                app.select_file(p_view.clone(), staged);
-                app.show_selected_file();
-            }))
-            .child(f_item("fctx-hist", "File History".into(), cx, move |app, _, _| {
-                app.select_file(p_hist.clone(), staged);
-                app.open_file_history();
-            }))
-            .child(f_item("fctx-blame", "Blame".into(), cx, move |app, _, _| {
-                app.select_file(p_blame.clone(), staged);
-                app.toggle_blame();
-            }))
+            .child(f_item(
+                "fctx-diff",
+                if is_dir {
+                    "Inspect Directory".into()
+                } else {
+                    "Open Diff".into()
+                },
+                cx,
+                move |app, _, _| {
+                    app.select_file(p_diff.clone(), staged);
+                },
+            ))
+            .when(!is_dir, |col| {
+                col.child(f_item("fctx-view", "Open File View".into(), cx, move |app, _, _| {
+                    app.select_file(p_view.clone(), staged);
+                    app.show_selected_file();
+                }))
+                .child(f_item("fctx-hist", "File History".into(), cx, move |app, _, _| {
+                    app.select_file(p_hist.clone(), staged);
+                    app.open_file_history();
+                }))
+                .child(f_item("fctx-blame", "Blame".into(), cx, move |app, _, _| {
+                    app.select_file(p_blame.clone(), staged);
+                    app.toggle_blame();
+                }))
+            })
             .when_some(commit_sha, |col, sha| {
                 col.child(sep()).child(f_item(
                     "fctx-restore",
@@ -4006,27 +4026,47 @@ impl App {
                 col.child(sep())
                     .child(f_item(
                         "fctx-stage",
-                        if staged { "Unstage File" } else { "Stage File" }.into(),
+                        if staged {
+                            "Unstage File".into()
+                        } else if is_dir {
+                            "Add .gitkeep & Stage Folder".into()
+                        } else {
+                            "Stage File".into()
+                        },
                         cx,
                         move |app, _, _| {
                             if staged {
                                 app.action("Unstage file", &["reset", "HEAD", "--", &p_stage]);
                             } else {
-                                app.action("Stage file", &["add", "--", &p_stage]);
+                                app.stage_file_or_empty_dir(&p_stage);
                             }
                         },
                     ))
+                    .when(is_dir && !staged, |col| {
+                        col.child(f_item(
+                            "fctx-create-gitkeep",
+                            "Create .gitkeep in Folder".into(),
+                            cx,
+                            move |app, _, _| {
+                                app.create_gitkeep_in_dir(&p_keep, false);
+                            },
+                        ))
+                    })
                     .when(!staged, |col| {
                         col.child(
                             f_item(
                                 "fctx-discard",
-                                "Discard Changes".into(),
+                                if is_dir {
+                                    "Delete Empty Directory".into()
+                                } else {
+                                    "Discard Changes".into()
+                                },
                                 cx,
                                 move |app, _, _| {
                                     app.dialog("Discard file changes", &p_discard);
                                     if let Some(d) = &mut app.dialog {
                                         d.extra =
-                                            if untracked { "untracked" } else { "tracked" }.into();
+                                            if untracked || is_dir { "untracked" } else { "tracked" }.into();
                                     }
                                 },
                             )
@@ -4035,21 +4075,32 @@ impl App {
                     })
             })
             .child(sep())
-            .child(f_item("fctx-copy", "Copy File Path".into(), cx, move |app, _, cx| {
-                let full = std::path::Path::new(&app.repo.root).join(&p_copy);
-                cx.write_to_clipboard(ClipboardItem::new_string(
-                    full.to_string_lossy().into_owned(),
-                ));
-                app.notice = "File path copied".into();
-                app.error = false;
-            }))
+            .child(f_item(
+                "fctx-copy",
+                if is_dir {
+                    "Copy Folder Path".into()
+                } else {
+                    "Copy File Path".into()
+                },
+                cx,
+                move |app, _, cx| {
+                    let full =
+                        std::path::Path::new(&app.repo.root).join(p_copy.trim_end_matches('/'));
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        full.to_string_lossy().into_owned(),
+                    ));
+                    app.notice = "Path copied".into();
+                    app.error = false;
+                },
+            ))
             .child(f_item("fctx-reveal", "Show in Finder".into(), cx, move |app, _, cx| {
-                let full = std::path::Path::new(&app.repo.root).join(&p_reveal);
+                let full =
+                    std::path::Path::new(&app.repo.root).join(p_reveal.trim_end_matches('/'));
                 cx.reveal_path(&full);
             }))
-            .child({
+            .when(!is_dir, |col| {
                 let p_ed = path.clone();
-                f_item("fctx-editor", "Open in External Editor".into(), cx, move |app, _, _| {
+                col.child(f_item("fctx-editor", "Open in External Editor".into(), cx, move |app, _, _| {
                     let full = std::path::Path::new(&app.repo.root).join(&p_ed);
                     let ed = app.session.preferences.external_editor.trim();
                     let mut cmd = std::process::Command::new("open");
@@ -4060,13 +4111,17 @@ impl App {
                         app.notice = format!("Could not open editor: {err}");
                         app.error = true;
                     }
-                })
+                }))
             })
             .when(is_wip && !staged, |col| {
                 col.child(sep())
                     .child(f_item(
                         "fctx-ign-file",
-                        "Ignore File (.gitignore)".into(),
+                        if is_dir {
+                            "Ignore Folder (.gitignore)".into()
+                        } else {
+                            "Ignore File (.gitignore)".into()
+                        },
                         cx,
                         move |app, _, _| {
                             match git::append_gitignore(&app.repo.root, &p_ign) {
