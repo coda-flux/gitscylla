@@ -2686,13 +2686,17 @@ impl App {
                             .child(node_inner);
                         rail = rail.child(node_el);
 
-                        let body_preview = commit
-                            .body
-                            .lines()
-                            .map(str::trim)
-                            .find(|line| !line.is_empty())
-                            .unwrap_or("")
-                            .to_string();
+                        let body_preview = if app.session.preferences.show_commit_descriptions {
+                            commit
+                                .body
+                                .lines()
+                                .map(str::trim)
+                                .find(|line| !line.is_empty())
+                                .unwrap_or("")
+                                .to_string()
+                        } else {
+                            String::new()
+                        };
                         let mut ref_cell_opt = Some(
                             row()
                                 .w(px(ref_w + 3.))

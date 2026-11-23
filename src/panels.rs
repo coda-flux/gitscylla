@@ -2139,6 +2139,22 @@ impl App {
                 .child(
                     row()
                         .gap_4()
+                        .child(label("Commit List", TEXT).w(px(220.)))
+                        .child(checkbox(
+                            "pref-commit-descriptions",
+                            prefs.show_commit_descriptions,
+                            "Show commit descriptions",
+                            cx,
+                            |app| {
+                                app.session.preferences.show_commit_descriptions =
+                                    !app.session.preferences.show_commit_descriptions;
+                                app.save();
+                            },
+                        )),
+                )
+                .child(
+                    row()
+                        .gap_4()
                         .child(label("Show All Commits in Graph", TEXT).w(px(220.)))
                         .child(checkbox(
                             "pref-show-all",

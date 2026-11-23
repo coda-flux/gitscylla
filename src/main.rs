@@ -629,6 +629,8 @@ pub(crate) struct Preferences {
     pub(crate) default_branch_name: String,
     #[serde(default)]
     pub(crate) show_all_commits: bool,
+    #[serde(default = "default_true")]
+    pub(crate) show_commit_descriptions: bool,
     #[serde(default = "default_initial_commits")]
     pub(crate) initial_commits: usize,
     #[serde(default = "default_true")]
@@ -716,6 +718,7 @@ impl Default for Preferences {
             auto_update_submodules: true,
             default_branch_name: default_branch(),
             show_all_commits: false,
+            show_commit_descriptions: true,
             initial_commits: default_initial_commits(),
             lazy_load_commits: true,
             remember_tabs: true,
@@ -5268,6 +5271,9 @@ mod app_tests {
         assert_eq!(session.preferences.initial_commits, 2000);
         assert!(session.preferences.remember_tabs);
         assert!(session.preferences.show_wip_summary);
+        assert!(session.preferences.show_commit_descriptions);
+        let preferences: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(preferences.show_commit_descriptions);
     }
 
     #[test]
