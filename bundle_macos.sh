@@ -62,13 +62,17 @@ EOF
 echo -n "APPL????" > "${CONTENTS_DIR}/PkgInfo"
 
 echo "==> Ad-hoc code signing ${BUNDLE_DIR}..."
-codesign --force --deep --sign - "${BUNDLE_DIR}"
+codesign --force --deep --sign - "${BUNDLE_DIR}" 2>/dev/null
 
 echo "==> Creating installable disk image ${DMG_PATH}..."
 mkdir -p "${DMG_STAGING}"
 cp -R "${BUNDLE_DIR}" "${DMG_STAGING}/"
 ln -s /Applications "${DMG_STAGING}/Applications"
-hdiutil create -volname "${APP_NAME}" -srcfolder "${DMG_STAGING}" -ov -format UDZO "${DMG_PATH}" >/dev/null
+if diskutil image --help >/dev/null 2>&1; then
+    diskutil image create from --format UDZO --volumeName "${APP_NAME}" "${DMG_STAGING}" "${DMG_PATH}" >/dev/null 2>&1
+else
+    hdiutil create -volname "${APP_NAME}" -srcfolder "${DMG_STAGING}" -ov -format UDZO "${DMG_PATH}" >/dev/null 2>&1
+fi
 rm -rf "${DMG_STAGING}"
 
 echo "==> Done!"
