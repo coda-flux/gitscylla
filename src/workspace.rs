@@ -5710,19 +5710,30 @@ impl App {
             let staged_bin = self.staged_diff;
             let old_preview_opt = bin.old_preview_path.clone();
             let preview_opt = bin.preview_path.clone();
-            let old_label = bin
-                .old_size
-                .map(|s| format!("Before · {}", git::format_byte_size(s)))
-                .unwrap_or_else(|| "Before".into());
-            let new_label = bin
-                .new_size
-                .map(|s| format!("After · {}", git::format_byte_size(s)))
-                .unwrap_or_else(|| "After".into());
-            let both_previews = old_preview_opt.is_some() && preview_opt.is_some();
+            let old_label = match (bin.old_size, bin.old_dims) {
+                (Some(s), Some((w, h))) => {
+                    format!("Before · {w}×{h} · {}", git::format_byte_size(s))
+                }
+                (Some(s), None) => format!("Before · {}", git::format_byte_size(s)),
+                (None, Some((w, h))) => format!("Before · {w}×{h}"),
+                (None, None) => "Before".into(),
+            };
+            let new_label = match (bin.new_size, bin.new_dims) {
+                (Some(s), Some((w, h))) => {
+                    format!("After · {w}×{h} · {}", git::format_byte_size(s))
+                }
+                (Some(s), None) => format!("After · {}", git::format_byte_size(s)),
+                (None, Some((w, h))) => format!("After · {w}×{h}"),
+                (None, None) => "After".into(),
+            };
+            let both_previews =
+                !self.file_view && old_preview_opt.is_some() && preview_opt.is_some();
             div()
+                .id("binary-file-scroll")
                 .flex()
                 .flex_1()
                 .min_h_0()
+                .overflow_y_scroll()
                 .items_center()
                 .justify_center()
                 .p_6()
@@ -5737,12 +5748,22 @@ impl App {
                         .border_1()
                         .border_color(rgb(BORDER))
                         .child(icons::icon("icons/file.svg", 28., MUTED))
-                        .child(label("Binary File", TEXT).text_size(px(15.)))
+                        .child(label(bin.kind, TEXT).text_size(px(15.)))
                         .child(label(bin.path.clone(), MUTED).text_size(px(12.)))
                         .child(
                             label(size_summary, TEAL)
                                 .font_family("Menlo")
                                 .text_size(px(12.)),
+                        )
+                        .when_some(
+                            (!both_previews).then_some(bin.new_dims.or(bin.old_dims)).flatten(),
+                            |card, (w, h)| {
+                                card.child(
+                                    label(format!("{w} × {h} px"), MUTED)
+                                        .font_family("Menlo")
+                                        .text_size(px(11.)),
+                                )
+                            },
                         )
                         .when(both_previews, |card| {
                             let old_p = old_preview_opt.clone().unwrap();
@@ -5849,7 +5870,7 @@ impl App {
                                                 if staged_bin {
                                                     app.action(
                                                         "Unstage file",
-                                                        &["reset", "HEAD", "--", &bin_path_stage],
+                                                        &["restore", "--staged", "--", &bin_path_stage],
                                                     );
                                                 } else {
                                                     app.action("Stage file", &["add", "--", &bin_path_stage]);

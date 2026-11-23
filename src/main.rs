@@ -2709,14 +2709,44 @@ impl App {
     fn build_binary_file_info(&self, bytes_hint: Option<&[u8]>) -> git::BinaryFileInfo {
         let full_path = std::path::Path::new(&self.repo.root).join(&self.file);
         let is_image = git::is_image_path(&self.file);
-        let load_img_rev = |rev: &str, tag: &str| -> Option<std::path::PathBuf> {
-            if !is_image {
-                return None;
+        let load_rev_preview = |rev: &str, tag: &str| -> (Option<std::path::PathBuf>, Option<(u32, u32)>, Option<Vec<u8>>) {
+            let max_read = if is_image { 20 * 1024 * 1024 } else { 0 };
+            if max_read == 0 {
+                return (None, None, None);
             }
-            let bytes = git::show_file_bytes(&self.repo.root, rev, &self.file).ok()?;
-            git::write_preview_temp(&format!("{tag}_{rev}_{}", self.file), &self.file, &bytes)
+            if let Some(sz) = git::object_size(&self.repo.root, rev, &self.file) {
+                if sz == 0 || sz > max_read {
+                    return (None, None, None);
+                }
+            }
+            let Ok(bytes) = git::show_file_bytes(&self.repo.root, rev, &self.file) else {
+                return (None, None, None);
+            };
+            let dims = git::image_dimensions(&bytes);
+            let p = git::write_preview_temp(&format!("{tag}_{rev}_{}", self.file), &self.file, &bytes);
+            (p, dims, Some(bytes))
         };
-        let (old_size, new_size, old_preview_path, preview_path) =
+        let load_disk_preview = || -> (Option<std::path::PathBuf>, Option<(u32, u32)>, Option<Vec<u8>>) {
+            if !is_image || !full_path.exists() {
+                return (None, None, None);
+            }
+            let Ok(meta) = std::fs::metadata(&full_path) else {
+                return (None, None, None);
+            };
+            if meta.len() == 0 || meta.len() > 20 * 1024 * 1024 {
+                return (None, None, None);
+            }
+            let Ok(bytes) = std::fs::read(&full_path) else {
+                return (None, None, None);
+            };
+            let dims = git::image_dimensions(&bytes);
+            // Hash-keyed temp copy avoids stale GPUI image cache when working-tree image changes.
+            let p = git::write_preview_temp(&format!("work_{}", self.file), &self.file, &bytes);
+            (p, dims, Some(bytes))
+        };
+
+        let mut head_sample: Option<Vec<u8>> = bytes_hint.map(|b| b[..b.len().min(512)].to_vec());
+        let (old_size, new_size, old_preview_path, preview_path, old_dims, new_dims) =
             if let Some((stash_ref, commit)) = &self.selected_stash {
                 let old_rev = format!("{stash_ref}^1");
                 let old_s = git::object_size(&self.repo.root, &old_rev, &self.file);
@@ -2726,44 +2756,78 @@ impl App {
                     .or_else(|| {
                         git::object_size(&self.repo.root, &format!("{stash_ref}^3"), &self.file)
                     });
-                let old_p = load_img_rev(&old_rev, "old");
-                let new_p = if is_image {
+                let (old_p, old_d, old_b) = load_rev_preview(&old_rev, "old");
+                let (new_p, new_d, new_b) = if is_image {
                     if let Some(b) = bytes_hint {
-                        git::write_preview_temp(&format!("new_stash_{}", self.file), &self.file, b)
+                        (
+                            git::write_preview_temp(&format!("new_stash_{}", self.file), &self.file, b),
+                            git::image_dimensions(b),
+                            None,
+                        )
                     } else {
-                        load_img_rev(&commit.id, "new")
-                            .or_else(|| load_img_rev(&format!("{stash_ref}^3"), "new"))
+                        let first = load_rev_preview(&commit.id, "new");
+                        if first.0.is_some() {
+                            first
+                        } else {
+                            load_rev_preview(&format!("{stash_ref}^3"), "new")
+                        }
                     }
                 } else {
-                    None
+                    (None, None, None)
                 };
-                (old_s, new_s, old_p, new_p)
+                if head_sample.is_none() {
+                    head_sample = new_b.or(old_b);
+                }
+                (old_s, new_s, old_p, new_p, old_d, new_d)
             } else if let Some(rev) = self.active_file_revision() {
-                let old_rev = format!("{rev}^");
+                let old_rev = if self.file_history_state.is_none() {
+                    self.compare_commit
+                        .and_then(|ci| self.repo.commits.get(ci))
+                        .map(|c| c.id.clone())
+                        .unwrap_or_else(|| format!("{rev}^"))
+                } else {
+                    format!("{rev}^")
+                };
                 let old_s = git::object_size(&self.repo.root, &old_rev, &self.file);
                 let new_s = bytes_hint
                     .map(|b| b.len() as u64)
                     .or_else(|| git::object_size(&self.repo.root, rev, &self.file));
-                let old_p = load_img_rev(&old_rev, "old");
-                let new_p = if is_image {
+                let (old_p, old_d, old_b) = load_rev_preview(&old_rev, "old");
+                let (new_p, new_d, new_b) = if is_image {
                     if let Some(b) = bytes_hint {
-                        git::write_preview_temp(&format!("new_{rev}_{}", self.file), &self.file, b)
+                        (
+                            git::write_preview_temp(&format!("new_{rev}_{}", self.file), &self.file, b),
+                            git::image_dimensions(b),
+                            None,
+                        )
                     } else {
-                        load_img_rev(rev, "new")
+                        load_rev_preview(rev, "new")
                     }
                 } else {
-                    None
+                    (None, None, None)
                 };
-                (old_s, new_s, old_p, new_p)
+                if head_sample.is_none() {
+                    head_sample = new_b.or(old_b);
+                }
+                (old_s, new_s, old_p, new_p, old_d, new_d)
             } else if self.staged_diff {
                 let old_s = git::object_size(&self.repo.root, "HEAD", &self.file);
                 let new_s = bytes_hint
                     .map(|b| b.len() as u64)
                     .or_else(|| git::object_size(&self.repo.root, "", &self.file));
-                let old_p = load_img_rev("HEAD", "old");
-                let new_p = load_img_rev("", "staged")
-                    .or_else(|| (is_image && full_path.exists()).then_some(full_path));
-                (old_s, new_s, old_p, new_p)
+                let (old_p, old_d, old_b) = load_rev_preview("HEAD", "old");
+                let (new_p, new_d, new_b) = {
+                    let staged_res = load_rev_preview("", "staged");
+                    if staged_res.0.is_some() {
+                        staged_res
+                    } else {
+                        load_disk_preview()
+                    }
+                };
+                if head_sample.is_none() {
+                    head_sample = new_b.or(old_b);
+                }
+                (old_s, new_s, old_p, new_p, old_d, new_d)
             } else {
                 let old_rev = if git::object_size(&self.repo.root, "", &self.file).is_some() {
                     ""
@@ -2771,21 +2835,31 @@ impl App {
                     "HEAD"
                 };
                 let old_s = git::object_size(&self.repo.root, old_rev, &self.file);
-                let new_s = bytes_hint
-                    .map(|b| b.len() as u64)
-                    .or_else(|| std::fs::metadata(&full_path).ok().map(|m| m.len()));
-                let old_p = if old_s.is_some() {
-                    load_img_rev(old_rev, "old")
+                let new_s = std::fs::metadata(&full_path)
+                    .ok()
+                    .map(|m| m.len())
+                    .or_else(|| bytes_hint.map(|b| b.len() as u64));
+                let (old_p, old_d, old_b) = if old_s.is_some() {
+                    load_rev_preview(old_rev, "old")
                 } else {
-                    None
+                    (None, None, None)
                 };
-                let new_p = (is_image && full_path.exists()).then_some(full_path);
-                (old_s, new_s, old_p, new_p)
+                let (new_p, new_d, new_b) = load_disk_preview();
+                if head_sample.is_none() {
+                    head_sample = new_b
+                        .or_else(|| git::read_file_head(&full_path, 512).ok())
+                        .or(old_b);
+                }
+                (old_s, new_s, old_p, new_p, old_d, new_d)
             };
+        let kind = git::detect_binary_kind(&self.file, head_sample.as_deref().unwrap_or(&[]));
         git::BinaryFileInfo {
             path: self.file.clone(),
+            kind,
             old_size,
             new_size,
+            old_dims,
+            new_dims,
             is_image,
             old_preview_path,
             preview_path,
@@ -2796,6 +2870,40 @@ impl App {
         self.file_view = true;
         self.file_inspection = None;
         self.blame_lines = None;
+        let full_path = std::path::Path::new(&self.repo.root).join(&self.file);
+        let is_working_tree = self.selected_stash.is_none()
+            && self.active_file_revision().is_none()
+            && !self.staged_diff;
+        if is_working_tree {
+            match git::read_file_head(&full_path, 8192) {
+                Ok(head) if git::is_binary_bytes(&head) => {
+                    self.binary_file = Some(self.build_binary_file_info(Some(&head)));
+                    self.file_contents = None;
+                    return;
+                }
+                Ok(_) => {
+                    let meta_len = std::fs::metadata(&full_path).ok().map(|m| m.len()).unwrap_or(0);
+                    if meta_len > 5 * 1024 * 1024 {
+                        self.binary_file = None;
+                        self.file_contents = Some(Err(format!(
+                            "File is too large to display ({}). Open it in an external editor.",
+                            git::format_byte_size(meta_len)
+                        )));
+                        return;
+                    }
+                }
+                Err(_) if self.binary_file.is_some() => {
+                    // Deleted binary file — keep showing the binary info card instead of raw OS error.
+                    self.file_contents = None;
+                    return;
+                }
+                Err(err) => {
+                    self.binary_file = None;
+                    self.file_contents = Some(Err(err));
+                    return;
+                }
+            }
+        }
         let raw_bytes = if let Some((stash_ref, commit)) = &self.selected_stash {
             git::show_file_bytes(&self.repo.root, &commit.id, &self.file)
                 .or_else(|_| git::show_file_bytes(&self.repo.root, &format!("{stash_ref}^3"), &self.file))
@@ -2804,8 +2912,7 @@ impl App {
         } else if self.staged_diff {
             git::show_file_bytes(&self.repo.root, "", &self.file)
         } else {
-            std::fs::read(std::path::Path::new(&self.repo.root).join(&self.file))
-                .map_err(|error| error.to_string())
+            std::fs::read(&full_path).map_err(|error| error.to_string())
         };
         match raw_bytes {
             Ok(bytes) if git::is_binary_bytes(&bytes) => {
@@ -2816,7 +2923,11 @@ impl App {
                 self.binary_file = None;
                 self.file_contents = Some(Ok(String::from_utf8_lossy(&bytes).into_owned()));
             }
+            Err(_) if self.binary_file.is_some() => {
+                self.file_contents = None;
+            }
             Err(err) => {
+                self.binary_file = None;
                 self.file_contents = Some(Err(err));
             }
         }
@@ -2851,20 +2962,30 @@ impl App {
             && diff.as_ref().is_ok_and(String::is_empty)
         {
             let full_path = std::path::Path::new(&self.repo.root).join(&self.file);
-            match std::fs::read(&full_path) {
-                Ok(bytes) if git::is_binary_bytes(&bytes) => {
+            match git::read_file_head(&full_path, 8192) {
+                Ok(head) if git::is_binary_bytes(&head) => {
                     self.comparison_data = None;
                     self.comparison_hunk = None;
-                    self.binary_file = Some(self.build_binary_file_info(Some(&bytes)));
+                    self.binary_file = Some(self.build_binary_file_info(Some(&head)));
                     self.diff.clear();
                     self.whitespace_diff = None;
                     return;
                 }
-                Ok(bytes) => {
-                    diff = Ok(String::from_utf8_lossy(&bytes).into_owned());
+                Ok(_) => {
+                    let meta_len = std::fs::metadata(&full_path).ok().map(|m| m.len()).unwrap_or(0);
+                    if meta_len > 5 * 1024 * 1024 {
+                        diff = Err(format!(
+                            "File is too large to display ({}).",
+                            git::format_byte_size(meta_len)
+                        ));
+                    } else {
+                        diff = std::fs::read(&full_path)
+                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                            .map_err(|error| error.to_string());
+                    }
                 }
                 Err(error) => {
-                    diff = Err(error.to_string());
+                    diff = Err(error);
                 }
             }
         }
