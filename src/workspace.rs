@@ -4221,9 +4221,12 @@ impl App {
                                         .overflow_y_scroll()
                                         .children(conflicts.into_iter().enumerate().map(|(index, file)| {
                                             let path = file.path.clone();
+                                            let ours_path = path.clone();
+                                            let theirs_path = path.clone();
                                             let external_path = path.clone();
                                             row()
                                                 .flex_shrink_0()
+                                                .gap_1()
                                                 .h(px(self.session.preferences.ui_metrics.file_row_h))
                                                 .child(
                                                     simple(("open-conflict", index), "", cx, move |app| {
@@ -4236,9 +4239,15 @@ impl App {
                                                     .child(label("!", 0xf59e0b))
                                                     .child(label(file.path.clone(), TEXT).truncate()),
                                                 )
-                                                .child(simple(("external-conflict", index), "External Merge", cx, move |app| {
+                                                .child(simple(("conflict-ours", index), "Ours", cx, move |app| {
+                                                    app.resolve_conflict_side(&ours_path, false);
+                                                }).flex_shrink_0().text_size(px(10.5)))
+                                                .child(simple(("conflict-theirs", index), "Theirs", cx, move |app| {
+                                                    app.resolve_conflict_side(&theirs_path, true);
+                                                }).flex_shrink_0().text_size(px(10.5)))
+                                                .child(simple(("external-conflict", index), "External", cx, move |app| {
                                                     app.external_merge(&external_path);
-                                                }).flex_shrink_0())
+                                                }).flex_shrink_0().text_size(px(10.5)))
                                         }))
                                         .when(self.repo.non_utf8_conflicts > 0, |list| {
                                             list.child(label("Use the terminal for paths with invalid UTF-8.", MUTED))
@@ -5480,6 +5489,39 @@ impl App {
                             let patch = git::commit_patch(&root, &revision)?;
                             if patch.is_empty() {
                                 return Err("This commit has no changes to export".into());
+                            }
+                            std::fs::write(&path, patch).map_err(|error| error.to_string())?;
+                            Ok(format!("Patch saved to {}", path.display()))
+                        })
+                        .await
+                }
+                Ok(Err(error)) => Err(error.to_string()),
+                _ => return,
+            };
+            let _ = app.update(cx, |app, cx| {
+                app.error = result.is_err();
+                app.notice = result.unwrap_or_else(|error| error);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn save_wip_patch(&mut self, cx: &mut Context<Self>) {
+        if !self.real() {
+            return;
+        }
+        let root = self.repo.root.clone();
+        let picker = cx.prompt_for_new_path(std::path::Path::new(&root), Some("wip.patch"));
+        self.dialog = None;
+        cx.spawn(async move |app, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(path))) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let patch = git::wip_patch(&root)?;
+                            if patch.is_empty() {
+                                return Err("There are no tracked changes to export as a patch.".into());
                             }
                             std::fs::write(&path, patch).map_err(|error| error.to_string())?;
                             Ok(format!("Patch saved to {}", path.display()))
@@ -9379,6 +9421,24 @@ impl App {
         }
     }
 
+    fn resolve_conflict_side(&mut self, path: &str, use_theirs: bool) {
+        if !self.real() || self.task.is_some() {
+            return;
+        }
+        match git::resolve_conflict_side(&self.repo.root, path, use_theirs) {
+            Ok(_) => {
+                if self.merge.as_ref().is_some_and(|edit| edit.path == path) {
+                    self.merge = None;
+                }
+                self.action("Resolve conflict", &[]);
+            }
+            Err(error) => {
+                self.notice = error;
+                self.error = true;
+            }
+        }
+    }
+
     fn external_merge(&mut self, path: &str) {
         let mut args = vec!["--literal-pathspecs"];
         if self.session.preferences.delete_orig_files {
@@ -9581,6 +9641,7 @@ impl App {
                 | "Add remote"
                 | "Edit remote URL"
                 | "Add worktree"
+                | "Add submodule"
                 | "Add to .gitignore"
                 | "Save stash"
                 | "Clone repository"
@@ -9593,6 +9654,7 @@ impl App {
                 | "Edit remote URL"
                 | "Clone repository"
                 | "Add worktree"
+                | "Add submodule"
                 | "Create tag"
                 | "Create tag at commit"
                 | "Git Credentials"
@@ -9603,6 +9665,7 @@ impl App {
                 | "Edit remote URL"
                 | "Clone repository"
                 | "Add worktree"
+                | "Add submodule"
                 | "Git Credentials"
         );
         let branch_actions = kind == "Branch actions";
@@ -9799,6 +9862,7 @@ impl App {
             "Add remote" => "Add Remote",
             "Edit remote URL" => "Save URL",
             "Add worktree" => "Add Worktree",
+            "Add submodule" => "Add Submodule",
             "Add to .gitignore" => "Add Pattern",
             "Discard all changes" => "Discard All",
             "Discard file changes" => "Discard Changes",
@@ -9815,6 +9879,7 @@ impl App {
                 | "Add remote"
                 | "Edit remote URL"
                 | "Add worktree"
+                | "Add submodule"
         ) || details {
             px(540.)
         } else {
@@ -9848,6 +9913,7 @@ impl App {
             .child(header);
         let value_field_label = match kind {
             "Clone repository" => "Repository URL",
+            "Add submodule" => "Submodule repository URL",
             "Git Credentials" => "Username",
             "Add worktree" => "Worktree folder path",
             "Add to .gitignore" => "Ignore pattern",
@@ -9863,6 +9929,7 @@ impl App {
         };
         let extra_field_label = match kind {
             "Clone repository" => "Where to clone to",
+            "Add submodule" => "Local path inside repository",
             "Git Credentials" => "Password or Personal Access Token",
             "Add worktree" => "Branch or commit",
             "Create tag" | "Create tag at commit" => "Annotation message (optional)",

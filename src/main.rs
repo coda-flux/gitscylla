@@ -4811,6 +4811,15 @@ impl App {
                 "Update submodule",
                 &["submodule", "update", "--init", "--recursive", "--", v],
             ),
+            "Add submodule" if !v.is_empty() && !d.extra.trim().is_empty() => {
+                let local_path = d.extra.trim();
+                if v.starts_with('-') || local_path.starts_with('-') {
+                    self.notice = "Submodule URL and path cannot start with '-'.".into();
+                    self.error = true;
+                } else {
+                    self.action("Add submodule", &["submodule", "add", "--", v, local_path]);
+                }
+            }
             "Create tag" => {
                 let msg = d.extra.trim();
                 if msg.is_empty() {

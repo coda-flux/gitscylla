@@ -3355,6 +3355,7 @@ impl App {
             "WIP actions" => vec![
                 "Stage all changes",
                 "Unstage all changes",
+                "Create patch from uncommitted changes",
                 "Stash all changes",
                 "Discard all changes",
             ],
@@ -3393,6 +3394,7 @@ impl App {
                 "Maximize this section",
             ],
             "Submodules section actions" => vec![
+                "Add submodule",
                 "Update submodules",
                 "Maximize this section",
             ],
@@ -3563,6 +3565,7 @@ impl App {
                         "Unstage all changes" => {
                             app.action("Unstage all", &["reset", "--mixed", "HEAD"])
                         }
+                        "Create patch from uncommitted changes" => app.save_wip_patch(cx),
                         "Stash all changes" => app.dialog("Save stash", ""),
                         "Discard all changes" => app.dialog("Discard all changes", ""),
                         "Create branch" => app.dialog("Create branch", ""),
@@ -3607,6 +3610,7 @@ impl App {
                             "Clear all stashes",
                             "Permanently remove every stash in this repository?",
                         ),
+                        "Add submodule" => app.dialog("Add submodule", ""),
                         "Update submodules" => app.action(
                             "Update submodules",
                             &["submodule", "update", "--init", "--recursive"],

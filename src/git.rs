@@ -258,6 +258,46 @@ impl ConflictEdit {
     }
 }
 
+pub fn resolve_conflict_side(root: &str, path: &str, use_theirs: bool) -> Result<String, String> {
+    if !is_own_git_repo_root(root) {
+        return Err("Reopen the repository before resolving conflicts.".into());
+    }
+    let (stages, _) = git_bytes(
+        root,
+        &["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--", path],
+    )?;
+    if stages.is_empty() {
+        return Err("This file no longer has a conflict.".into());
+    }
+    let wanted_stage = if use_theirs { b"3" } else { b"2" };
+    let has_stage = stages.split(|&byte| byte == 0).any(|record| {
+        let Some(tab) = record.iter().position(|&byte| byte == b'\t') else {
+            return false;
+        };
+        record[..tab].split(|&byte| byte == b' ').nth(2) == Some(&wanted_stage[..])
+    });
+    if has_stage {
+        let flag = if use_theirs { "--theirs" } else { "--ours" };
+        run(root, &["--literal-pathspecs", "checkout", flag, "--", path])?;
+        run(root, &["--literal-pathspecs", "add", "--", path])
+    } else {
+        run(root, &["--literal-pathspecs", "rm", "-f", "--", path])
+    }
+}
+
+pub fn wip_patch(root: &str) -> Result<Vec<u8>, String> {
+    if !is_own_git_repo_root(root) {
+        return Err("Reopen the repository before exporting a patch.".into());
+    }
+    guard_staging_conflicts(root, &[])?;
+    let args: &[&str] = if run(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+        &["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--"]
+    } else {
+        &["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--"]
+    };
+    git_bytes(root, args).map(|(bytes, _)| bytes)
+}
+
 pub fn git_version() -> String {
     git_command()
         .arg("--version")
@@ -3397,6 +3437,39 @@ mod tests {
         assert!(run_operation_control(root, PendingOperation::Merge, "--evil").is_err());
         let head = head_sha(root).unwrap();
         assert!(run_history_action(root, &["revert", "--no-edit", &head]).is_err());
+        assert!(wip_patch(root).is_err());
+        resolve_conflict_side(root, path, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "other\n");
+        let resolved = load_with_history(root, 10).unwrap();
+        assert!(!resolved.has_conflicts());
+        assert!(resolved.files.iter().any(|f| f.path == path && f.is_staged()));
+        let patch_bytes = wip_patch(root).unwrap();
+        assert!(String::from_utf8_lossy(&patch_bytes).contains("+other"));
+    }
+
+    #[test]
+    fn resolve_conflict_side_handles_delete_modify_conflicts() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap();
+        let path = "deleted_side.txt";
+        let file = repo.path().join(path);
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.org"]).unwrap();
+        std::fs::write(&file, "base\n").unwrap();
+        run(root, &["add", "-A"]).unwrap();
+        run(root, &["commit", "-m", "base"]).unwrap();
+        run(root, &["switch", "-c", "other"]).unwrap();
+        run(root, &["rm", "--", path]).unwrap();
+        run(root, &["commit", "-m", "delete"]).unwrap();
+        run(root, &["switch", "main"]).unwrap();
+        std::fs::write(&file, "edited on main\n").unwrap();
+        run(root, &["add", "-A"]).unwrap();
+        run(root, &["commit", "-m", "edit"]).unwrap();
+        assert!(run(root, &["merge", "other"]).is_err());
+        resolve_conflict_side(root, path, true).unwrap();
+        assert!(!file.exists());
+        assert!(!load_with_history(root, 10).unwrap().has_conflicts());
     }
 
     #[test]
