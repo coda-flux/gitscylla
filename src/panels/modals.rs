@@ -1195,6 +1195,8 @@ impl App {
                             .filter(|s| !s.is_empty());
                         body.child(
                             column()
+                                .w_full()
+                                .min_w_0()
                                 .p_3()
                                 .rounded_md()
                                 .bg(rgb(0x1c1e24))
@@ -1235,6 +1237,8 @@ impl App {
                                         _ => None,
                                     };
                                     column()
+                                        .w_full()
+                                        .min_w_0()
                                         .p_2p5()
                                         .rounded_md()
                                         .bg(rgb(0x1c1e24))

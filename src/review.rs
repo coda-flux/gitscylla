@@ -22,7 +22,9 @@ enum MdBlock {
     Heading { level: u8, text: String },
     CodeBlock { lang: String, code: String },
     BulletItem { indent: usize, text: String },
+    TaskItem { indent: usize, checked: bool, text: String },
     NumberedItem { indent: usize, number: String, text: String },
+    Table { headers: Vec<String>, rows: Vec<Vec<String>> },
     Blockquote { text: String },
     HorizontalRule,
     Paragraph { text: String },
@@ -149,8 +151,116 @@ fn parse_numbered_item(line: &str) -> Option<(usize, String, String)> {
     None
 }
 
+fn parse_task_item(line: &str) -> Option<(usize, bool, String)> {
+    let (indent, text) = parse_bullet_item(line)?;
+    if let Some(rest) = text.strip_prefix("[ ] ") {
+        return Some((indent, false, rest.to_string()));
+    }
+    if let Some(rest) = text.strip_prefix("[x] ").or_else(|| text.strip_prefix("[X] ")) {
+        return Some((indent, true, rest.to_string()));
+    }
+    None
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner.split('|').map(|c| c.trim().to_string()).collect()
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
+    }
+    let cells = split_table_row(trimmed);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let s = c.trim_matches(':');
+            !s.is_empty() && s.chars().all(|ch| ch == '-')
+        })
+}
+
+fn normalize_gitlab_html(input: &str) -> String {
+    let mut s = input.replace("\r\n", "\n").replace('\r', "\n");
+    for br in ["<br />", "<br/>", "<br>", "<BR />", "<BR/>", "<BR>"] {
+        s = s.replace(br, "\n\n");
+    }
+    for (open, close, md) in [
+        ("<strong>", "</strong>", "**"),
+        ("<b>", "</b>", "**"),
+        ("<em>", "</em>", "*"),
+        ("<i>", "</i>", "*"),
+        ("<code>", "</code>", "`"),
+        ("<del>", "</del>", "~~"),
+    ] {
+        s = s.replace(open, md).replace(close, md);
+    }
+    for strip_tag in [
+        "<details>",
+        "</details>",
+        "<details open>",
+        "<sub>",
+        "</sub>",
+        "<sup>",
+        "</sup>",
+        "<p>",
+        "</p>",
+    ] {
+        s = s.replace(strip_tag, "\n");
+    }
+    // Convert `<summary>Title</summary>` into a bold line.
+    while let Some(start) = s.find("<summary>") {
+        let after = start + "<summary>".len();
+        if let Some(end_rel) = s[after..].find("</summary>") {
+            let title = s[after..after + end_rel].trim().to_string();
+            let replacement = format!("\n**{title}**\n\n");
+            s.replace_range(start..after + end_rel + "</summary>".len(), &replacement);
+        } else {
+            break;
+        }
+    }
+    // Convert `<a href="url">label</a>` into `[label](url)`.
+    while let Some(start) = s.find("<a ") {
+        let Some(tag_end_rel) = s[start..].find('>') else {
+            break;
+        };
+        let tag_end = start + tag_end_rel;
+        let open_tag = &s[start..tag_end];
+        let Some(close_rel) = s[tag_end + 1..].find("</a>") else {
+            break;
+        };
+        let close_start = tag_end + 1 + close_rel;
+        let link_text = s[tag_end + 1..close_start].trim().to_string();
+        let href = open_tag
+            .split("href=")
+            .nth(1)
+            .and_then(|rest| {
+                let q = rest.chars().next()?;
+                if q == '"' || q == '\'' {
+                    rest[1..].split(q).next()
+                } else {
+                    rest.split_whitespace().next()
+                }
+            })
+            .unwrap_or("")
+            .to_string();
+        let replacement = if href.is_empty() {
+            link_text
+        } else {
+            format!("[{link_text}]({href})")
+        };
+        s.replace_range(start..close_start + "</a>".len(), &replacement);
+    }
+    s
+}
+
 fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
-    let lines: Vec<&str> = input.lines().collect();
+    let normalized = normalize_gitlab_html(input);
+    let lines: Vec<&str> = normalized.lines().collect();
     let mut blocks = Vec::new();
     let mut i = 0usize;
 
@@ -163,12 +273,16 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        if let Some(fence_rest) = trimmed.strip_prefix("```") {
+        if let Some((fence_marker, fence_rest)) = trimmed
+            .strip_prefix("```")
+            .map(|r| ("```", r))
+            .or_else(|| trimmed.strip_prefix("~~~").map(|r| ("~~~", r)))
+        {
             let lang = fence_rest.trim().to_string();
             i += 1;
             let mut code_lines = Vec::new();
             while i < lines.len() {
-                if lines[i].trim().starts_with("```") {
+                if lines[i].trim().starts_with(fence_marker) {
                     i += 1;
                     break;
                 }
@@ -194,6 +308,22 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             continue;
         }
 
+        if trimmed.contains('|') && i + 1 < lines.len() && is_table_separator(lines[i + 1]) {
+            let headers = split_table_row(trimmed);
+            i += 2;
+            let mut rows = Vec::new();
+            while i < lines.len() {
+                let row_line = lines[i].trim();
+                if row_line.is_empty() || !row_line.contains('|') {
+                    break;
+                }
+                rows.push(split_table_row(row_line));
+                i += 1;
+            }
+            blocks.push(MdBlock::Table { headers, rows });
+            continue;
+        }
+
         if trimmed.starts_with('>') {
             let mut quote_lines = Vec::new();
             while i < lines.len() {
@@ -208,6 +338,16 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             blocks.push(MdBlock::Blockquote {
                 text: quote_lines.join("\n"),
             });
+            continue;
+        }
+
+        if let Some((indent, checked, text)) = parse_task_item(line) {
+            blocks.push(MdBlock::TaskItem {
+                indent,
+                checked,
+                text,
+            });
+            i += 1;
             continue;
         }
 
@@ -234,8 +374,12 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
             let next_trimmed = next.trim();
             if next_trimmed.is_empty()
                 || next_trimmed.starts_with("```")
+                || next_trimmed.starts_with("~~~")
                 || is_horizontal_rule(next_trimmed)
                 || parse_heading(next_trimmed).is_some()
+                || (next_trimmed.contains('|')
+                    && i + 1 < lines.len()
+                    && is_table_separator(lines[i + 1]))
                 || next_trimmed.starts_with('>')
                 || parse_bullet_item(next).is_some()
                 || parse_numbered_item(next).is_some()
@@ -331,6 +475,34 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
             }
         }
 
+        // Image: ![alt](url)
+        if i + 1 < len && bytes[i] == b'!' && bytes[i + 1] == b'[' {
+            if let Some(close_bracket) = input[i + 2..].find("](") {
+                let after_open = i + 2 + close_bracket + 2;
+                if let Some(close_paren) = input[after_open..].find(')') {
+                    let alt_text = input[i + 2..i + 2 + close_bracket].trim();
+                    let display = if alt_text.is_empty() {
+                        "[Image]".to_string()
+                    } else {
+                        format!("[Image: {alt_text}]")
+                    };
+                    let start = plain.len();
+                    plain.push_str(&display);
+                    let end = plain.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(rgb(MUTED).into()),
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    ));
+                    i = after_open + close_paren + 1;
+                    continue;
+                }
+            }
+        }
+
         // Link: [label](url)
         if bytes[i] == b'[' {
             if let Some(close_bracket) = input[i + 1..].find("](") {
@@ -360,6 +532,29 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
             }
         }
 
+        // Bold + Italic: ***...***
+        if i + 2 < len && bytes[i] == b'*' && bytes[i + 1] == b'*' && bytes[i + 2] == b'*' {
+            if let Some(end_rel) = input[i + 3..].find("***") {
+                if end_rel > 0 {
+                    let inner = &input[i + 3..i + 3 + end_rel];
+                    let start = plain.len();
+                    plain.push_str(inner);
+                    let end = plain.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(rgb(0xf4f7fb).into()),
+                            font_weight: Some(FontWeight::BOLD),
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    ));
+                    i += end_rel + 6;
+                    continue;
+                }
+            }
+        }
+
         // Italic: *...*
         if bytes[i] == b'*' && (i + 1 >= len || bytes[i + 1] != b'*') {
             if let Some(end_rel) = input[i + 1..].find('*') {
@@ -376,6 +571,42 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
                         },
                     ));
                     i += end_rel + 2;
+                    continue;
+                }
+            }
+        }
+
+        // Italic with underscores: _..._ (only on word boundaries so snake_case is preserved)
+        let prev_is_word = i > 0
+            && input[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+        if !prev_is_word && bytes[i] == b'_' && (i + 1 >= len || bytes[i + 1] != b'_') {
+            if let Some(end_rel) = input[i + 1..].find('_') {
+                let after_end = i + 1 + end_rel + 1;
+                let next_is_word = after_end < len
+                    && input[after_end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric());
+                if end_rel > 0
+                    && !next_is_word
+                    && !input[i + 1..i + 1 + end_rel].starts_with(' ')
+                    && !input[i + 1..i + 1 + end_rel].ends_with(' ')
+                {
+                    let inner = &input[i + 1..i + 1 + end_rel];
+                    let start = plain.len();
+                    plain.push_str(inner);
+                    let end = plain.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    ));
+                    i = after_end;
                     continue;
                 }
             }
@@ -398,9 +629,12 @@ fn styled_markdown_text(input: &str) -> StyledText {
 pub(crate) fn render_markdown(text: &str) -> gpui::Div {
     let blocks = parse_markdown_blocks(text);
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap_1p5()
+        .text_size(px(12.5))
         .children(blocks.iter().map(render_markdown_block))
 }
 
@@ -427,6 +661,11 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
         }
         MdBlock::CodeBlock { lang, code } => {
             let is_diff = lang.eq_ignore_ascii_case("diff") || lang.eq_ignore_ascii_case("patch");
+            let display_lang = if lang.to_ascii_lowercase().starts_with("suggestion") {
+                "Suggested change".to_string()
+            } else {
+                lang.clone()
+            };
             column()
                 .w_full()
                 .rounded_md()
@@ -434,7 +673,7 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                 .border_1()
                 .border_color(rgb(BORDER))
                 .overflow_hidden()
-                .when(!lang.is_empty(), |col| {
+                .when(!display_lang.is_empty(), |col| {
                     col.child(
                         div()
                             .px_3()
@@ -444,7 +683,7 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                             .border_color(rgb(BORDER))
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
-                            .child(lang.clone()),
+                            .child(display_lang),
                     )
                 })
                 .child(if is_diff {
@@ -495,6 +734,8 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                 .into_any_element()
         }
         MdBlock::BulletItem { indent, text } => row()
+            .w_full()
+            .min_w_0()
             .items_start()
             .pl(px((*indent as f32) * 16.0))
             .gap_2()
@@ -506,6 +747,74 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                     .text_color(rgb(TEXT))
                     .child(styled_markdown_text(text)),
             )
+            .into_any_element(),
+        MdBlock::TaskItem {
+            indent,
+            checked,
+            text,
+        } => row()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .pl(px((*indent as f32) * 16.0))
+            .gap_2()
+            .child(
+                label(
+                    if *checked { "☑" } else { "☐" },
+                    if *checked { 0x8de8a8 } else { MUTED },
+                )
+                .flex_shrink_0(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(rgb(if *checked { MUTED } else { TEXT }))
+                    .child(styled_markdown_text(text)),
+            )
+            .into_any_element(),
+        MdBlock::Table { headers, rows } => column()
+            .w_full()
+            .rounded_md()
+            .bg(rgb(0x181c23))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .overflow_hidden()
+            .child(
+                row()
+                    .w_full()
+                    .bg(rgb(0x212733))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .children(headers.iter().map(|h| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_1p5()
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(12.))
+                            .text_color(rgb(0xf4f7fb))
+                            .child(styled_markdown_text(h))
+                    })),
+            )
+            .children(rows.iter().enumerate().map(|(ri, r)| {
+                let col_count = headers.len().max(r.len());
+                row()
+                    .w_full()
+                    .when(ri > 0, |el| el.border_t_1().border_color(rgb(0x272d38)))
+                    .children((0..col_count).map(|ci| {
+                        let cell = r.get(ci).map(String::as_str).unwrap_or("");
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_1p5()
+                            .text_size(px(12.))
+                            .text_color(rgb(TEXT))
+                            .child(styled_markdown_text(cell))
+                    }))
+            }))
             .into_any_element(),
         MdBlock::NumberedItem {
             indent,
@@ -689,5 +998,47 @@ mod tests {
             parse_inline_markdown("See [docs](https://example.com) with **bold**, `code`, *ital*, ~~del~~");
         assert_eq!(plain, "See docs with bold, code, ital, del");
         assert_eq!(highlights.len(), 5);
+    }
+
+    #[test]
+    fn parses_gitlab_tables_tasks_html_and_underscore_italics() {
+        let md = "\
+<details><summary>Details</summary><br>Check <a href=\"https://gitlab.com\">GitLab</a></details>\r\n\
+\r\n\
+- [x] Done item\r\n\
+- [ ] Todo item\r\n\
+\r\n\
+| Check | Status |\r\n\
+| --- | :---: |\r\n\
+| Build | Passed |\r\n\
+\r\n\
+~~~suggestion:-0+0\r\n\
+let x = 1;\r\n\
+~~~\r\n";
+        let blocks = parse_markdown_blocks(md);
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::TaskItem { checked: true, text, .. } if text == "Done item"
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::TaskItem { checked: false, text, .. } if text == "Todo item"
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Table { headers, rows }
+                if headers == &vec!["Check".to_string(), "Status".to_string()]
+                && rows.len() == 1
+                && rows[0] == vec!["Build".to_string(), "Passed".to_string()]
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::CodeBlock { lang, code } if lang == "suggestion:-0+0" && code == "let x = 1;"
+        )));
+
+        let (plain, highlights) =
+            parse_inline_markdown("Keep snake_case_var and _italic_ plus ![shot](a.png)");
+        assert_eq!(plain, "Keep snake_case_var and italic plus [Image: shot]");
+        assert_eq!(highlights.len(), 2);
     }
 }
