@@ -3983,7 +3983,7 @@ impl App {
             .repo
             .files
             .iter()
-            .filter(|file| is_staged(file))
+            .filter(|file| file.is_staged())
             .count();
         let can_commit = self.can_commit();
         panel
@@ -4056,7 +4056,7 @@ impl App {
             })
             .when_some(self.repo.pending_operation, |panel, operation| {
                 let idle = self.task.is_none();
-                let conflicted = self.repo.files.iter().any(git::File::is_conflicted);
+                let conflicted = self.repo.has_conflicts();
                 let name = operation.name();
                 panel.child(
                     column()
@@ -4186,6 +4186,55 @@ impl App {
                         .absolute()
                         .inset_0(),
                     )
+                    .when(self.repo.has_conflicts(), |panel| {
+                        let conflicts: Vec<_> = self.repo.files.iter()
+                            .filter(|file| file.is_conflicted())
+                            .collect();
+                        panel.child(
+                            column()
+                                .flex_shrink_0()
+                                .child(
+                                    row()
+                                        .h(px(self.session.preferences.ui_metrics.section_header_h))
+                                        .border_b_1()
+                                        .border_color(rgb(BORDER))
+                                        .child(label(
+                                            format!("Conflicted Files ({})", conflicts.len() + self.repo.non_utf8_conflicts),
+                                            0xf59e0b,
+                                        )),
+                                )
+                                .child(
+                                    column()
+                                        .id("conflicted-files")
+                                        .max_h(px(112.))
+                                        .overflow_y_scroll()
+                                        .children(conflicts.into_iter().enumerate().map(|(index, file)| {
+                                            let path = file.path.clone();
+                                            let external_path = path.clone();
+                                            row()
+                                                .flex_shrink_0()
+                                                .h(px(self.session.preferences.ui_metrics.file_row_h))
+                                                .child(
+                                                    simple(("open-conflict", index), "", cx, move |app| {
+                                                        app.resolve_file(path.clone());
+                                                    })
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .gap_1p5()
+                                                    .child(label("!", 0xf59e0b))
+                                                    .child(label(file.path.clone(), TEXT).truncate()),
+                                                )
+                                                .child(simple(("external-conflict", index), "External Merge", cx, move |app| {
+                                                    app.external_merge(&external_path);
+                                                }).flex_shrink_0())
+                                        }))
+                                        .when(self.repo.non_utf8_conflicts > 0, |list| {
+                                            list.child(label("Use the terminal for paths with invalid UTF-8.", MUTED))
+                                        }),
+                                ),
+                        )
+                    })
                     .children([false, true].into_iter().map(|staged| {
                         let file_q = self.file_filter.trim().to_lowercase();
                         let mut files: Vec<_> = self
@@ -4194,9 +4243,9 @@ impl App {
                             .iter()
                             .filter(|file| {
                                 let in_group = if staged {
-                                    is_staged(file)
+                                    file.is_staged()
                                 } else {
-                                    file.work != ' ' || file.index == '?'
+                                    file.is_unstaged()
                                 };
                                 in_group
                                     && (file_q.is_empty()
@@ -4291,7 +4340,7 @@ impl App {
                                             false,
                                         ))
                                     })
-                                    .when(has_files, |header| {
+                                    .when(has_files && !self.repo.has_conflicts(), |header| {
                                         header.child(outlined(
                                             simple(
                                                 ("stage-group", staged as usize),
@@ -5274,7 +5323,8 @@ impl App {
                     )
                     .child({
                         let has_unstaged =
-                            self.real() && staged_count == 0 && !self.repo.files.is_empty();
+                            self.real() && staged_count == 0 && !self.repo.has_conflicts()
+                                && self.repo.files.iter().any(git::File::is_unstaged);
                         let submit_label = if self.draft_before_amend.is_some() {
                             "Amend previous commit".to_owned()
                         } else if staged_count > 0 {
@@ -5312,8 +5362,8 @@ impl App {
                                 simple("commit-submit", "", cx, |app| {
                                     if app.can_commit() {
                                         app.commit();
-                                    } else if app.real() && !app.repo.files.is_empty() {
-                                        let has_staged = app.repo.files.iter().any(is_staged);
+                                    } else if app.real() && !app.repo.has_conflicts() && app.repo.files.iter().any(git::File::is_unstaged) {
+                                        let has_staged = app.repo.files.iter().any(git::File::is_staged);
                                         if !has_staged {
                                             app.action("Stage all", &["add", "--all"]);
                                         }
@@ -5350,8 +5400,9 @@ impl App {
         self.real()
             && self.task.is_none()
             && self.repo.pending_operation.is_none()
+            && !self.repo.has_conflicts()
             && !self.summary.trim().is_empty()
-            && (self.draft_before_amend.is_some() || self.repo.files.iter().any(is_staged))
+            && (self.draft_before_amend.is_some() || self.repo.files.iter().any(git::File::is_staged))
     }
 
     pub(crate) fn save_commit_archive(&mut self, cx: &mut Context<Self>) {
@@ -9247,19 +9298,40 @@ impl App {
 
     fn resolve(&mut self) {
         if let Some(file) = self.repo.files.iter().find(|file| file.is_conflicted()) {
-            let path = file.path.clone();
-            self.working_tree();
-            self.select_file(path.clone(), false);
-            match git::ConflictEdit::open(&self.repo.root, path) {
-                Ok(edit) => self.merge = Some(edit),
-                Err(error) => {
-                    self.notice = error.to_string();
-                    self.error = true;
-                }
-            }
+            self.resolve_file(file.path.clone());
+        } else if self.repo.has_conflicts() {
+            self.notice = "Resolve the conflicts with invalid UTF-8 paths in the terminal.".into();
+            self.error = true;
         } else {
             self.notice = "No merge conflicts in this repository".into();
         }
+    }
+
+    fn resolve_file(&mut self, path: String) {
+        if self.task.is_some() {
+            return;
+        }
+        self.working_tree();
+        match git::ConflictEdit::open(&self.repo.root, path) {
+            Ok(edit) => self.merge = Some(edit),
+            Err(error) => {
+                self.notice = format!("{error} Try the external merge tool.");
+                self.error = true;
+            }
+        }
+    }
+
+    fn external_merge(&mut self, path: &str) {
+        let mut args = vec!["--literal-pathspecs"];
+        if self.session.preferences.delete_orig_files {
+            args.extend(["-c", "mergetool.keepBackup=false"]);
+        }
+        args.extend(["mergetool", "--no-prompt"]);
+        if let Some(tool) = crate::git_difftool_name(&self.session.preferences.external_merge_tool) {
+            args.extend(["--tool", tool]);
+        }
+        args.extend(["--", path]);
+        self.action("External merge", &args);
     }
 
     fn modal(&self, cx: &Context<Self>) -> Option<Div> {
@@ -9390,18 +9462,11 @@ impl App {
                             ))
                             .child(outlined(
                                 simple("ext-mergetool", "Open in External Merge Tool", cx, |app| {
-                                    if let Some(edit) = &app.merge {
-                                        let path = edit.path.clone();
-                                        let mut args = vec!["--literal-pathspecs"];
-                                        if app.session.preferences.delete_orig_files {
-                                            args.extend(["-c", "mergetool.keepBackup=false"]);
+                                    if let Some(path) = app.merge.as_ref().map(|edit| edit.path.clone()) {
+                                        app.external_merge(&path);
+                                        if app.task.is_some() {
+                                            app.merge = None;
                                         }
-                                        args.extend(["mergetool", "--no-prompt"]);
-                                        if let Some(tool) = crate::git_difftool_name(&app.session.preferences.external_merge_tool) {
-                                            args.extend(["--tool", tool]);
-                                        }
-                                        args.extend(["--", &path]);
-                                        app.action("External merge", &args);
                                     }
                                 }),
                                 false,
@@ -9428,16 +9493,6 @@ impl App {
                                     let Some(edit) = &app.merge else {
                                         return;
                                     };
-                                    if edit.text.lines().any(|line| {
-                                        line.starts_with("<<<<<<< ")
-                                            || line == "======="
-                                            || line.starts_with(">>>>>>> ")
-                                            || line.starts_with("||||||| ")
-                                    }) {
-                                        app.notice = "Conflict markers remain in the result".into();
-                                        app.error = true;
-                                        return;
-                                    }
                                     let path = edit.path.clone();
                                     match edit.save(&app.repo.root) {
                                         Ok(()) => {
@@ -11369,10 +11424,6 @@ impl Render for App {
                 ))
             })
     }
-}
-
-fn is_staged(file: &git::File) -> bool {
-    file.index != ' ' && file.index != '?'
 }
 
 fn identicon_avatar(seed: &str, size_px: f32, circular: bool) -> Div {

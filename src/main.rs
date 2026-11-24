@@ -1446,6 +1446,7 @@ impl App {
             pull_target: pull_target.clone(),
             pull_upstream: pull_upstream.clone(),
         });
+        let protect_staging = label.starts_with("Stage ") || label.starts_with("Unstage ");
         std::thread::spawn(move || {
             let result = (|| {
                 if existing_repo && !git::is_own_git_repo_root(&path) {
@@ -1515,6 +1516,11 @@ impl App {
                     String::new()
                 } else {
                     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    if protect_staging {
+                        let paths = args.iter().position(|arg| *arg == "--")
+                            .map_or(&[][..], |separator| &args[separator + 1..]);
+                        git::guard_staging_conflicts(&path, paths)?;
+                    }
                     if matches!(args.first(), Some(&("fetch" | "pull" | "push" | "submodule"))) {
                         git::run_network_action(&path, &args)?
                     } else if history_action {
@@ -3067,8 +3073,7 @@ impl App {
                             }
                             let operation_started = self.repo.pending_operation.is_none()
                                 && repo.pending_operation.is_some();
-                            let conflicts_started = !self.repo.files.iter().any(git::File::is_conflicted)
-                                && repo.files.iter().any(git::File::is_conflicted);
+                            let conflicts_started = !self.repo.has_conflicts() && repo.has_conflicts();
                             self.repo = repo;
                         self.last_repo_fingerprint = None;
                         self.bg_sync_rx = None;
@@ -3816,6 +3821,11 @@ impl App {
 
     pub(crate) fn stage_all_changes_with_empty_dirs(&mut self) {
         if !self.real() || self.task.is_some() {
+            return;
+        }
+        if self.repo.has_conflicts() {
+            self.notice = "Resolve the conflicted files before staging all changes.".into();
+            self.error = true;
             return;
         }
         let empty_dirs: Vec<String> = self

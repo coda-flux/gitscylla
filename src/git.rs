@@ -80,9 +80,20 @@ fn pending_operation(root: &str) -> Option<PendingOperation> {
 
 impl File {
     pub fn is_conflicted(&self) -> bool {
-        self.index == 'U'
-            || self.work == 'U'
-            || matches!((self.index, self.work), ('A', 'A') | ('D', 'D'))
+        Self::unmerged_status(self.index as u8, self.work as u8)
+    }
+
+    fn unmerged_status(index: u8, work: u8) -> bool {
+        matches!((index, work),
+            (b'D', b'D' | b'U') | (b'A', b'U' | b'A') | (b'U', b'D' | b'A' | b'U'))
+    }
+
+    pub fn is_staged(&self) -> bool {
+        !self.is_conflicted() && !matches!(self.index, ' ' | '?')
+    }
+
+    pub fn is_unstaged(&self) -> bool {
+        !self.is_conflicted() && (self.work != ' ' || self.index == '?')
     }
 }
 
@@ -107,12 +118,17 @@ pub struct Repo {
     pub is_bisecting: bool,
     pub files: Vec<File>,
     pub non_utf8_changes: usize,
+    pub non_utf8_conflicts: usize,
 }
 
 impl Repo {
     pub fn stash_id(&self, selector: &str) -> Option<&str> {
         let index: usize = selector.strip_prefix("stash@{")?.strip_suffix('}')?.parse().ok()?;
         self.stash_ids.get(index).map(String::as_str)
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        self.non_utf8_conflicts > 0 || self.files.iter().any(File::is_conflicted)
     }
 
     pub fn change_count(&self) -> usize {
@@ -196,6 +212,25 @@ impl ConflictEdit {
         use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
         if root != self.root || Self::stages(root, &self.path)? != self.stages {
             return Err("The conflict changed. Reopen the merge editor.".into());
+        }
+        let (attribute, _) = git_bytes(root, &[
+            "check-attr", "-z", "conflict-marker-size", "--", &self.path,
+        ])?;
+        let size = attribute.split(|&byte| byte == 0).nth(2)
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&size| size > 0)
+            .unwrap_or(7);
+        if self.text.lines().any(|line| {
+            let line = line.trim_end();
+            let Some(marker @ (b'<' | b'=' | b'>' | b'|')) = line.bytes().next() else {
+                return false;
+            };
+            let count = line.bytes().take_while(|&byte| byte == marker).count();
+            (count == size || count == 7)
+                && (count == line.len() || (marker != b'=' && line.as_bytes()[count] == b' '))
+        }) {
+            return Err("Conflict markers remain in the result".into());
         }
         let full = Path::new(root).canonicalize().map_err(|e| e.to_string())?.join(&self.path);
         let mut options = std::fs::OpenOptions::new();
@@ -1054,7 +1089,7 @@ pub fn repo_summary(path: &str) -> RepoSummary {
     let branch = current_branch(path).unwrap_or_else(|| "HEAD".into());
     let wip_count = git_bytes(path, &["status", "--porcelain=v1", "-z", "-uall"])
         .map(|(status, _)| {
-            let (files, non_utf8_changes) = parse_worktree_status(&status);
+            let (files, non_utf8_changes, _) = parse_worktree_status(&status);
             files.len() + non_utf8_changes
         })
         .unwrap_or(0);
@@ -1729,6 +1764,16 @@ fn network_command(path: &str, args: &[&str], config: &[&str]) -> Result<Command
 pub fn run_network_action(path: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = network_command(path, args, &[])?;
     network_output(path, args, &mut cmd)
+}
+
+pub fn guard_staging_conflicts(root: &str, paths: &[&str]) -> Result<(), String> {
+    let mut args = vec!["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--"];
+    args.extend_from_slice(paths);
+    let (entries, _) = git_bytes(root, &args)?;
+    if !entries.is_empty() {
+        return Err("Resolve the affected files in Conflicted Files before staging or unstaging.".into());
+    }
+    Ok(())
 }
 
 pub fn run(path: &str, args: &[&str]) -> Result<String, String> {
@@ -3058,10 +3103,11 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
     Ok((commits, has_more))
 }
 
-fn parse_worktree_status(status: &[u8]) -> (Vec<File>, usize) {
+fn parse_worktree_status(status: &[u8]) -> (Vec<File>, usize, usize) {
     let mut entries = status.split(|byte| *byte == 0);
     let mut files = vec![];
     let mut non_utf8_changes = 0;
+    let mut non_utf8_conflicts = 0;
     while let Some(entry) = entries.next() {
         let [index, work, b' ', path @ ..] = entry else {
             continue;
@@ -3078,9 +3124,10 @@ fn parse_worktree_status(status: &[u8]) -> (Vec<File>, usize) {
             });
         } else {
             non_utf8_changes += 1;
+            non_utf8_conflicts += usize::from(File::unmerged_status(*index, *work));
         }
     }
-    (files, non_utf8_changes)
+    (files, non_utf8_changes, non_utf8_conflicts)
 }
 
 pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
@@ -3090,7 +3137,7 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
     // File actions use a single literal path. Show both sides of a rename
     // so the staged deletion can be reviewed and unstaged independently.
     let (status, _) = git_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none"])?;
-    let (mut files, non_utf8_changes) = parse_worktree_status(&status);
+    let (mut files, non_utf8_changes, non_utf8_conflicts) = parse_worktree_status(&status);
     let ignored_files = load_ignored_files(&root);
     for empty_dir in find_empty_untracked_dirs(&root, &ignored_files) {
         if !files.iter().any(|f| f.path == empty_dir) {
@@ -3117,6 +3164,7 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
         has_more_commits,
         files,
         non_utf8_changes,
+        non_utf8_conflicts,
         branches: lines(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])?,
         remote_branches: lines(&["for-each-ref", "--format=%(refname:lstrip=2)%09%(symref)", "refs/remotes"])?
             .into_iter()
@@ -3195,6 +3243,22 @@ pub fn name(path: &str) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn unmerged_statuses_are_excluded_from_both_staging_lists() {
+        let (files, hidden, hidden_conflicts) =
+            parse_worktree_status(b"DD dd\0AU au\0UD ud\0UA ua\0DU du\0AA aa\0UU uu\0UU \xff\0MM both\0A  staged\0 M unstaged\0?? new\0");
+        assert_eq!((hidden, hidden_conflicts), (1, 1));
+        assert_eq!(files.iter().filter(|file| file.is_conflicted()).count(), 7);
+        assert_eq!(
+            files.iter().filter(|file| file.is_staged()).map(|file| file.path.as_str()).collect::<Vec<_>>(),
+            ["both", "staged"]
+        );
+        assert_eq!(
+            files.iter().filter(|file| file.is_unstaged()).map(|file| file.path.as_str()).collect::<Vec<_>>(),
+            ["both", "unstaged", "new"]
+        );
+    }
+
+    #[test]
     fn protects_conflicts_and_handles_literal_search_paths() {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path().to_str().unwrap();
@@ -3215,7 +3279,16 @@ mod tests {
         commit("-main");
         assert_eq!(grep_files(root, "-main").unwrap(), [(path.to_string(), 1, "-main".to_string())]);
         assert!(run(root, &["merge", "other"]).is_err());
+        assert!(guard_staging_conflicts(root, &[]).is_err());
+        assert!(guard_staging_conflicts(root, &["."]).is_err());
+        assert!(guard_staging_conflicts(root, &[path]).is_err());
+        assert!(guard_staging_conflicts(root, &["unrelated"]).is_ok());
         let mut edit = ConflictEdit::open(root, path.to_owned()).unwrap();
+        std::fs::write(repo.path().join(".gitattributes"), "* conflict-marker-size=10\n").unwrap();
+        for markers in ["<<<<<<<\nleft\n=======\nright\n>>>>>>>", "<<<<<<<<<< HEAD\nleft\n==========\nright\n>>>>>>>>>> other"] {
+            edit.text = markers.into();
+            assert_eq!(edit.save(root).unwrap_err(), "Conflict markers remain in the result");
+        }
         edit.text = "resolved".into();
         std::fs::write(&file, "changed elsewhere").unwrap();
         assert!(edit.save(root).is_err());
