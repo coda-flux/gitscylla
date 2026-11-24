@@ -768,6 +768,103 @@ where
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SavedWindowState {
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+fn default_window_state() -> SavedWindowState {
+    SavedWindowState::Windowed
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct SavedWindowBounds {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    #[serde(default = "default_window_state")]
+    state: SavedWindowState,
+}
+
+impl SavedWindowBounds {
+    fn from_window_bounds(wb: WindowBounds) -> Option<Self> {
+        let (state, b) = match wb {
+            WindowBounds::Windowed(b) => (SavedWindowState::Windowed, b),
+            WindowBounds::Maximized(b) => (SavedWindowState::Maximized, b),
+            WindowBounds::Fullscreen(b) => (SavedWindowState::Fullscreen, b),
+        };
+        let x = f32::from(b.origin.x);
+        let y = f32::from(b.origin.y);
+        let width = f32::from(b.size.width);
+        let height = f32::from(b.size.height);
+        if !x.is_finite()
+            || !y.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width < 100.0
+            || height < 100.0
+        {
+            return None;
+        }
+        Some(Self {
+            x,
+            y,
+            width,
+            height,
+            state,
+        })
+    }
+
+    fn clamped_bounds(&self) -> Bounds<gpui::Pixels> {
+        Bounds::new(
+            point(px(self.x), px(self.y)),
+            size(px(self.width.max(1000.0)), px(self.height.max(650.0))),
+        )
+    }
+
+    fn intersects_any_display(&self, display_bounds: &[Bounds<gpui::Pixels>]) -> bool {
+        if display_bounds.is_empty() {
+            return true;
+        }
+        let b = self.clamped_bounds();
+        let left = f32::from(b.origin.x);
+        let top = f32::from(b.origin.y);
+        let right = left + f32::from(b.size.width);
+        let bottom = top + f32::from(b.size.height);
+        display_bounds.iter().any(|d| {
+            let dl = f32::from(d.origin.x);
+            let dt = f32::from(d.origin.y);
+            let dr = dl + f32::from(d.size.width);
+            let db = dt + f32::from(d.size.height);
+            let overlap_w = (right.min(dr) - left.max(dl)).max(0.0);
+            let overlap_h = (bottom.min(db) - top.max(dt)).max(0.0);
+            overlap_w >= 80.0 && overlap_h >= 60.0
+        })
+    }
+
+    fn to_window_bounds(&self, cx: &gpui::App) -> WindowBounds {
+        let displays: Vec<Bounds<gpui::Pixels>> = cx.displays().into_iter().map(|d| d.bounds()).collect();
+        let bounds = if self.intersects_any_display(&displays) {
+            self.clamped_bounds()
+        } else {
+            Bounds::centered(
+                None,
+                size(px(self.width.max(1000.0)), px(self.height.max(650.0))),
+                cx,
+            )
+        };
+        match self.state {
+            SavedWindowState::Windowed => WindowBounds::Windowed(bounds),
+            SavedWindowState::Maximized => WindowBounds::Maximized(bounds),
+            SavedWindowState::Fullscreen => WindowBounds::Fullscreen(bounds),
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Session {
     paths: Vec<String>,
@@ -788,6 +885,8 @@ struct Session {
     pull_mode: PullMode,
     #[serde(default)]
     preferences: Preferences,
+    #[serde(default)]
+    window_bounds: Option<SavedWindowBounds>,
 }
 #[derive(Clone, Debug)]
 struct RetryContext {
@@ -1309,6 +1408,15 @@ impl App {
     fn real(&self) -> bool {
         !self.repo.root.is_empty()
     }
+    fn capture_window_bounds(&mut self, window: &gpui::Window) {
+        if self.shot.is_some() {
+            return;
+        }
+        if let Some(saved) = SavedWindowBounds::from_window_bounds(window.window_bounds()) {
+            self.session.window_bounds = Some(saved);
+        }
+    }
+
     fn save(&self) {
         let _ = std::fs::write(
             session_file_path(),
@@ -5335,12 +5443,23 @@ fn main() {
     Application::new()
         .with_assets(icons::IconAssets)
         .run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(1470.), px(923.)), cx);
         let screenshot = shot.is_some();
+        let initial_bounds = if screenshot {
+            WindowBounds::Windowed(Bounds::centered(None, size(px(1470.), px(923.)), cx))
+        } else {
+            std::fs::read_to_string(session_file_path())
+                .ok()
+                .and_then(|text| serde_json::from_str::<Session>(&text).ok())
+                .and_then(|session| session.window_bounds)
+                .map(|saved| saved.to_window_bounds(cx))
+                .unwrap_or_else(|| {
+                    WindowBounds::Windowed(Bounds::centered(None, size(px(1470.), px(923.)), cx))
+                })
+        };
         let handle = cx
             .open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(initial_bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some("GitScylla".into()),
                         appears_transparent: true,
@@ -5351,14 +5470,41 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
-                    cx.new(|cx| {
+                    let entity = cx.new(|cx| {
                         let app = App::new(cx, shot, shot_diff);
                         app.focus.focus(window);
+                        if !screenshot {
+                            cx.observe_window_bounds(window, |app, window, _| {
+                                app.capture_window_bounds(window);
+                            })
+                            .detach();
+                        }
                         app
-                    })
+                    });
+                    if !screenshot {
+                        let close_entity = entity.clone();
+                        window.on_window_should_close(cx, move |window, cx| {
+                            let _ = close_entity.update(cx, |app, _| {
+                                app.capture_window_bounds(window);
+                                app.save();
+                            });
+                            true
+                        });
+                    }
+                    entity
                 },
             )
             .expect("open GitScylla window");
+        if !screenshot {
+            cx.on_app_quit(move |cx| {
+                let _ = handle.update(cx, |app, window, _| {
+                    app.capture_window_bounds(window);
+                    app.save();
+                });
+                async {}
+            })
+            .detach();
+        }
         cx.on_window_closed(|cx| {
             if !cx.windows().iter().any(|window| window.downcast::<App>().is_some()) {
                 cx.quit();
@@ -5513,5 +5659,32 @@ mod app_tests {
         assert_eq!(clone_repo_folder_name("git@github.com:org/project.git"), "project");
         assert_eq!(clone_repo_folder_name("/tmp/local-repo/"), "local-repo");
         assert_eq!(clone_repo_folder_name(""), "repository");
+    }
+
+    #[test]
+    fn saves_and_validates_window_bounds() {
+        let wb = WindowBounds::Windowed(Bounds::new(
+            point(px(120.), px(80.)),
+            size(px(1280.), px(820.)),
+        ));
+        let saved = SavedWindowBounds::from_window_bounds(wb).unwrap();
+        let json = serde_json::to_string(&saved).unwrap();
+        let roundtrip: SavedWindowBounds = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, saved);
+        let display = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
+        assert!(roundtrip.intersects_any_display(&[display]));
+        let offscreen = SavedWindowBounds {
+            x: 4000.0,
+            y: 2000.0,
+            width: 1200.0,
+            height: 800.0,
+            state: SavedWindowState::Windowed,
+        };
+        assert!(!offscreen.intersects_any_display(&[display]));
+        assert!(SavedWindowBounds::from_window_bounds(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(20.), px(20.)),
+        )))
+        .is_none());
     }
 }
