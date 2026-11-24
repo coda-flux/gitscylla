@@ -4620,7 +4620,7 @@ impl App {
         self.spawn_ai_with_status(
             &format!("Explaining commit {short}…"),
             move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
-            move |app, res, _cx| match res {
+            move |app, res, cx| match res {
                 Ok(raw) => {
                     let (summary, body) = ai::parse_tagged_response(&raw);
                     let formatted = if body.is_empty() {
@@ -4631,7 +4631,12 @@ impl App {
                         format!("{summary}\n\n{body}")
                     };
                     app.finish_ai_generation(&format!("Explained commit {short}"), None);
-                    app.dialog("Details", &formatted);
+                    let title = format!("Commit explanation · {short}");
+                    review::with_workspace_fallback(
+                        review::show(&title, &formatted, cx),
+                        &formatted,
+                        |text| app.dialog("Details", text),
+                    );
                 }
                 Err(err) => {
                     app.finish_ai_generation(&format!("Could not explain commit {short}"), Some(err));
