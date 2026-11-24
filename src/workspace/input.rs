@@ -442,6 +442,7 @@ impl App {
             | self.diff_line_menu.take().is_some()
             | self.toolbar_prompt.take().is_some()
             | self.hovered_tab.take().is_some()
+            | self.hovered_ref_commit.take().is_some()
             | self.hovered_commit.take().is_some()
             | std::mem::take(&mut self.actions_open)
             | std::mem::take(&mut self.branch_menu_open)

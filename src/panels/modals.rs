@@ -995,7 +995,9 @@ impl App {
         let mr_pipeline = mr
             .sha
             .as_ref()
-            .and_then(|sha| self.gitlab_pipelines_by_sha.get(sha).cloned());
+            .and_then(|sha| self.gitlab_pipelines_by_sha.get(sha))
+            .and_then(|list| list.first())
+            .cloned();
         let status_color = match status_text {
             "Ready to merge" => GREEN,
             "Draft" | "Checking…" | "Pipeline running" => 0xe0b25c,

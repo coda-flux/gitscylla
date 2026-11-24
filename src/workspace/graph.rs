@@ -35,6 +35,8 @@ impl App {
         let show_author = self.session.preferences.show_col_author;
         let show_date = self.session.preferences.show_col_date;
         let show_sha = self.session.preferences.show_col_sha;
+        let show_pipeline = !self.gitlab_pipelines_by_sha.is_empty();
+        const PIPELINE_COL_W: f32 = 96.0;
         let visible_cols: Vec<crate::GraphColumn> =
             crate::normalized_graph_columns(&self.session.preferences.graph_col_order)
                 .into_iter()
@@ -139,6 +141,20 @@ impl App {
                     cx,
                 ));
             }
+        }
+        if show_pipeline {
+            title = title.child(
+                div()
+                    .w(px(PIPELINE_COL_W))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .pl_2()
+                    .border_l_1()
+                    .border_color(rgb(0x282d36))
+                    .child("PIPELINE"),
+            );
         }
         let title = title.child(
             simple("graph-cols-toggle", "", cx, |app| {
@@ -373,6 +389,16 @@ impl App {
                                     }
                                 }
                             }
+                            if show_pipeline {
+                                wip_row = wip_row.child(
+                                    div()
+                                        .w(px(PIPELINE_COL_W))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .border_l_1()
+                                        .border_color(rgb(0x282d36)),
+                                );
+                            }
                             out.push(wip_row.into_any_element());
                         }
                         GraphListItem::EmptyRepo => {
@@ -534,6 +560,16 @@ impl App {
                                     }
                                 }
                             }
+                            if show_pipeline {
+                                stash_row = stash_row.child(
+                                    div()
+                                        .w(px(PIPELINE_COL_W))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .border_l_1()
+                                        .border_color(rgb(0x282d36)),
+                                );
+                            }
                             out.push(stash_row.into_any_element());
                         }
                         GraphListItem::Commit(index) => {
@@ -557,7 +593,7 @@ impl App {
                             if app.hide_tags_in_graph {
                                 ref_pills.retain(|p| p.kind != RefPillKind::Tag);
                             }
-                            let extra_refs = ref_pills.len().saturating_sub(2);
+                            let extra_refs = ref_pills.len().saturating_sub(1);
                             let has_refs = !ref_pills.is_empty();
                             let is_node_hovered =
                                 matches!(app.hovered_commit, Some((i, _, _)) if i == index);
@@ -814,22 +850,76 @@ impl App {
                         } else {
                             String::new()
                         };
+                        let ref_cell_bounds = std::rc::Rc::new(std::cell::Cell::new((0.0_f32, 0.0_f32)));
+                        let ref_bounds_measure = ref_cell_bounds.clone();
+                        let ref_bounds_hover = ref_cell_bounds.clone();
+                        let ref_bounds_move = ref_cell_bounds.clone();
                         let mut ref_cell_opt = Some(
                             row()
+                                .id(("ref-cell", index))
+                                .relative()
                                 .w(px(ref_w + 3.))
+                                .h_full()
                                 .flex_shrink_0()
                                 .pl_2()
                                 .gap_1()
                                 .overflow_hidden()
+                                .when(extra_refs > 0, |cell| {
+                                    cell.child(
+                                        gpui::canvas(
+                                            move |bounds, _, _| {
+                                                ref_bounds_measure.set((
+                                                    f32::from(bounds.origin.x) + 8.,
+                                                    f32::from(bounds.origin.y + bounds.size.height),
+                                                ));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                                        if *hovered {
+                                            let (bx, by) = ref_bounds_hover.get();
+                                            if bx > 0. || by > 0. {
+                                                app.hovered_ref_commit = Some((index, bx, by));
+                                                cx.notify();
+                                            }
+                                        } else if !app.hovered_ref_popover && app.ref_menu.is_none() {
+                                            if matches!(app.hovered_ref_commit, Some((i, _, _)) if i == index) {
+                                                app.hovered_ref_commit = None;
+                                                cx.notify();
+                                            }
+                                        }
+                                    }))
+                                    .on_mouse_move(cx.listener(
+                                        move |app, ev: &gpui::MouseMoveEvent, _, cx| {
+                                            let (bx, by) = ref_bounds_move.get();
+                                            let (x, y) = if bx > 0. || by > 0. {
+                                                (bx, by)
+                                            } else {
+                                                (f32::from(ev.position.x), f32::from(ev.position.y) + 12.)
+                                            };
+                                            let changed = !matches!(
+                                                app.hovered_ref_commit,
+                                                Some((i, _, _)) if i == index
+                                            );
+                                            if changed {
+                                                app.hovered_ref_commit = Some((index, x, y));
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                })
                                 .when(has_refs, |cell| {
-                                    cell.children(ref_pills.into_iter().take(2).enumerate().map(
+                                    cell.children(ref_pills.into_iter().take(1).enumerate().map(
                                         |(pill_idx, pill)| {
                                             let kind = pill.kind;
                                             let name = pill.name;
-                                            let (bg, fg, prefix) = match kind {
-                                                RefPillKind::Head => (0x245f6c, 0xf4ffff, "✓ "),
-                                                RefPillKind::Tag => (0x5c4820, 0xffe39e, ""),
-                                                RefPillKind::Branch => (0x2b3b52, 0xd0e2ff, ""),
+                                            let (bg, hover_bg, hover_border, fg, prefix) = match kind {
+                                                RefPillKind::Head => (0x245f6c, 0x2e7585, TEAL, 0xf4ffff, "✓ "),
+                                                RefPillKind::Tag => (0x5c4820, 0x765c29, 0xffe39e, 0xffe39e, ""),
+                                                RefPillKind::Branch => (0x2b3b52, 0x394f6e, 0x7fb4ff, 0xd0e2ff, ""),
                                             };
                                             let track = if matches!(
                                                 kind,
@@ -882,6 +972,7 @@ impl App {
                                                 } else {
                                                     bg
                                                 }))
+                                                .hover(move |s| s.bg(rgb(hover_bg)).border_color(rgb(hover_border)))
                                                 .px_1p5()
                                                 .py(px(1.))
                                                 .rounded_sm()
@@ -1029,10 +1120,11 @@ impl App {
                                     .get(index.saturating_sub(1))
                                     .is_some_and(|prev| prev.date != commit.date));
                         let mut rail_opt = Some(rail);
-                        let commit_pipeline = app
+                        let commit_pipelines: Vec<gitlab::GitLabPipeline> = app
                             .gitlab_pipelines_by_sha
                             .get(&commit.id)
-                            .cloned();
+                            .cloned()
+                            .unwrap_or_default();
                         let mut msg_cell_opt = Some(
                             row()
                                 .flex_1()
@@ -1044,30 +1136,6 @@ impl App {
                                 .border_l_1()
                                 .border_color(rgb(0x282d36))
                                 .overflow_hidden()
-                                .when_some(commit_pipeline, |r, pipeline| {
-                                    let (sym, status_lbl, fg, bg) = pipeline.status_display();
-                                    r.child(
-                                        div()
-                                            .id(("commit-pipeline", index))
-                                            .flex_shrink_0()
-                                            .px_1()
-                                            .py(px(1.))
-                                            .rounded_sm()
-                                            .bg(rgb(bg))
-                                            .text_size(px(10.))
-                                            .text_color(rgb(fg))
-                                            .cursor_pointer()
-                                            .child(format!("{sym} {status_lbl}"))
-                                            .on_mouse_down(
-                                                gpui::MouseButton::Left,
-                                                cx.listener(move |app, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    app.open_gitlab_pipeline(pipeline.clone());
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                    )
-                                })
                                 .child(
                                     label(
                                         commit.subject.clone(),
@@ -1190,6 +1258,57 @@ impl App {
                                     );
                                 }
                             }
+                        }
+                        if show_pipeline {
+                            let multi = commit_pipelines.len() > 1;
+                            let extra_pipes = commit_pipelines.len().saturating_sub(3);
+                            let pipe_cell = row()
+                                .w(px(PIPELINE_COL_W))
+                                .h_full()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .gap_1()
+                                .items_center()
+                                .border_l_1()
+                                .border_color(rgb(0x282d36))
+                                .overflow_hidden()
+                                .children(commit_pipelines.into_iter().take(3).enumerate().map(
+                                    |(pi, pipeline)| {
+                                        let (sym, status_lbl, fg, bg) = pipeline.status_display();
+                                        let text = if multi {
+                                            sym.to_string()
+                                        } else {
+                                            format!("{sym} {status_lbl}")
+                                        };
+                                        div()
+                                            .id(("commit-pipeline", index * 4 + pi))
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded_sm()
+                                            .bg(rgb(bg))
+                                            .text_size(px(10.))
+                                            .text_color(rgb(fg))
+                                            .cursor_pointer()
+                                            .child(text)
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    app.open_gitlab_pipeline(pipeline.clone());
+                                                    cx.notify();
+                                                }),
+                                            )
+                                    },
+                                ))
+                                .when(extra_pipes > 0, |r| {
+                                    r.child(
+                                        label(format!("+{extra_pipes}"), MUTED)
+                                            .text_size(px(10.))
+                                            .flex_shrink_0(),
+                                    )
+                                });
+                            commit_row = commit_row.child(pipe_cell);
                         }
                         out.push(commit_row.into_any_element());
                         }

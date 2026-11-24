@@ -1178,6 +1178,8 @@ struct App {
     diff_line_menu: Option<DiffLineContextMenu>,
     hovered_tab: Option<(HoveredTab, f32)>,
     hovered_commit: Option<(usize, f32, f32)>,
+    hovered_ref_commit: Option<(usize, f32, f32)>,
+    hovered_ref_popover: bool,
     #[allow(dead_code)]
     hovered_wip_file: Option<(bool, String)>,
     hovered_diff_line: Option<(usize, bool)>,
@@ -1247,7 +1249,7 @@ struct App {
     gitlab_mrs_bg_rx: Option<mpsc::Receiver<(String, Result<Vec<gitlab::GitLabMergeRequest>, String>)>>,
     gitlab_mr_viewer: Option<GitLabMrViewerState>,
     gitlab_mr_detail_rx: Option<mpsc::Receiver<(u64, u64, Result<gitlab::GitLabMrDetail, String>)>>,
-    gitlab_pipelines_by_sha: HashMap<String, gitlab::GitLabPipeline>,
+    gitlab_pipelines_by_sha: HashMap<String, Vec<gitlab::GitLabPipeline>>,
     gitlab_pipelines_bg_rx:
         Option<mpsc::Receiver<(String, Result<Vec<gitlab::GitLabPipeline>, String>)>>,
     gitlab_pipeline_viewer: Option<GitLabPipelineViewerState>,
@@ -1470,6 +1472,8 @@ impl App {
             diff_line_menu: None,
             hovered_tab: None,
             hovered_commit: None,
+            hovered_ref_commit: None,
+            hovered_ref_popover: false,
             hovered_wip_file: None,
             hovered_diff_line: None,
             hovered_diff_line_btn: None,
@@ -3281,11 +3285,11 @@ impl App {
                     gitlab_changed = true;
                     if root == self.repo.root {
                         if let Ok(pipelines) = res {
-                            let mut by_sha: HashMap<String, gitlab::GitLabPipeline> =
+                            let mut by_sha: HashMap<String, Vec<gitlab::GitLabPipeline>> =
                                 HashMap::new();
                             for p in pipelines {
                                 if !p.sha.is_empty() {
-                                    by_sha.entry(p.sha.clone()).or_insert(p);
+                                    by_sha.entry(p.sha.clone()).or_default().push(p);
                                 }
                             }
                             self.gitlab_pipelines_by_sha = by_sha;

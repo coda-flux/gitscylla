@@ -1919,6 +1919,217 @@ impl Render for App {
                         ),
                 )
             })
+            .when_some(
+                if self.dialog.is_none()
+                    && self.commit_menu.is_none()
+                    && self.file_menu.is_none()
+                    && self.tab_menu.is_none()
+                    && !self.actions_open
+                    && !self.branch_menu_open
+                    && !self.pull_menu_open
+                    && !self.palette_open
+                    && !self.settings
+                    && self.file.is_empty()
+                {
+                    self.hovered_ref_commit
+                        .and_then(|(idx, hx, hy)| {
+                            self.repo.commits.get(idx).map(|c| {
+                                let (mut pills, _) = parse_ref_pills(&c.refs);
+                                if self.hide_tags_in_graph {
+                                    pills.retain(|p| p.kind != RefPillKind::Tag);
+                                }
+                                (idx, pills, hx, hy)
+                            })
+                        })
+                        .filter(|(_, pills, _, _)| pills.len() > 1)
+                } else {
+                    None
+                },
+                |root, (commit_idx, pills, hx, hy)| {
+                    let win_h = f32::from(window.viewport_size().height);
+                    let extra_pills: Vec<RefPill> = pills.into_iter().skip(1).collect();
+                    let est_h = (extra_pills.len() as f32 * 22. + 4.).min(320.);
+                    let left = hx.clamp(8., (win_w - 220.).max(8.));
+                    let top = hy.clamp(60., (win_h - est_h - 8.).max(60.));
+                    root.child(
+                        column()
+                            .id("ref-hover-stack")
+                            .occlude()
+                            .absolute()
+                            .left(px(left))
+                            .top(px(top))
+                            .gap(px(2.))
+                            .items_start()
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
+                                app.hovered_ref_popover = *hovered;
+                                if !*hovered && app.ref_menu.is_none() {
+                                    app.hovered_ref_commit = None;
+                                }
+                                cx.notify();
+                            }))
+                            .children(extra_pills.into_iter().enumerate().map(|(pi, pill)| {
+                                let kind = pill.kind;
+                                let name = pill.name;
+                                let (bg, hover_bg, hover_border, fg, prefix) = match kind {
+                                    RefPillKind::Head => (0x245f6c, 0x2e7585, TEAL, 0xf4ffff, "✓ "),
+                                    RefPillKind::Tag => (0x5c4820, 0x765c29, 0xffe39e, 0xffe39e, ""),
+                                    RefPillKind::Branch => (0x2b3b52, 0x394f6e, 0x7fb4ff, 0xd0e2ff, ""),
+                                };
+                                let track = if matches!(kind, RefPillKind::Head | RefPillKind::Branch) {
+                                    self.repo.ahead_behind.get(&name).map(|(a, b)| match (*a, *b) {
+                                        (a, 0) => format!(" ↑{a}"),
+                                        (0, b) => format!(" ↓{b}"),
+                                        (a, b) => format!(" ↑{a} ↓{b}"),
+                                    })
+                                } else {
+                                    None
+                                };
+                                let is_remote = kind == RefPillKind::Branch
+                                    && !pill.has_local
+                                    && (pill.has_remote
+                                        || self.repo.remote_branches.contains(&name));
+                                let mr_match = if matches!(
+                                    kind,
+                                    RefPillKind::Head | RefPillKind::Branch
+                                ) && !self.gitlab_mrs.is_empty()
+                                {
+                                    let bare = name
+                                        .split_once('/')
+                                        .filter(|(r, _)| {
+                                            self.repo
+                                                .remotes
+                                                .iter()
+                                                .any(|rem| rem.split_whitespace().next() == Some(*r))
+                                        })
+                                        .map(|(_, b)| b)
+                                        .unwrap_or(name.as_str());
+                                    self.gitlab_mrs
+                                        .iter()
+                                        .find(|m| m.source_branch == bare)
+                                        .cloned()
+                                } else {
+                                    None
+                                };
+                                let name_rclick = name.clone();
+                                let name_dbl = name.clone();
+                                row()
+                                    .id(("ref-pop-pill", commit_idx * 32 + pi))
+                                    .flex_shrink_0()
+                                    .gap(px(3.))
+                                    .items_center()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded_sm()
+                                    .bg(rgb(bg))
+                                    .border_1()
+                                    .border_color(rgb(0x3a4559))
+                                    .hover(move |s| s.bg(rgb(hover_bg)).border_color(rgb(hover_border)))
+                                    .shadow_md()
+                                    .text_size(px(11.))
+                                    .cursor_pointer()
+                                    .when(kind == RefPillKind::Tag, |p| {
+                                        p.child(icons::icon("icons/tag.svg", 10., fg))
+                                    })
+                                    .child(
+                                        label(
+                                            format!("{prefix}{name}{}", track.as_deref().unwrap_or("")),
+                                            fg,
+                                        )
+                                        .whitespace_nowrap(),
+                                    )
+                                    .when(pill.has_local, |p| {
+                                        p.child(icons::icon("icons/laptop.svg", 10., fg))
+                                    })
+                                    .when(pill.has_remote, |p| {
+                                        p.child(icons::icon("icons/cloud.svg", 10., fg))
+                                    })
+                                    .when_some(mr_match, |p, mr| {
+                                        let iid = mr.iid;
+                                        p.child(
+                                            div()
+                                                .id(("ref-pop-mr", commit_idx * 32 + pi))
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(rgb(0x284b3a))
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(0xd8f5dc))
+                                                .child(format!("!{iid}"))
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    cx.listener(move |app, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        app.hovered_ref_commit = None;
+                                                        app.hovered_ref_popover = false;
+                                                        app.open_gitlab_mr(mr.clone());
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        )
+                                    })
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Right,
+                                        cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            app.commit_menu = None;
+                                            app.file_menu = None;
+                                            let menu_kind = match kind {
+                                                RefPillKind::Tag => "Tag actions",
+                                                RefPillKind::Branch if is_remote => {
+                                                    "Remote branch actions"
+                                                }
+                                                RefPillKind::Head | RefPillKind::Branch => {
+                                                    "Branch actions"
+                                                }
+                                            };
+                                            app.ref_menu = Some(RefContextMenu {
+                                                kind: menu_kind,
+                                                value: name_rclick.clone(),
+                                                x: f32::from(event.position.x),
+                                                y: f32::from(event.position.y) + 6.,
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                                            if event.click_count >= 2 {
+                                                cx.stop_propagation();
+                                                app.hovered_ref_commit = None;
+                                                app.hovered_ref_popover = false;
+                                                match kind {
+                                                    RefPillKind::Tag => {
+                                                        let tag_ref = format!("refs/tags/{name_dbl}");
+                                                        app.action(
+                                                            "Checkout tag",
+                                                            &["switch", "--detach", "--", &tag_ref],
+                                                        );
+                                                    }
+                                                    RefPillKind::Branch if is_remote => {
+                                                        app.checkout_remote_branch(&name_dbl);
+                                                    }
+                                                    RefPillKind::Branch => {
+                                                        app.action(
+                                                            "Checkout",
+                                                            &["switch", "--", &name_dbl],
+                                                        );
+                                                    }
+                                                    RefPillKind::Head => {}
+                                                }
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                            })),
+                    )
+                },
+            )
             .when_some(self.ref_menu.clone(), |root, menu| {
                 let win_h = f32::from(window.viewport_size().height);
                 let left = menu.x.clamp(8., (win_w - 246.).max(8.));
@@ -1932,6 +2143,8 @@ impl Render for App {
                             gpui::MouseButton::Left,
                             cx.listener(|app, _, _, cx| {
                                 app.ref_menu = None;
+                                app.hovered_ref_commit = None;
+                                app.hovered_ref_popover = false;
                                 cx.notify();
                             }),
                         )
@@ -1939,6 +2152,8 @@ impl Render for App {
                             gpui::MouseButton::Right,
                             cx.listener(|app, _, _, cx| {
                                 app.ref_menu = None;
+                                app.hovered_ref_commit = None;
+                                app.hovered_ref_popover = false;
                                 cx.notify();
                             }),
                         )

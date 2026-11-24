@@ -1679,6 +1679,7 @@ impl App {
                                                         let mr_pipe_badge = mr.sha.as_ref().and_then(|sha| {
                                                             self.gitlab_pipelines_by_sha
                                                                 .get(sha)
+                                                                .and_then(|list| list.first())
                                                                 .map(|p| p.status_display())
                                                         });
                                                         let branch_summary = format!(
