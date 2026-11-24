@@ -171,20 +171,25 @@ fn default_date_col_w() -> f32 {
 fn default_sha_col_w() -> f32 {
     72.0
 }
+fn default_pipeline_col_w() -> f32 {
+    96.0
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum GraphColumn {
     Ref,
     Graph,
     Message,
+    Pipeline,
     Author,
     Date,
     Sha,
 }
 impl GraphColumn {
-    pub(crate) const DEFAULT_ORDER: [Self; 6] = [
+    pub(crate) const DEFAULT_ORDER: [Self; 7] = [
         Self::Ref,
         Self::Graph,
         Self::Message,
+        Self::Pipeline,
         Self::Author,
         Self::Date,
         Self::Sha,
@@ -194,6 +199,7 @@ impl GraphColumn {
             Self::Ref => "BRANCH / TAG",
             Self::Graph => "GRAPH",
             Self::Message => "COMMIT MESSAGE",
+            Self::Pipeline => "PIPELINE",
             Self::Author => "AUTHOR",
             Self::Date => "DATE",
             Self::Sha => "SHA",
@@ -204,6 +210,7 @@ impl GraphColumn {
             Self::Ref => "resize-col-ref",
             Self::Graph => "resize-col-graph",
             Self::Message => "resize-col-msg",
+            Self::Pipeline => "resize-col-pipeline",
             Self::Author => "resize-col-author",
             Self::Date => "resize-col-date",
             Self::Sha => "resize-col-sha",
@@ -214,6 +221,7 @@ impl GraphColumn {
             Self::Ref => "hdr-col-ref",
             Self::Graph => "hdr-col-graph",
             Self::Message => "hdr-col-msg",
+            Self::Pipeline => "hdr-col-pipeline",
             Self::Author => "hdr-col-author",
             Self::Date => "hdr-col-date",
             Self::Sha => "hdr-col-sha",
@@ -224,7 +232,7 @@ pub(crate) fn default_graph_col_order() -> Vec<GraphColumn> {
     GraphColumn::DEFAULT_ORDER.to_vec()
 }
 pub(crate) fn normalized_graph_columns(order: &[GraphColumn]) -> Vec<GraphColumn> {
-    let mut out = Vec::with_capacity(6);
+    let mut out = Vec::with_capacity(GraphColumn::DEFAULT_ORDER.len());
     for &c in order {
         if !out.contains(&c) {
             out.push(c);
@@ -673,6 +681,10 @@ pub(crate) struct Preferences {
     pub(crate) date_col_width: f32,
     #[serde(default = "default_sha_col_w")]
     pub(crate) sha_col_width: f32,
+    #[serde(default = "default_pipeline_col_w")]
+    pub(crate) pipeline_col_width: f32,
+    #[serde(default = "default_true")]
+    pub(crate) show_col_pipeline: bool,
     #[serde(default = "default_graph_col_order")]
     pub(crate) graph_col_order: Vec<GraphColumn>,
     #[serde(default = "default_prefs_sidebar_w")]
@@ -732,6 +744,8 @@ impl Default for Preferences {
             author_col_width: default_author_col_w(),
             date_col_width: default_date_col_w(),
             sha_col_width: default_sha_col_w(),
+            pipeline_col_width: default_pipeline_col_w(),
+            show_col_pipeline: true,
             graph_col_order: default_graph_col_order(),
             prefs_sidebar_width: default_prefs_sidebar_w(),
             commit_box_height: default_commit_box_h(),
@@ -6814,11 +6828,12 @@ mod app_tests {
     fn normalizes_graph_column_order_preserving_custom_positions() {
         let custom = vec![GraphColumn::Sha, GraphColumn::Message, GraphColumn::Sha];
         let norm = normalized_graph_columns(&custom);
-        assert_eq!(norm.len(), 6);
+        assert_eq!(norm.len(), 7);
         assert_eq!(norm[0], GraphColumn::Sha);
         assert_eq!(norm[1], GraphColumn::Message);
         assert!(norm.contains(&GraphColumn::Ref));
         assert!(norm.contains(&GraphColumn::Graph));
+        assert!(norm.contains(&GraphColumn::Pipeline));
         assert!(norm.contains(&GraphColumn::Author));
         assert!(norm.contains(&GraphColumn::Date));
     }

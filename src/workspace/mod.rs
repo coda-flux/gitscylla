@@ -1448,6 +1448,10 @@ impl Render for App {
                                 app.session.preferences.sha_col_width =
                                     (initial + delta).clamp(56., 160.);
                             }
+                            crate::GraphColumn::Pipeline => {
+                                app.session.preferences.pipeline_col_width =
+                                    (initial + delta).clamp(64., 240.);
+                            }
                             crate::GraphColumn::Message => {}
                         }
                     }

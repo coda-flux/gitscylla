@@ -24,6 +24,7 @@ impl App {
         let author_w: f32 = self.session.preferences.author_col_width.clamp(70., 280.);
         let date_w: f32 = self.session.preferences.date_col_width.clamp(70., 260.);
         let sha_w: f32 = self.session.preferences.sha_col_width.clamp(56., 160.);
+        let pipeline_w: f32 = self.session.preferences.pipeline_col_width.clamp(64., 240.);
         let row_h: f32 = m.graph_row_h;
         let node_sz: f32 = m.graph_node_size;
         let subject_font: f32 = m.commit_subject_font;
@@ -35,14 +36,15 @@ impl App {
         let show_author = self.session.preferences.show_col_author;
         let show_date = self.session.preferences.show_col_date;
         let show_sha = self.session.preferences.show_col_sha;
-        let show_pipeline = !self.gitlab_pipelines_by_sha.is_empty();
-        const PIPELINE_COL_W: f32 = 96.0;
+        let has_pipelines = !self.gitlab_pipelines_by_sha.is_empty();
+        let show_pipeline = self.session.preferences.show_col_pipeline && has_pipelines;
         let visible_cols: Vec<crate::GraphColumn> =
             crate::normalized_graph_columns(&self.session.preferences.graph_col_order)
                 .into_iter()
                 .filter(|c| match c {
                     crate::GraphColumn::Ref => show_ref,
                     crate::GraphColumn::Graph | crate::GraphColumn::Message => true,
+                    crate::GraphColumn::Pipeline => show_pipeline,
                     crate::GraphColumn::Author => show_author,
                     crate::GraphColumn::Date => show_date,
                     crate::GraphColumn::Sha => show_sha,
@@ -56,6 +58,7 @@ impl App {
             match col {
                 crate::GraphColumn::Ref => ref_w,
                 crate::GraphColumn::Graph => graph_w,
+                crate::GraphColumn::Pipeline => pipeline_w,
                 crate::GraphColumn::Author => author_w,
                 crate::GraphColumn::Date => date_w,
                 crate::GraphColumn::Sha => sha_w,
@@ -141,20 +144,6 @@ impl App {
                     cx,
                 ));
             }
-        }
-        if show_pipeline {
-            title = title.child(
-                div()
-                    .w(px(PIPELINE_COL_W))
-                    .h_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .pl_2()
-                    .border_l_1()
-                    .border_color(rgb(0x282d36))
-                    .child("PIPELINE"),
-            );
         }
         let title = title.child(
             simple("graph-cols-toggle", "", cx, |app| {
@@ -389,16 +378,6 @@ impl App {
                                     }
                                 }
                             }
-                            if show_pipeline {
-                                wip_row = wip_row.child(
-                                    div()
-                                        .w(px(PIPELINE_COL_W))
-                                        .h_full()
-                                        .flex_shrink_0()
-                                        .border_l_1()
-                                        .border_color(rgb(0x282d36)),
-                                );
-                            }
                             out.push(wip_row.into_any_element());
                         }
                         GraphListItem::EmptyRepo => {
@@ -559,16 +538,6 @@ impl App {
                                         );
                                     }
                                 }
-                            }
-                            if show_pipeline {
-                                stash_row = stash_row.child(
-                                    div()
-                                        .w(px(PIPELINE_COL_W))
-                                        .h_full()
-                                        .flex_shrink_0()
-                                        .border_l_1()
-                                        .border_color(rgb(0x282d36)),
-                                );
                             }
                             out.push(stash_row.into_any_element());
                         }
@@ -1120,7 +1089,7 @@ impl App {
                                     .get(index.saturating_sub(1))
                                     .is_some_and(|prev| prev.date != commit.date));
                         let mut rail_opt = Some(rail);
-                        let commit_pipelines: Vec<gitlab::GitLabPipeline> = app
+                        let mut commit_pipelines: Vec<gitlab::GitLabPipeline> = app
                             .gitlab_pipelines_by_sha
                             .get(&commit.id)
                             .cloned()
@@ -1226,6 +1195,59 @@ impl App {
                                         commit_row = commit_row.child(el);
                                     }
                                 }
+                                crate::GraphColumn::Pipeline => {
+                                    let pipes = std::mem::take(&mut commit_pipelines);
+                                    let multi = pipes.len() > 1;
+                                    let extra_pipes = pipes.len().saturating_sub(3);
+                                    let pipe_cell = row()
+                                        .w(px(pipeline_w + 3.))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .gap_1()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .children(pipes.into_iter().take(3).enumerate().map(
+                                            |(pi, pipeline)| {
+                                                let (sym, status_lbl, fg, bg) =
+                                                    pipeline.status_display();
+                                                let text = if multi {
+                                                    sym.to_string()
+                                                } else {
+                                                    format!("{sym} {status_lbl}")
+                                                };
+                                                div()
+                                                    .id(("commit-pipeline", index * 4 + pi))
+                                                    .flex_shrink_0()
+                                                    .px_1p5()
+                                                    .py(px(1.))
+                                                    .rounded_sm()
+                                                    .bg(rgb(bg))
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(fg))
+                                                    .cursor_pointer()
+                                                    .child(text)
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Left,
+                                                        cx.listener(move |app, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            app.open_gitlab_pipeline(
+                                                                pipeline.clone(),
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                            },
+                                        ))
+                                        .when(extra_pipes > 0, |r| {
+                                            r.child(
+                                                label(format!("+{extra_pipes}"), MUTED)
+                                                    .text_size(px(10.))
+                                                    .flex_shrink_0(),
+                                            )
+                                        });
+                                    commit_row = commit_row.child(pipe_cell);
+                                }
                                 crate::GraphColumn::Author => {
                                     commit_row = commit_row.child(
                                         label(commit.author.clone(), MUTED)
@@ -1258,57 +1280,6 @@ impl App {
                                     );
                                 }
                             }
-                        }
-                        if show_pipeline {
-                            let multi = commit_pipelines.len() > 1;
-                            let extra_pipes = commit_pipelines.len().saturating_sub(3);
-                            let pipe_cell = row()
-                                .w(px(PIPELINE_COL_W))
-                                .h_full()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .gap_1()
-                                .items_center()
-                                .border_l_1()
-                                .border_color(rgb(0x282d36))
-                                .overflow_hidden()
-                                .children(commit_pipelines.into_iter().take(3).enumerate().map(
-                                    |(pi, pipeline)| {
-                                        let (sym, status_lbl, fg, bg) = pipeline.status_display();
-                                        let text = if multi {
-                                            sym.to_string()
-                                        } else {
-                                            format!("{sym} {status_lbl}")
-                                        };
-                                        div()
-                                            .id(("commit-pipeline", index * 4 + pi))
-                                            .flex_shrink_0()
-                                            .px_1p5()
-                                            .py(px(1.))
-                                            .rounded_sm()
-                                            .bg(rgb(bg))
-                                            .text_size(px(10.))
-                                            .text_color(rgb(fg))
-                                            .cursor_pointer()
-                                            .child(text)
-                                            .on_mouse_down(
-                                                gpui::MouseButton::Left,
-                                                cx.listener(move |app, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    app.open_gitlab_pipeline(pipeline.clone());
-                                                    cx.notify();
-                                                }),
-                                            )
-                                    },
-                                ))
-                                .when(extra_pipes > 0, |r| {
-                                    r.child(
-                                        label(format!("+{extra_pipes}"), MUTED)
-                                            .text_size(px(10.))
-                                            .flex_shrink_0(),
-                                    )
-                                });
-                            commit_row = commit_row.child(pipe_cell);
                         }
                         out.push(commit_row.into_any_element());
                         }
@@ -1462,6 +1433,19 @@ impl App {
                                 !app.session.preferences.show_col_sha;
                             app.save();
                         }))
+                        .when(has_pipelines, |bar| {
+                            bar.child(checkbox(
+                                "col-pipeline",
+                                self.session.preferences.show_col_pipeline,
+                                "Pipeline",
+                                cx,
+                                |app| {
+                                    app.session.preferences.show_col_pipeline =
+                                        !app.session.preferences.show_col_pipeline;
+                                    app.save();
+                                },
+                            ))
+                        })
                         .child(spacer())
                         .child(label("Drag headers to reorder", MUTED).text_size(px(10.5)))
                         .child(outlined(
@@ -1473,6 +1457,7 @@ impl App {
                                 app.session.preferences.author_col_width = 120.0;
                                 app.session.preferences.date_col_width = 136.0;
                                 app.session.preferences.sha_col_width = 72.0;
+                                app.session.preferences.pipeline_col_width = 96.0;
                                 app.save();
                             })
                             .text_size(px(10.5)),
