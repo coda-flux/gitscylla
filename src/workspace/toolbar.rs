@@ -1739,6 +1739,228 @@ impl App {
                                         )
                                     }),
                             )
+                            .child({
+                                let filtered_issues: Vec<gitlab::GitLabIssue> = self
+                                    .gitlab_issues
+                                    .iter()
+                                    .filter(|iss| match self.gitlab_issues_filter {
+                                        "Assigned" => iss.is_assigned_to(connected_user),
+                                        _ => true,
+                                    })
+                                    .filter(|iss| {
+                                        filter_q.is_empty()
+                                            || iss.title.to_lowercase().contains(&filter_q)
+                                            || format!("#{}", iss.iid).contains(&filter_q)
+                                            || iss
+                                                .labels
+                                                .iter()
+                                                .any(|l| l.to_lowercase().contains(&filter_q))
+                                    })
+                                    .cloned()
+                                    .collect();
+                                let issue_count = self.gitlab_issues.len();
+                                column()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .border_t_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        row()
+                                            .id("sec-hdr-gitlab-issues")
+                                            .h(px(28.))
+                                            .px_2()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .hover(|st| st.bg(rgb(0x282d38)))
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Left,
+                                                cx.listener(|app, _, _, cx| {
+                                                    app.gitlab_issues_open =
+                                                        !app.gitlab_issues_open;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(icons::icon(
+                                                if self.gitlab_issues_open {
+                                                    "icons/chevron-down.svg"
+                                                } else {
+                                                    "icons/chevron-right.svg"
+                                                },
+                                                11.,
+                                                MUTED,
+                                            ))
+                                            .child(icons::icon("icons/list.svg", 12., TEAL))
+                                            .child(
+                                                label("ISSUES", MUTED)
+                                                    .text_size(px(11.))
+                                                    .flex_1()
+                                                    .truncate(),
+                                            )
+                                            .child(
+                                                label(
+                                                    if self.gitlab_issues_loading {
+                                                        "…".to_string()
+                                                    } else {
+                                                        issue_count.to_string()
+                                                    },
+                                                    MUTED,
+                                                )
+                                                .text_size(px(10.5)),
+                                            )
+                                            .child(
+                                                simple("gitlab-issues-refresh", "↻", cx, |app| {
+                                                    app.fetch_gitlab_issues();
+                                                })
+                                                .px_1()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(MUTED)),
+                                            ),
+                                    )
+                                    .when(self.gitlab_issues_open, |sec| {
+                                        sec.child(
+                                            row().px_2().pb_1().gap_1().children(
+                                                ["Open", "Assigned", "Closed"]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(fi, mode)| {
+                                                        let active =
+                                                            self.gitlab_issues_filter == mode;
+                                                        simple(
+                                                            ("gitlab-issue-filter", fi),
+                                                            mode,
+                                                            cx,
+                                                            move |app| {
+                                                                let prev_closed =
+                                                                    app.gitlab_issues_filter
+                                                                        == "Closed";
+                                                                app.gitlab_issues_filter = mode;
+                                                                if prev_closed != (mode == "Closed")
+                                                                {
+                                                                    app.fetch_gitlab_issues();
+                                                                }
+                                                            },
+                                                        )
+                                                        .px_1p5()
+                                                        .py(px(1.))
+                                                        .rounded_sm()
+                                                        .text_size(px(10.))
+                                                        .bg(rgb(if active {
+                                                            SELECTED
+                                                        } else {
+                                                            PANEL
+                                                        }))
+                                                        .text_color(rgb(if active {
+                                                            TEAL
+                                                        } else {
+                                                            MUTED
+                                                        }))
+                                                    }),
+                                            ),
+                                        )
+                                        .child(
+                                            column()
+                                                .id("gitlab-issues-list")
+                                                .max_h(px(210.))
+                                                .overflow_y_scroll()
+                                                .pb_1()
+                                                .when_some(
+                                                    self.gitlab_issues_error.as_ref(),
+                                                    |list, err| {
+                                                        list.child(
+                                                            label(err.clone(), 0xe88b8b)
+                                                                .px_2p5()
+                                                                .py_1()
+                                                                .text_size(px(11.)),
+                                                        )
+                                                    },
+                                                )
+                                                .when(
+                                                    filtered_issues.is_empty()
+                                                        && self.gitlab_issues_error.is_none(),
+                                                    |list| {
+                                                        list.child(
+                                                            label(
+                                                                if self.gitlab_issues_loading {
+                                                                    "Loading issues…"
+                                                                } else {
+                                                                    "No matching issues"
+                                                                },
+                                                                MUTED,
+                                                            )
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .text_size(px(11.)),
+                                                        )
+                                                    },
+                                                )
+                                                .children(
+                                                    filtered_issues.into_iter().enumerate().map(
+                                                        |(iss_idx, issue)| {
+                                                            let iss_click = issue.clone();
+                                                            let meta_text = if !issue.labels.is_empty() {
+                                                                issue.labels.join(", ")
+                                                            } else if let Some(ms) = &issue.milestone {
+                                                                ms.title.clone()
+                                                            } else {
+                                                                issue.author.display_name()
+                                                            };
+                                                            column()
+                                                                .id(("gitlab-issue-row", iss_idx))
+                                                                .px_2p5()
+                                                                .py_1()
+                                                                .gap(px(1.))
+                                                                .cursor_pointer()
+                                                                .hover(|st| st.bg(rgb(0x282d38)))
+                                                                .on_mouse_down(
+                                                                    gpui::MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |app, _, _, cx| {
+                                                                            app.open_gitlab_issue(
+                                                                                iss_click.clone(),
+                                                                            );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    row()
+                                                                        .gap_1()
+                                                                        .items_center()
+                                                                        .child(
+                                                                            label(
+                                                                                format!(
+                                                                                    "#{}",
+                                                                                    issue.iid
+                                                                                ),
+                                                                                if issue.is_open() {
+                                                                                    GREEN
+                                                                                } else {
+                                                                                    MUTED
+                                                                                },
+                                                                            )
+                                                                            .text_size(px(11.))
+                                                                            .flex_shrink_0(),
+                                                                        )
+                                                                        .child(
+                                                                            label(issue.title, TEXT)
+                                                                                .text_size(px(11.5))
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .truncate(),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    label(meta_text, MUTED)
+                                                                        .text_size(px(10.))
+                                                                        .truncate(),
+                                                                )
+                                                        },
+                                                    ),
+                                                ),
+                                        )
+                                    })
+                            })
                         },
                     )
             })

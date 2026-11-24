@@ -327,6 +327,9 @@ impl App {
         if self.gitlab_pipeline_viewer.is_some() {
             return Some(self.gitlab_pipeline_modal(cx));
         }
+        if self.gitlab_issue_viewer.is_some() {
+            return Some(self.gitlab_issue_modal(cx));
+        }
         if self.actions_open {
             return Some(
                 form.child(label("Repository actions", TEXT).text_size(px(18.)))

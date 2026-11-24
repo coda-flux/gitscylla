@@ -224,6 +224,63 @@ pub struct GitLabMrDetail {
     pub changes: Vec<GitLabMrChange>,
 }
 
+/// Milestone summary embedded in GitLab issue responses.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct GitLabMilestone {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub state: String,
+}
+
+/// Issue summary returned by `GET /api/v4/projects/:id/issues`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GitLabIssue {
+    pub iid: u64,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub web_url: String,
+    #[serde(default)]
+    pub author: GitLabAuthor,
+    #[serde(default)]
+    pub assignees: Vec<GitLabAuthor>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub milestone: Option<GitLabMilestone>,
+    #[serde(default)]
+    pub user_notes_count: u64,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl GitLabIssue {
+    pub fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("opened")
+    }
+
+    pub fn is_assigned_to(&self, username: &str) -> bool {
+        let u = username.trim().trim_start_matches('@');
+        if u.is_empty() {
+            return false;
+        }
+        self.assignees
+            .iter()
+            .any(|a| a.username.eq_ignore_ascii_case(u))
+    }
+}
+
+/// Full read-only Issue detail payload for the Issue viewer modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitLabIssueDetail {
+    pub issue: GitLabIssue,
+    pub notes: Vec<GitLabMrNote>,
+}
+
 /// CI/CD Pipeline summary returned by `GET /api/v4/projects/:id/pipelines`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitLabPipeline {
@@ -933,6 +990,57 @@ pub fn fetch_job_trace(
     Ok(strip_ansi_codes(&raw))
 }
 
+/// Parse `/api/v4/projects/:id/issues` JSON response.
+pub fn parse_issues_json(body: &str) -> Result<Vec<GitLabIssue>, String> {
+    serde_json::from_str::<Vec<GitLabIssue>>(body)
+        .map_err(|e| format!("Unexpected GitLab issues response: {e}"))
+}
+
+/// Parse `/api/v4/projects/:id/issues/:iid` JSON response.
+pub fn parse_issue_json(body: &str) -> Result<GitLabIssue, String> {
+    serde_json::from_str::<GitLabIssue>(body)
+        .map_err(|e| format!("Unexpected GitLab issue response: {e}"))
+}
+
+/// Fetch project issues via read-only `GET /api/v4/projects/:id/issues`.
+pub fn fetch_issues(
+    server_url: &str,
+    token: &str,
+    project_id: u64,
+    state: &str,
+) -> Result<Vec<GitLabIssue>, String> {
+    let base = normalize_server_url(server_url)?;
+    let safe_state = match state {
+        "closed" => "closed",
+        "all" => "all",
+        _ => "opened",
+    };
+    let url = format!(
+        "{base}/api/v4/projects/{project_id}/issues?state={safe_state}&per_page=50&order_by=updated_at&sort=desc"
+    );
+    let body = gitlab_get_json(&url, token)?;
+    parse_issues_json(&body)
+}
+
+/// Fetch full read-only Issue details and comments via HTTP GET only.
+pub fn fetch_issue_detail(
+    server_url: &str,
+    token: &str,
+    project_id: u64,
+    issue_iid: u64,
+) -> Result<GitLabIssueDetail, String> {
+    let base = normalize_server_url(server_url)?;
+    let issue_url = format!("{base}/api/v4/projects/{project_id}/issues/{issue_iid}");
+    let notes_url = format!(
+        "{base}/api/v4/projects/{project_id}/issues/{issue_iid}/notes?per_page=100&sort=asc"
+    );
+    let issue = parse_issue_json(&gitlab_get_json(&issue_url, token)?)?;
+    let notes = gitlab_get_json(&notes_url, token)
+        .and_then(|b| parse_mr_notes_json(&b))
+        .unwrap_or_default();
+    Ok(GitLabIssueDetail { issue, notes })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1159,5 +1267,35 @@ mod tests {
 
         let clean = strip_ansi_codes("\x1b[32mPASS\x1b[0m line 1\r\n\x1b[31;1mFAIL\x1b[0m line 2");
         assert_eq!(clean, "PASS line 1\nFAIL line 2");
+    }
+
+    #[test]
+    fn parses_issues_with_milestones_labels_and_assignees() {
+        let issues = parse_issues_json(
+            r#"[
+                {
+                    "iid": 42,
+                    "title": "Add read-only issue viewer",
+                    "description": "Display **Markdown** and comments.",
+                    "state": "opened",
+                    "web_url": "https://gitlab.com/team/app/-/issues/42",
+                    "author": {"username": "codaflux", "name": "Codaflux Dev"},
+                    "assignees": [{"username": "codaflux", "name": "Codaflux Dev"}],
+                    "labels": ["enhancement", "gitlab"],
+                    "milestone": {"title": "v1.0", "state": "active"},
+                    "user_notes_count": 3,
+                    "updated_at": "2026-11-24T12:30:00Z"
+                }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].iid, 42);
+        assert!(issues[0].is_open());
+        assert!(issues[0].is_assigned_to("codaflux"));
+        assert_eq!(
+            issues[0].milestone.as_ref().map(|m| m.title.as_str()),
+            Some("v1.0")
+        );
     }
 }

@@ -1608,4 +1608,217 @@ impl App {
                     ),
             )
     }
+
+    pub(crate) fn gitlab_issue_modal(&self, cx: &Context<Self>) -> Div {
+        let Some(viewer) = self.gitlab_issue_viewer.as_ref() else {
+            return column();
+        };
+        let issue = &viewer.issue;
+        let web_url = issue.web_url.clone();
+        let user_notes: Vec<gitlab::GitLabMrNote> = viewer
+            .detail
+            .as_ref()
+            .map(|d| d.notes.iter().filter(|n| !n.system).cloned().collect())
+            .unwrap_or_default();
+        let assignees_str = if issue.assignees.is_empty() {
+            None
+        } else {
+            Some(
+                issue
+                    .assignees
+                    .iter()
+                    .map(|a| a.display_name())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        };
+        let milestone_title = issue
+            .milestone
+            .as_ref()
+            .map(|m| m.title.clone())
+            .filter(|t| !t.trim().is_empty());
+
+        column()
+            .w(px(820.))
+            .max_h(px(640.))
+            .p_4()
+            .gap_3()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_md()
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                label(
+                                    format!("#{}", issue.iid),
+                                    if issue.is_open() { GREEN } else { MUTED },
+                                )
+                                .text_size(px(16.)),
+                            )
+                            .child(
+                                label(issue.title.clone(), TEXT)
+                                    .text_size(px(16.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(
+                                label("READ-ONLY", 0xd8f5dc)
+                                    .bg(rgb(0x284b3a))
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_sm()
+                                    .text_size(px(10.))
+                                    .flex_shrink_0(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .when(!web_url.is_empty(), |r| {
+                                r.child(outlined(
+                                    simple(
+                                        "issue-open-browser",
+                                        "Open in Browser",
+                                        cx,
+                                        move |app| {
+                                            let _ = std::process::Command::new("open")
+                                                .arg(&web_url)
+                                                .spawn();
+                                            app.notice = "Opened GitLab issue in browser".into();
+                                            app.error = false;
+                                        },
+                                    ),
+                                    false,
+                                ))
+                            })
+                            .child(outlined(
+                                simple("issue-close", "Close", cx, |app| {
+                                    app.gitlab_issue_viewer = None;
+                                }),
+                                false,
+                            )),
+                    ),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        label(
+                            if issue.is_open() { "Open" } else { "Closed" },
+                            if issue.is_open() { GREEN } else { MUTED },
+                        )
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .bg(rgb(if issue.is_open() { 0x224634 } else { 0x2e333d }))
+                        .text_size(px(11.)),
+                    )
+                    .child(
+                        label(format!("by {}", issue.author.display_name()), MUTED)
+                            .text_size(px(11.5)),
+                    )
+                    .when_some(assignees_str, |r, a| {
+                        r.child(label(format!("Assigned: {a}"), TEXT).text_size(px(11.5)))
+                    })
+                    .when_some(milestone_title, |r, ms| {
+                        r.child(
+                            label(format!("Milestone: {ms}"), TEAL)
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded_sm()
+                                .bg(rgb(0x232934))
+                                .text_size(px(10.5)),
+                        )
+                    })
+                    .children(issue.labels.iter().take(6).map(|lbl| {
+                        label(lbl.clone(), 0xd0e2ff)
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_sm()
+                            .bg(rgb(0x2b3b52))
+                            .text_size(px(10.5))
+                    })),
+            )
+            .when_some(viewer.error.as_ref(), |col, err| {
+                col.child(label(err.clone(), 0xe88b8b).text_size(px(12.)))
+            })
+            .child(
+                column()
+                    .id("issue-modal-body")
+                    .flex_1()
+                    .min_h(px(280.))
+                    .max_h(px(480.))
+                    .overflow_y_scroll()
+                    .gap_3()
+                    .pr_1()
+                    .child(
+                        column()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(0x1c1e24))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .gap_2()
+                            .child(label("Description", MUTED).text_size(px(11.)))
+                            .child(
+                                match issue
+                                    .description
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    Some(md) => review::render_markdown(md).into_any_element(),
+                                    None => label("No description provided.", MUTED)
+                                        .text_size(px(12.))
+                                        .into_any_element(),
+                                },
+                            ),
+                    )
+                    .child(
+                        column()
+                            .gap_2()
+                            .child(
+                                label(
+                                    if viewer.loading {
+                                        "Comments (loading…)".to_string()
+                                    } else {
+                                        format!("Comments ({})", user_notes.len())
+                                    },
+                                    MUTED,
+                                )
+                                .text_size(px(11.5)),
+                            )
+                            .when(!viewer.loading && user_notes.is_empty(), |col| {
+                                col.child(label("No comments yet.", MUTED).text_size(px(12.)))
+                            })
+                            .children(user_notes.into_iter().map(|note| {
+                                column()
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(rgb(0x1c1e24))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .gap_1p5()
+                                    .child(
+                                        label(note.author.display_name(), TEXT).text_size(px(11.5)),
+                                    )
+                                    .child(review::render_markdown(&note.body))
+                            })),
+                    ),
+            )
+    }
 }
