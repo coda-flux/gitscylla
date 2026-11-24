@@ -988,6 +988,7 @@ struct App {
     diff_line_menu: Option<DiffLineContextMenu>,
     hovered_tab: Option<(HoveredTab, f32)>,
     hovered_commit: Option<(usize, f32, f32)>,
+    #[allow(dead_code)]
     hovered_wip_file: Option<(bool, String)>,
     hovered_diff_line: Option<(usize, bool)>,
     hovered_diff_line_btn: Option<(usize, bool)>,
@@ -2960,11 +2961,37 @@ impl App {
                         if matches!(label.as_str(), "Pop stash" | "Apply stash" | "Drop stash") {
                             self.selected_stash = None;
                         }
+                        let preserve_diff = !self.file.is_empty()
+                            && matches!(
+                                label.as_str(),
+                                "Stage this line"
+                                    | "Unstage this line"
+                                    | "Stage selected lines"
+                                    | "Unstage Selection"
+                                    | "Discard this line"
+                                    | "Discard Selection"
+                                    | "Stage Hunk"
+                                    | "Unstage Hunk"
+                                    | "Discard Hunk"
+                            );
+                        let keep_current_diff = preserve_diff
+                            && self.repo.files.iter().any(|f| {
+                                f.path == self.file
+                                    && if self.staged_diff {
+                                        f.is_staged()
+                                    } else {
+                                        f.is_unstaged()
+                                    }
+                            });
                         self.selected = None;
                         self.selected_stash = None;
-                        self.file.clear();
-                        self.diff.clear();
-                        self.comparison_data = None;
+                        if keep_current_diff {
+                            self.reload_current_diff();
+                        } else {
+                            self.file.clear();
+                            self.diff.clear();
+                            self.comparison_data = None;
+                        }
                         if !self.session.paths.contains(&self.repo.root) {
                             self.session.paths.push(self.repo.root.clone())
                         }

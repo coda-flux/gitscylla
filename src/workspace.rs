@@ -4407,13 +4407,16 @@ impl App {
                                                                    depth: usize| {
                                                 let target = file.path.clone();
                                                 let stage_target = target.clone();
-                                                let hover_target = target.clone();
                                                 let ctx_target = target.clone();
                                                 let is_untracked = file.index == '?';
-                                                let is_hovered = matches!(
-                                                    &self.hovered_wip_file,
-                                                    Some((s, p)) if *s == staged && p == &target
-                                                );
+                                                let row_group = SharedString::from(format!(
+                                                    "{}:{target}",
+                                                    if staged { "wip-s-row" } else { "wip-u-row" }
+                                                ));
+                                                let btn_id = SharedString::from(format!(
+                                                    "{}:{target}",
+                                                    if staged { "unstage" } else { "stage" }
+                                                ));
                                                 let is_selected = self.file == target && self.staged_diff == staged;
                                                 let change = if staged { file.index } else { file.work };
                                                 let (glyph, glyph_color) = match change {
@@ -4423,10 +4426,9 @@ impl App {
                                                     _ => ("✎", 0xe0b25c),
                                                 };
                                                 row()
-                                                    .id((
-                                                        if staged { "wip-s-row" } else { "wip-u-row" },
-                                                        index,
-                                                    ))
+                                                    .id(row_group.clone())
+                                                    .group(row_group.clone())
+                                                    .relative()
                                                     .h(px(self.session.preferences.ui_metrics.file_row_h))
                                                     .w_full()
                                                     .flex_shrink_0()
@@ -4436,23 +4438,6 @@ impl App {
                                                         r.hover(|s| s.bg(rgb(0x2b3342)))
                                                     })
                                                     .children(Self::tree_indent_guides(depth))
-                                                    .on_hover(cx.listener(
-                                                        move |app, hovered: &bool, _, cx| {
-                                                            if *hovered {
-                                                                app.hovered_wip_file = Some((
-                                                                    staged,
-                                                                    hover_target.clone(),
-                                                                ));
-                                                                cx.notify();
-                                                            } else if matches!(
-                                                                &app.hovered_wip_file,
-                                                                Some((s, p)) if *s == staged && p == &hover_target
-                                                            ) {
-                                                                app.hovered_wip_file = None;
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                    ))
                                                     .on_mouse_down(
                                                         gpui::MouseButton::Right,
                                                         cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
@@ -4568,74 +4553,67 @@ impl App {
                                                                 }
                                                             }),
                                                     )
-                                                    .when(is_hovered, |r| {
-                                                        r.child(
-                                                            row()
-                                                                .id((
+                                                    .child(
+                                                        row()
+                                                            .id(btn_id)
+                                                            .absolute()
+                                                            .right_1()
+                                                            .opacity(0.)
+                                                            .group_hover(row_group, |s| s.opacity(1.))
+                                                            .h(px(20.))
+                                                            .px_2()
+                                                            .flex_shrink_0()
+                                                            .rounded_sm()
+                                                            .cursor_pointer()
+                                                            .border_1()
+                                                            .border_color(rgb(if staged {
+                                                                0xb85c5c
+                                                            } else {
+                                                                0x3d8b5a
+                                                            }))
+                                                            .bg(rgb(if staged {
+                                                                0x4a2428
+                                                            } else {
+                                                                0x204731
+                                                            }))
+                                                            .hover(|s| {
+                                                                s.bg(rgb(if staged {
+                                                                    0x632e34
+                                                                } else {
+                                                                    0x295e40
+                                                                }))
+                                                            })
+                                                            .text_size(px(10.5))
+                                                            .text_color(rgb(if staged {
+                                                                0xffc2c2
+                                                            } else {
+                                                                0xbef5d0
+                                                            }))
+                                                            .child(if staged {
+                                                                "Unstage"
+                                                            } else {
+                                                                "Stage"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |app, _, _, cx| {
+                                                                    app.editing = None;
                                                                     if staged {
-                                                                        "unstage"
+                                                                        app.action(
+                                                                            "Unstage file",
+                                                                            &[
+                                                                                "restore",
+                                                                                "--staged",
+                                                                                "--",
+                                                                                &stage_target,
+                                                                            ],
+                                                                        );
                                                                     } else {
-                                                                        "stage"
-                                                                    },
-                                                                    index,
-                                                                ))
-                                                                .h(px(20.))
-                                                                .px_2()
-                                                                .mr_1()
-                                                                .flex_shrink_0()
-                                                                .rounded_sm()
-                                                                .cursor_pointer()
-                                                                .border_1()
-                                                                .border_color(rgb(if staged {
-                                                                    0xb85c5c
-                                                                } else {
-                                                                    0x3d8b5a
-                                                                }))
-                                                                .bg(rgb(if staged {
-                                                                    0x4a2428
-                                                                } else {
-                                                                    0x204731
-                                                                }))
-                                                                .hover(|s| {
-                                                                    s.bg(rgb(if staged {
-                                                                        0x632e34
-                                                                    } else {
-                                                                        0x295e40
-                                                                    }))
-                                                                })
-                                                                .text_size(px(10.5))
-                                                                .text_color(rgb(if staged {
-                                                                    0xffc2c2
-                                                                } else {
-                                                                    0xbef5d0
-                                                                }))
-                                                                .child(if staged {
-                                                                    "Unstage"
-                                                                } else {
-                                                                    "Stage"
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |app, _, _, cx| {
-                                                                        app.editing = None;
-                                                                        app.hovered_wip_file = None;
-                                                                        if staged {
-                                                                            app.action(
-                                                                                "Unstage file",
-                                                                                &[
-                                                                                    "restore",
-                                                                                    "--staged",
-                                                                                    "--",
-                                                                                    &stage_target,
-                                                                                ],
-                                                                            );
-                                                                        } else {
-                                                                            app.stage_file_or_empty_dir(&stage_target);
-                                                                        }
-                                                                        cx.notify();
-                                                                    },
-                                                                )),
-                                                        )
-                                                    })
+                                                                        app.stage_file_or_empty_dir(&stage_target);
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
                                                     .into_any_element()
                                             };
                                             let mut out: Vec<gpui::AnyElement> = Vec::new();
