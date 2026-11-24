@@ -1710,7 +1710,7 @@ impl App {
                                                             {
                                                                 app.dialog = None;
                                                                 let tag_ref = format!("refs/tags/{target_dbl}");
-                                                                app.action("Checkout tag", &["switch", "--detach", &tag_ref]);
+                                                                app.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
                                                                 cx.notify();
                                                             }
                                                         }),
@@ -2811,7 +2811,7 @@ impl App {
                                                             match kind {
                                                                 RefPillKind::Tag => {
                                                                     let tag_ref = format!("refs/tags/{name_dbl}");
-                                                                    app.action("Checkout tag", &["switch", "--detach", &tag_ref]);
+                                                                    app.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
                                                                 }
                                                                 RefPillKind::Branch if is_remote => {
                                                                     app.checkout_remote_branch(&name_dbl);
@@ -5435,7 +5435,18 @@ impl App {
                     cx.background_executor()
                         .spawn(async move {
                             let dest = path.to_string_lossy().into_owned();
-                            git::run(&root, &["archive", "--format=zip", "-o", &dest, &revision])?;
+                            git::run(
+                                &root,
+                                &[
+                                    "archive",
+                                    "--format=zip",
+                                    "--output",
+                                    &dest,
+                                    "--end-of-options",
+                                    &revision,
+                                    "--",
+                                ],
+                            )?;
                             Ok(format!("Archive saved to {}", path.display()))
                         })
                         .await

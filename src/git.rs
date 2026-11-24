@@ -835,6 +835,14 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
             args.push(revision);
             run(root, &args)
         }
+        "revert" => {
+            guard_history_obstructions(root, revision, true, "Revert", false)?;
+            let mut args = vec!["-c", "submodule.recurse=false", "revert"];
+            let flags = &options[..options.len() - 1];
+            args.extend_from_slice(flags.strip_suffix(&["--"]).unwrap_or(flags));
+            args.extend(["--", revision]);
+            run(root, &args)
+        }
         _ => Err("Unsupported Git history operation.".into()),
     }
 }
@@ -844,10 +852,26 @@ pub fn run_operation_control(
     operation: PendingOperation,
     flag: &str,
 ) -> Result<String, String> {
+    if !matches!(flag, "--continue" | "--skip" | "--abort") {
+        return Err("Unsupported Git recovery action.".into());
+    }
     if pending_operation(root) != Some(operation) {
         return Err("The Git operation changed. Review the repository and try again.".into());
     }
-    run(root, &["-c", "submodule.recurse=false", operation.command(), flag])
+    if flag == "--continue" {
+        guard_staging_conflicts(root, &[])?;
+    }
+    run(
+        root,
+        &[
+            "-c",
+            "core.editor=true",
+            "-c",
+            "submodule.recurse=false",
+            operation.command(),
+            flag,
+        ],
+    )
 }
 
 pub fn guard_history_target(root: &str, expected: &(Option<String>, Option<String>)) -> Result<(), String> {
@@ -1462,17 +1486,22 @@ pub fn parse_track_counts(track: &str) -> Option<(usize, usize)> {
 }
 
 fn load_ahead_behind(root: &str) -> std::collections::HashMap<String, (usize, usize)> {
-    let Ok(out) = run(
-        root,
-        &[
+    let Ok(out) = git_in_directory(root)
+        .env("LC_ALL", "C")
+        .args([
             "for-each-ref",
             "--format=%(refname:lstrip=2)\t%(upstream:track,nobracket)",
             "refs/heads",
-        ],
-    ) else {
+        ])
+        .output()
+    else {
         return std::collections::HashMap::new();
     };
-    out.lines()
+    if !out.status.success() {
+        return std::collections::HashMap::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
         .filter_map(|line| {
             let (branch, track) = line.split_once('\t')?;
             let counts = parse_track_counts(track)?;
@@ -3364,6 +3393,10 @@ mod tests {
         assert!(loaded.has_conflicts());
         assert!(!loaded.files.iter().any(File::is_staged));
         assert!(!loaded.files.iter().any(File::is_unstaged));
+        assert!(run_operation_control(root, PendingOperation::Merge, "--continue").is_err());
+        assert!(run_operation_control(root, PendingOperation::Merge, "--evil").is_err());
+        let head = head_sha(root).unwrap();
+        assert!(run_history_action(root, &["revert", "--no-edit", &head]).is_err());
     }
 
     #[test]

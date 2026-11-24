@@ -2625,7 +2625,7 @@ impl App {
                     self.scroll_history_to_commit(idx);
                 } else if self.real() {
                     let tag_ref = format!("refs/tags/{tag}");
-                    self.action("Checkout tag", &["switch", "--detach", &tag_ref]);
+                    self.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
                 }
             }
             PaletteEntry::Stash(stash_ref, _) => {
@@ -3082,9 +3082,10 @@ impl App {
                                             .cloned()
                                     };
                                     if let Some(base_branch) = base {
+                                        let base_ref = format!("refs/heads/{base_branch}");
                                         app.action(
                                             "Git Flow Start",
-                                            &["switch", "-c", &full, &base_branch],
+                                            &["switch", "-c", &full, "--", &base_ref],
                                         );
                                     } else {
                                         app.action("Git Flow Start", &["switch", "-c", &full]);
@@ -3129,7 +3130,9 @@ impl App {
                         app.lfs_open = false;
                         if label_text == "LFS Push" {
                             let remote = app.primary_remote();
-                            app.action(label_text, &["lfs", "push", "--all", &remote]);
+                            if !remote.is_empty() && !remote.starts_with('-') {
+                                app.action(label_text, &["lfs", "push", "--all", "--", &remote]);
+                            }
                         } else {
                             app.action(label_text, args);
                         }
@@ -3523,7 +3526,7 @@ impl App {
                         "Delete remote branch" => app.dialog("Delete remote branch", &val),
                         "Checkout tag" => {
                             let tag_ref = format!("refs/tags/{val}");
-                            app.action("Checkout tag", &["switch", "--detach", &tag_ref]);
+                            app.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
                         }
                         "Copy tag name" => {
                             cx.write_to_clipboard(ClipboardItem::new_string(val.clone()));

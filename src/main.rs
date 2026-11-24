@@ -1402,7 +1402,7 @@ impl App {
         let hard_reset = label == "Reset Hard";
         let drop_commit = label == "Drop commit";
         let existing_repo = self.real() && self.repo.root == path && label != "Initialize repository";
-        let history_action = matches!(args.first().map(String::as_str), Some("merge" | "rebase" | "cherry-pick"));
+        let history_action = matches!(args.first().map(String::as_str), Some("merge" | "rebase" | "cherry-pick" | "revert"));
         let operation_control = matches!(label, "Abort operation" | "Skip commit") || label.starts_with("Continue ");
         let expected_operation = self.repo.pending_operation;
         let history_target = (reset || drop_commit || discard_all || history_action || operation_control)
@@ -1446,7 +1446,9 @@ impl App {
             pull_target: pull_target.clone(),
             pull_upstream: pull_upstream.clone(),
         });
-        let protect_staging = label.starts_with("Stage ") || label.starts_with("Unstage ");
+        let protect_staging = label.starts_with("Stage ")
+            || label.starts_with("Unstage ")
+            || matches!(label, "Restore file" | "Commit");
         std::thread::spawn(move || {
             let result = (|| {
                 if existing_repo && !git::is_own_git_repo_root(&path) {
@@ -4690,9 +4692,21 @@ impl App {
             _ => d.value.trim(),
         };
         match d.kind.as_str() {
-            "Create branch" => self.action("Create branch", &["switch", "-c", v]),
+            "Create branch" => {
+                if v.is_empty() || v.starts_with('-') {
+                    self.notice = "Enter a valid branch name that does not start with '-'.".into();
+                    self.error = true;
+                } else {
+                    self.action("Create branch", &["switch", "-c", v]);
+                }
+            }
             "Create branch at commit" if !d.extra.is_empty() => {
-                self.action("Create branch", &["switch", "-c", v, &d.extra])
+                if v.is_empty() || v.starts_with('-') {
+                    self.notice = "Enter a valid branch name that does not start with '-'.".into();
+                    self.error = true;
+                } else {
+                    self.action("Create branch", &["switch", "-c", v, "--", &d.extra]);
+                }
             }
             "Checkout commit" if !v.is_empty() => {
                 self.action("Checkout commit", &["switch", "--detach", "--", v])
@@ -4754,7 +4768,7 @@ impl App {
             }
             "Checkout tag" if !v.is_empty() => {
                 let tag_ref = format!("refs/tags/{v}");
-                self.action("Checkout tag", &["switch", "--detach", &tag_ref]);
+                self.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
             }
             "Delete tag" if !v.is_empty() => self.action("Delete tag", &["tag", "-d", "--", v]),
             "Delete tag from remote" if !v.is_empty() && !d.extra.is_empty() => {
@@ -4840,6 +4854,11 @@ impl App {
                 self.action("Save stash", &["stash", "push", scope, "-m", message]);
             }
             "Apply stash" | "Pop stash" => {
+                if !v.is_empty() && v.starts_with('-') {
+                    self.notice = "Invalid stash reference.".into();
+                    self.error = true;
+                    return;
+                }
                 let command = if d.kind == "Apply stash" {
                     "apply"
                 } else {
@@ -4849,13 +4868,27 @@ impl App {
                 if d.restore_stash_index {
                     args.push("--index");
                 }
-                args.push(v);
+                if !v.is_empty() {
+                    args.push(v);
+                }
                 self.action(&d.kind, &args);
             }
-            "Drop stash" => self.action("Drop stash", &["stash", "drop", v]),
+            "Drop stash" => {
+                if v.is_empty() || v.starts_with('-') {
+                    self.notice = "Invalid stash reference.".into();
+                    self.error = true;
+                } else {
+                    self.action("Drop stash", &["stash", "drop", v]);
+                }
+            }
             "Clear all stashes" => self.action("Clear stashes", &["stash", "clear"]),
             "Create branch from stash" if !v.is_empty() && !d.extra.is_empty() => {
-                self.action("Stash branch", &["stash", "branch", v, &d.extra])
+                if v.starts_with('-') || d.extra.starts_with('-') {
+                    self.notice = "Enter a valid branch name that does not start with '-'.".into();
+                    self.error = true;
+                } else {
+                    self.action("Stash branch", &["stash", "branch", v, &d.extra]);
+                }
             }
             "Cherry-pick commit" => {
                 let is_merge = self
@@ -4933,7 +4966,7 @@ impl App {
                 let target_dir = d.extra.clone();
                 if !target_dir.is_empty() {
                     let branch = self.session.preferences.default_branch_name.trim();
-                    let args = if branch.is_empty() {
+                    let args = if branch.is_empty() || branch.starts_with('-') {
                         vec!["init".into()]
                     } else {
                         vec!["init".into(), "-b".into(), branch.to_string()]
