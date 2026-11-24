@@ -908,6 +908,63 @@ struct AmendDraft {
     target: (Option<String>, Option<String>),
 }
 
+fn visible_group_paths(
+    files: &[git::File],
+    staged: bool,
+    filter: &str,
+    reverse: bool,
+) -> Vec<String> {
+    let q = filter.trim().to_lowercase();
+    let mut paths: Vec<String> = files
+        .iter()
+        .filter(|file| {
+            let in_group = if staged {
+                file.is_staged()
+            } else {
+                file.is_unstaged()
+            };
+            in_group && (q.is_empty() || file.path.to_lowercase().contains(&q))
+        })
+        .map(|file| file.path.clone())
+        .collect();
+    if reverse {
+        paths.reverse();
+    }
+    paths
+}
+
+fn next_diff_file_in_group(
+    prev_files: &[git::File],
+    next_files: &[git::File],
+    current_path: &str,
+    staged: bool,
+    filter: &str,
+    reverse: bool,
+) -> Option<String> {
+    let next_list = visible_group_paths(next_files, staged, filter, reverse);
+    if next_list.is_empty() {
+        return None;
+    }
+    let next_set: HashSet<&str> = next_list.iter().map(String::as_str).collect();
+    let prev_list = visible_group_paths(prev_files, staged, filter, reverse);
+    if let Some(pos) = prev_list.iter().position(|p| p == current_path) {
+        if let Some(after) = prev_list[pos + 1..]
+            .iter()
+            .find(|p| next_set.contains(p.as_str()))
+        {
+            return Some(after.clone());
+        }
+        if let Some(before) = prev_list[..pos]
+            .iter()
+            .rev()
+            .find(|p| next_set.contains(p.as_str()))
+        {
+            return Some(before.clone());
+        }
+    }
+    next_list.into_iter().next()
+}
+
 fn apply_history_result(
     result: TaskResult,
     direction: i8,
@@ -3059,6 +3116,11 @@ impl App {
                                 }
                             }
                         }
+                        let prev_files = std::mem::take(&mut self.repo.files);
+                        let was_wip_diff = !self.file.is_empty()
+                            && self.selected.is_none()
+                            && self.selected_stash.is_none()
+                            && self.file_history_state.is_none();
                         self.repo = repo;
                         self.last_repo_fingerprint = None;
                         self.bg_sync_rx = None;
@@ -3073,10 +3135,13 @@ impl App {
                         if matches!(label.as_str(), "Pop stash" | "Apply stash" | "Drop stash") {
                             self.selected_stash = None;
                         }
-                        let preserve_diff = !self.file.is_empty()
+                        let preserve_diff = was_wip_diff
                             && matches!(
                                 label.as_str(),
-                                "Stage this line"
+                                "Stage file"
+                                    | "Unstage file"
+                                    | "Discard file"
+                                    | "Stage this line"
                                     | "Unstage this line"
                                     | "Stage selected lines"
                                     | "Unstage Selection"
@@ -3099,6 +3164,22 @@ impl App {
                         self.selected_stash = None;
                         if keep_current_diff {
                             self.reload_current_diff();
+                        } else if preserve_diff {
+                            if let Some(next_path) = next_diff_file_in_group(
+                                &prev_files,
+                                &self.repo.files,
+                                &self.file,
+                                self.staged_diff,
+                                &self.file_filter,
+                                self.reverse_file_order,
+                            ) {
+                                let staged = self.staged_diff;
+                                self.select_file(next_path, staged);
+                            } else {
+                                self.file.clear();
+                                self.diff.clear();
+                                self.comparison_data = None;
+                            }
                         } else {
                             self.file.clear();
                             self.diff.clear();
@@ -5691,5 +5772,30 @@ mod app_tests {
             size(px(20.), px(20.)),
         )))
         .is_none());
+    }
+
+    #[test]
+    fn advances_to_next_diff_file_when_staging_current_file() {
+        let f = |path: &str, index: char, work: char| git::File {
+            path: path.into(),
+            index,
+            work,
+        };
+        let prev = vec![f("a.rs", ' ', 'M'), f("b.rs", ' ', 'M'), f("c.rs", ' ', 'M')];
+        let after_a = vec![f("a.rs", 'M', ' '), f("b.rs", ' ', 'M'), f("c.rs", ' ', 'M')];
+        assert_eq!(
+            next_diff_file_in_group(&prev, &after_a, "a.rs", false, "", false).as_deref(),
+            Some("b.rs")
+        );
+        let after_c = vec![f("a.rs", ' ', 'M'), f("b.rs", ' ', 'M'), f("c.rs", 'M', ' ')];
+        assert_eq!(
+            next_diff_file_in_group(&prev, &after_c, "c.rs", false, "", false).as_deref(),
+            Some("b.rs")
+        );
+        let after_all = vec![f("a.rs", 'M', ' '), f("b.rs", 'M', ' '), f("c.rs", 'M', ' ')];
+        assert_eq!(
+            next_diff_file_in_group(&prev, &after_all, "a.rs", false, "", false),
+            None
+        );
     }
 }
