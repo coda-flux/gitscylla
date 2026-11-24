@@ -2186,7 +2186,12 @@ impl App {
                                     let mut modified = 0usize;
                                     let mut deleted = 0usize;
                                     let mut renamed = 0usize;
+                                    let mut conflicted = app.repo.non_utf8_conflicts;
                                     for f in &app.repo.files {
+                                        if f.is_conflicted() {
+                                            conflicted += 1;
+                                            continue;
+                                        }
                                         let code = if f.work != ' ' { f.work } else { f.index };
                                         match code {
                                             '?' | 'A' => added += 1,
@@ -2195,7 +2200,13 @@ impl App {
                                             _ => modified += 1,
                                         }
                                     }
-                                    r.when(added > 0, |r| {
+                                    r.when(conflicted > 0, |r| {
+                                        r.child(
+                                            label(format!("! {conflicted}"), 0xf59e0b)
+                                                .text_size(px(12.)),
+                                        )
+                                    })
+                                    .when(added > 0, |r| {
                                         r.child(
                                             label(format!("+ {added}"), GREEN)
                                                 .text_size(px(12.)),
@@ -5365,7 +5376,7 @@ impl App {
                                     } else if app.real() && !app.repo.has_conflicts() && app.repo.files.iter().any(git::File::is_unstaged) {
                                         let has_staged = app.repo.files.iter().any(git::File::is_staged);
                                         if !has_staged {
-                                            app.action("Stage all", &["add", "--all"]);
+                                            app.stage_all_changes_with_empty_dirs();
                                         }
                                     }
                                 })
@@ -6341,23 +6352,38 @@ impl App {
                                     false,
                                 ))
                                 .when(is_wip_bin, |r| {
+                                    let is_conflicted_bin = self
+                                        .repo
+                                        .files
+                                        .iter()
+                                        .any(|f| f.path == bin_path_stage && f.is_conflicted());
                                     r.child(outlined(
-                                        simple(
-                                            "bin-stage-toggle",
-                                            if staged_bin { "Unstage File" } else { "Stage File" },
-                                            cx,
-                                            move |app| {
-                                                if staged_bin {
-                                                    app.action(
-                                                        "Unstage file",
-                                                        &["restore", "--staged", "--", &bin_path_stage],
-                                                    );
-                                                } else {
-                                                    app.action("Stage file", &["add", "--", &bin_path_stage]);
-                                                }
-                                            },
-                                        )
-                                        .text_color(rgb(GREEN)),
+                                        if is_conflicted_bin {
+                                            simple(
+                                                "bin-resolve-conflict",
+                                                "Resolve Conflict",
+                                                cx,
+                                                move |app| app.resolve_file(bin_path_stage.clone()),
+                                            )
+                                            .text_color(rgb(0xf59e0b))
+                                        } else {
+                                            simple(
+                                                "bin-stage-toggle",
+                                                if staged_bin { "Unstage File" } else { "Stage File" },
+                                                cx,
+                                                move |app| {
+                                                    if staged_bin {
+                                                        app.action(
+                                                            "Unstage file",
+                                                            &["restore", "--staged", "--", &bin_path_stage],
+                                                        );
+                                                    } else {
+                                                        app.action("Stage file", &["add", "--", &bin_path_stage]);
+                                                    }
+                                                },
+                                            )
+                                            .text_color(rgb(GREEN))
+                                        },
                                         false,
                                     ))
                                 }),
@@ -6758,8 +6784,18 @@ impl App {
                         )
                 }))
         });
+        let is_conflicted_file = self.selected.is_none()
+            && self.selected_stash.is_none()
+            && self.file_history_state.is_none()
+            && self
+                .repo
+                .files
+                .iter()
+                .any(|f| f.path == self.file && f.is_conflicted());
         let (hdr_badge, hdr_badge_color) = if self.file_history_state.is_some() {
             ("", TEXT)
+        } else if is_conflicted_file {
+            ("!", 0xf59e0b)
         } else {
             let status_char = self
                 .commit_file_statuses
@@ -6819,33 +6855,43 @@ impl App {
                                 header
                                     .when(is_wip_file, |hdr| {
                                         hdr.child(outlined(
-                                            simple(
-                                                "diff-hdr-stage-file",
-                                                if staged_now {
-                                                    "Unstage File"
-                                                } else {
-                                                    "Stage File"
-                                                },
-                                                cx,
-                                                move |app| {
-                                                    if staged_now {
-                                                        app.action(
-                                                            "Unstage file",
-                                                            &["reset", "HEAD", "--", &file_for_stage],
-                                                        );
-                                                    } else {
-                                                        app.action(
-                                                            "Stage file",
-                                                            &["add", "--", &file_for_stage],
-                                                        );
-                                                    }
-                                                },
-                                            )
-                                            .text_color(rgb(if staged_now {
-                                                0xe0b25c
+                                            if is_conflicted_file {
+                                                simple(
+                                                    "diff-hdr-resolve-conflict",
+                                                    "Resolve Conflict",
+                                                    cx,
+                                                    move |app| app.resolve_file(file_for_stage.clone()),
+                                                )
+                                                .text_color(rgb(0xf59e0b))
                                             } else {
-                                                GREEN
-                                            })),
+                                                simple(
+                                                    "diff-hdr-stage-file",
+                                                    if staged_now {
+                                                        "Unstage File"
+                                                    } else {
+                                                        "Stage File"
+                                                    },
+                                                    cx,
+                                                    move |app| {
+                                                        if staged_now {
+                                                            app.action(
+                                                                "Unstage file",
+                                                                &["reset", "HEAD", "--", &file_for_stage],
+                                                            );
+                                                        } else {
+                                                            app.action(
+                                                                "Stage file",
+                                                                &["add", "--", &file_for_stage],
+                                                            );
+                                                        }
+                                                    },
+                                                )
+                                                .text_color(rgb(if staged_now {
+                                                    0xe0b25c
+                                                } else {
+                                                    GREEN
+                                                }))
+                                            },
                                             false,
                                         ))
                                     })
@@ -7290,7 +7336,8 @@ impl App {
             && self.selected.is_none()
             && self.selected_stash.is_none()
             && self.file_history_state.is_none()
-            && !self.session.ignore_whitespace;
+            && !self.session.ignore_whitespace
+            && !self.repo.files.iter().any(|f| f.path == self.file && f.is_conflicted());
         let reverse = self.staged_diff;
         let line_actionable = hunk_stageable;
         let (old, new) = &data.rows[index];
@@ -8664,7 +8711,7 @@ impl App {
                     let args = PullMode::FetchAll.args(self.session.preferences.auto_prune);
                     self.action("Fetch", &args);
                 }
-                "s" | "S" if key.modifiers.shift => self.action("Stage all", &["add", "--all"]),
+                "s" | "S" if key.modifiers.shift => self.stage_all_changes_with_empty_dirs(),
                 "u" | "U" if key.modifiers.shift => {
                     self.action("Unstage all", &["reset", "--mixed", "HEAD"])
                 }
@@ -9307,7 +9354,7 @@ impl App {
         }
     }
 
-    fn resolve_file(&mut self, path: String) {
+    pub(crate) fn resolve_file(&mut self, path: String) {
         if self.task.is_some() {
             return;
         }

@@ -2571,8 +2571,7 @@ impl App {
         if !q.is_empty() {
             for f in &self.repo.files {
                 if let Some(score) = fuzzy_match_score(&q, &f.path) {
-                    let staged = matches!(f.index, 'A' | 'M' | 'D' | 'R' | 'C');
-                    ranked.push((score, 4, PaletteEntry::File(f.path.clone(), staged)));
+                    ranked.push((score, 4, PaletteEntry::File(f.path.clone(), f.is_staged())));
                 }
             }
             for (idx, commit) in self.repo.commits.iter().take(200).enumerate() {
@@ -2637,8 +2636,12 @@ impl App {
             PaletteEntry::File(path, staged) => {
                 self.tab = "Graph".into();
                 self.settings = false;
-                self.working_tree();
-                self.select_file(path, staged);
+                if self.repo.files.iter().any(|f| f.path == path && f.is_conflicted()) {
+                    self.resolve_file(path);
+                } else {
+                    self.working_tree();
+                    self.select_file(path, staged);
+                }
             }
             PaletteEntry::Commit(idx, _, _) => {
                 self.tab = "Graph".into();
@@ -3553,7 +3556,7 @@ impl App {
                         "Remove worktree" => {
                             app.dialog("Remove worktree", &val)
                         }
-                        "Stage all changes" => app.action("Stage all", &["add", "--all"]),
+                        "Stage all changes" => app.stage_all_changes_with_empty_dirs(),
                         "Unstage all changes" => {
                             app.action("Unstage all", &["reset", "--mixed", "HEAD"])
                         }
@@ -4002,7 +4005,8 @@ impl App {
         // Folder actions that create or delete files are only safe for genuinely empty folders
         // (e.g. an ignored "target/" folder must never be offered "Delete" or ".gitkeep").
         let is_empty_dir = is_dir && self.real() && git::is_empty_dir_path(&self.repo.root, &path);
-        let allow_wip_file_actions = !is_dir || is_empty_dir;
+        let is_conflicted = self.repo.files.iter().any(|f| f.path == path && f.is_conflicted());
+        let allow_wip_file_actions = (!is_dir || is_empty_dir) && !is_conflicted;
         let sep = || gpui::div().h(px(1.)).my_1().mx_2().bg(rgb(0x343a46));
         fn f_item(
             btn_id: &'static str,

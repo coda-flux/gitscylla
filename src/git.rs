@@ -1218,6 +1218,7 @@ pub fn discard_file(root: &str, path: &str, untracked: bool) -> Result<String, S
     if !is_own_git_repo_root(root) {
         return Err("Reopen the repository before discarding changes.".into());
     }
+    guard_staging_conflicts(root, &[path])?;
     if untracked {
         let full = Path::new(root).join(path.trim_end_matches('/'));
         if path.ends_with('/') {
@@ -3130,6 +3131,45 @@ fn parse_worktree_status(status: &[u8]) -> (Vec<File>, usize, usize) {
     (files, non_utf8_changes, non_utf8_conflicts)
 }
 
+fn merge_unmerged_index_entries(
+    unmerged: &[u8],
+    files: &mut Vec<File>,
+    non_utf8_changes: &mut usize,
+    non_utf8_conflicts: &mut usize,
+) {
+    let mut seen_non_utf8: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+    for entry in unmerged.split(|&byte| byte == 0) {
+        let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else {
+            continue;
+        };
+        let raw_path = &entry[tab + 1..];
+        if raw_path.is_empty() {
+            continue;
+        }
+        if let Ok(path) = std::str::from_utf8(raw_path) {
+            if let Some(existing) = files.iter_mut().find(|f| f.path == path) {
+                if !existing.is_conflicted() {
+                    existing.index = 'U';
+                    existing.work = 'U';
+                }
+            } else {
+                files.push(File {
+                    path: path.into(),
+                    index: 'U',
+                    work: 'U',
+                });
+            }
+        } else {
+            seen_non_utf8.insert(raw_path);
+        }
+    }
+    if seen_non_utf8.len() > *non_utf8_conflicts {
+        let extra = seen_non_utf8.len() - *non_utf8_conflicts;
+        *non_utf8_conflicts += extra;
+        *non_utf8_changes = (*non_utf8_changes).max(*non_utf8_conflicts);
+    }
+}
+
 pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
     let root = worktree_root(path)?;
     let branch = current_branch(&root).unwrap_or_else(|| "Detached HEAD".into());
@@ -3137,7 +3177,17 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
     // File actions use a single literal path. Show both sides of a rename
     // so the staged deletion can be reviewed and unstaged independently.
     let (status, _) = git_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none"])?;
-    let (mut files, non_utf8_changes, non_utf8_conflicts) = parse_worktree_status(&status);
+    let (mut files, mut non_utf8_changes, mut non_utf8_conflicts) = parse_worktree_status(&status);
+    // Cross-check the index directly so unmerged entries (e.g. skip-worktree or
+    // sparse-checkout conflicts) can never leak into Unstaged or Staged Files.
+    if let Ok((unmerged, _)) = git_bytes(&root, &["ls-files", "--unmerged", "-z"]) {
+        merge_unmerged_index_entries(
+            &unmerged,
+            &mut files,
+            &mut non_utf8_changes,
+            &mut non_utf8_conflicts,
+        );
+    }
     let ignored_files = load_ignored_files(&root);
     for empty_dir in find_empty_untracked_dirs(&root, &ignored_files) {
         if !files.iter().any(|f| f.path == empty_dir) {
@@ -3256,6 +3306,64 @@ mod tests {
             files.iter().filter(|file| file.is_unstaged()).map(|file| file.path.as_str()).collect::<Vec<_>>(),
             ["both", "unstaged", "new"]
         );
+    }
+
+    #[test]
+    fn unmerged_index_entries_override_staged_and_unstaged_status() {
+        let mut files = vec![
+            File { path: "hidden_conflict.txt".into(), index: 'M', work: ' ' },
+            File { path: "normal.txt".into(), index: ' ', work: 'M' },
+        ];
+        let mut non_utf8_changes = 0;
+        let mut non_utf8_conflicts = 0;
+        let unmerged = b"100644 deadbeef 1\thidden_conflict.txt\0100644 deadbeef 2\thidden_conflict.txt\0100644 deadbeef 3\tomitted_conflict.txt\0100644 deadbeef 1\t\xff\0100644 deadbeef 2\t\xff\0";
+        merge_unmerged_index_entries(unmerged, &mut files, &mut non_utf8_changes, &mut non_utf8_conflicts);
+        assert_eq!((non_utf8_changes, non_utf8_conflicts), (1, 1));
+        assert_eq!(
+            files.iter().filter(|f| f.is_conflicted()).map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["hidden_conflict.txt", "omitted_conflict.txt"]
+        );
+        assert!(files.iter().filter(|f| f.is_staged()).next().is_none());
+        assert_eq!(
+            files.iter().filter(|f| f.is_unstaged()).map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["normal.txt"]
+        );
+    }
+
+    #[test]
+    fn guards_folder_patch_and_discard_against_conflicts() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap();
+        std::fs::create_dir_all(repo.path().join("dir")).unwrap();
+        let path = "dir/conflict.txt";
+        let file = repo.path().join(path);
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.org"]).unwrap();
+        let commit = |content: &str| {
+            std::fs::write(&file, content).unwrap();
+            run(root, &["add", "-A"]).unwrap();
+            run(root, &["commit", "-m", content]).unwrap();
+        };
+        commit("base\n");
+        run(root, &["switch", "-c", "other"]).unwrap();
+        commit("other\n");
+        run(root, &["switch", "main"]).unwrap();
+        commit("main\n");
+        assert!(run(root, &["merge", "other"]).is_err());
+        assert!(guard_staging_conflicts(root, &["dir"]).is_err());
+        assert!(guard_staging_conflicts(root, &["dir/"]).is_err());
+        assert!(discard_file(root, path, false).is_err());
+        let patch = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-main\n+other\n");
+        assert!(apply_hunk(root, &patch, 0, false).is_err());
+        assert!(discard_hunk(root, &patch, 0).is_err());
+        assert!(stage_line(root, &patch, 4).is_err());
+        assert!(unstage_line(root, &patch, 4).is_err());
+        assert!(discard_line(root, &patch, 4).is_err());
+        let loaded = load_with_history(root, 10).unwrap();
+        assert!(loaded.has_conflicts());
+        assert!(!loaded.files.iter().any(File::is_staged));
+        assert!(!loaded.files.iter().any(File::is_unstaged));
     }
 
     #[test]
@@ -3753,12 +3861,39 @@ fn apply_hunk_target(
     apply_patch(root, &patch, cached, reverse)
 }
 
+fn patch_target_paths(patch: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        let raw = if let Some(rest) = line.strip_prefix("+++ ") {
+            rest.split('\t').next().unwrap_or("")
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            rest.split('\t').next().unwrap_or("")
+        } else {
+            continue;
+        };
+        if raw == "/dev/null" || raw.is_empty() {
+            continue;
+        }
+        let cleaned = raw
+            .strip_prefix("a/")
+            .or_else(|| raw.strip_prefix("b/"))
+            .unwrap_or(raw);
+        if !cleaned.is_empty() && !paths.iter().any(|p| p == cleaned) {
+            paths.push(cleaned.to_owned());
+        }
+    }
+    paths
+}
+
 fn apply_patch(root: &str, patch: &str, cached: bool, reverse: bool) -> Result<(), String> {
     use std::io::Write;
     use std::process::Stdio;
     if !is_own_git_repo_root(root) {
         return Err("Reopen the repository before applying changes.".into());
     }
+    let targets = patch_target_paths(patch);
+    let target_refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+    guard_staging_conflicts(root, &target_refs)?;
     let mut options = vec!["apply", "--unidiff-zero", "--recount", "--whitespace=nowarn"];
     if cached {
         options.push("--cached");
