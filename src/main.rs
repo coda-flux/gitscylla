@@ -1437,7 +1437,9 @@ impl App {
             }
             _ => None,
         };
-        let retry_ctx = args.first().is_some_and(|arg| matches!(arg.as_str(), "fetch" | "pull" | "push" | "submodule")).then(|| RetryContext {
+        let is_network_action = matches!(args.first().map(String::as_str), Some("fetch" | "pull" | "push" | "submodule"))
+            || matches!((args.first().map(String::as_str), args.get(1).map(String::as_str)), (Some("remote"), Some("prune")));
+        let retry_ctx = is_network_action.then(|| RetryContext {
             label: label.into(),
             path: path.clone(),
             args: args.clone(),
@@ -1524,7 +1526,9 @@ impl App {
                             .map_or(&[][..], |separator| &args[separator + 1..]);
                         git::guard_staging_conflicts(&path, paths)?;
                     }
-                    if matches!(args.first(), Some(&("fetch" | "pull" | "push" | "submodule"))) {
+                    if matches!(args.first(), Some(&("fetch" | "pull" | "push" | "submodule")))
+                        || matches!((args.first(), args.get(1)), (Some(&"remote"), Some(&"prune")))
+                    {
                         git::run_network_action(&path, &args)?
                     } else if history_action {
                         git::run_history_action(&path, &args)?
@@ -2364,7 +2368,7 @@ impl App {
         if !self.real() {
             return;
         }
-        match git::run(&self.repo.root, &["diff", "--stat", "--no-ext-diff", "--no-textconv", "--no-color", commit_id, "--"]) {
+        match git::run(&self.repo.root, &["diff", "--stat", "--no-ext-diff", "--no-textconv", "--no-color", "--end-of-options", commit_id, "--"]) {
             Ok(out) => {
                 let short = &commit_id[..commit_id.len().min(7)];
                 let body = if out.trim().is_empty() {
@@ -4126,7 +4130,7 @@ impl App {
                 if ignore_whitespace {
                     args.push("--ignore-space-change");
                 }
-                args.extend([base_id.as_str(), head_id.as_str(), "--", &self.file]);
+                args.extend(["--end-of-options", base_id.as_str(), head_id.as_str(), "--", &self.file]);
                 return git::run(&self.repo.root, &args);
             }
         }

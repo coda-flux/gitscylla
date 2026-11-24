@@ -1585,7 +1585,19 @@ pub fn branch_exclusive_commit_ids(
 
 pub fn compare_revisions(root: &str, from: &str, to: &str) -> Result<String, String> {
     let range = format!("{from}..{to}");
-    let (out, _) = git_output(root, &["diff", "--stat", "--no-color", "--no-ext-diff", "--no-textconv", &range, "--"])?;
+    let (out, _) = git_output(
+        root,
+        &[
+            "diff",
+            "--stat",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--end-of-options",
+            &range,
+            "--",
+        ],
+    )?;
     Ok(out)
 }
 
@@ -1786,20 +1798,27 @@ fn parse_submodules(root: &str) -> Vec<String> {
 fn network_command(path: &str, args: &[&str], config: &[&str]) -> Result<Command, String> {
     let mut cmd = git_in_directory(path);
     let operation = args.first().copied().unwrap_or("");
-    if matches!(operation, "fetch" | "pull" | "push" | "clone" | "submodule") {
+    let is_remote_prune = operation == "remote" && args.get(1) == Some(&"prune");
+    if matches!(operation, "fetch" | "pull" | "push" | "clone" | "submodule") || is_remote_prune {
         // Git's credential prompt and failure diagnostics are parsed by the app.
         cmd.env("LC_ALL", "C");
     }
 
-    if operation == "push" {
+    if operation == "push" || is_remote_prune {
         let remote = args.iter().position(|arg| *arg == "--")
             .and_then(|index| args.get(index + 1)).copied()
-            .ok_or("Choose a remote before pushing.")?;
+            .ok_or(if is_remote_prune {
+                "Choose a remote before pruning."
+            } else {
+                "Choose a remote before pushing."
+            })?;
         let (remotes, _) = git_output(path, &["remote"])?;
         if !remotes.lines().any(|name| name == remote) {
             return Err(format!("The remote {remote} is no longer configured."));
         }
-        cmd.args(["-c", &format!("remote.{remote}.mirror=false")]);
+        if operation == "push" {
+            cmd.args(["-c", &format!("remote.{remote}.mirror=false")]);
+        }
     }
     if matches!(operation, "fetch" | "pull") {
         let remotes = git_output(path, &["remote"])?.0;
@@ -2380,12 +2399,18 @@ pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
 }
 
 fn stash_entries(root: &str) -> Result<(Vec<String>, Vec<String>), String> {
-    let (out, _) = git_output(root, &["stash", "list", "--no-color", "--format=%H%x09%gs"])?;
-    out.lines()
+    let (out, _) = git_output(root, &["stash", "list", "-z", "--no-color", "--format=%H%x09%gs"])?;
+    out.split_terminator('\0')
         .enumerate()
-        .map(|(index, line)| line.split_once('\t')
-            .map(|(id, subject)| (format!("stash@{{{index}}}: {subject}"), id.to_owned()))
-            .ok_or_else(|| "Git returned an invalid stash entry.".to_string()))
+        .map(|(index, record)| {
+            record
+                .split_once('\t')
+                .map(|(id, subject)| {
+                    let single_line = subject.lines().next().unwrap_or("").trim();
+                    (format!("stash@{{{index}}}: {single_line}"), id.to_owned())
+                })
+                .ok_or_else(|| "Git returned an invalid stash entry.".to_string())
+        })
         .collect::<Result<Vec<_>, _>>()
         .map(|entries| entries.into_iter().unzip())
 }
@@ -2404,9 +2429,14 @@ pub fn stash_commit(root: &str, stash_ref: &str) -> Result<Commit, String> {
         &[
             "show",
             "-s",
+            "--no-color",
+            "--no-notes",
+            "--no-show-signature",
             "--date=format:%b %d, %Y at %H:%M",
             "--format=%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%ae%x1f%ar%x1f%ad%x1f%b%x1f%cn%x1f%cr",
+            "--end-of-options",
             stash_ref,
+            "--",
         ],
     )?;
     let mut parts = stdout.trim_end_matches('\n').split('\x1f');
@@ -2447,7 +2477,7 @@ pub fn stash_paths_and_statuses(
     stash_ref: &str,
 ) -> Result<(Vec<String>, std::collections::HashMap<String, char>), String> {
     let (stdout, _) = git_bytes(root, &[
-        "stash", "show", "--include-untracked", "--name-status", "-z", stash_ref,
+        "stash", "show", "--no-color", "--no-ext-diff", "--no-textconv", "--include-untracked", "--name-status", "-z", stash_ref,
     ])?;
     let statuses = parse_name_status(&stdout);
     let mut paths: Vec<_> = statuses.keys().cloned().collect();
@@ -2488,7 +2518,21 @@ pub fn diff_paths_and_statuses(
     base: &str,
     head: &str,
 ) -> Result<(Vec<String>, std::collections::HashMap<String, char>), String> {
-    let (stdout, _) = git_bytes(root, &["diff", "--name-status", "-z", base, head, "--"])?;
+    let (stdout, _) = git_bytes(
+        root,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            "-z",
+            "--end-of-options",
+            base,
+            head,
+            "--",
+        ],
+    )?;
     let statuses = parse_name_status(&stdout);
     let mut paths: Vec<_> = statuses.keys().cloned().collect();
     paths.sort_unstable();
@@ -2499,9 +2543,22 @@ pub fn commit_file_statuses(
     root: &str,
     revision: &str,
 ) -> Result<std::collections::HashMap<String, char>, String> {
-    let (stdout, _) = git_bytes(root, &[
-        "show", "--format=", "--diff-merges=first-parent", "--name-status", "-z", revision, "--",
-    ])?;
+    let (stdout, _) = git_bytes(
+        root,
+        &[
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--format=",
+            "--diff-merges=first-parent",
+            "--name-status",
+            "-z",
+            "--end-of-options",
+            revision,
+            "--",
+        ],
+    )?;
     Ok(parse_name_status(&stdout))
 }
 
@@ -2659,10 +2716,12 @@ pub fn file_history_entries(
         &[
             "--literal-pathspecs",
             "log",
+            "--no-color",
             "--follow",
             "--date-order",
             "--date=format:%d/%m/%Y",
             "--format=%H%x1f%h%x1f%ad%x1f%an%x1f%s",
+            "--end-of-options",
             revision,
             "--",
             path,
@@ -2737,9 +2796,20 @@ pub fn file_blame_lines(
     revision: &str,
     path: &str,
 ) -> Result<Vec<BlameLine>, String> {
+    let (resolved, _) = git_output(
+        root,
+        &["rev-parse", "--verify", "--end-of-options", &format!("{revision}^{{commit}}")],
+    )?;
     let (stdout, _) = git_output(
         root,
-        &["--literal-pathspecs", "blame", "--line-porcelain", revision, "--", path],
+        &[
+            "--literal-pathspecs",
+            "blame",
+            "--line-porcelain",
+            resolved.trim_end(),
+            "--",
+            path,
+        ],
     )?;
     Ok(parse_blame_porcelain(&stdout))
 }
@@ -3514,6 +3584,12 @@ mod tests {
             branch_remote_url("https://gitlab.com/org/repo.git", "feature/x").as_deref(),
             Some("https://gitlab.com/org/repo/-/tree/feature/x")
         );
+        std::fs::write(repo.path().join("note.txt"), "draft\n").unwrap();
+        run(root, &["stash", "push", "--include-untracked", "-m", "first line\nsecond line"]).unwrap();
+        let loaded_with_stash = load_with_history(root, 10).unwrap();
+        assert_eq!(loaded_with_stash.stashes.len(), 1);
+        assert!(loaded_with_stash.stashes[0].contains("first line"));
+        assert!(!loaded_with_stash.stashes[0].contains('\n'));
     }
 
     #[test]
