@@ -1672,7 +1672,14 @@ impl App {
                                                                         y,
                                                                     });
                                                                 }
-                                                                "SUBMODULES" => app.dialog("Update submodule", &target_rclick),
+                                                                "SUBMODULES" => {
+                                                                    app.ref_menu = Some(RefContextMenu {
+                                                                        kind: "Submodule actions",
+                                                                        value: target_rclick.clone(),
+                                                                        x,
+                                                                        y,
+                                                                    });
+                                                                }
                                                                 "WORKTREES" => {
                                                                     app.ref_menu = Some(RefContextMenu {
                                                                         kind: "Worktree actions",

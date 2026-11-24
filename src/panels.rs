@@ -3306,6 +3306,7 @@ impl App {
                 "Push",
                 "Set Upstream",
                 "Set upstream & push",
+                "Unset upstream",
                 "Compare against current branch",
                 "Fast-forward current branch",
                 solo_label,
@@ -3327,6 +3328,7 @@ impl App {
                 "Interactive rebase onto remote branch",
                 "Fetch remote",
                 "View remote in browser",
+                "Copy link to branch on remote",
                 solo_label,
                 hide_label,
                 "Copy branch name",
@@ -3336,6 +3338,7 @@ impl App {
             ],
             "Remote actions" => vec![
                 "Fetch remote",
+                "Prune remote",
                 "View remote in browser",
                 "Edit remote URL",
                 "Remove remote",
@@ -3357,6 +3360,11 @@ impl App {
                 "Drop stash",
             ],
             "Worktree actions" => vec!["Open worktree", "Remove worktree"],
+            "Submodule actions" => vec![
+                "Open submodule",
+                "Update submodule",
+                "Sync submodule",
+            ],
             "WIP actions" => vec![
                 "Stage all changes",
                 "Unstage all changes",
@@ -3470,6 +3478,9 @@ impl App {
                         "Set upstream & push" => {
                             app.open_set_upstream_prompt(&val, crate::UpstreamPromptIntent::Push);
                         }
+                        "Unset upstream" => {
+                            app.action("Unset upstream", &["branch", "--unset-upstream", "--", &val]);
+                        }
                         "Solo branch" | "Stop soloing" => app.solo_branch(&val, kind == "Remote branch actions"),
                         "Hide branch" | "Unhide branch" => app.toggle_hide_branch(&val, kind == "Remote branch actions"),
                         "Copy branch name" => {
@@ -3510,7 +3521,7 @@ impl App {
                         "Interactive rebase onto remote branch" => {
                             app.open_interactive_rebase(&format!("refs/remotes/{val}"));
                         }
-                        "Fetch remote" | "View remote in browser" | "Edit remote URL" | "Remove remote" => {
+                        "Fetch remote" | "Prune remote" | "View remote in browser" | "Edit remote URL" | "Remove remote" => {
                             let remote = if kind == "Remote branch actions" {
                                 match git::remote_branch_target(&app.repo.root, &val) {
                                     Ok((remote, _)) => remote,
@@ -3526,6 +3537,8 @@ impl App {
                             };
                             if name == "Fetch remote" {
                                 app.action(name, &["fetch", "--", &remote]);
+                            } else if name == "Prune remote" {
+                                app.action(name, &["remote", "prune", "--", &remote]);
                             } else if name == "View remote in browser" {
                                 let raw = git::remote_url(&app.repo.root, &remote);
                                 match git::remote_web_url(&raw) {
@@ -3554,6 +3567,28 @@ impl App {
                             }
                         }
                         "Delete remote branch" => app.dialog("Delete remote branch", &val),
+                        "Copy link to branch on remote" => {
+                            match git::remote_branch_target(&app.repo.root, &val) {
+                                Ok((remote, source)) => {
+                                    let raw = git::remote_url(&app.repo.root, &remote);
+                                    match git::branch_remote_url(&raw, &source) {
+                                        Some(link) => {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(link));
+                                            app.notice = format!("Copied branch link for {val}");
+                                            app.error = false;
+                                        }
+                                        None => {
+                                            app.notice = format!("Could not build web link for remote {remote}");
+                                            app.error = true;
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    app.notice = error;
+                                    app.error = true;
+                                }
+                            }
+                        }
                         "Checkout tag" => {
                             let tag_ref = format!("refs/tags/{val}");
                             app.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
@@ -3595,6 +3630,15 @@ impl App {
                         "Remove worktree" => {
                             app.dialog("Remove worktree", &val)
                         }
+                        "Open submodule" => {
+                            let full = std::path::Path::new(&app.repo.root).join(&val);
+                            app.open(full.to_string_lossy().into_owned());
+                        }
+                        "Update submodule" => app.dialog("Update submodule", &val),
+                        "Sync submodule" => app.action(
+                            "Sync submodule",
+                            &["submodule", "sync", "--recursive", "--", &val],
+                        ),
                         "Stage all changes" => app.stage_all_changes_with_empty_dirs(),
                         "Unstage all changes" => {
                             app.action("Unstage all", &["reset", "--mixed", "HEAD"])

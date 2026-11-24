@@ -1631,6 +1631,23 @@ pub fn commit_remote_url(remote_url: &str, sha: &str) -> Option<String> {
     Some(format!("{base}/{segment}/{sha}"))
 }
 
+/// Convert a Git remote URL and branch name into a web branch URL (local string transform, no network).
+pub fn branch_remote_url(remote_url: &str, branch: &str) -> Option<String> {
+    let base = remote_web_url(remote_url)?;
+    let branch = branch.trim().strip_prefix("refs/heads/").unwrap_or(branch.trim());
+    if branch.is_empty() {
+        return None;
+    }
+    let segment = if base.contains("bitbucket.org") {
+        "src"
+    } else if base.contains("gitlab.") {
+        "-/tree"
+    } else {
+        "tree"
+    };
+    Some(format!("{base}/{segment}/{branch}"))
+}
+
 pub fn read_commit_template(root: &str) -> Option<(String, String)> {
     let raw_path = run(root, &["config", "--get", "commit.template"]).ok()?;
     let trimmed = raw_path.trim();
@@ -3489,6 +3506,14 @@ mod tests {
             Some("https://gitlab.example.com/team/app")
         );
         assert_eq!(remote_web_url("/local/bare/repo.git"), None);
+        assert_eq!(
+            branch_remote_url("git@github.com:org/repo.git", "refs/heads/main").as_deref(),
+            Some("https://github.com/org/repo/tree/main")
+        );
+        assert_eq!(
+            branch_remote_url("https://gitlab.com/org/repo.git", "feature/x").as_deref(),
+            Some("https://gitlab.com/org/repo/-/tree/feature/x")
+        );
     }
 
     #[test]
