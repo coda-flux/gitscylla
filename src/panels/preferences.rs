@@ -148,7 +148,7 @@ impl App {
                             )
                             .child(
                                 label(
-                                    "Supports https://gitlab.com or any self-hosted GitLab server URL.",
+                                    "Supports https://gitlab.com or any self-hosted GitLab server URL (http:// or https://).",
                                     MUTED,
                                 )
                                 .text_size(px(11.)),

@@ -479,6 +479,7 @@ impl GitLabProjectCache {
 }
 
 /// Normalize a user-supplied GitLab server URL (e.g. `gitlab.example.com/` -> `https://gitlab.example.com`).
+/// Accepts both `https://` and `http://` (for local/LAN self-hosted GitLab instances).
 pub fn normalize_server_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -496,16 +497,6 @@ pub fn normalize_server_url(raw: &str) -> Result<String, String> {
     let host_port = rest.split('/').next().unwrap_or("").trim();
     if host_port.is_empty() || host_port.contains(char::is_whitespace) {
         return Err("Enter a valid GitLab server URL (for example https://gitlab.com)".into());
-    }
-    if with_scheme.starts_with("http://") {
-        let host = host_port
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if host != "localhost" && host != "127.0.0.1" && host != "::1" {
-            return Err("Use https:// for remote GitLab servers".into());
-        }
     }
     Ok(with_scheme)
 }
@@ -596,8 +587,47 @@ pub fn parse_remote_host_and_path(remote_url: &str) -> Option<(String, String)> 
     Some((host, clean_path.to_string()))
 }
 
+/// Resolve an SSH `Host` alias to its `HostName` from an OpenSSH config file body.
+pub fn resolve_ssh_hostname_from_config(alias: &str, config_text: &str) -> Option<String> {
+    let target = alias.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    let mut in_matching_host = false;
+    for raw_line in config_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let key = parts.next()?.to_ascii_lowercase();
+        if key == "host" {
+            in_matching_host = parts.any(|pattern| {
+                let p = pattern.trim().to_ascii_lowercase();
+                p == target
+            });
+        } else if in_matching_host && key == "hostname" {
+            if let Some(val) = parts.next() {
+                let host = val.trim().trim_matches('"').to_ascii_lowercase();
+                if !host.is_empty() {
+                    return Some(host);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_ssh_hostname(alias: &str) -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let path = std::path::Path::new(&home).join(".ssh").join("config");
+    let text = std::fs::read_to_string(path).ok()?;
+    resolve_ssh_hostname_from_config(alias, &text)
+}
+
 /// Find the best local Git remote that points to the configured GitLab server.
-/// Prefers `origin` when multiple remotes match.
+/// Matches across schemes (e.g. SSH remote with HTTP or HTTPS GitLab server URL),
+/// resolves `~/.ssh/config` `HostName` aliases, and prefers `origin` when multiple remotes match.
 pub fn detect_matching_remote(
     remotes: &[(String, String)],
     server_url: &str,
@@ -608,7 +638,11 @@ pub fn detect_matching_remote(
 
     for (name, url) in remotes {
         if let Some((host, project_path)) = parse_remote_host_and_path(url) {
-            if host == target_host {
+            let matches_host = host == target_host
+                || resolve_ssh_hostname(&host)
+                    .map(|resolved| resolved == target_host)
+                    .unwrap_or(false);
+            if matches_host {
                 let matched = DetectedRemote {
                     remote_name: name.clone(),
                     remote_url: url.clone(),
@@ -1166,7 +1200,41 @@ mod tests {
             normalize_server_url("http://localhost:8080/").unwrap(),
             "http://localhost:8080"
         );
-        assert!(normalize_server_url("http://gitlab.example.com").is_err());
+        assert_eq!(
+            normalize_server_url("http://192.0.2.10:8080/").unwrap(),
+            "http://192.0.2.10:8080"
+        );
+        assert_eq!(
+            normalize_server_url("http://gitlab.example.com/").unwrap(),
+            "http://gitlab.example.com"
+        );
+    }
+
+    #[test]
+    fn matches_ssh_remote_against_http_gitlab_server_and_ssh_config_alias() {
+        let remotes = vec![
+            (
+                "origin".into(),
+                "git@192.0.2.10:example/my-app.git".into(),
+            ),
+            (
+                "alt".into(),
+                "ssh://git@gitlab.lan:2222/team/sub/repo.git".into(),
+            ),
+        ];
+        let matched = detect_matching_remote(&remotes, "http://192.0.2.10:8080").unwrap();
+        assert_eq!(matched.remote_name, "origin");
+        assert_eq!(matched.project_path, "example/my-app");
+
+        let matched_alt = detect_matching_remote(&remotes, "http://gitlab.lan").unwrap();
+        assert_eq!(matched_alt.remote_name, "alt");
+        assert_eq!(matched_alt.project_path, "team/sub/repo");
+
+        let ssh_cfg = "Host gitlab-lan\n  HostName 192.0.2.10\n  User git\n";
+        assert_eq!(
+            resolve_ssh_hostname_from_config("gitlab-lan", ssh_cfg).as_deref(),
+            Some("192.0.2.10")
+        );
     }
 
     #[test]
