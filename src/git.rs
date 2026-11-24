@@ -1589,8 +1589,8 @@ pub fn compare_revisions(root: &str, from: &str, to: &str) -> Result<String, Str
     Ok(out)
 }
 
-/// Convert a Git remote URL (SSH or HTTPS) and commit SHA into a web commit URL (local string transform, no network).
-pub fn commit_remote_url(remote_url: &str, sha: &str) -> Option<String> {
+/// Convert a Git remote URL (SSH or HTTPS) into a web repository URL (local string transform, no network).
+pub fn remote_web_url(remote_url: &str) -> Option<String> {
     let trimmed = remote_url.trim().trim_end_matches('/');
     let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
     let base = if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -1604,13 +1604,23 @@ pub fn commit_remote_url(remote_url: &str, sha: &str) -> Option<String> {
         format!("https://{host_path}")
     } else if let Some((left, path)) = trimmed.split_once(':') {
         let host = left.split('@').next_back().unwrap_or(left);
-        if host.is_empty() || path.is_empty() {
+        if host.is_empty() || path.is_empty() || host.contains('/') {
             return None;
         }
         format!("https://{host}/{}", path.trim_start_matches('/'))
     } else {
         return None;
     };
+    if base.starts_with("https://") || base.starts_with("http://") {
+        Some(base)
+    } else {
+        None
+    }
+}
+
+/// Convert a Git remote URL (SSH or HTTPS) and commit SHA into a web commit URL (local string transform, no network).
+pub fn commit_remote_url(remote_url: &str, sha: &str) -> Option<String> {
+    let base = remote_web_url(remote_url)?;
     let segment = if base.contains("bitbucket.org") {
         "commits"
     } else if base.contains("gitlab.") {
@@ -3470,6 +3480,15 @@ mod tests {
         resolve_conflict_side(root, path, true).unwrap();
         assert!(!file.exists());
         assert!(!load_with_history(root, 10).unwrap().has_conflicts());
+        assert_eq!(
+            remote_web_url("git@github.com:org/repo.git").as_deref(),
+            Some("https://github.com/org/repo")
+        );
+        assert_eq!(
+            remote_web_url("https://user@gitlab.example.com/team/app.git/").as_deref(),
+            Some("https://gitlab.example.com/team/app")
+        );
+        assert_eq!(remote_web_url("/local/bare/repo.git"), None);
     }
 
     #[test]

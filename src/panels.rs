@@ -3323,7 +3323,10 @@ impl App {
                 "Checkout remote branch",
                 "Compare against current branch",
                 "Merge remote branch",
+                "Rebase onto remote branch",
+                "Interactive rebase onto remote branch",
                 "Fetch remote",
+                "View remote in browser",
                 solo_label,
                 hide_label,
                 "Copy branch name",
@@ -3333,11 +3336,13 @@ impl App {
             ],
             "Remote actions" => vec![
                 "Fetch remote",
+                "View remote in browser",
                 "Edit remote URL",
                 "Remove remote",
             ],
             "Tag actions" => vec![
                 "Checkout tag",
+                "Create branch from tag",
                 "Compare against current branch",
                 "Copy tag name",
                 "Push tag",
@@ -3499,7 +3504,13 @@ impl App {
                         "Merge remote branch" => {
                             app.action("Merge", &["merge", "--no-edit", "--", &format!("refs/remotes/{val}")])
                         }
-                        "Fetch remote" | "Edit remote URL" | "Remove remote" => {
+                        "Rebase onto remote branch" => {
+                            app.action("Rebase", &["rebase", "--no-update-refs", "--no-autostash", "--", &format!("refs/remotes/{val}")])
+                        }
+                        "Interactive rebase onto remote branch" => {
+                            app.open_interactive_rebase(&format!("refs/remotes/{val}"));
+                        }
+                        "Fetch remote" | "View remote in browser" | "Edit remote URL" | "Remove remote" => {
                             let remote = if kind == "Remote branch actions" {
                                 match git::remote_branch_target(&app.repo.root, &val) {
                                     Ok((remote, _)) => remote,
@@ -3515,6 +3526,23 @@ impl App {
                             };
                             if name == "Fetch remote" {
                                 app.action(name, &["fetch", "--", &remote]);
+                            } else if name == "View remote in browser" {
+                                let raw = git::remote_url(&app.repo.root, &remote);
+                                match git::remote_web_url(&raw) {
+                                    Some(url) => {
+                                        if let Err(err) = std::process::Command::new("open").arg(&url).spawn() {
+                                            app.notice = format!("Could not open browser: {err}");
+                                            app.error = true;
+                                        } else {
+                                            app.notice = format!("Opened {url}");
+                                            app.error = false;
+                                        }
+                                    }
+                                    None => {
+                                        app.notice = format!("Could not build a web URL for remote {remote}");
+                                        app.error = true;
+                                    }
+                                }
                             } else {
                                 app.dialog(name, &remote);
                                 if name == "Edit remote URL" {
@@ -3529,6 +3557,12 @@ impl App {
                         "Checkout tag" => {
                             let tag_ref = format!("refs/tags/{val}");
                             app.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
+                        }
+                        "Create branch from tag" => {
+                            app.dialog("Create branch at commit", "");
+                            if let Some(d) = &mut app.dialog {
+                                d.extra = format!("refs/tags/{val}");
+                            }
                         }
                         "Copy tag name" => {
                             cx.write_to_clipboard(ClipboardItem::new_string(val.clone()));
