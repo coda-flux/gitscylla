@@ -132,8 +132,10 @@ pub struct GitLabMergeRequest {
     pub description: Option<String>,
     #[serde(default)]
     pub state: String,
-    #[serde(default, alias = "work_in_progress")]
+    #[serde(default)]
     pub draft: bool,
+    #[serde(default)]
+    pub work_in_progress: bool,
     #[serde(default)]
     pub web_url: String,
     #[serde(default)]
@@ -161,6 +163,7 @@ pub struct GitLabMergeRequest {
 impl GitLabMergeRequest {
     pub fn is_draft(&self) -> bool {
         self.draft
+            || self.work_in_progress
             || self.title.starts_with("Draft:")
             || self.title.starts_with("WIP:")
             || self.detailed_merge_status.as_deref() == Some("draft_status")
@@ -1447,6 +1450,7 @@ mod tests {
                     "description": "Shows **Markdown** and diffs.",
                     "state": "opened",
                     "draft": true,
+                    "work_in_progress": true,
                     "web_url": "https://gitlab.com/team/app/-/merge_requests/17",
                     "source_branch": "feat/mr-viewer",
                     "target_branch": "main",
@@ -1615,6 +1619,7 @@ mod tests {
             description: Some("Prevents duplicate requests.".into()),
             state: "opened".into(),
             draft: false,
+            work_in_progress: false,
             web_url: "https://gitlab.com/team/app/-/merge_requests/23".into(),
             source_branch: "fix/race".into(),
             target_branch: "main".into(),
