@@ -268,9 +268,21 @@ impl App {
                                     .items_center()
                                     .child(label("Current Repository Detection", TEXT).text_size(px(13.)))
                                     .child(outlined(
-                                        simple("pref-gitlab-refresh", "Refresh GitLab", cx, |app| {
-                                            app.detect_gitlab_project(true);
-                                        })
+                                        simple(
+                                            "pref-gitlab-refresh",
+                                            if matches!(
+                                                self.gitlab_repo_state,
+                                                gitlab::GitLabRepoState::Detecting(_)
+                                            ) {
+                                                "Refreshing…"
+                                            } else {
+                                                "Refresh GitLab"
+                                            },
+                                            cx,
+                                            |app| {
+                                                app.detect_gitlab_project(true);
+                                            },
+                                        )
                                         .text_size(px(11.)),
                                         false,
                                     )),

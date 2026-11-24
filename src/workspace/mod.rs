@@ -150,7 +150,11 @@ impl App {
                         return true;
                     };
                     let path = root.update(cx, |app, cx| {
-                        if (app.task.is_some() || !app.toasts.is_empty()) && app.poll() {
+                        if (app.task.is_some()
+                            || !app.toasts.is_empty()
+                            || app.has_pending_gitlab_work())
+                            && app.poll()
+                        {
                             cx.notify();
                         }
                         if app.poll_bg_sync() {

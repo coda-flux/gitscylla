@@ -1226,6 +1226,7 @@ struct App {
     gitlab_last_tested_user: Option<(String, String, Option<String>)>,
     gitlab_repo_state: gitlab::GitLabRepoState,
     gitlab_repo_checked_root: String,
+    gitlab_refresh_toast_active: bool,
     gitlab_cache: gitlab::GitLabProjectCache,
     gitlab_bg_rx: Option<
         mpsc::Receiver<(
@@ -1512,6 +1513,7 @@ impl App {
             gitlab_last_tested_user: None,
             gitlab_repo_state: gitlab::GitLabRepoState::NotConfigured,
             gitlab_repo_checked_root: String::new(),
+            gitlab_refresh_toast_active: false,
             gitlab_cache: gitlab::GitLabProjectCache::default(),
             gitlab_bg_rx: None,
             gitlab_mrs: Vec::new(),
@@ -3111,6 +3113,19 @@ impl App {
         }
     }
 
+    pub(crate) fn has_pending_gitlab_work(&self) -> bool {
+        self.gitlab_bg_rx.is_some()
+            || self.gitlab_mrs_bg_rx.is_some()
+            || self.gitlab_mr_detail_rx.is_some()
+            || self.gitlab_pipelines_bg_rx.is_some()
+            || self.gitlab_pipeline_jobs_rx.is_some()
+            || self.gitlab_job_log_rx.is_some()
+            || self.gitlab_issues_bg_rx.is_some()
+            || self.gitlab_issue_detail_rx.is_some()
+            || self.gitlab_browse_rx.is_some()
+            || (self.real() && self.repo.root != self.gitlab_repo_checked_root)
+    }
+
     fn poll(&mut self) -> bool {
         let now = std::time::Instant::now();
         let prev_toasts = self.toasts.len();
@@ -3126,6 +3141,7 @@ impl App {
                     self.gitlab_bg_rx = None;
                     gitlab_changed = true;
                     if root == self.repo.root {
+                        let show_done_toast = std::mem::take(&mut self.gitlab_refresh_toast_active);
                         match res {
                             Ok(project) => {
                                 if let Ok(norm) =
@@ -3137,6 +3153,7 @@ impl App {
                                         project.clone(),
                                     );
                                 }
+                                let project_path = project.path_with_namespace.clone();
                                 self.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
                                     remote,
                                     project,
@@ -3144,8 +3161,19 @@ impl App {
                                 self.fetch_gitlab_merge_requests();
                                 self.fetch_gitlab_pipelines();
                                 self.fetch_gitlab_issues();
+                                if show_done_toast {
+                                    self.notice = format!("GitLab connected: {project_path}");
+                                    self.error = false;
+                                    self.show_toast(
+                                        ToastVariant::Success,
+                                        "GitLab Connected",
+                                        project_path,
+                                        3500,
+                                    );
+                                }
                             }
                             Err(message) => {
+                                let err_copy = message.clone();
                                 self.gitlab_repo_state = gitlab::GitLabRepoState::Error {
                                     remote,
                                     message,
@@ -3155,8 +3183,20 @@ impl App {
                                 self.gitlab_pipelines_by_sha.clear();
                                 self.gitlab_issues.clear();
                                 self.gitlab_issues_loading = false;
+                                if show_done_toast {
+                                    self.notice = err_copy.clone();
+                                    self.error = true;
+                                    self.show_toast(
+                                        ToastVariant::Error,
+                                        "GitLab Refresh Failed",
+                                        err_copy,
+                                        5000,
+                                    );
+                                }
                             }
                         }
+                    } else {
+                        self.gitlab_refresh_toast_active = false;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -5104,8 +5144,20 @@ impl App {
 
         let root = self.repo.root.clone();
         let remote_for_bg = matched.clone();
+        let path_for_status = matched.project_path.clone();
         self.clear_gitlab_repo_runtime();
         self.gitlab_repo_state = gitlab::GitLabRepoState::Detecting(matched);
+        if force_refresh {
+            self.gitlab_refresh_toast_active = true;
+            self.notice = format!("Refreshing GitLab project {path_for_status}…");
+            self.error = false;
+            self.show_toast(
+                ToastVariant::Loading,
+                "Refreshing GitLab…",
+                format!("Checking {path_for_status} on {server_url}"),
+                20_000,
+            );
+        }
         let (tx, rx) = mpsc::channel();
         self.gitlab_bg_rx = Some(rx);
         std::thread::spawn(move || {
