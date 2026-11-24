@@ -416,35 +416,75 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
             }
             el.into_any_element()
         }
-        MdBlock::CodeBlock { lang, code } => column()
-            .w_full()
-            .rounded_md()
-            .bg(rgb(0x161a21))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .overflow_hidden()
-            .when(!lang.is_empty(), |col| {
-                col.child(
+        MdBlock::CodeBlock { lang, code } => {
+            let is_diff = lang.eq_ignore_ascii_case("diff") || lang.eq_ignore_ascii_case("patch");
+            column()
+                .w_full()
+                .rounded_md()
+                .bg(rgb(0x161a21))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .overflow_hidden()
+                .when(!lang.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .bg(rgb(0x1e242e))
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(lang.clone()),
+                    )
+                })
+                .child(if is_diff {
+                    column()
+                        .w_full()
+                        .py_2()
+                        .font_family("Menlo")
+                        .text_size(px(12.))
+                        .children(code.lines().map(|line| {
+                            let (fg, bg) = if line.starts_with("@@") {
+                                (TEAL, Some(0x1e2938))
+                            } else if line.starts_with("+++")
+                                || line.starts_with("---")
+                                || line.starts_with("diff --git")
+                            {
+                                (0x9aa7bc, None)
+                            } else if line.starts_with('+') {
+                                (0x8de8a8, Some(0x1b3326))
+                            } else if line.starts_with('-') {
+                                (0xf59a9a, Some(0x382024))
+                            } else {
+                                (0xdbe3ee, None)
+                            };
+                            let mut row_div = div()
+                                .w_full()
+                                .px_3()
+                                .text_color(rgb(fg))
+                                .child(if line.is_empty() {
+                                    " ".to_string()
+                                } else {
+                                    line.to_string()
+                                });
+                            if let Some(bg_hex) = bg {
+                                row_div = row_div.bg(rgb(bg_hex));
+                            }
+                            row_div
+                        }))
+                        .into_any_element()
+                } else {
                     div()
-                        .px_3()
-                        .py_1()
-                        .bg(rgb(0x1e242e))
-                        .border_b_1()
-                        .border_color(rgb(BORDER))
-                        .text_size(px(11.))
-                        .text_color(rgb(MUTED))
-                        .child(lang.clone()),
-                )
-            })
-            .child(
-                div()
-                    .p_3()
-                    .font_family("Menlo")
-                    .text_size(px(12.))
-                    .text_color(rgb(0xdbe3ee))
-                    .child(code.clone()),
-            )
-            .into_any_element(),
+                        .p_3()
+                        .font_family("Menlo")
+                        .text_size(px(12.))
+                        .text_color(rgb(0xdbe3ee))
+                        .child(code.clone())
+                        .into_any_element()
+                })
+                .into_any_element()
+        }
         MdBlock::BulletItem { indent, text } => row()
             .items_start()
             .pl(px((*indent as f32) * 16.0))
