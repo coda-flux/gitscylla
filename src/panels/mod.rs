@@ -541,6 +541,8 @@ impl App {
             ("All repositories", all_repos, false),
         ];
 
+        let is_gitlab_tab = self.repo_mgmt_tab == "GitLab";
+
         column()
             .flex_1()
             .min_h_0()
@@ -548,8 +550,320 @@ impl App {
             .px_6()
             .py_5()
             .gap_3()
-            .child(label("Repository Management", TEXT).text_size(px(18.)))
             .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .child(label("Repository Management", TEXT).text_size(px(18.)))
+                    .child(
+                        row()
+                            .gap_1p5()
+                            .child(outlined(
+                                simple("rm-tab-local", "Local", cx, |app| {
+                                    app.repo_mgmt_tab = "Local";
+                                })
+                                .text_size(px(12.)),
+                                !is_gitlab_tab,
+                            ))
+                            .child(outlined(
+                                simple("rm-tab-gitlab", "", cx, |app| {
+                                    app.repo_mgmt_tab = "GitLab";
+                                    app.load_gitlab_keychain_status();
+                                    if app.gitlab_has_saved_token
+                                        && !app.gitlab_browse_loaded
+                                        && !app.gitlab_browse_loading
+                                    {
+                                        app.fetch_gitlab_browse_projects();
+                                    }
+                                })
+                                .gap_1p5()
+                                .text_size(px(12.))
+                                .child(icons::icon("icons/cloud.svg", 12., TEAL))
+                                .child(label("GitLab", TEXT)),
+                                is_gitlab_tab,
+                            )),
+                    ),
+            )
+            .when(is_gitlab_tab, |col| {
+                let gl_connected = self.gitlab_has_saved_token;
+                let filtered_projects: Vec<gitlab::GitLabProject> = self
+                    .gitlab_browse_projects
+                    .iter()
+                    .filter(|p| {
+                        query.is_empty()
+                            || p.path_with_namespace.to_lowercase().contains(&query)
+                            || p.name.to_lowercase().contains(&query)
+                            || p.description
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_lowercase()
+                                .contains(&query)
+                    })
+                    .cloned()
+                    .collect();
+                let repo_search_focused = self.editing == Some(Field::RepoSearch);
+                col.child(
+                    row()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            row()
+                                .flex_1()
+                                .h(px(30.))
+                                .px_2p5()
+                                .gap_1p5()
+                                .rounded_sm()
+                                .bg(rgb(BACKGROUND))
+                                .border_1()
+                                .border_color(rgb(if repo_search_focused {
+                                    0x5b82c4
+                                } else {
+                                    BORDER
+                                }))
+                                .child(
+                                    self.borderless_input(
+                                        Field::RepoSearch,
+                                        "Search GitLab groups & projects…",
+                                        &self.repo_search,
+                                        false,
+                                        cx,
+                                    )
+                                    .flex_1()
+                                    .h_full(),
+                                )
+                                .when(!self.repo_search.is_empty(), |r| {
+                                    r.child(
+                                        simple("clear-gitlab-search", "×", cx, |app| {
+                                            app.repo_search.clear();
+                                        })
+                                        .px_1()
+                                        .text_color(rgb(MUTED)),
+                                    )
+                                }),
+                        )
+                        .child(outlined(
+                            simple(
+                                "rm-gitlab-search-btn",
+                                if self.gitlab_browse_loading {
+                                    "Loading…"
+                                } else {
+                                    "Search / Refresh"
+                                },
+                                cx,
+                                |app| {
+                                    app.fetch_gitlab_browse_projects();
+                                },
+                            )
+                            .text_size(px(12.)),
+                            true,
+                        ))
+                        .child(
+                            label("READ-ONLY", 0xd8f5dc)
+                                .bg(rgb(0x284b3a))
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .text_size(px(10.)),
+                        ),
+                )
+                .when(!gl_connected, |c| {
+                    c.child(
+                        column()
+                            .p_4()
+                            .rounded_md()
+                            .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .gap_2()
+                            .child(label("Connect GitLab to browse projects", TEXT).text_size(px(14.)))
+                            .child(
+                                label(
+                                    "Add a read-only GitLab Personal Access Token (read_api scope) in Preferences → Integrations to browse your groups and projects, copy clone URLs, or clone locally.",
+                                    MUTED,
+                                )
+                                .text_size(px(12.)),
+                            )
+                            .child(
+                                row().child(outlined(
+                                    simple(
+                                        "rm-gitlab-open-settings",
+                                        "Open GitLab Integration Settings",
+                                        cx,
+                                        |app| {
+                                            app.settings = true;
+                                            app.prefs_section = "Integrations";
+                                            app.load_gitlab_keychain_status();
+                                        },
+                                    ),
+                                    true,
+                                )),
+                            ),
+                    )
+                })
+                .when_some(self.gitlab_browse_error.as_ref(), |c, err| {
+                    c.child(label(err.clone(), 0xe88b8b).text_size(px(12.)))
+                })
+                .when(gl_connected, |c| {
+                    c.child(
+                        column()
+                            .id("rm-gitlab-projects-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .gap_2()
+                            .when(
+                                !self.gitlab_browse_loading
+                                    && filtered_projects.is_empty()
+                                    && self.gitlab_browse_error.is_none(),
+                                |list| {
+                                    list.child(
+                                        label("No accessible GitLab projects match your search.", MUTED)
+                                            .text_size(px(12.)),
+                                    )
+                                },
+                            )
+                            .children(filtered_projects.into_iter().enumerate().map(|(pi, proj)| {
+                                let clone_url = proj.preferred_clone_url().to_string();
+                                let ssh_url = proj.ssh_url_to_repo.clone();
+                                let http_url = proj.http_url_to_repo.clone();
+                                let web_url = proj.web_url.clone();
+                                let mut meta = vec![proj.visibility.clone()];
+                                if let Some(b) = &proj.default_branch {
+                                    meta.push(format!("default: {b}"));
+                                }
+                                let activity = proj.last_activity_date();
+                                if !activity.is_empty() {
+                                    meta.push(format!("updated: {activity}"));
+                                }
+                                let desc = proj
+                                    .description
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                column()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(rgb(PANEL))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .gap_1p5()
+                                    .child(
+                                        row()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                row()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        label(proj.path_with_namespace, TEXT)
+                                                            .text_size(px(13.))
+                                                            .truncate(),
+                                                    )
+                                                    .child(
+                                                        label(meta.join(" · "), MUTED)
+                                                            .text_size(px(11.))
+                                                            .flex_shrink_0(),
+                                                    ),
+                                            )
+                                            .child(
+                                                row()
+                                                    .gap_1p5()
+                                                    .flex_shrink_0()
+                                                    .when(!clone_url.is_empty(), |r| {
+                                                        r.child(outlined(
+                                                            simple(
+                                                                ("rm-gl-clone", pi),
+                                                                "Clone…",
+                                                                cx,
+                                                                move |app| {
+                                                                    app.dialog(
+                                                                        "Clone repository",
+                                                                        &clone_url,
+                                                                    );
+                                                                },
+                                                            )
+                                                            .text_size(px(11.)),
+                                                            true,
+                                                        ))
+                                                    })
+                                                    .when(!ssh_url.is_empty(), |r| {
+                                                        r.child(outlined(
+                                                            button(
+                                                                ("rm-gl-ssh", pi),
+                                                                "Copy SSH",
+                                                                cx,
+                                                                move |app, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        gpui::ClipboardItem::new_string(
+                                                                            ssh_url.clone(),
+                                                                        ),
+                                                                    );
+                                                                    app.notice = "Copied SSH clone URL".into();
+                                                                    app.error = false;
+                                                                },
+                                                            )
+                                                            .text_size(px(11.)),
+                                                            false,
+                                                        ))
+                                                    })
+                                                    .when(!http_url.is_empty(), |r| {
+                                                        r.child(outlined(
+                                                            button(
+                                                                ("rm-gl-https", pi),
+                                                                "Copy HTTPS",
+                                                                cx,
+                                                                move |app, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        gpui::ClipboardItem::new_string(
+                                                                            http_url.clone(),
+                                                                        ),
+                                                                    );
+                                                                    app.notice = "Copied HTTPS clone URL".into();
+                                                                    app.error = false;
+                                                                },
+                                                            )
+                                                            .text_size(px(11.)),
+                                                            false,
+                                                        ))
+                                                    })
+                                                    .when(!web_url.is_empty(), |r| {
+                                                        r.child(outlined(
+                                                            simple(
+                                                                ("rm-gl-web", pi),
+                                                                "Open in Browser",
+                                                                cx,
+                                                                move |app| {
+                                                                    let _ = std::process::Command::new(
+                                                                        "open",
+                                                                    )
+                                                                    .arg(&web_url)
+                                                                    .spawn();
+                                                                    app.notice =
+                                                                        "Opened GitLab project in browser"
+                                                                            .into();
+                                                                    app.error = false;
+                                                                },
+                                                            )
+                                                            .text_size(px(11.)),
+                                                            false,
+                                                        ))
+                                                    }),
+                                            ),
+                                    )
+                                    .when_some(desc, |card, d| {
+                                        card.child(label(d, MUTED).text_size(px(11.5)).truncate())
+                                    })
+                            })),
+                    )
+                })
+            })
+            .when(!is_gitlab_tab, |col| {
+                col.child(
                 row()
                     .gap_2()
                     .child(outlined(
@@ -815,6 +1129,7 @@ impl App {
                             })
                     })),
             )
+            })
     }
 
     pub(crate) fn activity_log_panel(&self, cx: &Context<Self>) -> Div {

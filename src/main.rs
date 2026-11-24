@@ -1254,6 +1254,12 @@ struct App {
     gitlab_issues_bg_rx: Option<mpsc::Receiver<(String, Result<Vec<gitlab::GitLabIssue>, String>)>>,
     gitlab_issue_viewer: Option<GitLabIssueViewerState>,
     gitlab_issue_detail_rx: Option<mpsc::Receiver<(u64, Result<gitlab::GitLabIssueDetail, String>)>>,
+    repo_mgmt_tab: &'static str,
+    gitlab_browse_projects: Vec<gitlab::GitLabProject>,
+    gitlab_browse_loading: bool,
+    gitlab_browse_error: Option<String>,
+    gitlab_browse_loaded: bool,
+    gitlab_browse_rx: Option<mpsc::Receiver<Result<Vec<gitlab::GitLabProject>, String>>>,
     last_repo_fingerprint: Option<(String, String)>,
     last_sync_check: std::time::Instant,
     bg_sync_rx: Option<mpsc::Receiver<(String, String, Option<git::Repo>)>>,
@@ -1521,6 +1527,12 @@ impl App {
             gitlab_issues_bg_rx: None,
             gitlab_issue_viewer: None,
             gitlab_issue_detail_rx: None,
+            repo_mgmt_tab: "Local",
+            gitlab_browse_projects: Vec::new(),
+            gitlab_browse_loading: false,
+            gitlab_browse_error: None,
+            gitlab_browse_loaded: false,
+            gitlab_browse_rx: None,
             last_repo_fingerprint: None,
             last_sync_check: std::time::Instant::now(),
             bg_sync_rx: None,
@@ -3337,6 +3349,30 @@ impl App {
                 }
             }
         }
+        if let Some(rx) = self.gitlab_browse_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.gitlab_browse_rx = None;
+                    self.gitlab_browse_loading = false;
+                    self.gitlab_browse_loaded = true;
+                    gitlab_changed = true;
+                    match res {
+                        Ok(projects) => {
+                            self.gitlab_browse_projects = projects;
+                            self.gitlab_browse_error = None;
+                        }
+                        Err(err) => {
+                            self.gitlab_browse_error = Some(err);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.gitlab_browse_rx = None;
+                    self.gitlab_browse_loading = false;
+                }
+            }
+        }
         if self.real() && self.repo.root != self.gitlab_repo_checked_root {
             self.detect_gitlab_project(false);
             gitlab_changed = true;
@@ -4776,6 +4812,11 @@ impl App {
         self.gitlab_issues_bg_rx = None;
         self.gitlab_issue_viewer = None;
         self.gitlab_issue_detail_rx = None;
+        self.gitlab_browse_projects.clear();
+        self.gitlab_browse_loading = false;
+        self.gitlab_browse_error = None;
+        self.gitlab_browse_loaded = false;
+        self.gitlab_browse_rx = None;
         self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
         self.notice = "Disconnected from GitLab".into();
         self.error = false;
@@ -5194,6 +5235,42 @@ impl App {
         std::thread::spawn(move || {
             let res = gitlab::fetch_issue_detail(&server_url, &token, project_id, iid);
             let _ = tx.send((iid, res));
+        });
+    }
+
+    pub(crate) fn fetch_gitlab_browse_projects(&mut self) {
+        let Ok(server_url) =
+            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
+        else {
+            self.gitlab_browse_error = Some("Invalid GitLab server URL".into());
+            return;
+        };
+        let token = match gitlab::load_token_keychain(&server_url) {
+            Ok(Some(tok)) => {
+                self.gitlab_has_saved_token = true;
+                self.gitlab_keychain_checked_url = server_url.clone();
+                tok
+            }
+            Ok(None) => {
+                self.gitlab_has_saved_token = false;
+                self.gitlab_browse_error = Some(
+                    "Connect your GitLab account in Preferences → Integrations first.".into(),
+                );
+                return;
+            }
+            Err(err) => {
+                self.gitlab_browse_error = Some(err);
+                return;
+            }
+        };
+        let search = self.repo_search.trim().to_string();
+        self.gitlab_browse_loading = true;
+        self.gitlab_browse_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.gitlab_browse_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = gitlab::fetch_accessible_projects(&server_url, &token, &search);
+            let _ = tx.send(res);
         });
     }
 

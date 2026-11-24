@@ -67,6 +67,10 @@ pub struct GitLabProject {
     #[serde(default)]
     pub web_url: String,
     #[serde(default)]
+    pub ssh_url_to_repo: String,
+    #[serde(default)]
+    pub http_url_to_repo: String,
+    #[serde(default)]
     pub default_branch: Option<String>,
     #[serde(default)]
     pub visibility: String,
@@ -74,6 +78,26 @@ pub struct GitLabProject {
     pub description: Option<String>,
     #[serde(default)]
     pub open_issues_count: Option<u64>,
+    #[serde(default)]
+    pub last_activity_at: String,
+}
+
+impl GitLabProject {
+    pub fn preferred_clone_url(&self) -> &str {
+        if !self.ssh_url_to_repo.trim().is_empty() {
+            &self.ssh_url_to_repo
+        } else {
+            &self.http_url_to_repo
+        }
+    }
+
+    pub fn last_activity_date(&self) -> &str {
+        self.last_activity_at
+            .split('T')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+    }
 }
 
 /// Author or assignee summary embedded in GitLab MR/note responses.
@@ -1041,6 +1065,34 @@ pub fn fetch_issue_detail(
     Ok(GitLabIssueDetail { issue, notes })
 }
 
+/// Parse `/api/v4/projects` JSON list response.
+pub fn parse_projects_list_json(body: &str) -> Result<Vec<GitLabProject>, String> {
+    serde_json::from_str::<Vec<GitLabProject>>(body)
+        .map_err(|e| format!("Unexpected GitLab projects list response: {e}"))
+}
+
+/// Browse accessible GitLab projects via read-only `GET /api/v4/projects`.
+pub fn fetch_accessible_projects(
+    server_url: &str,
+    token: &str,
+    search: &str,
+) -> Result<Vec<GitLabProject>, String> {
+    let base = normalize_server_url(server_url)?;
+    let q = search.trim();
+    let url = if q.is_empty() {
+        format!(
+            "{base}/api/v4/projects?membership=true&order_by=last_activity_at&sort=desc&per_page=50"
+        )
+    } else {
+        let encoded_q = percent_encode_project_path(q);
+        format!(
+            "{base}/api/v4/projects?membership=true&order_by=last_activity_at&sort=desc&per_page=50&search={encoded_q}"
+        )
+    };
+    let body = gitlab_get_json(&url, token)?;
+    parse_projects_list_json(&body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,10 +1192,13 @@ mod tests {
             name: "demo".into(),
             path_with_namespace: "org/demo".into(),
             web_url: "https://gitlab.com/org/demo".into(),
+            ssh_url_to_repo: "git@gitlab.com:org/demo.git".into(),
+            http_url_to_repo: "https://gitlab.com/org/demo.git".into(),
             default_branch: Some("main".into()),
             visibility: "private".into(),
             description: None,
             open_issues_count: Some(0),
+            last_activity_at: "2026-11-24T12:00:00Z".into(),
         };
         cache.insert("https://gitlab.com", "org/demo", proj.clone());
         assert_eq!(
@@ -1297,5 +1352,32 @@ mod tests {
             issues[0].milestone.as_ref().map(|m| m.title.as_str()),
             Some("v1.0")
         );
+    }
+
+    #[test]
+    fn parses_accessible_projects_list_and_clone_urls() {
+        let projects = parse_projects_list_json(
+            r#"[
+                {
+                    "id": 7,
+                    "name": "platform",
+                    "path_with_namespace": "acme/core/platform",
+                    "web_url": "https://gitlab.com/acme/core/platform",
+                    "ssh_url_to_repo": "git@gitlab.com:acme/core/platform.git",
+                    "http_url_to_repo": "https://gitlab.com/acme/core/platform.git",
+                    "default_branch": "main",
+                    "visibility": "internal",
+                    "description": "Core platform services",
+                    "last_activity_at": "2026-11-24T09:15:00Z"
+                }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(
+            projects[0].preferred_clone_url(),
+            "git@gitlab.com:acme/core/platform.git"
+        );
+        assert_eq!(projects[0].last_activity_date(), "2026-11-24");
     }
 }
