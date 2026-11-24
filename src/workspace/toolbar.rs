@@ -439,8 +439,23 @@ impl App {
                         let pull_enabled = self.real()
                             && (!self.is_detached_head()
                                 || self.session.pull_mode == PullMode::FetchAll);
+                        let pb = self.pull_btn_bounds.clone();
                         row()
+                            .relative()
                             .h_full()
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, _, _| {
+                                        pb.set((
+                                            f32::from(bounds.origin.x),
+                                            f32::from(bounds.origin.y + bounds.size.height) + 4.,
+                                        ));
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
                             .child(
                                 icon_btn(
                                     "Pull",

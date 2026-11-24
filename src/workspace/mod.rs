@@ -1822,6 +1822,11 @@ impl Render for App {
                 )
             })
             .when(self.pull_menu_open && !self.settings, |root| {
+                let win_w = f32::from(window.viewport_size().width);
+                let win_h = f32::from(window.viewport_size().height);
+                let (btn_x, btn_bottom) = self.pull_btn_bounds.get();
+                let left = btn_x.clamp(12., (win_w - 316.).max(12.));
+                let top = btn_bottom.clamp(48., (win_h - 240.).max(48.));
                 root.child(
                     div()
                         .id("pull-popover-backdrop")
@@ -1837,8 +1842,8 @@ impl Render for App {
                         .child(
                             div()
                                 .absolute()
-                                .left(px(460.))
-                                .top(px(92.))
+                                .left(px(left))
+                                .top(px(top))
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
