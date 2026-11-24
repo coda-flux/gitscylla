@@ -2404,28 +2404,51 @@ impl Render for App {
                 )
             })
             .when_some(modal, |root, modal| {
-                root.child(gpui::deferred(
-                    div()
-                        .id("modal-backdrop")
-                        .track_focus(&self.modal_focus)
-                        .occlude()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgba(0x00000075))
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_scroll_wheel(|_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(modal),
-                ))
+                let is_gitlab_popup = self.gitlab_mr_viewer.is_some()
+                    || self.gitlab_pipeline_viewer.is_some()
+                    || self.gitlab_issue_viewer.is_some();
+                let win_w = f32::from(window.viewport_size().width);
+                let win_h = f32::from(window.viewport_size().height);
+                let (pw, ph) = self.gitlab_popup_size;
+                let (gx, gy) = self.gitlab_popup_pos.unwrap_or_else(|| {
+                    (
+                        ((win_w - pw) * 0.5).max(12.),
+                        ((win_h - ph) * 0.5).max(36.),
+                    )
+                });
+                let gx = gx.clamp(8., (win_w - 160.).max(8.));
+                let gy = gy.clamp(36., (win_h - 80.).max(36.));
+                let mut backdrop = div()
+                    .id("modal-backdrop")
+                    .track_focus(&self.modal_focus)
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x00000075))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, window, cx| {
+                        app.handle_tuner_mouse_move(event, window, cx);
+                    }))
+                    .on_mouse_up(
+                        gpui::MouseButton::Left,
+                        cx.listener(|app, _, _, cx| {
+                            app.handle_tuner_mouse_up(cx);
+                        }),
+                    )
+                    .on_scroll_wheel(|_, _, cx| {
+                        cx.stop_propagation();
+                    });
+                backdrop = if is_gitlab_popup {
+                    backdrop.child(div().absolute().left(px(gx)).top(px(gy)).child(modal))
+                } else {
+                    backdrop.flex().items_center().justify_center().child(modal)
+                };
+                root.child(gpui::deferred(backdrop))
             })
     }
 }

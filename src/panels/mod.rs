@@ -1248,6 +1248,34 @@ impl App {
             cx.notify();
             return true;
         }
+        if let Some((smx, smy, ix, iy)) = self.dragging_gitlab_popup_move {
+            if event.pressed_button != Some(gpui::MouseButton::Left) {
+                self.dragging_gitlab_popup_move = None;
+                return true;
+            }
+            let win_w = f32::from(window.viewport_size().width);
+            let win_h = f32::from(window.viewport_size().height);
+            self.gitlab_popup_pos = Some((
+                (ix + f32::from(event.position.x) - smx).clamp(8., (win_w - 160.).max(8.)),
+                (iy + f32::from(event.position.y) - smy).clamp(36., (win_h - 80.).max(36.)),
+            ));
+            cx.notify();
+            return true;
+        }
+        if let Some((smx, smy, iw, ih)) = self.dragging_gitlab_popup_resize {
+            if event.pressed_button != Some(gpui::MouseButton::Left) {
+                self.dragging_gitlab_popup_resize = None;
+                return true;
+            }
+            let win_w = f32::from(window.viewport_size().width);
+            let win_h = f32::from(window.viewport_size().height);
+            self.gitlab_popup_size = (
+                (iw + f32::from(event.position.x) - smx).clamp(520., (win_w - 24.).max(520.)),
+                (ih + f32::from(event.position.y) - smy).clamp(340., (win_h - 48.).max(340.)),
+            );
+            cx.notify();
+            return true;
+        }
         false
     }
 
@@ -1259,6 +1287,8 @@ impl App {
         }
         if self.dragging_tuner_move.take().is_some()
             || self.dragging_tuner_resize.take().is_some()
+            || self.dragging_gitlab_popup_move.take().is_some()
+            || self.dragging_gitlab_popup_resize.take().is_some()
         {
             handled = true;
         }

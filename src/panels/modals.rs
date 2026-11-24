@@ -1003,15 +1003,18 @@ impl App {
             _ => TEAL,
         };
 
+        let (pw, ph) = self.gitlab_popup_size;
         column()
-            .w(px(860.))
-            .max_h(px(640.))
+            .relative()
+            .w(px(pw))
+            .h(px(ph))
             .p_4()
             .gap_3()
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
             .rounded_md()
+            .shadow_lg()
             .child(
                 row()
                     .justify_between()
@@ -1019,10 +1022,31 @@ impl App {
                     .gap_2()
                     .child(
                         row()
+                            .id("mr-drag-header")
                             .gap_2()
                             .items_center()
                             .flex_1()
                             .min_w_0()
+                            .cursor_grab()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|app, event: &gpui::MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    let win_w = f32::from(window.viewport_size().width);
+                                    let win_h = f32::from(window.viewport_size().height);
+                                    let (w, h) = app.gitlab_popup_size;
+                                    let (ix, iy) = app.gitlab_popup_pos.unwrap_or_else(|| {
+                                        (((win_w - w) * 0.5).max(12.), ((win_h - h) * 0.5).max(36.))
+                                    });
+                                    app.dragging_gitlab_popup_move = Some((
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                        ix,
+                                        iy,
+                                    ));
+                                    cx.notify();
+                                }),
+                            )
                             .child(label(format!("!{}", mr.iid), TEAL).text_size(px(16.)))
                             .child(
                                 label(mr.title.clone(), TEXT)
@@ -1182,8 +1206,7 @@ impl App {
                 column()
                     .id("mr-modal-body")
                     .flex_1()
-                    .min_h(px(280.))
-                    .max_h(px(470.))
+                    .min_h_0()
                     .overflow_y_scroll()
                     .gap_3()
                     .pr_1()
@@ -1362,6 +1385,37 @@ impl App {
                         }))
                     }),
             )
+            .child(
+                gpui::div()
+                    .id("mr-resize-handle")
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(18.))
+                    .h(px(18.))
+                    .flex()
+                    .items_end()
+                    .justify_end()
+                    .pr(px(3.))
+                    .pb(px(1.))
+                    .cursor_nwse_resize()
+                    .text_size(px(10.))
+                    .text_color(rgb(MUTED))
+                    .child("◢")
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|app, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            app.dragging_gitlab_popup_resize = Some((
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                app.gitlab_popup_size.0,
+                                app.gitlab_popup_size.1,
+                            ));
+                            cx.notify();
+                        }),
+                    ),
+            )
     }
 
     pub(crate) fn gitlab_pipeline_modal(&self, cx: &Context<Self>) -> Div {
@@ -1389,15 +1443,18 @@ impl App {
             .map(|j| j.web_url.clone())
             .unwrap_or_default();
 
+        let (pw, ph) = self.gitlab_popup_size;
         column()
-            .w(px(900.))
-            .max_h(px(640.))
+            .relative()
+            .w(px(pw))
+            .h(px(ph))
             .p_4()
             .gap_3()
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
             .rounded_md()
+            .shadow_lg()
             .child(
                 row()
                     .justify_between()
@@ -1405,8 +1462,31 @@ impl App {
                     .gap_2()
                     .child(
                         row()
+                            .id("pipe-drag-header")
+                            .flex_1()
+                            .min_w_0()
                             .gap_2()
                             .items_center()
+                            .cursor_grab()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|app, event: &gpui::MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    let win_w = f32::from(window.viewport_size().width);
+                                    let win_h = f32::from(window.viewport_size().height);
+                                    let (w, h) = app.gitlab_popup_size;
+                                    let (ix, iy) = app.gitlab_popup_pos.unwrap_or_else(|| {
+                                        (((win_w - w) * 0.5).max(12.), ((win_h - h) * 0.5).max(36.))
+                                    });
+                                    app.dragging_gitlab_popup_move = Some((
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                        ix,
+                                        iy,
+                                    ));
+                                    cx.notify();
+                                }),
+                            )
                             .child(
                                 label(format!("Pipeline #{}", pipeline.id), TEXT)
                                     .text_size(px(16.)),
@@ -1487,8 +1567,7 @@ impl App {
             .child(
                 row()
                     .flex_1()
-                    .min_h(px(360.))
-                    .max_h(px(490.))
+                    .min_h_0()
                     .gap_3()
                     .child(
                         column()
@@ -1673,6 +1752,37 @@ impl App {
                             ),
                     ),
             )
+            .child(
+                gpui::div()
+                    .id("pipe-resize-handle")
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(18.))
+                    .h(px(18.))
+                    .flex()
+                    .items_end()
+                    .justify_end()
+                    .pr(px(3.))
+                    .pb(px(1.))
+                    .cursor_nwse_resize()
+                    .text_size(px(10.))
+                    .text_color(rgb(MUTED))
+                    .child("◢")
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|app, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            app.dragging_gitlab_popup_resize = Some((
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                app.gitlab_popup_size.0,
+                                app.gitlab_popup_size.1,
+                            ));
+                            cx.notify();
+                        }),
+                    ),
+            )
     }
 
     pub(crate) fn gitlab_issue_modal(&self, cx: &Context<Self>) -> Div {
@@ -1704,15 +1814,18 @@ impl App {
             .map(|m| m.title.clone())
             .filter(|t| !t.trim().is_empty());
 
+        let (pw, ph) = self.gitlab_popup_size;
         column()
-            .w(px(820.))
-            .max_h(px(640.))
+            .relative()
+            .w(px(pw))
+            .h(px(ph))
             .p_4()
             .gap_3()
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
             .rounded_md()
+            .shadow_lg()
             .child(
                 row()
                     .justify_between()
@@ -1720,10 +1833,31 @@ impl App {
                     .gap_2()
                     .child(
                         row()
+                            .id("issue-drag-header")
                             .gap_2()
                             .items_center()
                             .flex_1()
                             .min_w_0()
+                            .cursor_grab()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|app, event: &gpui::MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    let win_w = f32::from(window.viewport_size().width);
+                                    let win_h = f32::from(window.viewport_size().height);
+                                    let (w, h) = app.gitlab_popup_size;
+                                    let (ix, iy) = app.gitlab_popup_pos.unwrap_or_else(|| {
+                                        (((win_w - w) * 0.5).max(12.), ((win_h - h) * 0.5).max(36.))
+                                    });
+                                    app.dragging_gitlab_popup_move = Some((
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                        ix,
+                                        iy,
+                                    ));
+                                    cx.notify();
+                                }),
+                            )
                             .child(
                                 label(
                                     format!("#{}", issue.iid),
@@ -1831,8 +1965,7 @@ impl App {
                 column()
                     .id("issue-modal-body")
                     .flex_1()
-                    .min_h(px(280.))
-                    .max_h(px(480.))
+                    .min_h_0()
                     .overflow_y_scroll()
                     .gap_3()
                     .pr_1()
@@ -1889,6 +2022,37 @@ impl App {
                                     )
                                     .child(review::render_markdown(&note.body))
                             })),
+                    ),
+            )
+            .child(
+                gpui::div()
+                    .id("issue-resize-handle")
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(18.))
+                    .h(px(18.))
+                    .flex()
+                    .items_end()
+                    .justify_end()
+                    .pr(px(3.))
+                    .pb(px(1.))
+                    .cursor_nwse_resize()
+                    .text_size(px(10.))
+                    .text_color(rgb(MUTED))
+                    .child("◢")
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|app, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            app.dragging_gitlab_popup_resize = Some((
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                app.gitlab_popup_size.0,
+                                app.gitlab_popup_size.1,
+                            ));
+                            cx.notify();
+                        }),
                     ),
             )
     }
