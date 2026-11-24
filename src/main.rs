@@ -4401,7 +4401,7 @@ impl App {
     ) {
         self.start_ai_generation(title);
         cx.notify();
-        let (status_tx, status_rx) = mpsc::channel::<&'static str>();
+        let (status_tx, status_rx) = mpsc::channel::<String>();
         let (result_tx, result_rx) = mpsc::channel::<Result<T, String>>();
         let reporter: ai::StatusReporter = std::sync::Arc::new(move |phase| {
             let _ = status_tx.send(phase);
@@ -4412,13 +4412,13 @@ impl App {
         });
         cx.spawn(async move |app, cx| {
             loop {
-                let mut latest_status: Option<&'static str> = None;
+                let mut latest_status: Option<String> = None;
                 while let Ok(phase) = status_rx.try_recv() {
                     latest_status = Some(phase);
                 }
                 if let Some(phase) = latest_status {
                     let _ = app.update(cx, |app, cx| {
-                        app.update_ai_generation_status(phase);
+                        app.update_ai_generation_status(&phase);
                         cx.notify();
                     });
                 }
