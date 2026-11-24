@@ -5239,6 +5239,15 @@ impl App {
         .detach();
     }
 
+    pub(crate) fn has_associated_gitlab_repo(&self) -> bool {
+        matches!(
+            self.gitlab_repo_state,
+            gitlab::GitLabRepoState::Detecting(_)
+                | gitlab::GitLabRepoState::Connected { .. }
+                | gitlab::GitLabRepoState::Error { .. }
+        ) || !self.gitlab_pipelines_by_sha.is_empty()
+    }
+
     pub(crate) fn detect_gitlab_project(&mut self, force_refresh: bool) {
         if !self.real() {
             self.gitlab_repo_checked_root.clear();

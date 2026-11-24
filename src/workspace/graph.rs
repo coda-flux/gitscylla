@@ -36,8 +36,8 @@ impl App {
         let show_author = self.session.preferences.show_col_author;
         let show_date = self.session.preferences.show_col_date;
         let show_sha = self.session.preferences.show_col_sha;
-        let has_pipelines = !self.gitlab_pipelines_by_sha.is_empty();
-        let show_pipeline = self.session.preferences.show_col_pipeline && has_pipelines;
+        let has_gitlab_repo = self.has_associated_gitlab_repo();
+        let show_pipeline = self.session.preferences.show_col_pipeline && has_gitlab_repo;
         let visible_cols: Vec<crate::GraphColumn> =
             crate::normalized_graph_columns(&self.session.preferences.graph_col_order)
                 .into_iter()
@@ -1433,7 +1433,7 @@ impl App {
                                 !app.session.preferences.show_col_sha;
                             app.save();
                         }))
-                        .when(has_pipelines, |bar| {
+                        .when(has_gitlab_repo, |bar| {
                             bar.child(checkbox(
                                 "col-pipeline",
                                 self.session.preferences.show_col_pipeline,
