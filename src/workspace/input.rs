@@ -66,6 +66,8 @@ impl App {
             Field::AiExplainInstructions => {
                 Some(self.session.preferences.ai.explain_instructions.as_str())
             }
+            Field::GitLabServerUrl => Some(self.session.preferences.gitlab.server_url.as_str()),
+            Field::GitLabToken => Some(self.gitlab_token_input.as_str()),
         }
     }
 
@@ -1106,6 +1108,8 @@ impl App {
                 Field::AiExplainInstructions => {
                     Some(&mut self.session.preferences.ai.explain_instructions)
                 }
+                Field::GitLabServerUrl => Some(&mut self.session.preferences.gitlab.server_url),
+                Field::GitLabToken => Some(&mut self.gitlab_token_input),
             };
             if let Some(value) = value {
                 let cursor = value.floor_char_boundary(self.cursor.min(value.len()));

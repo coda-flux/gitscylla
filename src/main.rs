@@ -1,5 +1,6 @@
 mod ai;
 mod git;
+mod gitlab;
 mod icons;
 mod menu;
 mod panels;
@@ -687,6 +688,8 @@ pub(crate) struct Preferences {
     #[serde(default)]
     pub(crate) ai: ai::AiConfig,
     #[serde(default)]
+    pub(crate) gitlab: gitlab::GitLabConfig,
+    #[serde(default)]
     pub(crate) ui_metrics: UiMetrics,
 }
 
@@ -736,6 +739,7 @@ impl Default for Preferences {
             staged_height: default_staged_h(),
             ssh_key_path: String::new(),
             ai: ai::AiConfig::default(),
+            gitlab: gitlab::GitLabConfig::default(),
             ui_metrics: UiMetrics::default(),
         }
     }
@@ -1183,6 +1187,22 @@ struct App {
     ai_show_key: bool,
     ai_fetching_models: bool,
     ai_fetched_models: Vec<String>,
+    gitlab_token_input: String,
+    gitlab_has_saved_token: bool,
+    gitlab_keychain_checked_url: String,
+    gitlab_show_token: bool,
+    gitlab_testing: bool,
+    gitlab_test_status: Option<(bool, String)>,
+    gitlab_repo_state: gitlab::GitLabRepoState,
+    gitlab_repo_checked_root: String,
+    gitlab_cache: gitlab::GitLabProjectCache,
+    gitlab_bg_rx: Option<
+        mpsc::Receiver<(
+            String,
+            gitlab::DetectedRemote,
+            Result<gitlab::GitLabProject, String>,
+        )>,
+    >,
     last_repo_fingerprint: Option<(String, String)>,
     last_sync_check: std::time::Instant,
     bg_sync_rx: Option<mpsc::Receiver<(String, String, Option<git::Repo>)>>,
@@ -1419,6 +1439,16 @@ impl App {
             ai_show_key: false,
             ai_fetching_models: false,
             ai_fetched_models: Vec::new(),
+            gitlab_token_input: String::new(),
+            gitlab_has_saved_token: false,
+            gitlab_keychain_checked_url: String::new(),
+            gitlab_show_token: false,
+            gitlab_testing: false,
+            gitlab_test_status: None,
+            gitlab_repo_state: gitlab::GitLabRepoState::NotConfigured,
+            gitlab_repo_checked_root: String::new(),
+            gitlab_cache: gitlab::GitLabProjectCache::default(),
+            gitlab_bg_rx: None,
             last_repo_fingerprint: None,
             last_sync_check: std::time::Instant::now(),
             bg_sync_rx: None,
@@ -2997,6 +3027,49 @@ impl App {
                 || now.duration_since(t.created_at).as_millis() < u128::from(t.duration_ms)
         });
         let changed = self.toasts.len() != prev_toasts || !self.toasts.is_empty();
+        let mut gitlab_changed = false;
+        if let Some(rx) = self.gitlab_bg_rx.as_ref() {
+            match rx.try_recv() {
+                Ok((root, remote, res)) => {
+                    self.gitlab_bg_rx = None;
+                    gitlab_changed = true;
+                    if root == self.repo.root {
+                        match res {
+                            Ok(project) => {
+                                if let Ok(norm) =
+                                    gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
+                                {
+                                    self.gitlab_cache.insert(
+                                        &norm,
+                                        &remote.project_path,
+                                        project.clone(),
+                                    );
+                                }
+                                self.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
+                                    remote,
+                                    project,
+                                };
+                            }
+                            Err(message) => {
+                                self.gitlab_repo_state = gitlab::GitLabRepoState::Error {
+                                    remote,
+                                    message,
+                                };
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.gitlab_bg_rx = None;
+                }
+            }
+        }
+        if self.real() && self.repo.root != self.gitlab_repo_checked_root {
+            self.detect_gitlab_project(false);
+            gitlab_changed = true;
+        }
+        let changed = changed || gitlab_changed;
         let result = self
             .task
             .as_ref()
@@ -4352,6 +4425,249 @@ impl App {
             .scroll_to_item(prefix + commit_idx, gpui::ScrollStrategy::Center);
     }
 
+    pub(crate) fn load_gitlab_keychain_status(&mut self) {
+        let server_url = self.session.preferences.gitlab.server_url.clone();
+        if self.gitlab_keychain_checked_url == server_url {
+            return;
+        }
+        self.gitlab_keychain_checked_url = server_url.clone();
+        self.gitlab_has_saved_token = matches!(gitlab::load_token_keychain(&server_url), Ok(Some(_)));
+    }
+
+    pub(crate) fn save_gitlab_token(&mut self) {
+        let server_url = match gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url) {
+            Ok(url) => url,
+            Err(err) => {
+                self.gitlab_test_status = Some((false, err.clone()));
+                self.notice = err;
+                self.error = true;
+                return;
+            }
+        };
+        self.session.preferences.gitlab.server_url = server_url.clone();
+        let token = self.gitlab_token_input.trim().to_string();
+        if token.is_empty() {
+            self.gitlab_test_status = Some((false, "Enter a GitLab Personal Access Token first".into()));
+            self.notice = "Enter a GitLab Personal Access Token first".into();
+            self.error = true;
+            return;
+        }
+        match gitlab::save_token_keychain(&server_url, &token) {
+            Ok(()) => {
+                self.gitlab_token_input.clear();
+                self.gitlab_has_saved_token = true;
+                self.gitlab_keychain_checked_url = server_url;
+                self.session.preferences.gitlab.enabled = true;
+                self.gitlab_test_status = Some((
+                    true,
+                    "Read-only token saved securely in macOS Keychain".into(),
+                ));
+                self.notice = "GitLab token saved to macOS Keychain".into();
+                self.error = false;
+                self.save();
+                self.detect_gitlab_project(true);
+            }
+            Err(err) => {
+                self.gitlab_test_status = Some((false, err.clone()));
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    pub(crate) fn clear_gitlab_token(&mut self) {
+        let server_url = self.session.preferences.gitlab.server_url.clone();
+        let _ = gitlab::delete_token_keychain(&server_url);
+        self.gitlab_token_input.clear();
+        self.gitlab_has_saved_token = false;
+        self.gitlab_keychain_checked_url = server_url;
+        self.session.preferences.gitlab.enabled = false;
+        self.session.preferences.gitlab.connected_username = None;
+        self.session.preferences.gitlab.connected_name = None;
+        self.gitlab_test_status = Some((true, "Disconnected from GitLab and removed Keychain token".into()));
+        self.gitlab_cache.clear();
+        self.gitlab_bg_rx = None;
+        self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
+        self.notice = "Disconnected from GitLab".into();
+        self.error = false;
+        self.save();
+    }
+
+    pub(crate) fn test_gitlab_connection(&mut self, cx: &mut Context<Self>) {
+        if self.gitlab_testing {
+            return;
+        }
+        let server_url = match gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url) {
+            Ok(url) => url,
+            Err(err) => {
+                self.gitlab_test_status = Some((false, err.clone()));
+                self.notice = err;
+                self.error = true;
+                return;
+            }
+        };
+        self.session.preferences.gitlab.server_url = server_url.clone();
+        let typed_token = self.gitlab_token_input.trim().to_string();
+        let token_was_typed = !typed_token.is_empty();
+        let token = if token_was_typed {
+            typed_token
+        } else {
+            match gitlab::load_token_keychain(&server_url) {
+                Ok(Some(saved)) => saved,
+                Ok(None) => {
+                    let msg = "Enter a GitLab Personal Access Token (read_api scope) to test connection".to_string();
+                    self.gitlab_test_status = Some((false, msg.clone()));
+                    self.notice = msg;
+                    self.error = true;
+                    return;
+                }
+                Err(err) => {
+                    self.gitlab_test_status = Some((false, err.clone()));
+                    self.notice = err;
+                    self.error = true;
+                    return;
+                }
+            }
+        };
+
+        self.gitlab_testing = true;
+        self.gitlab_test_status = None;
+        self.notice = format!("Testing read-only connection to {server_url}…");
+        self.error = false;
+        cx.spawn(async move |app, cx| {
+            let url_for_bg = server_url.clone();
+            let tok_for_bg = token.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { gitlab::fetch_current_user(&url_for_bg, &tok_for_bg) })
+                .await;
+            let _ = app.update(cx, |app, cx| {
+                app.gitlab_testing = false;
+                match res {
+                    Ok(user) => {
+                        if token_was_typed {
+                            if let Err(err) = gitlab::save_token_keychain(&server_url, &token) {
+                                app.gitlab_test_status = Some((false, err.clone()));
+                                app.notice = err;
+                                app.error = true;
+                                cx.notify();
+                                return;
+                            }
+                            app.gitlab_token_input.clear();
+                        }
+                        app.gitlab_has_saved_token = true;
+                        app.gitlab_keychain_checked_url = server_url.clone();
+                        app.session.preferences.gitlab.enabled = true;
+                        app.session.preferences.gitlab.connected_username = Some(user.username.clone());
+                        app.session.preferences.gitlab.connected_name = if user.name.trim().is_empty() {
+                            None
+                        } else {
+                            Some(user.name.clone())
+                        };
+                        let display = if user.name.trim().is_empty() {
+                            format!("@{}", user.username)
+                        } else {
+                            format!("{} (@{})", user.name, user.username)
+                        };
+                        app.gitlab_test_status = Some((
+                            true,
+                            format!("Connected (read-only) as {display}"),
+                        ));
+                        app.notice = format!("GitLab connected as @{}", user.username);
+                        app.error = false;
+                        app.save();
+                        app.detect_gitlab_project(true);
+                    }
+                    Err(err) => {
+                        app.gitlab_test_status = Some((false, err.clone()));
+                        app.notice = err;
+                        app.error = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn detect_gitlab_project(&mut self, force_refresh: bool) {
+        if !self.real() {
+            self.gitlab_repo_checked_root.clear();
+            self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
+            self.gitlab_bg_rx = None;
+            return;
+        }
+        self.gitlab_repo_checked_root = self.repo.root.clone();
+        if !self.session.preferences.gitlab.enabled {
+            self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
+            self.gitlab_bg_rx = None;
+            return;
+        }
+        let server_url = match gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url) {
+            Ok(url) => url,
+            Err(_) => {
+                self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
+                return;
+            }
+        };
+        let remotes: Vec<(String, String)> = self
+            .repo
+            .remotes
+            .iter()
+            .map(|r| (r.clone(), git::remote_url(&self.repo.root, r)))
+            .filter(|(_, url)| !url.trim().is_empty())
+            .collect();
+        let Some(matched) = gitlab::detect_matching_remote(&remotes, &server_url) else {
+            self.gitlab_repo_state = gitlab::GitLabRepoState::NoMatchingRemote;
+            self.gitlab_bg_rx = None;
+            return;
+        };
+
+        if !force_refresh {
+            if let Some(cached) =
+                self.gitlab_cache
+                    .get(&server_url, &matched.project_path, gitlab::PROJECT_CACHE_TTL)
+            {
+                self.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
+                    remote: matched,
+                    project: cached,
+                };
+                self.gitlab_bg_rx = None;
+                return;
+            }
+        }
+
+        let token = match gitlab::load_token_keychain(&server_url) {
+            Ok(Some(tok)) => {
+                self.gitlab_has_saved_token = true;
+                self.gitlab_keychain_checked_url = server_url.clone();
+                tok
+            }
+            Ok(None) => {
+                self.gitlab_has_saved_token = false;
+                self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
+                return;
+            }
+            Err(err) => {
+                self.gitlab_repo_state = gitlab::GitLabRepoState::Error {
+                    remote: matched,
+                    message: err,
+                };
+                return;
+            }
+        };
+
+        let root = self.repo.root.clone();
+        let remote_for_bg = matched.clone();
+        self.gitlab_repo_state = gitlab::GitLabRepoState::Detecting(matched);
+        let (tx, rx) = mpsc::channel();
+        self.gitlab_bg_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = gitlab::fetch_project(&server_url, &token, &remote_for_bg.project_path);
+            let _ = tx.send((root, remote_for_bg, res));
+        });
+    }
+
     pub(crate) fn fetch_ai_models(&mut self, cx: &mut Context<Self>) {
         if self.ai_fetching_models {
             return;
@@ -5431,6 +5747,8 @@ pub(crate) enum Field {
     AiGlobalInstructions,
     AiCommitInstructions,
     AiExplainInstructions,
+    GitLabServerUrl,
+    GitLabToken,
 }
 
 #[cfg(target_os = "macos")]

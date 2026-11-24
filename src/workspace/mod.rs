@@ -1718,6 +1718,38 @@ impl Render for App {
                                 .text_size(px(11.)),
                             ),
                     )
+                    .when(
+                        !matches!(
+                            self.gitlab_repo_state,
+                            gitlab::GitLabRepoState::NotConfigured
+                                | gitlab::GitLabRepoState::NoMatchingRemote
+                        ),
+                        |bar| {
+                            let (gl_text, gl_color) = match &self.gitlab_repo_state {
+                                gitlab::GitLabRepoState::Connected { project, .. } => (
+                                    format!("GitLab · {} (RO)", project.path_with_namespace),
+                                    GREEN,
+                                ),
+                                gitlab::GitLabRepoState::Detecting(remote) => {
+                                    (format!("GitLab · {}…", remote.project_path), TEAL)
+                                }
+                                gitlab::GitLabRepoState::Error { .. } => {
+                                    ("GitLab · Connection issue".to_string(), 0xe0b25c)
+                                }
+                                _ => (String::new(), MUTED),
+                            };
+                            bar.child(
+                                simple("status-gitlab", gl_text, cx, |app| {
+                                    app.settings = true;
+                                    app.prefs_section = "Integrations";
+                                    app.load_gitlab_keychain_status();
+                                })
+                                .px_1p5()
+                                .text_size(px(11.))
+                                .text_color(rgb(gl_color)),
+                            )
+                        },
+                    )
                     .child(
                         label("LOCAL · NO TELEMETRY", 0xd8f5dc)
                             .bg(rgb(0x284b3a))
