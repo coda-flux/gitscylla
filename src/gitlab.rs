@@ -76,6 +76,154 @@ pub struct GitLabProject {
     pub open_issues_count: Option<u64>,
 }
 
+/// Author or assignee summary embedded in GitLab MR/note responses.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct GitLabAuthor {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+impl GitLabAuthor {
+    pub fn display_name(&self) -> String {
+        if !self.name.trim().is_empty() && !self.username.trim().is_empty() {
+            format!("{} (@{})", self.name.trim(), self.username.trim())
+        } else if !self.username.trim().is_empty() {
+            format!("@{}", self.username.trim())
+        } else if !self.name.trim().is_empty() {
+            self.name.trim().to_string()
+        } else {
+            "Unknown".into()
+        }
+    }
+}
+
+/// Merge Request summary returned by `GET /api/v4/projects/:id/merge_requests`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GitLabMergeRequest {
+    pub iid: u64,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, alias = "work_in_progress")]
+    pub draft: bool,
+    #[serde(default)]
+    pub web_url: String,
+    #[serde(default)]
+    pub source_branch: String,
+    #[serde(default)]
+    pub target_branch: String,
+    #[serde(default)]
+    pub author: GitLabAuthor,
+    #[serde(default)]
+    pub assignees: Vec<GitLabAuthor>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub detailed_merge_status: Option<String>,
+    #[serde(default)]
+    pub merge_status: Option<String>,
+    #[serde(default)]
+    pub user_notes_count: u64,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub sha: Option<String>,
+}
+
+impl GitLabMergeRequest {
+    pub fn is_draft(&self) -> bool {
+        self.draft
+            || self.title.starts_with("Draft:")
+            || self.title.starts_with("WIP:")
+            || self.detailed_merge_status.as_deref() == Some("draft_status")
+    }
+
+    pub fn is_assigned_to(&self, username: &str) -> bool {
+        let u = username.trim().trim_start_matches('@');
+        if u.is_empty() {
+            return false;
+        }
+        self.assignees
+            .iter()
+            .any(|a| a.username.eq_ignore_ascii_case(u))
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        if self.is_draft() {
+            return "Draft";
+        }
+        match self.detailed_merge_status.as_deref() {
+            Some("mergeable") => "Ready to merge",
+            Some("conflict") => "Has conflicts",
+            Some("ci_still_running") => "Pipeline running",
+            Some("ci_must_pass") => "Pipeline must pass",
+            Some("not_approved") => "Needs approval",
+            Some("discussions_not_resolved") => "Unresolved discussions",
+            Some("checking") | Some("unchecked") => "Checking…",
+            Some("need_rebase") => "Needs rebase",
+            Some("blocked_status") => "Blocked",
+            _ => match self.merge_status.as_deref() {
+                Some("can_be_merged") => "Ready to merge",
+                Some("cannot_be_merged") => "Cannot be merged",
+                _ => "Open",
+            },
+        }
+    }
+}
+
+/// Review discussion / comment returned by `GET /api/v4/projects/:id/merge_requests/:iid/notes`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GitLabMrNote {
+    pub id: u64,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub author: GitLabAuthor,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub system: bool,
+    #[serde(default)]
+    pub resolvable: bool,
+    #[serde(default)]
+    pub resolved: Option<bool>,
+}
+
+/// File diff entry inside `GET /api/v4/projects/:id/merge_requests/:iid/changes`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GitLabMrChange {
+    #[serde(default)]
+    pub old_path: String,
+    #[serde(default)]
+    pub new_path: String,
+    #[serde(default)]
+    pub new_file: bool,
+    #[serde(default)]
+    pub renamed_file: bool,
+    #[serde(default)]
+    pub deleted_file: bool,
+    #[serde(default)]
+    pub diff: String,
+}
+
+#[derive(Deserialize)]
+struct GitLabMrChangesEnvelope {
+    #[serde(default)]
+    changes: Vec<GitLabMrChange>,
+}
+
+/// Full read-only Merge Request detail payload for the MR viewer modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitLabMrDetail {
+    pub mr: GitLabMergeRequest,
+    pub notes: Vec<GitLabMrNote>,
+    pub changes: Vec<GitLabMrChange>,
+}
+
 /// A local Git remote that matches the configured GitLab server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedRemote {
@@ -543,6 +691,71 @@ pub fn fetch_project(
     parse_project_json(&body)
 }
 
+/// Parse `/api/v4/projects/:id/merge_requests` JSON response.
+pub fn parse_merge_requests_json(body: &str) -> Result<Vec<GitLabMergeRequest>, String> {
+    serde_json::from_str::<Vec<GitLabMergeRequest>>(body)
+        .map_err(|e| format!("Unexpected GitLab merge requests response: {e}"))
+}
+
+/// Parse `/api/v4/projects/:id/merge_requests/:iid` JSON response.
+pub fn parse_merge_request_json(body: &str) -> Result<GitLabMergeRequest, String> {
+    serde_json::from_str::<GitLabMergeRequest>(body)
+        .map_err(|e| format!("Unexpected GitLab merge request response: {e}"))
+}
+
+/// Parse `/api/v4/projects/:id/merge_requests/:iid/notes` JSON response.
+pub fn parse_mr_notes_json(body: &str) -> Result<Vec<GitLabMrNote>, String> {
+    serde_json::from_str::<Vec<GitLabMrNote>>(body)
+        .map_err(|e| format!("Unexpected GitLab merge request notes response: {e}"))
+}
+
+/// Parse `/api/v4/projects/:id/merge_requests/:iid/changes` JSON response.
+pub fn parse_mr_changes_json(body: &str) -> Result<Vec<GitLabMrChange>, String> {
+    serde_json::from_str::<GitLabMrChangesEnvelope>(body)
+        .map(|env| env.changes)
+        .map_err(|e| format!("Unexpected GitLab merge request changes response: {e}"))
+}
+
+/// Fetch open Merge Requests via read-only `GET /api/v4/projects/:id/merge_requests`.
+pub fn fetch_merge_requests(
+    server_url: &str,
+    token: &str,
+    project_id: u64,
+) -> Result<Vec<GitLabMergeRequest>, String> {
+    let base = normalize_server_url(server_url)?;
+    let url = format!(
+        "{base}/api/v4/projects/{project_id}/merge_requests?state=opened&per_page=50&order_by=updated_at&sort=desc"
+    );
+    let body = gitlab_get_json(&url, token)?;
+    parse_merge_requests_json(&body)
+}
+
+/// Fetch full read-only Merge Request details, discussions, and diffs via HTTP GET only.
+pub fn fetch_merge_request_detail(
+    server_url: &str,
+    token: &str,
+    project_id: u64,
+    mr_iid: u64,
+) -> Result<GitLabMrDetail, String> {
+    let base = normalize_server_url(server_url)?;
+    let mr_url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}");
+    let notes_url = format!(
+        "{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/notes?per_page=100&sort=asc"
+    );
+    let changes_url =
+        format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/changes");
+
+    let mr = parse_merge_request_json(&gitlab_get_json(&mr_url, token)?)?;
+    let notes = gitlab_get_json(&notes_url, token)
+        .and_then(|b| parse_mr_notes_json(&b))
+        .unwrap_or_default();
+    let changes = gitlab_get_json(&changes_url, token)
+        .and_then(|b| parse_mr_changes_json(&b))
+        .unwrap_or_default();
+
+    Ok(GitLabMrDetail { mr, notes, changes })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,5 +869,72 @@ mod tests {
             cache.get("https://gitlab.com", "org/demo", Duration::ZERO),
             None
         );
+    }
+
+    #[test]
+    fn parses_merge_requests_notes_and_changes() {
+        let mrs = parse_merge_requests_json(
+            r#"[
+                {
+                    "iid": 17,
+                    "title": "Draft: Add read-only MR viewer",
+                    "description": "Shows **Markdown** and diffs.",
+                    "state": "opened",
+                    "draft": true,
+                    "web_url": "https://gitlab.com/team/app/-/merge_requests/17",
+                    "source_branch": "feat/mr-viewer",
+                    "target_branch": "main",
+                    "author": {"username": "codaflux", "name": "Codaflux Dev"},
+                    "assignees": [{"username": "codaflux", "name": "Codaflux Dev"}],
+                    "labels": ["ui", "gitlab"],
+                    "detailed_merge_status": "draft_status",
+                    "user_notes_count": 2,
+                    "updated_at": "2026-11-24T12:00:00Z"
+                }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(mrs.len(), 1);
+        assert_eq!(mrs[0].iid, 17);
+        assert!(mrs[0].is_draft());
+        assert!(mrs[0].is_assigned_to("codaflux"));
+        assert_eq!(mrs[0].status_label(), "Draft");
+
+        let notes = parse_mr_notes_json(
+            r#"[
+                {
+                    "id": 101,
+                    "body": "Looks great!",
+                    "author": {"username": "alice", "name": "Alice"},
+                    "created_at": "2026-11-24T12:05:00Z",
+                    "system": false,
+                    "resolvable": true,
+                    "resolved": false
+                }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].author.display_name(), "Alice (@alice)");
+        assert!(!notes[0].system);
+
+        let changes = parse_mr_changes_json(
+            r#"{
+                "changes": [
+                    {
+                        "old_path": "src/lib.rs",
+                        "new_path": "src/lib.rs",
+                        "new_file": false,
+                        "renamed_file": false,
+                        "deleted_file": false,
+                        "diff": "@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() {}\n"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].new_path, "src/lib.rs");
+        assert!(changes[0].diff.contains("+fn b() {}"));
     }
 }

@@ -848,6 +848,25 @@ impl App {
                                             let is_remote = kind == RefPillKind::Branch
                                                 && !pill.has_local
                                                 && (pill.has_remote || app.repo.remote_branches.contains(&name));
+                                            let mr_match = if matches!(
+                                                kind,
+                                                RefPillKind::Head | RefPillKind::Branch
+                                            ) && !app.gitlab_mrs.is_empty()
+                                            {
+                                                let bare = name
+                                                    .split_once('/')
+                                                    .filter(|(r, _)| {
+                                                        app.repo.remotes.iter().any(|rem| rem == r)
+                                                    })
+                                                    .map(|(_, b)| b)
+                                                    .unwrap_or(name.as_str());
+                                                app.gitlab_mrs
+                                                    .iter()
+                                                    .find(|m| m.source_branch == bare)
+                                                    .cloned()
+                                            } else {
+                                                None
+                                            };
                                             let name_rclick = name.clone();
                                             let name_dbl = name.clone();
                                             row()
@@ -884,6 +903,28 @@ impl App {
                                                 })
                                                 .when(pill.has_remote, |p| {
                                                     p.child(icons::icon("icons/cloud.svg", 10., fg))
+                                                })
+                                                .when_some(mr_match, |p, mr| {
+                                                    let iid = mr.iid;
+                                                    p.child(
+                                                        div()
+                                                            .id(("ref-mr-badge", index * 4 + pill_idx))
+                                                            .px_1()
+                                                            .rounded_sm()
+                                                            .bg(rgb(0x284b3a))
+                                                            .text_size(px(9.5))
+                                                            .text_color(rgb(0xd8f5dc))
+                                                            .cursor_pointer()
+                                                            .child(format!("!{iid}"))
+                                                            .on_mouse_down(
+                                                                gpui::MouseButton::Left,
+                                                                cx.listener(move |app, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    app.open_gitlab_mr(mr.clone());
+                                                                    cx.notify();
+                                                                }),
+                                                            ),
+                                                    )
                                                 })
                                                 .on_mouse_down(
                                                     gpui::MouseButton::Right,

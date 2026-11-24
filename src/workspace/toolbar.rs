@@ -1498,6 +1498,234 @@ impl App {
                                     })
                             }),
                     )
+                    .when(
+                        matches!(
+                            self.gitlab_repo_state,
+                            gitlab::GitLabRepoState::Connected { .. }
+                        ),
+                        |sb| {
+                            let filter_q = self.ref_filter.trim().to_lowercase();
+                            let connected_user = self
+                                .session
+                                .preferences
+                                .gitlab
+                                .connected_username
+                                .as_deref()
+                                .unwrap_or("");
+                            let filtered_mrs: Vec<gitlab::GitLabMergeRequest> = self
+                                .gitlab_mrs
+                                .iter()
+                                .filter(|mr| match self.gitlab_mrs_filter {
+                                    "Draft" => mr.is_draft(),
+                                    "Assigned" => mr.is_assigned_to(connected_user),
+                                    _ => true,
+                                })
+                                .filter(|mr| {
+                                    filter_q.is_empty()
+                                        || mr.title.to_lowercase().contains(&filter_q)
+                                        || mr.source_branch.to_lowercase().contains(&filter_q)
+                                        || format!("!{}", mr.iid).contains(&filter_q)
+                                })
+                                .cloned()
+                                .collect();
+                            let mr_count = self.gitlab_mrs.len();
+                            sb.child(
+                                column()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .border_t_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        row()
+                                            .id("sec-hdr-gitlab-mrs")
+                                            .h(px(28.))
+                                            .px_2()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .hover(|st| st.bg(rgb(0x282d38)))
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Left,
+                                                cx.listener(|app, _, _, cx| {
+                                                    app.gitlab_mrs_open = !app.gitlab_mrs_open;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(icons::icon(
+                                                if self.gitlab_mrs_open {
+                                                    "icons/chevron-down.svg"
+                                                } else {
+                                                    "icons/chevron-right.svg"
+                                                },
+                                                11.,
+                                                MUTED,
+                                            ))
+                                            .child(icons::icon("icons/cloud.svg", 12., TEAL))
+                                            .child(
+                                                label("MERGE REQUESTS", MUTED)
+                                                    .text_size(px(11.))
+                                                    .flex_1()
+                                                    .truncate(),
+                                            )
+                                            .child(
+                                                label(
+                                                    if self.gitlab_mrs_loading {
+                                                        "…".to_string()
+                                                    } else {
+                                                        mr_count.to_string()
+                                                    },
+                                                    MUTED,
+                                                )
+                                                .text_size(px(10.5)),
+                                            )
+                                            .child(
+                                                simple("gitlab-mrs-refresh", "↻", cx, |app| {
+                                                    app.fetch_gitlab_merge_requests();
+                                                })
+                                                .px_1()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(MUTED)),
+                                            ),
+                                    )
+                                    .when(self.gitlab_mrs_open, |sec| {
+                                        sec.child(
+                                            row().px_2().pb_1().gap_1().children(
+                                                ["All", "Draft", "Assigned"]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(fi, mode)| {
+                                                        let active =
+                                                            self.gitlab_mrs_filter == mode;
+                                                        simple(
+                                                            ("gitlab-mr-filter", fi),
+                                                            mode,
+                                                            cx,
+                                                            move |app| {
+                                                                app.gitlab_mrs_filter = mode;
+                                                            },
+                                                        )
+                                                        .px_1p5()
+                                                        .py(px(1.))
+                                                        .rounded_sm()
+                                                        .text_size(px(10.))
+                                                        .bg(rgb(if active {
+                                                            SELECTED
+                                                        } else {
+                                                            PANEL
+                                                        }))
+                                                        .text_color(rgb(if active {
+                                                            TEAL
+                                                        } else {
+                                                            MUTED
+                                                        }))
+                                                    }),
+                                            ),
+                                        )
+                                        .child(
+                                            column()
+                                                .id("gitlab-mrs-list")
+                                                .max_h(px(210.))
+                                                .overflow_y_scroll()
+                                                .pb_1()
+                                                .when_some(
+                                                    self.gitlab_mrs_error.as_ref(),
+                                                    |list, err| {
+                                                        list.child(
+                                                            label(err.clone(), 0xe88b8b)
+                                                                .px_2p5()
+                                                                .py_1()
+                                                                .text_size(px(11.)),
+                                                        )
+                                                    },
+                                                )
+                                                .when(
+                                                    filtered_mrs.is_empty()
+                                                        && self.gitlab_mrs_error.is_none(),
+                                                    |list| {
+                                                        list.child(
+                                                            label(
+                                                                if self.gitlab_mrs_loading {
+                                                                    "Loading merge requests…"
+                                                                } else {
+                                                                    "No matching merge requests"
+                                                                },
+                                                                MUTED,
+                                                            )
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .text_size(px(11.)),
+                                                        )
+                                                    },
+                                                )
+                                                .children(filtered_mrs.into_iter().enumerate().map(
+                                                    |(mr_idx, mr)| {
+                                                        let mr_click = mr.clone();
+                                                        let is_draft = mr.is_draft();
+                                                        let branch_summary = format!(
+                                                            "{} → {}",
+                                                            mr.source_branch, mr.target_branch
+                                                        );
+                                                        column()
+                                                            .id(("gitlab-mr-row", mr_idx))
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .gap(px(1.))
+                                                            .cursor_pointer()
+                                                            .hover(|st| st.bg(rgb(0x282d38)))
+                                                            .on_mouse_down(
+                                                                gpui::MouseButton::Left,
+                                                                cx.listener(move |app, _, _, cx| {
+                                                                    app.open_gitlab_mr(
+                                                                        mr_click.clone(),
+                                                                    );
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                row()
+                                                                    .gap_1()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        label(
+                                                                            format!("!{}", mr.iid),
+                                                                            TEAL,
+                                                                        )
+                                                                        .text_size(px(11.))
+                                                                        .flex_shrink_0(),
+                                                                    )
+                                                                    .when(is_draft, |r| {
+                                                                        r.child(
+                                                                            label(
+                                                                                "Draft",
+                                                                                0xe0b25c,
+                                                                            )
+                                                                            .text_size(px(9.5))
+                                                                            .px_1()
+                                                                            .rounded_sm()
+                                                                            .bg(rgb(0x3a3220))
+                                                                            .flex_shrink_0(),
+                                                                        )
+                                                                    })
+                                                                    .child(
+                                                                        label(mr.title, TEXT)
+                                                                            .text_size(px(11.5))
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .truncate(),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                label(branch_summary, MUTED)
+                                                                    .text_size(px(10.))
+                                                                    .truncate(),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
             })
     }
 

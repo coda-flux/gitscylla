@@ -321,6 +321,9 @@ impl App {
         if self.grep_open {
             return Some(self.grep_modal(cx));
         }
+        if self.gitlab_mr_viewer.is_some() {
+            return Some(self.gitlab_mr_modal(cx));
+        }
         if self.actions_open {
             return Some(
                 form.child(label("Repository actions", TEXT).text_size(px(18.)))

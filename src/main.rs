@@ -746,6 +746,15 @@ impl Default for Preferences {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct GitLabMrViewerState {
+    pub(crate) mr: gitlab::GitLabMergeRequest,
+    pub(crate) loading: bool,
+    pub(crate) detail: Option<gitlab::GitLabMrDetail>,
+    pub(crate) error: Option<String>,
+    pub(crate) active_tab: &'static str,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct UndoEntry {
     pub(crate) label: String,
     pub(crate) prev_head: String,
@@ -1203,6 +1212,14 @@ struct App {
             Result<gitlab::GitLabProject, String>,
         )>,
     >,
+    gitlab_mrs: Vec<gitlab::GitLabMergeRequest>,
+    gitlab_mrs_loading: bool,
+    gitlab_mrs_error: Option<String>,
+    gitlab_mrs_open: bool,
+    gitlab_mrs_filter: &'static str,
+    gitlab_mrs_bg_rx: Option<mpsc::Receiver<(String, Result<Vec<gitlab::GitLabMergeRequest>, String>)>>,
+    gitlab_mr_viewer: Option<GitLabMrViewerState>,
+    gitlab_mr_detail_rx: Option<mpsc::Receiver<(u64, Result<gitlab::GitLabMrDetail, String>)>>,
     last_repo_fingerprint: Option<(String, String)>,
     last_sync_check: std::time::Instant,
     bg_sync_rx: Option<mpsc::Receiver<(String, String, Option<git::Repo>)>>,
@@ -1449,6 +1466,14 @@ impl App {
             gitlab_repo_checked_root: String::new(),
             gitlab_cache: gitlab::GitLabProjectCache::default(),
             gitlab_bg_rx: None,
+            gitlab_mrs: Vec::new(),
+            gitlab_mrs_loading: false,
+            gitlab_mrs_error: None,
+            gitlab_mrs_open: true,
+            gitlab_mrs_filter: "All",
+            gitlab_mrs_bg_rx: None,
+            gitlab_mr_viewer: None,
+            gitlab_mr_detail_rx: None,
             last_repo_fingerprint: None,
             last_sync_check: std::time::Instant::now(),
             bg_sync_rx: None,
@@ -3049,12 +3074,15 @@ impl App {
                                     remote,
                                     project,
                                 };
+                                self.fetch_gitlab_merge_requests();
                             }
                             Err(message) => {
                                 self.gitlab_repo_state = gitlab::GitLabRepoState::Error {
                                     remote,
                                     message,
                                 };
+                                self.gitlab_mrs.clear();
+                                self.gitlab_mrs_loading = false;
                             }
                         }
                     }
@@ -3062,6 +3090,61 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gitlab_bg_rx = None;
+                }
+            }
+        }
+        if let Some(rx) = self.gitlab_mrs_bg_rx.as_ref() {
+            match rx.try_recv() {
+                Ok((root, res)) => {
+                    self.gitlab_mrs_bg_rx = None;
+                    self.gitlab_mrs_loading = false;
+                    gitlab_changed = true;
+                    if root == self.repo.root {
+                        match res {
+                            Ok(mrs) => {
+                                self.gitlab_mrs = mrs;
+                                self.gitlab_mrs_error = None;
+                            }
+                            Err(err) => {
+                                self.gitlab_mrs_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.gitlab_mrs_bg_rx = None;
+                    self.gitlab_mrs_loading = false;
+                }
+            }
+        }
+        if let Some(rx) = self.gitlab_mr_detail_rx.as_ref() {
+            match rx.try_recv() {
+                Ok((iid, res)) => {
+                    self.gitlab_mr_detail_rx = None;
+                    gitlab_changed = true;
+                    if let Some(viewer) = self.gitlab_mr_viewer.as_mut() {
+                        if viewer.mr.iid == iid {
+                            viewer.loading = false;
+                            match res {
+                                Ok(detail) => {
+                                    viewer.mr = detail.mr.clone();
+                                    viewer.detail = Some(detail);
+                                    viewer.error = None;
+                                }
+                                Err(err) => {
+                                    viewer.error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.gitlab_mr_detail_rx = None;
+                    if let Some(viewer) = self.gitlab_mr_viewer.as_mut() {
+                        viewer.loading = false;
+                    }
                 }
             }
         }
@@ -4487,6 +4570,12 @@ impl App {
         self.gitlab_test_status = Some((true, "Disconnected from GitLab and removed Keychain token".into()));
         self.gitlab_cache.clear();
         self.gitlab_bg_rx = None;
+        self.gitlab_mrs.clear();
+        self.gitlab_mrs_loading = false;
+        self.gitlab_mrs_error = None;
+        self.gitlab_mrs_bg_rx = None;
+        self.gitlab_mr_viewer = None;
+        self.gitlab_mr_detail_rx = None;
         self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
         self.notice = "Disconnected from GitLab".into();
         self.error = false;
@@ -4633,6 +4722,7 @@ impl App {
                     project: cached,
                 };
                 self.gitlab_bg_rx = None;
+                self.fetch_gitlab_merge_requests();
                 return;
             }
         }
@@ -4662,9 +4752,73 @@ impl App {
         self.gitlab_repo_state = gitlab::GitLabRepoState::Detecting(matched);
         let (tx, rx) = mpsc::channel();
         self.gitlab_bg_rx = Some(rx);
+        self.gitlab_mrs.clear();
+        self.gitlab_mrs_error = None;
+        self.gitlab_mr_viewer = None;
         std::thread::spawn(move || {
             let res = gitlab::fetch_project(&server_url, &token, &remote_for_bg.project_path);
             let _ = tx.send((root, remote_for_bg, res));
+        });
+    }
+
+    pub(crate) fn fetch_gitlab_merge_requests(&mut self) {
+        let project_id = match &self.gitlab_repo_state {
+            gitlab::GitLabRepoState::Connected { project, .. } => project.id,
+            _ => return,
+        };
+        let Ok(server_url) =
+            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
+        else {
+            return;
+        };
+        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
+            return;
+        };
+        let root = self.repo.root.clone();
+        self.gitlab_mrs_loading = true;
+        self.gitlab_mrs_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.gitlab_mrs_bg_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = gitlab::fetch_merge_requests(&server_url, &token, project_id);
+            let _ = tx.send((root, res));
+        });
+    }
+
+    pub(crate) fn open_gitlab_mr(&mut self, mr: gitlab::GitLabMergeRequest) {
+        let project_id = match &self.gitlab_repo_state {
+            gitlab::GitLabRepoState::Connected { project, .. } => project.id,
+            _ => return,
+        };
+        let iid = mr.iid;
+        self.gitlab_mr_viewer = Some(GitLabMrViewerState {
+            mr,
+            loading: true,
+            detail: None,
+            error: None,
+            active_tab: "Overview",
+        });
+        let Ok(server_url) =
+            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
+        else {
+            if let Some(v) = self.gitlab_mr_viewer.as_mut() {
+                v.loading = false;
+                v.error = Some("Invalid GitLab server URL".into());
+            }
+            return;
+        };
+        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
+            if let Some(v) = self.gitlab_mr_viewer.as_mut() {
+                v.loading = false;
+                v.error = Some("No GitLab token saved in Keychain".into());
+            }
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.gitlab_mr_detail_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = gitlab::fetch_merge_request_detail(&server_url, &token, project_id, iid);
+            let _ = tx.send((iid, res));
         });
     }
 

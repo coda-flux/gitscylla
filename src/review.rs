@@ -395,6 +395,15 @@ fn styled_markdown_text(input: &str) -> StyledText {
     StyledText::new(plain).with_highlights(highlights)
 }
 
+pub(crate) fn render_markdown(text: &str) -> gpui::Div {
+    let blocks = parse_markdown_blocks(text);
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .children(blocks.iter().map(render_markdown_block))
+}
+
 fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
     match block {
         MdBlock::Heading { level, text } => {

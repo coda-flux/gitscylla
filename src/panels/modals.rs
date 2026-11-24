@@ -972,4 +972,329 @@ impl App {
                     })),
             )
     }
+
+    pub(crate) fn gitlab_mr_modal(&self, cx: &Context<Self>) -> Div {
+        let Some(viewer) = self.gitlab_mr_viewer.as_ref() else {
+            return column();
+        };
+        let mr = &viewer.mr;
+        let web_url = mr.web_url.clone();
+        let active_tab = viewer.active_tab;
+        let changes_count = viewer.detail.as_ref().map_or(0, |d| d.changes.len());
+        let user_notes: Vec<gitlab::GitLabMrNote> = viewer
+            .detail
+            .as_ref()
+            .map(|d| d.notes.iter().filter(|n| !n.system).cloned().collect())
+            .unwrap_or_default();
+        let status_text = mr.status_label();
+        let status_color = match status_text {
+            "Ready to merge" => GREEN,
+            "Draft" | "Checking…" | "Pipeline running" => 0xe0b25c,
+            "Has conflicts" | "Cannot be merged" | "Blocked" => 0xe88b8b,
+            _ => TEAL,
+        };
+
+        column()
+            .w(px(860.))
+            .max_h(px(640.))
+            .p_4()
+            .gap_3()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_md()
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .child(label(format!("!{}", mr.iid), TEAL).text_size(px(16.)))
+                            .child(
+                                label(mr.title.clone(), TEXT)
+                                    .text_size(px(16.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(
+                                label("READ-ONLY", 0xd8f5dc)
+                                    .bg(rgb(0x284b3a))
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_sm()
+                                    .text_size(px(10.))
+                                    .flex_shrink_0(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .when(!web_url.is_empty(), |r| {
+                                r.child(outlined(
+                                    simple("mr-open-browser", "Open in Browser", cx, move |app| {
+                                        let _ = std::process::Command::new("open")
+                                            .arg(&web_url)
+                                            .spawn();
+                                        app.notice = "Opened Merge Request in browser".into();
+                                        app.error = false;
+                                    }),
+                                    false,
+                                ))
+                            })
+                            .child(outlined(
+                                simple("mr-close", "Close", cx, |app| {
+                                    app.gitlab_mr_viewer = None;
+                                }),
+                                false,
+                            )),
+                    ),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        label(status_text, status_color)
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(rgb(0x232934))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .text_size(px(11.)),
+                    )
+                    .child(
+                        label(
+                            format!("{} → {}", mr.source_branch, mr.target_branch),
+                            TEXT,
+                        )
+                        .font_family("Menlo")
+                        .text_size(px(11.5)),
+                    )
+                    .child(
+                        label(format!("by {}", mr.author.display_name()), MUTED)
+                            .text_size(px(11.5)),
+                    )
+                    .children(mr.labels.iter().take(6).map(|lbl| {
+                        label(lbl.clone(), 0xd0e2ff)
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_sm()
+                            .bg(rgb(0x2b3b52))
+                            .text_size(px(10.5))
+                    })),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .pb_2()
+                    .child(outlined(
+                        simple(
+                            "mr-tab-overview",
+                            format!("Overview & Discussions ({})", user_notes.len()),
+                            cx,
+                            |app| {
+                                if let Some(v) = app.gitlab_mr_viewer.as_mut() {
+                                    v.active_tab = "Overview";
+                                }
+                            },
+                        )
+                        .text_size(px(12.)),
+                        active_tab == "Overview",
+                    ))
+                    .child(outlined(
+                        simple(
+                            "mr-tab-changes",
+                            format!("Changes ({changes_count})"),
+                            cx,
+                            |app| {
+                                if let Some(v) = app.gitlab_mr_viewer.as_mut() {
+                                    v.active_tab = "Changes";
+                                }
+                            },
+                        )
+                        .text_size(px(12.)),
+                        active_tab == "Changes",
+                    )),
+            )
+            .when_some(viewer.error.as_ref(), |col, err| {
+                col.child(label(err.clone(), 0xe88b8b).text_size(px(12.)))
+            })
+            .child(
+                column()
+                    .id("mr-modal-body")
+                    .flex_1()
+                    .min_h(px(280.))
+                    .max_h(px(470.))
+                    .overflow_y_scroll()
+                    .gap_3()
+                    .pr_1()
+                    .when(active_tab == "Overview", |body| {
+                        let desc = mr
+                            .description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        body.child(
+                            column()
+                                .p_3()
+                                .rounded_md()
+                                .bg(rgb(0x1c1e24))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .gap_2()
+                                .child(label("Description", MUTED).text_size(px(11.)))
+                                .child(match desc {
+                                    Some(md) => review::render_markdown(md).into_any_element(),
+                                    None => label("No description provided.", MUTED)
+                                        .text_size(px(12.))
+                                        .into_any_element(),
+                                }),
+                        )
+                        .child(
+                            column()
+                                .gap_2()
+                                .child(
+                                    label(
+                                        if viewer.loading {
+                                            "Discussions (loading…)".to_string()
+                                        } else {
+                                            format!("Discussions ({})", user_notes.len())
+                                        },
+                                        MUTED,
+                                    )
+                                    .text_size(px(11.5)),
+                                )
+                                .when(!viewer.loading && user_notes.is_empty(), |col| {
+                                    col.child(
+                                        label("No review comments yet.", MUTED).text_size(px(12.)),
+                                    )
+                                })
+                                .children(user_notes.into_iter().map(|note| {
+                                    let resolved_tag = match (note.resolvable, note.resolved) {
+                                        (true, Some(true)) => Some(("Resolved", GREEN)),
+                                        (true, Some(false)) => Some(("Unresolved", 0xe0b25c)),
+                                        _ => None,
+                                    };
+                                    column()
+                                        .p_2p5()
+                                        .rounded_md()
+                                        .bg(rgb(0x1c1e24))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .gap_1p5()
+                                        .child(
+                                            row()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    label(note.author.display_name(), TEXT)
+                                                        .text_size(px(11.5)),
+                                                )
+                                                .when_some(resolved_tag, |r, (tag, col)| {
+                                                    r.child(
+                                                        label(tag, col).text_size(px(10.5)),
+                                                    )
+                                                }),
+                                        )
+                                        .child(review::render_markdown(&note.body))
+                                })),
+                        )
+                    })
+                    .when(active_tab == "Changes", |body| {
+                        let changes = viewer
+                            .detail
+                            .as_ref()
+                            .map(|d| d.changes.clone())
+                            .unwrap_or_default();
+                        body.when(viewer.loading, |b| {
+                            b.child(label("Loading changed files…", MUTED).text_size(px(12.)))
+                        })
+                        .when(!viewer.loading && changes.is_empty(), |b| {
+                            b.child(
+                                label("No file diffs returned for this Merge Request.", MUTED)
+                                    .text_size(px(12.)),
+                            )
+                        })
+                        .children(changes.into_iter().map(|ch| {
+                            let badge = if ch.new_file {
+                                ("Added", GREEN)
+                            } else if ch.deleted_file {
+                                ("Deleted", 0xe88b8b)
+                            } else if ch.renamed_file {
+                                ("Renamed", 0xe0b25c)
+                            } else {
+                                ("Modified", TEAL)
+                            };
+                            let path_label = if ch.renamed_file && ch.old_path != ch.new_path {
+                                format!("{} → {}", ch.old_path, ch.new_path)
+                            } else if !ch.new_path.is_empty() {
+                                ch.new_path.clone()
+                            } else {
+                                ch.old_path.clone()
+                            };
+                            let diff_lines: Vec<String> =
+                                ch.diff.lines().take(200).map(str::to_string).collect();
+                            column()
+                                .rounded_md()
+                                .bg(rgb(0x1c1e24))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .child(
+                                    row()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .border_b_1()
+                                        .border_color(rgb(BORDER))
+                                        .child(label(badge.0, badge.1).text_size(px(10.5)))
+                                        .child(
+                                            label(path_label, TEXT)
+                                                .font_family("Menlo")
+                                                .text_size(px(11.5))
+                                                .flex_1()
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    column()
+                                        .p_2()
+                                        .font_family("Menlo")
+                                        .text_size(px(11.))
+                                        .children(diff_lines.into_iter().map(|line| {
+                                            let (fg, bg) = if line.starts_with('+')
+                                                && !line.starts_with("+++")
+                                            {
+                                                (0xd8f5dc, Some(0x1f3628))
+                                            } else if line.starts_with('-')
+                                                && !line.starts_with("---")
+                                            {
+                                                (0xffd2d2, Some(0x3a2226))
+                                            } else if line.starts_with("@@") {
+                                                (TEAL, Some(0x1f2b3a))
+                                            } else {
+                                                (TEXT, None)
+                                            };
+                                            let mut row_el = gpui::div().px_1().text_color(rgb(fg));
+                                            if let Some(bg_col) = bg {
+                                                row_el = row_el.bg(rgb(bg_col));
+                                            }
+                                            row_el.child(line)
+                                        })),
+                                )
+                        }))
+                    }),
+            )
+    }
 }
