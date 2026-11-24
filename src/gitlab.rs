@@ -1093,6 +1093,60 @@ pub fn fetch_accessible_projects(
     parse_projects_list_json(&body)
 }
 
+/// Format a Merge Request's metadata, description, and file diffs into `(context, unified_diff)`
+/// for a strictly local AI code review.
+pub fn format_mr_review_input(
+    mr: &GitLabMergeRequest,
+    changes: &[GitLabMrChange],
+) -> (String, String) {
+    let mut context = format!(
+        "GitLab Merge Request !{}: {}\nAuthor: {}\nBranches: {} → {}\nStatus: {}",
+        mr.iid,
+        mr.title,
+        mr.author.display_name(),
+        mr.source_branch,
+        mr.target_branch,
+        mr.status_label(),
+    );
+    if !mr.labels.is_empty() {
+        context.push_str(&format!("\nLabels: {}", mr.labels.join(", ")));
+    }
+    if let Some(desc) = mr.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        context.push_str(&format!("\n\nDescription:\n{desc}"));
+    }
+
+    let mut patch = String::new();
+    for ch in changes {
+        let old_p = if ch.old_path.is_empty() {
+            ch.new_path.as_str()
+        } else {
+            ch.old_path.as_str()
+        };
+        let new_p = if ch.new_path.is_empty() {
+            ch.old_path.as_str()
+        } else {
+            ch.new_path.as_str()
+        };
+        patch.push_str(&format!("diff --git a/{old_p} b/{new_p}\n"));
+        if ch.new_file {
+            patch.push_str("--- /dev/null\n");
+            patch.push_str(&format!("+++ b/{new_p}\n"));
+        } else if ch.deleted_file {
+            patch.push_str(&format!("--- a/{old_p}\n"));
+            patch.push_str("+++ /dev/null\n");
+        } else {
+            patch.push_str(&format!("--- a/{old_p}\n"));
+            patch.push_str(&format!("+++ b/{new_p}\n"));
+        }
+        patch.push_str(&ch.diff);
+        if !ch.diff.ends_with('\n') {
+            patch.push('\n');
+        }
+    }
+
+    (context, patch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1379,5 +1433,44 @@ mod tests {
             "git@gitlab.com:acme/core/platform.git"
         );
         assert_eq!(projects[0].last_activity_date(), "2026-11-24");
+    }
+
+    #[test]
+    fn formats_mr_review_input_with_metadata_and_unified_diff() {
+        let mr = GitLabMergeRequest {
+            iid: 23,
+            title: "Fix race condition".into(),
+            description: Some("Prevents duplicate requests.".into()),
+            state: "opened".into(),
+            draft: false,
+            web_url: "https://gitlab.com/team/app/-/merge_requests/23".into(),
+            source_branch: "fix/race".into(),
+            target_branch: "main".into(),
+            author: GitLabAuthor {
+                username: "codaflux".into(),
+                name: "Codaflux Dev".into(),
+            },
+            assignees: vec![],
+            labels: vec!["bug".into()],
+            detailed_merge_status: Some("mergeable".into()),
+            merge_status: None,
+            user_notes_count: 0,
+            updated_at: String::new(),
+            sha: None,
+        };
+        let changes = vec![GitLabMrChange {
+            old_path: "src/app.rs".into(),
+            new_path: "src/app.rs".into(),
+            new_file: false,
+            renamed_file: false,
+            deleted_file: false,
+            diff: "@@ -1,2 +1,3 @@\n fn run() {}\n+fn guard() {}\n".into(),
+        }];
+        let (ctx, patch) = format_mr_review_input(&mr, &changes);
+        assert!(ctx.contains("GitLab Merge Request !23: Fix race condition"));
+        assert!(ctx.contains("fix/race → main"));
+        assert!(ctx.contains("Prevents duplicate requests."));
+        assert!(patch.contains("diff --git a/src/app.rs b/src/app.rs"));
+        assert!(patch.contains("+fn guard() {}"));
     }
 }

@@ -1040,6 +1040,21 @@ impl App {
                         row()
                             .gap_2()
                             .flex_shrink_0()
+                            .child(outlined(
+                                button(
+                                    "mr-review-ai",
+                                    if self.ai_busy {
+                                        "Reviewing…"
+                                    } else {
+                                        "Review with AI"
+                                    },
+                                    cx,
+                                    |app, _, cx| {
+                                        app.review_gitlab_mr_ai(cx);
+                                    },
+                                ),
+                                true,
+                            ))
                             .when(!web_url.is_empty(), |r| {
                                 r.child(outlined(
                                     simple("mr-open-browser", "Open in Browser", cx, move |app| {

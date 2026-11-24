@@ -5706,6 +5706,52 @@ impl App {
         );
     }
 
+    pub(crate) fn review_gitlab_mr_ai(&mut self, cx: &mut Context<Self>) {
+        let Some(viewer) = self.gitlab_mr_viewer.as_ref() else {
+            return;
+        };
+        let mr = viewer.mr.clone();
+        let loaded_changes = viewer.detail.as_ref().map(|d| d.changes.clone());
+        let project_id = match &self.gitlab_repo_state {
+            gitlab::GitLabRepoState::Connected { project, .. } => project.id,
+            _ => return,
+        };
+        let server_url = self.session.preferences.gitlab.server_url.clone();
+        let target = format!("Merge Request !{} ({})", mr.iid, mr.title);
+        let (context, preloaded_patch) = if let Some(changes) = loaded_changes {
+            let (ctx, patch) = gitlab::format_mr_review_input(&mr, &changes);
+            (ctx, Some(patch))
+        } else {
+            let (ctx, _) = gitlab::format_mr_review_input(&mr, &[]);
+            (ctx, None)
+        };
+        let mr_iid = mr.iid;
+        self.review_changes_ai(
+            "Merge Request Review (Local)",
+            target,
+            "this GitLab Merge Request (strictly local review; nothing is posted to GitLab)",
+            context,
+            move |_root| {
+                if let Some(patch) = preloaded_patch {
+                    return Ok(git::ReviewDiff {
+                        patch,
+                        rename_warning: None,
+                    });
+                }
+                let norm = gitlab::normalize_server_url(&server_url)?;
+                let token = gitlab::load_token_keychain(&norm)?
+                    .ok_or_else(|| "No GitLab token saved in Keychain".to_string())?;
+                let detail = gitlab::fetch_merge_request_detail(&norm, &token, project_id, mr_iid)?;
+                let (_, patch) = gitlab::format_mr_review_input(&detail.mr, &detail.changes);
+                Ok(git::ReviewDiff {
+                    patch,
+                    rename_warning: None,
+                })
+            },
+            cx,
+        );
+    }
+
     fn review_changes_ai(
         &mut self,
         title: &'static str,
