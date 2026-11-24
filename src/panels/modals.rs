@@ -1,0 +1,965 @@
+use super::*;
+
+impl App {
+    pub(crate) fn shortcuts_modal(&self, cx: &Context<Self>) -> Div {
+        let bindings = [
+            ("Cmd + P / Cmd + Shift + P", "Open Fuzzy Finder / Command Palette"),
+            ("Cmd + J / Cmd + \\", "Toggle Left Sidebar"),
+            ("Cmd + K", "Toggle Right Commit / Staging Panel"),
+            ("Ctrl + `", "Toggle In-App Terminal"),
+            ("Cmd + Shift + F", "Search in Repository Files (git grep)"),
+            ("Cmd + Option + F", "Filter References in Left Panel"),
+            ("Cmd + + / − / 0", "Zoom In / Out / Reset (50%–200%)"),
+            ("Cmd + T / Cmd + Option + O", "Open Launchpad / Repository Management"),
+            ("Cmd + Shift + T", "Reopen Last Closed Tab"),
+            ("Cmd + W", "Close Diff View or Active Tab"),
+            ("Ctrl + Tab / Cmd + Shift + [ or ]", "Switch Between Repository Tabs"),
+            ("Alt + ↑ / ↓", "Previous / Next Hunk in Diff View"),
+            ("Cmd + Click (Graph)", "Compare Two Commits in Diff View"),
+            ("Cmd + Enter", "Commit Staged Changes"),
+            ("Cmd + O / N / I", "Open / Clone / Init Repository"),
+            ("Cmd + Shift + E / Option + T / O", "Open in Editor / Terminal / Finder"),
+            ("Cmd + B", "Create Branch"),
+            ("Cmd + F", "Search Commits / In-File Search"),
+            ("Cmd + L", "Fetch All"),
+            ("Cmd + Shift + S / U", "Stage / Unstage All Changes"),
+            ("Cmd + Z / Cmd + Shift + Z", "Undo / Redo Last Git Action"),
+            ("Cmd + R", "Refresh Repository"),
+            ("Cmd + ,", "Open Preferences"),
+            ("Escape", "Close Active Overlay / Dialog"),
+        ];
+        column()
+            .w(px(480.))
+            .max_h_full()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .p_4()
+            .gap_3()
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .child(label("Keyboard Shortcuts", TEXT).text_size(px(18.)))
+                    .child(spacer())
+                    .child(simple("close-shortcuts", "×", cx, |app| {
+                        app.shortcuts_open = false;
+                    })),
+            )
+            .child(
+                column()
+                    .id("keyboard-shortcut-list")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .children(bindings.into_iter().map(|(k, desc)| {
+                        row()
+                            .h(px(26.))
+                            .flex_shrink_0()
+                            .px_2()
+                            .border_b_1()
+                            .border_color(rgb(0x2d323c))
+                            .child(label(desc, TEXT).flex_1())
+                            .child(
+                                label(k, TEAL)
+                                    .font_family("Menlo")
+                                    .text_size(px(12.))
+                                    .px_2()
+                                    .bg(rgb(BACKGROUND))
+                                    .rounded_sm(),
+                            )
+                    })),
+            )
+    }
+
+    pub(crate) fn palette_items(&self) -> Vec<PaletteEntry> {
+        let q = self.palette_query.trim().to_lowercase();
+        let actions: [(&'static str, fn(&mut App)); 31] = [
+            ("Fetch All", |app| {
+                let args = PullMode::FetchAll.args(app.session.preferences.auto_prune);
+                app.action("Fetch", &args);
+            }),
+            ("Pull (Default Mode)", Self::execute_pull_mode),
+            ("Push", Self::push_current_branch),
+            ("Push All Tags", |app| {
+                app.dialog("Push all tags", "Push all local tags to the remote repository?")
+            }),
+            ("Force Push (with lease)", |app| {
+                app.dialog(
+                    "Force push (with lease)",
+                    "Force push current branch using --force-with-lease?",
+                )
+            }),
+            ("Jump to HEAD Commit", |app| {
+                if !app.repo.commits.is_empty() {
+                    app.tab = "Graph".into();
+                    app.settings = false;
+                    app.select_commit(0);
+                    app.scroll_history_to_commit(0);
+                }
+            }),
+            ("Search in Repository Files (git grep)…", Self::open_grep),
+            ("Create Branch…", |app| app.dialog("Create branch", "")),
+            ("Create Tag…", |app| app.dialog("Create tag", "")),
+            ("Save Stash…", |app| app.dialog("Save stash", "")),
+            ("Pop Latest Stash", |app| {
+                app.action("Pop stash", &["stash", "pop"])
+            }),
+            ("Clear All Stashes…", |app| {
+                app.dialog(
+                    "Clear all stashes",
+                    "Permanently remove every stash in this repository?",
+                )
+            }),
+            ("Apply Patch…", Self::pick_apply_patch),
+            ("Git Config Editor…", Self::open_git_config),
+            ("Git Flow…", |app| {
+                app.gitflow_open = true;
+                app.gitflow_name.clear();
+            }),
+            ("Git LFS…", |app| {
+                app.lfs_open = true;
+            }),
+            ("Git Bisect…", |app| {
+                app.bisect_open = true;
+            }),
+            ("Run Repository Maintenance (git maintenance)", |app| {
+                app.action("Maintenance", &["maintenance", "run", "--auto"]);
+            }),
+            ("View Reflog", Self::open_reflog),
+            ("Repository Statistics", Self::open_repo_stats),
+            ("Toggle Left Panel", |app| {
+                app.sidebar_collapsed = !app.sidebar_collapsed;
+            }),
+            ("Toggle Right Panel", |app| {
+                app.inspector_collapsed = !app.inspector_collapsed;
+            }),
+            ("Toggle In-App Terminal", Self::open_or_toggle_terminal),
+            ("Open Git Console (Live Commands)", Self::open_git_console),
+            ("Toggle Activity Log", |app| {
+                app.activity_open = !app.activity_open;
+            }),
+            ("Reopen Closed Tab", Self::reopen_closed_tab),
+            ("Open Preferences", Self::open_preferences),
+            ("Customize UI Sizes (Live Sliders)", |app| {
+                app.ui_tuner_open = !app.ui_tuner_open;
+            }),
+            ("Open Repository Management", |app| {
+                app.settings = false;
+                app.tab = "Launchpad".into();
+                app.refresh_repo_summaries();
+            }),
+            ("Initialize Repository from Existing Folder…", Self::pick_init),
+            ("Keyboard Shortcuts", |app| {
+                app.shortcuts_open = true;
+            }),
+        ];
+        let mut ranked: Vec<(usize, usize, PaletteEntry)> = Vec::new();
+        for (name, run) in actions {
+            if let Some(score) = fuzzy_match_score(&q, name) {
+                ranked.push((score, 0, PaletteEntry::Action(name, run)));
+            }
+        }
+        for branch in &self.repo.branches {
+            if let Some(score) = fuzzy_match_score(&q, branch) {
+                ranked.push((score, 1, PaletteEntry::Branch(branch.clone())));
+            }
+        }
+        for tag in &self.repo.tags {
+            if let Some(score) = fuzzy_match_score(&q, tag) {
+                ranked.push((score, 2, PaletteEntry::Tag(tag.clone())));
+            }
+        }
+        for stash in &self.repo.stashes {
+            let stash_ref = stash.split(':').next().unwrap_or("stash@{0}").to_string();
+            if let Some(score) = fuzzy_match_score(&q, stash) {
+                ranked.push((score, 3, PaletteEntry::Stash(stash_ref, stash.clone())));
+            }
+        }
+        if !q.is_empty() {
+            for f in &self.repo.files {
+                if let Some(score) = fuzzy_match_score(&q, &f.path) {
+                    ranked.push((score, 4, PaletteEntry::File(f.path.clone(), f.is_staged())));
+                }
+            }
+            for (idx, commit) in self.repo.commits.iter().take(200).enumerate() {
+                let short = &commit.id[..commit.id.len().min(7)];
+                let score = fuzzy_match_score(&q, &commit.subject)
+                    .or_else(|| fuzzy_match_score(&q, short));
+                if let Some(score) = score {
+                    ranked.push((
+                        score,
+                        5,
+                        PaletteEntry::Commit(idx, short.to_string(), commit.subject.clone()),
+                    ));
+                }
+            }
+        }
+        for path in &self.session.paths {
+            let repo_name = git::name(path);
+            let score = fuzzy_match_score(&q, &repo_name).or_else(|| fuzzy_match_score(&q, path));
+            if let Some(score) = score {
+                ranked.push((score, 6, PaletteEntry::Repo(repo_name, path.clone())));
+            }
+        }
+        ranked.sort_by_key(|(score, kind_order, _)| (*score, *kind_order));
+        ranked.into_iter().take(60).map(|(_, _, entry)| entry).collect()
+    }
+
+    pub(crate) fn run_palette_entry(&mut self, entry: PaletteEntry) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        if self.editing == Some(Field::PaletteQuery) {
+            self.editing = None;
+        }
+        match entry {
+            PaletteEntry::Action(_, run) => run(self),
+            PaletteEntry::Branch(branch) => {
+                if self.real() && self.repo.branch != branch {
+                    self.action("Checkout branch", &["switch", "--", &branch]);
+                }
+            }
+            PaletteEntry::Tag(tag) => {
+                let tag_label = format!("tag: {tag}");
+                if let Some(idx) = self.repo.commits.iter().position(|c| {
+                    c.refs
+                        .split(',')
+                        .any(|r| r.trim() == tag_label || r.trim() == tag)
+                }) {
+                    self.tab = "Graph".into();
+                    self.settings = false;
+                    self.select_commit(idx);
+                    self.scroll_history_to_commit(idx);
+                } else if self.real() {
+                    let tag_ref = format!("refs/tags/{tag}");
+                    self.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
+                }
+            }
+            PaletteEntry::Stash(stash_ref, _) => {
+                self.tab = "Graph".into();
+                self.settings = false;
+                self.select_stash(&stash_ref);
+            }
+            PaletteEntry::File(path, staged) => {
+                self.tab = "Graph".into();
+                self.settings = false;
+                if self.repo.files.iter().any(|f| f.path == path && f.is_conflicted()) {
+                    self.resolve_file(path);
+                } else {
+                    self.working_tree();
+                    self.select_file(path, staged);
+                }
+            }
+            PaletteEntry::Commit(idx, _, _) => {
+                self.tab = "Graph".into();
+                self.settings = false;
+                self.select_commit(idx);
+                self.scroll_history_to_commit(idx);
+            }
+            PaletteEntry::Repo(_, path) => self.open(path),
+        }
+    }
+
+    pub(crate) fn command_palette_modal(&self, cx: &Context<Self>) -> Div {
+        let items = self.palette_items();
+        let selected = if items.is_empty() {
+            0
+        } else {
+            self.palette_selected.min(items.len() - 1)
+        };
+        column()
+            .w(px(560.))
+            .max_h(px(480.))
+            .bg(rgb(0x22262e))
+            .border_1()
+            .border_color(rgb(0x4e5970))
+            .rounded_lg()
+            .p_3()
+            .gap_2()
+            .child(
+                row()
+                    .gap_2()
+                    .child(icons::icon("icons/search.svg", 15., TEAL))
+                    .child(
+                        self.input(
+                            Field::PaletteQuery,
+                            "Fuzzy find commands, branches, tags, commits, files, or repos…",
+                            &self.palette_query,
+                            cx,
+                        )
+                        .flex_1(),
+                    )
+                    .child(label("⌘P", MUTED).font_family("Menlo").text_size(px(11.)))
+                    .child(simple("close-palette", "×", cx, |app| {
+                        app.palette_open = false;
+                        app.palette_query.clear();
+                        app.palette_selected = 0;
+                    })),
+            )
+            .child(
+                column()
+                    .id("palette-list")
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .when(items.is_empty(), |list| {
+                        list.child(
+                            label("No matching commands, refs, commits, files, or repositories", MUTED)
+                                .p_2(),
+                        )
+                    })
+                    .children(items.into_iter().enumerate().map(|(idx, entry)| {
+                        let is_sel = idx == selected;
+                        let (badge, title, color) = match &entry {
+                            PaletteEntry::Action(name, _) => ("Command", (*name).to_string(), TEXT),
+                            PaletteEntry::Branch(b) => ("Branch", format!("Switch to {b}"), TEAL),
+                            PaletteEntry::Tag(t) => ("Tag", format!("Jump to tag {t}"), 0xe0b25c),
+                            PaletteEntry::Stash(_, label_str) => {
+                                ("Stash", format!("Inspect {label_str}"), 0xb48ead)
+                            }
+                            PaletteEntry::File(p, staged) => (
+                                if *staged { "Staged" } else { "File" },
+                                format!("Open diff: {p}"),
+                                TEXT,
+                            ),
+                            PaletteEntry::Commit(_, sha, subj) => {
+                                ("Commit", format!("{sha}  {subj}"), TEXT)
+                            }
+                            PaletteEntry::Repo(name, _) => ("Repo", format!("Open {name}"), GREEN),
+                        };
+                        simple(("pal-item", idx), "", cx, move |app| {
+                            app.run_palette_entry(entry.clone());
+                        })
+                        .h(px(30.))
+                        .px_2()
+                        .bg(rgb(if is_sel { SELECTED } else { 0x22262e }))
+                        .child(label(title, color).flex_1().truncate())
+                        .child(
+                            label(badge, MUTED)
+                                .text_size(px(10.5))
+                                .px_2()
+                                .bg(rgb(BACKGROUND))
+                                .rounded_sm(),
+                        )
+                    })),
+            )
+            .child(
+                row()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        label("↑↓ Navigate   ·   Enter Run   ·   Esc Close", MUTED)
+                            .text_size(px(11.)),
+                    ),
+            )
+    }
+
+    pub(crate) fn reflog_modal(&self, cx: &Context<Self>) -> Div {
+        let entries = self.reflog_entries.as_deref().unwrap_or_default();
+        column()
+            .w(px(680.))
+            .max_h(px(520.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .p_4()
+            .gap_3()
+            .child(
+                row()
+                    .child(label("Repository Reflog (Local History)", TEXT).text_size(px(18.)))
+                    .child(spacer())
+                    .child(simple("close-reflog", "×", cx, |app| {
+                        app.reflog_entries = None;
+                    })),
+            )
+            .child(
+                column()
+                    .id("reflog-list")
+                    .max_h(px(430.))
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .children(entries.iter().enumerate().map(|(idx, (sha, selector, msg))| {
+                        let sha_reset = sha.clone();
+                        let sha_co = sha.clone();
+                        row()
+                            .h(px(30.))
+                            .px_2()
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(rgb(0x2d323c))
+                            .child(
+                                label(sha.chars().take(7).collect::<String>(), TEAL)
+                                    .font_family("Menlo")
+                                    .text_size(px(12.))
+                                    .w(px(64.)),
+                            )
+                            .child(
+                                label(selector.clone(), MUTED)
+                                    .font_family("Menlo")
+                                    .text_size(px(11.))
+                                    .w(px(80.)),
+                            )
+                            .child(label(msg.clone(), TEXT).flex_1().truncate())
+                            .child(outlined(
+                                simple(("reflog-co", idx), "Checkout", cx, move |app| {
+                                    app.reflog_entries = None;
+                                    app.dialog("Checkout commit", &sha_co);
+                                })
+                                .text_size(px(11.)),
+                                false,
+                            ))
+                            .child(outlined(
+                                simple(("reflog-rst", idx), "Reset Mixed", cx, move |app| {
+                                    app.reflog_entries = None;
+                                    app.dialog("Reset Mixed", &sha_reset);
+                                })
+                                .text_size(px(11.)),
+                                false,
+                            ))
+                    })),
+            )
+    }
+
+    pub(crate) fn interactive_rebase_modal(&self, cx: &Context<Self>) -> Div {
+        let Some(state) = &self.interactive_rebase else {
+            return column();
+        };
+        let short_base: String = state.base.chars().take(7).collect();
+        let count = state.steps.len();
+        column()
+            .w(px(680.))
+            .max_h(px(540.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .p_4()
+            .gap_3()
+            .child(
+                row()
+                    .child(
+                        label(
+                            format!("Interactive Rebase onto {short_base} ({count} commits)"),
+                            TEXT,
+                        )
+                        .text_size(px(17.)),
+                    )
+                    .child(spacer())
+                    .child(simple("close-irebase", "×", cx, |app| {
+                        app.interactive_rebase = None;
+                    })),
+            )
+            .child(
+                label(
+                    "Click an action to cycle pick → squash → fixup → drop, or reorder commits with ↑ / ↓.",
+                    MUTED,
+                )
+                .text_size(px(12.)),
+            )
+            .child(
+                column()
+                    .id("irebase-list")
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .children(state.steps.iter().enumerate().map(|(idx, step)| {
+                        let action_color = match step.action {
+                            "pick" => GREEN,
+                            "squash" | "fixup" => 0xf0c674,
+                            "drop" => 0xfa9f99,
+                            _ => TEXT,
+                        };
+                        row()
+                            .h(px(32.))
+                            .px_2()
+                            .gap_2()
+                            .bg(rgb(BACKGROUND))
+                            .rounded_sm()
+                            .child(outlined(
+                                simple(("ireb-act", idx), step.action, cx, move |app| {
+                                    if let Some(st) = &mut app.interactive_rebase {
+                                        if let Some(s) = st.steps.get_mut(idx) {
+                                            s.action = match s.action {
+                                                "pick" => "squash",
+                                                "squash" => "fixup",
+                                                "fixup" => "drop",
+                                                _ => "pick",
+                                            };
+                                        }
+                                    }
+                                })
+                                .w(px(68.))
+                                .justify_center()
+                                .text_color(rgb(action_color)),
+                                false,
+                            ))
+                            .child(
+                                label(step.sha.chars().take(7).collect::<String>(), TEAL)
+                                    .font_family("Menlo")
+                                    .text_size(px(12.))
+                                    .w(px(64.)),
+                            )
+                            .child(label(step.subject.clone(), TEXT).flex_1().truncate())
+                            .when(idx > 0, |r| {
+                                r.child(simple(("ireb-up", idx), "↑", cx, move |app| {
+                                    if let Some(st) = &mut app.interactive_rebase {
+                                        st.steps.swap(idx, idx - 1);
+                                    }
+                                }))
+                            })
+                            .when(idx + 1 < count, |r| {
+                                r.child(simple(("ireb-dn", idx), "↓", cx, move |app| {
+                                    if let Some(st) = &mut app.interactive_rebase {
+                                        st.steps.swap(idx, idx + 1);
+                                    }
+                                }))
+                            })
+                    })),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(outlined(
+                        simple(
+                            "run-irebase",
+                            "Start Rebase",
+                            cx,
+                            Self::execute_interactive_rebase,
+                        ),
+                        true,
+                    ))
+                    .child(simple("cancel-irebase", "Cancel", cx, |app| {
+                        app.interactive_rebase = None;
+                    })),
+            )
+    }
+
+    pub(crate) fn repo_stats_modal(&self, cx: &Context<Self>) -> Div {
+        let contributors = self.stats_contributors.as_deref().unwrap_or_default();
+        let total_commits: usize = contributors.iter().map(|(c, _)| *c).sum();
+        let stats = [
+            ("Total Commits", total_commits.to_string()),
+            ("Local Branches", self.repo.branches.len().to_string()),
+            ("Remote Branches", self.repo.remote_branches.len().to_string()),
+            ("Tags", self.repo.tags.len().to_string()),
+            ("Stashes", self.repo.stashes.len().to_string()),
+            ("Worktrees", self.repo.worktrees.len().to_string()),
+        ];
+        column()
+            .w(px(540.))
+            .max_h(px(520.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .p_4()
+            .gap_3()
+            .child(
+                row()
+                    .child(label("Repository Statistics", TEXT).text_size(px(18.)))
+                    .child(spacer())
+                    .child(simple("close-stats", "×", cx, |app| {
+                        app.stats_contributors = None;
+                    })),
+            )
+            .child(
+                row().flex_wrap().gap_2().children(stats.into_iter().map(|(k, v)| {
+                    column()
+                        .w(px(156.))
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(BACKGROUND))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(label(v, TEAL).text_size(px(18.)))
+                        .child(label(k, MUTED).text_size(px(11.)))
+                })),
+            )
+            .child(label("Contributors (All Branches)", MUTED).text_size(px(12.)))
+            .child(
+                column()
+                    .id("stats-contributors")
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .children(contributors.iter().map(|(count, author)| {
+                        row()
+                            .h(px(26.))
+                            .px_2()
+                            .border_b_1()
+                            .border_color(rgb(0x2d323c))
+                            .child(label(author.clone(), TEXT).flex_1())
+                            .child(label(format!("{count} commits"), GREEN).text_size(px(12.)))
+                    })),
+            )
+    }
+
+    pub(crate) fn gitflow_modal(&self, cx: &Context<Self>) -> Div {
+        let name = self.gitflow_name.trim().to_string();
+        column()
+            .w(px(500.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .p_4()
+            .gap_3()
+            .child(
+                row()
+                    .child(label("Git Flow", TEXT).text_size(px(18.)))
+                    .child(spacer())
+                    .child(simple("close-gitflow", "×", cx, |app| {
+                        app.gitflow_open = false;
+                    })),
+            )
+            .child(
+                label(
+                    "Defaults: main, develop, feature/, release/, hotfix/ (saved in local Git config).",
+                    MUTED,
+                )
+                .text_size(px(12.)),
+            )
+            .child(outlined(
+                simple("gf-init", "Initialize Git Flow (write config & create develop)", cx, |app| {
+                    if !app.real() {
+                        return;
+                    }
+                    let prod_branch = if app.repo.branches.iter().any(|b| b == "main") {
+                        "main"
+                    } else if app.repo.branches.iter().any(|b| b == "master") {
+                        "master"
+                    } else if !app.repo.branch.is_empty() && app.repo.branch != "HEAD" {
+                        app.repo.branch.as_str()
+                    } else {
+                        "main"
+                    };
+                    if let Err(error) = git::edit_local_config_atomically(&app.repo.root, || Ok(vec![
+                        ["", "gitflow.branch.master", prod_branch],
+                        ["", "gitflow.branch.develop", "develop"],
+                        ["", "gitflow.prefix.feature", "feature/"],
+                        ["", "gitflow.prefix.release", "release/"],
+                        ["", "gitflow.prefix.hotfix", "hotfix/"],
+                        ["", "gitflow.prefix.versiontag", ""],
+                    ])) {
+                        app.notice = error;
+                        app.error = true;
+                        return;
+                    }
+                    app.gitflow_open = false;
+                    if !app.repo.branches.iter().any(|b| b == "develop") {
+                        app.action("Init Git Flow", &["branch", "develop"]);
+                    } else {
+                        app.notice = "Git Flow configuration saved".into();
+                        app.error = false;
+                    }
+                }),
+                false,
+            ))
+            .child(self.input(Field::GitFlowName, "Branch name (e.g. login-page or 1.2.0)", &self.gitflow_name, cx))
+            .child(
+                row().gap_2().children(
+                    [
+                        ("Start Feature", "feature/"),
+                        ("Start Release", "release/"),
+                        ("Start Hotfix", "hotfix/"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (btn, prefix))| {
+                        let full = format!("{prefix}{name}");
+                        let enabled = !name.is_empty();
+                        outlined(
+                            simple(("gf-start", idx), btn, cx, move |app| {
+                                if enabled && app.real() {
+                                    app.gitflow_open = false;
+                                    app.gitflow_name.clear();
+                                    let base = if prefix == "hotfix/" {
+                                        app.repo
+                                            .branches
+                                            .iter()
+                                            .find(|b| b.as_str() == "main" || b.as_str() == "master")
+                                            .cloned()
+                                    } else {
+                                        app.repo
+                                            .branches
+                                            .iter()
+                                            .find(|b| b.as_str() == "develop")
+                                            .cloned()
+                                    };
+                                    if let Some(base_branch) = base {
+                                        let base_ref = format!("refs/heads/{base_branch}");
+                                        app.action(
+                                            "Git Flow Start",
+                                            &["switch", "-c", &full, "--", &base_ref],
+                                        );
+                                    } else {
+                                        app.action("Git Flow Start", &["switch", "-c", &full]);
+                                    }
+                                }
+                            }),
+                            enabled,
+                        )
+                    }),
+                ),
+            )
+    }
+
+    pub(crate) fn lfs_modal(&self, cx: &Context<Self>) -> Div {
+        let items: [(&str, &[&str]); 6] = [
+            ("LFS Status", &["lfs", "status"]),
+            ("LFS Fetch", &["lfs", "fetch"]),
+            ("LFS Checkout", &["lfs", "checkout"]),
+            ("LFS Pull", &["lfs", "pull"]),
+            ("LFS Push", &["lfs", "push", "--all"]),
+            ("LFS Prune", &["lfs", "prune"]),
+        ];
+        column()
+            .w(px(440.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .p_4()
+            .gap_2()
+            .child(
+                row()
+                    .child(label("Git LFS", TEXT).text_size(px(18.)))
+                    .child(spacer())
+                    .child(simple("close-lfs", "×", cx, |app| {
+                        app.lfs_open = false;
+                    })),
+            )
+            .children(items.into_iter().enumerate().map(|(idx, (label_text, args))| {
+                outlined(
+                    simple(("lfs-cmd", idx), label_text, cx, move |app| {
+                        app.lfs_open = false;
+                        if label_text == "LFS Push" {
+                            let remote = app.primary_remote();
+                            if !remote.is_empty() && !remote.starts_with('-') {
+                                app.action(label_text, &["lfs", "push", "--all", "--", &remote]);
+                            }
+                        } else {
+                            app.action(label_text, args);
+                        }
+                    }),
+                    false,
+                )
+            }))
+    }
+
+    pub(crate) fn bisect_modal(&self, cx: &Context<Self>) -> Div {
+        let active = self.repo.is_bisecting;
+        let items: [(&str, &[&str]); 5] = [
+            ("Start Bisect (HEAD)", &["bisect", "start"]),
+            ("Mark Current Commit Bad", &["bisect", "bad"]),
+            ("Mark Current Commit Good", &["bisect", "good"]),
+            ("Skip Current Commit", &["bisect", "skip"]),
+            ("Reset / Finish Bisect", &["bisect", "reset"]),
+        ];
+        column()
+            .w(px(460.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .p_4()
+            .gap_2()
+            .child(
+                row()
+                    .child(label("Git Bisect", TEXT).text_size(px(18.)))
+                    .child(spacer())
+                    .child(simple("close-bisect", "×", cx, |app| {
+                        app.bisect_open = false;
+                    })),
+            )
+            .child(
+                label(
+                    if active {
+                        "Bisect session is currently active on this repository."
+                    } else {
+                        "Binary-search commit history to find the commit that introduced a bug."
+                    },
+                    if active { TEAL } else { MUTED },
+                )
+                .text_size(px(12.)),
+            )
+            .children(items.into_iter().enumerate().map(|(idx, (label_text, args))| {
+                outlined(
+                    simple(("bisect-cmd", idx), label_text, cx, move |app| {
+                        app.bisect_open = false;
+                        app.action(label_text, args);
+                    }),
+                    false,
+                )
+            }))
+    }
+
+    pub(crate) fn git_config_modal(&self, cx: &Context<Self>) -> Div {
+        let entries = self.git_config_entries.as_deref().unwrap_or_default();
+        column()
+            .w(px(660.))
+            .max_h(px(540.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .p_4()
+            .gap_3()
+            .child(
+                row()
+                    .child(label("Repository Git Config (.git/config)", TEXT).text_size(px(18.)))
+                    .child(spacer())
+                    .child(simple("close-gitconfig", "×", cx, |app| {
+                        app.git_config_entries = None;
+                    })),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        self.input(Field::ConfigKey, "key (e.g. core.autocrlf)", &self.config_key_input, cx)
+                            .w(px(220.)),
+                    )
+                    .child(
+                        self.input(Field::ConfigVal, "value", &self.config_val_input, cx)
+                            .flex_1(),
+                    )
+                    .child(outlined(
+                        simple("set-gitconfig", "Set", cx, |app| {
+                            let k = app.config_key_input.trim().to_string();
+                            let v = app.config_val_input.trim().to_string();
+                            if k.is_empty() || !app.real() {
+                                return;
+                            }
+                            match git::run(&app.repo.root, &["config", "--local", "--", &k, &v]) {
+                                Ok(_) => {
+                                    app.config_key_input.clear();
+                                    app.config_val_input.clear();
+                                    app.open_git_config();
+                                    app.notice = format!("Set {k} = {v}");
+                                    app.error = false;
+                                }
+                                Err(err) => {
+                                    app.notice = err;
+                                    app.error = true;
+                                }
+                            }
+                        }),
+                        true,
+                    )),
+            )
+            .child(
+                column()
+                    .id("gitconfig-list")
+                    .max_h(px(380.))
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .font_family("Menlo")
+                    .text_size(px(12.))
+                    .children(entries.iter().enumerate().map(|(idx, (k, v))| {
+                        let key_unset = k.clone();
+                        row()
+                            .h(px(26.))
+                            .px_2()
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(rgb(0x2d323c))
+                            .child(label(k.clone(), TEAL).w(px(230.)).truncate())
+                            .child(label(v.clone(), TEXT).flex_1().truncate())
+                            .child(
+                                simple(("unset-cfg", idx), "×", cx, move |app| {
+                                    if !app.real() {
+                                        return;
+                                    }
+                                    match git::run(
+                                        &app.repo.root,
+                                        &["config", "--local", "--unset", "--", &key_unset],
+                                    ) {
+                                        Ok(_) => {
+                                            app.open_git_config();
+                                            app.notice = format!("Unset {key_unset}");
+                                            app.error = false;
+                                        }
+                                        Err(err) => {
+                                            app.notice = err;
+                                            app.error = true;
+                                        }
+                                    }
+                                })
+                                .text_color(rgb(0xe87b7b)),
+                            )
+                    })),
+            )
+    }
+
+
+    pub(crate) fn grep_modal(&self, cx: &Context<Self>) -> Div {
+        column()
+            .w(px(680.))
+            .max_h(px(540.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .p_4()
+            .gap_3()
+            .child(
+                row()
+                    .child(label("Search in Repository Files (git grep)", TEXT).text_size(px(18.)))
+                    .child(spacer())
+                    .child(simple("close-grep", "×", cx, |app| {
+                        app.grep_open = false;
+                    })),
+            )
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        self.input(
+                            Field::GrepQuery,
+                            "Search text in tracked files and press Enter…",
+                            &self.grep_query,
+                            cx,
+                        )
+                        .flex_1(),
+                    )
+                    .child(outlined(
+                        simple("run-grep-btn", "Search", cx, Self::run_grep),
+                        true,
+                    )),
+            )
+            .child(
+                label(
+                    format!("{} matches", self.grep_results.len()),
+                    MUTED,
+                )
+                .text_size(px(11.)),
+            )
+            .child(
+                column()
+                    .id("grep-results")
+                    .max_h(px(370.))
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .font_family("Menlo")
+                    .text_size(px(12.))
+                    .children(self.grep_results.iter().enumerate().map(|(idx, (path, line_no, snippet))| {
+                        let target = path.clone();
+                        simple(("grep-hit", idx), "", cx, move |app| {
+                            app.grep_open = false;
+                            app.working_tree();
+                            app.select_file(target.clone(), false);
+                            app.show_selected_file();
+                        })
+                        .h(px(26.))
+                        .px_2()
+                        .gap_2()
+                        .child(label(format!("{path}:{line_no}"), TEAL).w(px(230.)).truncate())
+                        .child(label(snippet.clone(), TEXT).flex_1().truncate())
+                    })),
+            )
+    }
+}

@@ -1,0 +1,1319 @@
+use super::*;
+
+impl App {
+    pub(crate) fn ref_context_menu(
+        &self,
+        menu: &RefContextMenu,
+        cx: &Context<Self>,
+    ) -> Div {
+        let kind = menu.kind;
+        let value = menu.value.clone();
+        let is_soloed = self.solo_branch.as_ref().is_some_and(|(b, _)| b == &value);
+        let is_hidden = self.hidden_branches.contains_key(&value);
+        let solo_label = if is_soloed { "Stop soloing" } else { "Solo branch" };
+        let hide_label = if is_hidden { "Unhide branch" } else { "Hide branch" };
+        let already_maximized =
+            self.sidebar_sections.len() == 1 && self.sidebar_sections.contains(value.as_str());
+        let mut commands: Vec<&str> = match kind {
+            "Branch actions" => vec![
+                "Checkout branch",
+                "Push",
+                "Set Upstream",
+                "Set upstream & push",
+                "Unset upstream",
+                "Compare against current branch",
+                "Fast-forward current branch",
+                solo_label,
+                hide_label,
+                "Copy branch name",
+                "Rename branch",
+                "Merge branch",
+                "Rebase onto branch",
+                "Interactive rebase onto branch",
+                "Create worktree from branch",
+                "Delete branch",
+                "Force delete branch",
+            ],
+            "Remote branch actions" => vec![
+                "Checkout remote branch",
+                "Compare against current branch",
+                "Merge remote branch",
+                "Rebase onto remote branch",
+                "Interactive rebase onto remote branch",
+                "Fetch remote",
+                "View remote in browser",
+                "Copy link to branch on remote",
+                solo_label,
+                hide_label,
+                "Copy branch name",
+                "Edit remote URL",
+                "Delete remote branch",
+                "Remove remote",
+            ],
+            "Remote actions" => vec![
+                "Fetch remote",
+                "Prune remote",
+                "View remote in browser",
+                "Edit remote URL",
+                "Remove remote",
+            ],
+            "Tag actions" => vec![
+                "Checkout tag",
+                "Create branch from tag",
+                "Compare against current branch",
+                "Copy tag name",
+                "Push tag",
+                "Delete tag",
+                "Delete tag from remote",
+            ],
+            "Stash actions" => vec![
+                "Inspect stash",
+                "Apply stash",
+                "Pop stash",
+                "Create branch from stash",
+                "Drop stash",
+            ],
+            "Worktree actions" => vec!["Open worktree", "Remove worktree"],
+            "Submodule actions" => vec![
+                "Open submodule",
+                "Update submodule",
+                "Sync submodule",
+            ],
+            "WIP actions" => vec![
+                "Stage all changes",
+                "Unstage all changes",
+                "Create patch from uncommitted changes",
+                "Stash all changes",
+                "Discard all changes",
+            ],
+            "Local section actions" => vec![
+                "Create branch",
+                "Hide all local branches",
+                "Show all local branches",
+                "Maximize this section",
+            ],
+            "Remote section actions" => vec![
+                "Fetch all remotes",
+                "Add remote",
+                "Hide all remote branches",
+                "Show all remote branches",
+                "Maximize this section",
+            ],
+            "Tags section actions" => vec![
+                "Create tag",
+                "Push all tags",
+                if self.hide_tags_in_graph {
+                    "Show all tags in graph"
+                } else {
+                    "Hide all tags in graph"
+                },
+                "Maximize this section",
+            ],
+            "Stashes section actions" => vec![
+                "Save stash",
+                "Pop latest stash",
+                if self.hide_stashes_in_graph {
+                    "Show all stashes in graph"
+                } else {
+                    "Hide all stashes in graph"
+                },
+                "Clear all stashes",
+                "Maximize this section",
+            ],
+            "Submodules section actions" => vec![
+                "Add submodule",
+                "Update submodules",
+                "Maximize this section",
+            ],
+            "Worktrees section actions" => vec![
+                "Add worktree",
+                "Maximize this section",
+            ],
+            _ => vec![],
+        };
+        if already_maximized {
+            commands.retain(|&c| c != "Maximize this section");
+        }
+        let mut col = column()
+            .w(px(236.))
+            .bg(rgb(0x22262e))
+            .border_1()
+            .border_color(rgb(0x3f4656))
+            .rounded_lg()
+            .shadow_lg()
+            .py_1p5()
+            .child(
+                label(value.clone(), MUTED)
+                    .px_3()
+                    .py_1()
+                    .text_size(px(11.))
+                    .truncate(),
+            )
+            .child(gpui::div().h(px(1.)).my_1().mx_2().bg(rgb(0x343a46)));
+        for (idx, &name) in commands.iter().enumerate() {
+            let val = value.clone();
+            let destructive = matches!(
+                name,
+                "Delete branch"
+                    | "Force delete branch"
+                    | "Delete remote branch"
+                    | "Remove remote"
+                    | "Delete tag"
+                    | "Delete tag from remote"
+                    | "Drop stash"
+                    | "Clear all stashes"
+                    | "Discard all changes"
+                    | "Remove worktree"
+            );
+            col = col.child(
+                button(("rctx-item", idx), name, cx, move |app, _, cx| {
+                    app.ref_menu = None;
+                    match name {
+                        "Checkout branch" => app.action("Checkout", &["switch", "--", &val]),
+                        "Compare against current branch" => {
+                            let reference = match kind {
+                                "Tag actions" => format!("refs/tags/{val}"),
+                                _ => Self::branch_ref(&val, kind == "Remote branch actions"),
+                            };
+                            app.compare_ref_with_head(&reference);
+                        }
+                        "Fast-forward current branch" => {
+                            app.action("Fast-forward", &["merge", "--ff-only", "--", &format!("refs/heads/{val}")])
+                        }
+                        "Push" => {
+                            app.push_branch(&val, false);
+                        }
+                        "Set Upstream" => {
+                            app.open_set_upstream_prompt(
+                                &val,
+                                crate::UpstreamPromptIntent::SetUpstreamOnly,
+                            );
+                        }
+                        "Set upstream & push" => {
+                            app.open_set_upstream_prompt(&val, crate::UpstreamPromptIntent::Push);
+                        }
+                        "Unset upstream" => {
+                            app.action("Unset upstream", &["branch", "--unset-upstream", "--", &val]);
+                        }
+                        "Solo branch" | "Stop soloing" => app.solo_branch(&val, kind == "Remote branch actions"),
+                        "Hide branch" | "Unhide branch" => app.toggle_hide_branch(&val, kind == "Remote branch actions"),
+                        "Copy branch name" => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(val.clone()));
+                            app.notice = format!("Copied branch name: {val}");
+                            app.error = false;
+                        }
+                        "Rename branch" => {
+                            app.dialog("Rename branch", &val);
+                            if let Some(d) = &mut app.dialog {
+                                d.extra = val.clone();
+                            }
+                        }
+                        "Merge branch" => app.dialog("Merge branch", &val),
+                        "Rebase onto branch" => {
+                            app.action("Rebase", &["rebase", "--no-update-refs", "--no-autostash", "--", &format!("refs/heads/{val}")])
+                        }
+                        "Interactive rebase onto branch" => app.open_interactive_rebase(&format!("refs/heads/{val}")),
+                        "Create worktree from branch" => {
+                            app.dialog("Add worktree", "");
+                            if let Some(d) = &mut app.dialog {
+                                d.extra = val.clone();
+                            }
+                        }
+                        "Delete branch" => app.dialog("Delete branch", &val),
+                        "Force delete branch" => {
+                            app.dialog("Force delete branch", &val)
+                        }
+                        "Checkout remote branch" => {
+                            app.checkout_remote_branch(&val);
+                        }
+                        "Merge remote branch" => {
+                            app.action("Merge", &["merge", "--no-edit", "--", &format!("refs/remotes/{val}")])
+                        }
+                        "Rebase onto remote branch" => {
+                            app.action("Rebase", &["rebase", "--no-update-refs", "--no-autostash", "--", &format!("refs/remotes/{val}")])
+                        }
+                        "Interactive rebase onto remote branch" => {
+                            app.open_interactive_rebase(&format!("refs/remotes/{val}"));
+                        }
+                        "Fetch remote" | "Prune remote" | "View remote in browser" | "Edit remote URL" | "Remove remote" => {
+                            let remote = if kind == "Remote branch actions" {
+                                match git::remote_branch_target(&app.repo.root, &val) {
+                                    Ok((remote, _)) => remote,
+                                    Err(error) => {
+                                        app.notice = error;
+                                        app.error = true;
+                                        cx.notify();
+                                        return;
+                                    }
+                                }
+                            } else {
+                                val.clone()
+                            };
+                            if name == "Fetch remote" {
+                                app.action(name, &["fetch", "--", &remote]);
+                            } else if name == "Prune remote" {
+                                app.action(name, &["remote", "prune", "--", &remote]);
+                            } else if name == "View remote in browser" {
+                                let raw = git::remote_url(&app.repo.root, &remote);
+                                match git::remote_web_url(&raw) {
+                                    Some(url) => {
+                                        if let Err(err) = std::process::Command::new("open").arg(&url).spawn() {
+                                            app.notice = format!("Could not open browser: {err}");
+                                            app.error = true;
+                                        } else {
+                                            app.notice = format!("Opened {url}");
+                                            app.error = false;
+                                        }
+                                    }
+                                    None => {
+                                        app.notice = format!("Could not build a web URL for remote {remote}");
+                                        app.error = true;
+                                    }
+                                }
+                            } else {
+                                app.dialog(name, &remote);
+                                if name == "Edit remote URL" {
+                                    let url = git::remote_url(&app.repo.root, &remote);
+                                    if let Some(d) = &mut app.dialog {
+                                        d.extra = url;
+                                    }
+                                }
+                            }
+                        }
+                        "Delete remote branch" => app.dialog("Delete remote branch", &val),
+                        "Copy link to branch on remote" => {
+                            match git::remote_branch_target(&app.repo.root, &val) {
+                                Ok((remote, source)) => {
+                                    let raw = git::remote_url(&app.repo.root, &remote);
+                                    match git::branch_remote_url(&raw, &source) {
+                                        Some(link) => {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(link));
+                                            app.notice = format!("Copied branch link for {val}");
+                                            app.error = false;
+                                        }
+                                        None => {
+                                            app.notice = format!("Could not build web link for remote {remote}");
+                                            app.error = true;
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    app.notice = error;
+                                    app.error = true;
+                                }
+                            }
+                        }
+                        "Checkout tag" => {
+                            let tag_ref = format!("refs/tags/{val}");
+                            app.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
+                        }
+                        "Create branch from tag" => {
+                            app.dialog("Create branch at commit", "");
+                            if let Some(d) = &mut app.dialog {
+                                d.extra = format!("refs/tags/{val}");
+                            }
+                        }
+                        "Copy tag name" => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(val.clone()));
+                            app.notice = format!("Copied tag name: {val}");
+                            app.error = false;
+                        }
+                        "Push tag" => {
+                            let remote = app.primary_remote();
+                            let tag_ref = format!("refs/tags/{val}");
+                            app.action("Push tag", &["push", "--", &remote, &tag_ref]);
+                        }
+                        "Delete tag" => app.dialog("Delete tag", &val),
+                        "Delete tag from remote" => {
+                            let remote = app.primary_remote();
+                            app.dialog("Delete tag from remote", &val);
+                            if let Some(dialog) = &mut app.dialog {
+                                dialog.extra = remote;
+                            }
+                        }
+                        "Inspect stash" => app.select_stash(&val),
+                        "Apply stash" => app.action("Apply stash", &["stash", "apply", &val]),
+                        "Pop stash" => app.action("Pop stash", &["stash", "pop", &val]),
+                        "Create branch from stash" => {
+                            app.dialog("Create branch from stash", "");
+                            if let Some(d) = &mut app.dialog {
+                                d.extra = val.clone();
+                            }
+                        }
+                        "Open worktree" => app.open(val.clone()),
+                        "Remove worktree" => {
+                            app.dialog("Remove worktree", &val)
+                        }
+                        "Open submodule" => {
+                            let full = std::path::Path::new(&app.repo.root).join(&val);
+                            app.open(full.to_string_lossy().into_owned());
+                        }
+                        "Update submodule" => app.dialog("Update submodule", &val),
+                        "Sync submodule" => app.action(
+                            "Sync submodule",
+                            &["submodule", "sync", "--recursive", "--", &val],
+                        ),
+                        "Stage all changes" => app.stage_all_changes_with_empty_dirs(),
+                        "Unstage all changes" => {
+                            app.action("Unstage all", &["reset", "--mixed", "HEAD"])
+                        }
+                        "Create patch from uncommitted changes" => app.save_wip_patch(cx),
+                        "Stash all changes" => app.dialog("Save stash", ""),
+                        "Discard all changes" => app.dialog("Discard all changes", ""),
+                        "Create branch" => app.dialog("Create branch", ""),
+                        "Hide all local branches" => app.hide_all_branches(false),
+                        "Show all local branches" => app.show_all_branches(false),
+                        "Fetch all remotes" => {
+                            let args = PullMode::FetchAll
+                                .args(app.session.preferences.auto_prune);
+                            app.action("Fetch", &args);
+                        }
+                        "Add remote" => app.dialog("Add remote", ""),
+                        "Hide all remote branches" => app.hide_all_branches(true),
+                        "Show all remote branches" => app.show_all_branches(true),
+                        "Create tag" => app.dialog("Create tag", ""),
+                        "Push all tags" => app.dialog(
+                            "Push all tags",
+                            "Push all local tags to the remote repository?",
+                        ),
+                        "Hide all tags in graph" => {
+                            app.hide_tags_in_graph = true;
+                            app.notice = "Hid tags in commit graph".into();
+                            app.error = false;
+                        }
+                        "Show all tags in graph" => {
+                            app.hide_tags_in_graph = false;
+                            app.notice = "Showing tags in commit graph".into();
+                            app.error = false;
+                        }
+                        "Save stash" => app.dialog("Save stash", ""),
+                        "Pop latest stash" => app.action("Pop stash", &["stash", "pop"]),
+                        "Hide all stashes in graph" => {
+                            app.hide_stashes_in_graph = true;
+                            app.notice = "Hid stashes in commit graph".into();
+                            app.error = false;
+                        }
+                        "Show all stashes in graph" => {
+                            app.hide_stashes_in_graph = false;
+                            app.notice = "Showing stashes in commit graph".into();
+                            app.error = false;
+                        }
+                        "Clear all stashes" => app.dialog(
+                            "Clear all stashes",
+                            "Permanently remove every stash in this repository?",
+                        ),
+                        "Add submodule" => app.dialog("Add submodule", ""),
+                        "Update submodules" => app.action(
+                            "Update submodules",
+                            &["submodule", "update", "--init", "--recursive"],
+                        ),
+                        "Add worktree" => app.dialog("Add worktree", ""),
+                        "Maximize this section" => app.maximize_sidebar_section(&val),
+                        _ => app.dialog(name, &val),
+                    }
+                })
+                .h(px(26.))
+                .px_3()
+                .text_size(px(12.5))
+                .text_color(rgb(if destructive { 0xe87b7b } else { TEXT })),
+            );
+        }
+        col
+    }
+
+
+    pub(crate) fn file_context_menu(
+        &self,
+        menu: &FileContextMenu,
+        cx: &Context<Self>,
+    ) -> Div {
+        let path = menu.path.clone();
+        let staged = menu.staged;
+        let untracked = menu.untracked;
+        let commit_sha = menu.commit_sha.clone();
+        let is_wip = commit_sha.is_none();
+        let is_dir = path.ends_with('/')
+            || (self.real()
+                && std::path::Path::new(&self.repo.root)
+                    .join(path.trim_end_matches('/'))
+                    .is_dir());
+        let ext = (!is_dir)
+            .then(|| {
+                path.rsplit_once('.')
+                    .map(|(_, e)| e.to_string())
+                    .filter(|e| !e.is_empty() && !e.contains('/'))
+            })
+            .flatten();
+        // Folder actions that create or delete files are only safe for genuinely empty folders
+        // (e.g. an ignored "target/" folder must never be offered "Delete" or ".gitkeep").
+        let is_empty_dir = is_dir && self.real() && git::is_empty_dir_path(&self.repo.root, &path);
+        let is_conflicted = self.repo.files.iter().any(|f| f.path == path && f.is_conflicted());
+        let allow_wip_file_actions = (!is_dir || is_empty_dir) && !is_conflicted;
+        let sep = || gpui::div().h(px(1.)).my_1().mx_2().bg(rgb(0x343a46));
+        fn f_item(
+            btn_id: &'static str,
+            text: String,
+            cx: &Context<App>,
+            run: impl Fn(&mut App, &mut gpui::Window, &mut Context<App>) + 'static,
+        ) -> gpui::Stateful<Div> {
+            button(btn_id, text, cx, move |app, window, cx| {
+                app.file_menu = None;
+                run(app, window, cx);
+            })
+            .h(px(26.))
+            .px_3()
+            .text_size(px(12.5))
+            .text_color(rgb(TEXT))
+        }
+        let p_diff = path.clone();
+        let p_view = path.clone();
+        let p_hist = path.clone();
+        let p_blame = path.clone();
+        let p_stage = path.clone();
+        let p_keep = path.clone();
+        let p_discard = path.clone();
+        let p_restore = path.clone();
+        let p_copy = path.clone();
+        let p_reveal = path.clone();
+        let p_ign = git::literal_ignore_pattern(&path);
+
+        column()
+            .w(px(250.))
+            .bg(rgb(0x22262e))
+            .border_1()
+            .border_color(rgb(0x3f4656))
+            .rounded_lg()
+            .shadow_lg()
+            .py_2()
+            .child(f_item(
+                "fctx-diff",
+                if is_dir {
+                    "Inspect Directory".into()
+                } else {
+                    "Open Diff".into()
+                },
+                cx,
+                move |app, _, _| {
+                    app.select_file(p_diff.clone(), staged);
+                },
+            ))
+            .when(!is_dir, |col| {
+                col.child(f_item("fctx-view", "Open File View".into(), cx, move |app, _, _| {
+                    app.select_file(p_view.clone(), staged);
+                    app.show_selected_file();
+                }))
+                .child(f_item("fctx-hist", "File History".into(), cx, move |app, _, _| {
+                    app.select_file(p_hist.clone(), staged);
+                    app.open_file_history();
+                }))
+                .child(f_item("fctx-blame", "Blame".into(), cx, move |app, _, _| {
+                    app.select_file(p_blame.clone(), staged);
+                    app.toggle_blame();
+                }))
+            })
+            .when(is_wip && staged && self.real(), |col| {
+                let path = path.clone();
+                col.child(f_item(
+                    "fctx-review-staged",
+                    if self.ai_busy {
+                        "✦ AI request in progress…".into()
+                    } else {
+                        "✦ Review staged changes".into()
+                    },
+                    cx,
+                    move |app, _, cx| app.review_staged_ai(Some(path.clone()), cx),
+                ))
+            })
+            .when_some(commit_sha, |col, sha| {
+                col.child(sep()).child(f_item(
+                    "fctx-restore",
+                    "Restore file from commit".into(),
+                    cx,
+                    move |app, _, _| {
+                        app.dialog("Restore file version", &p_restore);
+                        if let Some(d) = &mut app.dialog {
+                            d.extra = sha.clone();
+                        }
+                    },
+                ))
+            })
+            .when(is_wip && allow_wip_file_actions, |col| {
+                col.child(sep())
+                    .child(f_item(
+                        "fctx-stage",
+                        if staged {
+                            "Unstage File".into()
+                        } else if is_dir {
+                            "Add .gitkeep & Stage Folder".into()
+                        } else {
+                            "Stage File".into()
+                        },
+                        cx,
+                        move |app, _, _| {
+                            if staged {
+                                app.action("Unstage file", &["reset", "HEAD", "--", &p_stage]);
+                            } else {
+                                app.stage_file_or_empty_dir(&p_stage);
+                            }
+                        },
+                    ))
+                    .when(is_dir && !staged, |col| {
+                        col.child(f_item(
+                            "fctx-create-gitkeep",
+                            "Create .gitkeep in Folder".into(),
+                            cx,
+                            move |app, _, _| {
+                                app.create_gitkeep_in_dir(&p_keep, false);
+                            },
+                        ))
+                    })
+                    .when(!staged, |col| {
+                        col.child(
+                            f_item(
+                                "fctx-discard",
+                                if is_dir {
+                                    "Delete Empty Directory".into()
+                                } else {
+                                    "Discard Changes".into()
+                                },
+                                cx,
+                                move |app, _, _| {
+                                    app.dialog("Discard file changes", &p_discard);
+                                    if let Some(d) = &mut app.dialog {
+                                        d.extra =
+                                            if untracked || is_dir { "untracked" } else { "tracked" }.into();
+                                    }
+                                },
+                            )
+                            .text_color(rgb(0xe87b7b)),
+                        )
+                    })
+            })
+            .child(sep())
+            .child(f_item(
+                "fctx-copy",
+                if is_dir {
+                    "Copy Folder Path".into()
+                } else {
+                    "Copy File Path".into()
+                },
+                cx,
+                move |app, _, cx| {
+                    let full =
+                        std::path::Path::new(&app.repo.root).join(p_copy.trim_end_matches('/'));
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        full.to_string_lossy().into_owned(),
+                    ));
+                    app.notice = "Path copied".into();
+                    app.error = false;
+                },
+            ))
+            .child(f_item("fctx-reveal", "Show in Finder".into(), cx, move |app, _, cx| {
+                let full =
+                    std::path::Path::new(&app.repo.root).join(p_reveal.trim_end_matches('/'));
+                cx.reveal_path(&full);
+            }))
+            .when(!is_dir, |col| {
+                let p_ed = path.clone();
+                col.child(f_item("fctx-editor", "Open in External Editor".into(), cx, move |app, _, _| {
+                    let full = std::path::Path::new(&app.repo.root).join(&p_ed);
+                    let ed = app.session.preferences.external_editor.trim();
+                    let mut cmd = std::process::Command::new("open");
+                    if !ed.is_empty() && ed != "Default" {
+                        cmd.args(["-a", ed]);
+                    }
+                    if let Err(err) = cmd.arg(&full).spawn() {
+                        app.notice = format!("Could not open editor: {err}");
+                        app.error = true;
+                    }
+                }))
+            })
+            .when(is_wip && !staged, |col| {
+                col.child(sep())
+                    .child(f_item(
+                        "fctx-ign-file",
+                        if is_dir {
+                            "Ignore Folder (.gitignore)".into()
+                        } else {
+                            "Ignore File (.gitignore)".into()
+                        },
+                        cx,
+                        move |app, _, _| {
+                            match git::append_gitignore(&app.repo.root, &p_ign) {
+                                Ok(_) => app.action("Ignore file", &[]),
+                                Err(err) => {
+                                    app.notice = err;
+                                    app.error = true;
+                                }
+                            }
+                        },
+                    ))
+                    .when_some(ext, |col, e| {
+                        let pattern = format!("*.{e}");
+                        col.child(f_item(
+                            "fctx-ign-ext",
+                            format!("Ignore Extension ({pattern})"),
+                            cx,
+                            move |app, _, _| {
+                                match git::append_gitignore(&app.repo.root, &pattern) {
+                                    Ok(_) => app.action("Ignore extension", &[]),
+                                    Err(err) => {
+                                        app.notice = err;
+                                        app.error = true;
+                                    }
+                                }
+                            },
+                        ))
+                    })
+            })
+    }
+
+    pub(crate) fn commit_context_menu(
+        &self,
+        menu: &CommitContextMenu,
+        cx: &Context<Self>,
+    ) -> Div {
+        let Some(commit) = self.repo.commits.get(menu.commit_index) else {
+            return column();
+        };
+        let id = commit.id.clone();
+        let branch = self.repo.branch.clone();
+        let sep = || {
+            gpui::div()
+                .h(px(1.))
+                .my_1()
+                .mx_2()
+                .bg(rgb(0x343a46))
+        };
+        fn ctx_item(
+            btn_id: &'static str,
+            text: String,
+            cx: &Context<App>,
+            run: impl Fn(&mut App, &mut gpui::Window, &mut Context<App>) + 'static,
+        ) -> gpui::Stateful<Div> {
+            button(btn_id, "", cx, move |app, window, cx| {
+                app.commit_menu = None;
+                run(app, window, cx);
+            })
+            .h(px(26.))
+            .px_3()
+            .overflow_hidden()
+            .text_size(px(12.5))
+            .text_color(rgb(TEXT))
+            .child(label(text, TEXT).flex_1().min_w_0().truncate())
+        }
+
+        let id_co = id.clone();
+        let id_wt = id.clone();
+        let id_br = id.clone();
+        let id_cp = id.clone();
+        let id_rb = id.clone();
+        let id_ir = id.clone();
+        let id_rs = id.clone();
+        let id_rm = id.clone();
+        let id_rh = id.clone();
+        let id_rv = id.clone();
+        let id_drop = id.clone();
+        let id_sha = id.clone();
+        let id_wd = id.clone();
+        let first_parent = commit.parents.first().cloned();
+
+        column()
+            .w(px(296.))
+            .overflow_hidden()
+            .bg(rgb(0x22262e))
+            .border_1()
+            .border_color(rgb(0x3f4656))
+            .rounded_lg()
+            .shadow_lg()
+            .py_2()
+            .when(self.real(), |col| {
+                let index = menu.commit_index;
+                col.child(ctx_item(
+                    "ctx-review-commit",
+                    if self.ai_busy {
+                        "✦ AI request in progress…".into()
+                    } else {
+                        "✦ Review this commit".into()
+                    },
+                    cx,
+                    move |app, _, cx| app.review_commit_ai(index, cx),
+                ))
+                .child(sep())
+            })
+            .when(menu.commit_index == 0 && self.real(), |col| {
+                col.child(ctx_item(
+                    "ctx-edit-msg",
+                    "Edit commit message".into(),
+                    cx,
+                    |app, _, _| {
+                        app.working_tree();
+                        if app.draft_before_amend.is_none() {
+                            app.toggle_amend();
+                        }
+                        app.editing = Some(Field::Summary);
+                        app.cursor = app.summary.len();
+                        app.selection_anchor = app.cursor;
+                    },
+                ))
+                .child(sep())
+            })
+            .child(ctx_item("ctx-checkout", "Checkout this commit".into(), cx, move |app, _, _| {
+                app.dialog("Checkout commit", &id_co);
+            }))
+            .child(sep())
+            .child(ctx_item(
+                "ctx-worktree",
+                "Create worktree from this commit".into(),
+                cx,
+                move |app, _, _| {
+                    app.dialog("Add worktree", "");
+                    if let Some(d) = &mut app.dialog {
+                        d.extra = id_wt.clone();
+                    }
+                },
+            ))
+            .child(sep())
+            .child(ctx_item("ctx-branch", "Create branch here".into(), cx, move |app, _, _| {
+                app.dialog("Create branch at commit", "");
+                if let Some(d) = &mut app.dialog {
+                    d.extra = id_br.clone();
+                }
+            }))
+            .child(ctx_item("ctx-cherry", "Cherry pick commit".into(), cx, move |app, _, _| {
+                app.dialog("Cherry-pick commit", &id_cp);
+            }))
+            .child(ctx_item(
+                "ctx-rebase",
+                format!("Rebase {branch} onto this commit"),
+                cx,
+                move |app, _, _| {
+                    app.dialog("Rebase onto branch", &id_rb);
+                },
+            ))
+            .child(ctx_item(
+                "ctx-irebase",
+                "Interactive rebase from here".into(),
+                cx,
+                move |app, _, _| {
+                    app.open_interactive_rebase(&id_ir);
+                },
+            ))
+            .child(
+                simple("ctx-reset-toggle", "", cx, |app| {
+                    if let Some(m) = &mut app.commit_menu {
+                        m.reset_submenu = !m.reset_submenu;
+                    }
+                })
+                .h(px(26.))
+                .px_3()
+                .overflow_hidden()
+                .text_size(px(12.5))
+                .child(
+                    label(format!("Reset {branch} to this commit"), TEXT)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(icons::icon(
+                    if menu.reset_submenu {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    },
+                    12.,
+                    MUTED,
+                )),
+            )
+            .when(menu.reset_submenu, |col| {
+                col.child(
+                    column()
+                        .pl_4()
+                        .bg(rgb(0x1b1f26))
+                        .child(ctx_item("ctx-reset-soft", "Soft — keep changes staged".into(), cx, move |app, _, _| {
+                            app.dialog("Reset Soft", &id_rs);
+                        }))
+                        .child(ctx_item("ctx-reset-mixed", "Mixed — keep working copy".into(), cx, move |app, _, _| {
+                            app.dialog("Reset Mixed", &id_rm);
+                        }))
+                        .child(ctx_item("ctx-reset-hard", "Hard — discard all changes".into(), cx, move |app, _, _| {
+                            app.dialog("Reset Hard", &id_rh);
+                        })),
+                )
+            })
+            .child(ctx_item("ctx-revert", "Revert commit".into(), cx, move |app, _, _| {
+                app.dialog("Revert commit", &id_rv);
+            }))
+            .when(first_parent.is_some(), |col| {
+                col.child(
+                    button("ctx-drop", "", cx, move |app, _, _| {
+                        app.commit_menu = None;
+                        app.dialog("Drop commit", &id_drop);
+                    })
+                    .h(px(26.))
+                    .px_3()
+                    .overflow_hidden()
+                    .text_size(px(12.5))
+                    .child(label("Drop commit", 0xe87b7b).flex_1().min_w_0().truncate()),
+                )
+            })
+            .when_some(first_parent, |col, parent_sha| {
+                col.child(ctx_item(
+                    "ctx-go-parent",
+                    format!("Go to parent commit ({})", &parent_sha[..parent_sha.len().min(7)]),
+                    cx,
+                    move |app, _, _| {
+                        app.go_to_commit_sha(&parent_sha);
+                    },
+                ))
+            })
+            .child(sep())
+            .child(ctx_item("ctx-copy-sha", "Copy commit sha".into(), cx, move |app, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(id_sha.clone()));
+                app.notice = "Commit SHA copied".into();
+                app.error = false;
+            }))
+            .child({
+                let msg = if commit.body.trim().is_empty() {
+                    commit.subject.clone()
+                } else {
+                    format!("{}\n\n{}", commit.subject, commit.body.trim())
+                };
+                ctx_item("ctx-copy-msg", "Copy commit message".into(), cx, move |app, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(msg.clone()));
+                    app.notice = "Commit message copied".into();
+                    app.error = false;
+                })
+            })
+            .when(self.real() && !self.repo.remotes.is_empty(), |col| {
+                let remote_name = self
+                    .repo
+                    .remotes
+                    .iter()
+                    .filter_map(|r| r.split_whitespace().next())
+                    .find(|&r| r == "origin")
+                    .or_else(|| {
+                        self.repo
+                            .remotes
+                            .first()
+                            .and_then(|r| r.split_whitespace().next())
+                    })
+                    .unwrap_or("origin")
+                    .to_string();
+                let sha_link = id.clone();
+                let r_name = remote_name.clone();
+                col.child(ctx_item(
+                    "ctx-copy-link",
+                    format!("Copy link to commit on {remote_name}"),
+                    cx,
+                    move |app, _, cx| {
+                        match git::run(&app.repo.root, &["remote", "get-url", "--", &r_name])
+                            .ok()
+                            .and_then(|url| git::commit_remote_url(&url, &sha_link))
+                        {
+                            Some(link) => {
+                                cx.write_to_clipboard(ClipboardItem::new_string(link));
+                                app.notice = format!("Copied commit link for {r_name}");
+                                app.error = false;
+                            }
+                            None => {
+                                app.notice = format!("Could not build web link for remote {r_name}");
+                                app.error = true;
+                            }
+                        }
+                    },
+                ))
+            })
+            .child(ctx_item("ctx-patch", "Create patch from commit".into(), cx, move |app, _, cx| {
+                app.save_commit_patch(cx);
+            }))
+            .child(ctx_item("ctx-zip", "Export snapshot as zip".into(), cx, move |app, _, cx| {
+                app.save_commit_archive(cx);
+            }))
+            .child(sep())
+            .child(ctx_item(
+                "ctx-cmp-wd",
+                "Compare commit against working directory".into(),
+                cx,
+                move |app, _, _| {
+                    app.compare_commit_with_working_dir(&id_wd);
+                },
+            ))
+            .child(sep())
+            .child({
+                let tag_idx = menu.commit_index;
+                ctx_item("ctx-tag", "Create tag here".into(), cx, move |app, _, _| {
+                    app.select_commit(tag_idx);
+                    app.dialog("Create tag at commit", "");
+                })
+            })
+            .child({
+                let tag_idx = menu.commit_index;
+                ctx_item(
+                    "ctx-ann-tag",
+                    "Create annotated tag here".into(),
+                    cx,
+                    move |app, _, _| {
+                        app.select_commit(tag_idx);
+                        app.dialog("Create tag at commit", "");
+                        if let Some(d) = &mut app.dialog {
+                            d.extra = "Release tag".into();
+                        }
+                    },
+                )
+            })
+    }
+
+    pub(crate) fn tab_hover_tooltip(&self, target: &crate::HoveredTab) -> Div {
+        let card = column()
+            .w(px(292.))
+            .bg(rgb(0x1f242d))
+            .border_1()
+            .border_color(rgb(0x414a5c))
+            .rounded_md()
+            .shadow_lg()
+            .px_3()
+            .py_2p5()
+            .gap_1p5();
+        match target {
+            crate::HoveredTab::Launchpad => card
+                .child(
+                    row()
+                        .gap_1p5()
+                        .child(icons::icon("icons/launchpad.svg", 13., TEAL))
+                        .child(label("Launchpad", TEXT).text_size(px(13.))),
+                )
+                .child(
+                    label(
+                        "Browse open, favorite, and recent repositories",
+                        MUTED,
+                    )
+                    .text_size(px(11.5)),
+                ),
+            crate::HoveredTab::NewTab => card
+                .child(label("New Tab", TEXT).text_size(px(13.)))
+                .child(
+                    label("Open a repository or Launchpad (⌘T)", MUTED).text_size(px(11.5)),
+                ),
+            crate::HoveredTab::Toolbar(id) => {
+                let (title, detail): (String, String) = match *id {
+                    "Undo" => match self.undo_stack.last() {
+                        Some(entry) => (
+                            format!("Undo: {}", entry.label),
+                            "Revert the last repository action (⌘Z)".into(),
+                        ),
+                        None => ("Undo".into(), "Nothing to undo".into()),
+                    },
+                    "Redo" => match self.redo_stack.last() {
+                        Some(entry) => (
+                            format!("Redo: {}", entry.label),
+                            "Reapply the undone repository action (⌘⇧Z)".into(),
+                        ),
+                        None => ("Redo".into(), "Nothing to redo".into()),
+                    },
+                    "Pull" => {
+                        let mode = self.session.pull_mode;
+                        let title = mode.label().to_string();
+                        let detail = if self.is_detached_head() && mode != PullMode::FetchAll {
+                            "Unavailable while HEAD is detached — use Fetch All".into()
+                        } else if mode == PullMode::FetchAll {
+                            "Fetch updates from all remotes (⌘L)".into()
+                        } else {
+                            format!("Run {} on {}", mode.label(), self.repo.branch)
+                        };
+                        (title, detail)
+                    }
+                    "Push" => {
+                        if self.is_detached_head() {
+                            (
+                                "Push".into(),
+                                "Unavailable while HEAD is detached".into(),
+                            )
+                        } else {
+                            (
+                                format!("Push {}", self.repo.branch),
+                                "Push local commits to remote".into(),
+                            )
+                        }
+                    }
+                    "Branch" => (
+                        "Create Branch".into(),
+                        format!("Create a new branch at {} (⌘B)", self.repo.branch),
+                    ),
+                    "Stash" => {
+                        let count = self.repo.change_count();
+                        if count == 0 {
+                            ("Stash".into(), "No working directory changes to stash".into())
+                        } else {
+                            (
+                                "Stash Changes".into(),
+                                format!(
+                                    "Save {count} uncommitted file{} to a new stash",
+                                    if count == 1 { "" } else { "s" }
+                                ),
+                            )
+                        }
+                    }
+                    "Pop" => match self.repo.stashes.first() {
+                        Some(top) => ("Pop Latest Stash".into(), top.clone()),
+                        None => ("Pop Stash".into(), "No stashes available to pop".into()),
+                    },
+                    "Terminal" => (
+                        "Terminal & Git Console".into(),
+                        "Toggle the integrated shell and live Git command log".into(),
+                    ),
+                    "actions" => (
+                        "Actions".into(),
+                        "Open repository actions menu (⌘P for Fuzzy Finder)".into(),
+                    ),
+                    "commit-search-btn" => {
+                        if self.file.is_empty() {
+                            (
+                                "Search Commits".into(),
+                                "Filter commits by message, author, branch, or SHA (⌘F)".into(),
+                            )
+                        } else {
+                            (
+                                "Search in File".into(),
+                                "Find text inside the open Diff, File, or Blame view (⌘F)".into(),
+                            )
+                        }
+                    }
+                    "previous-hunk" => (
+                        "Previous Hunk".into(),
+                        "Jump to the previous change block (⌥↑)".into(),
+                    ),
+                    "next-hunk" => (
+                        "Next Hunk".into(),
+                        "Jump to the next change block (⌥↓)".into(),
+                    ),
+                    "whitespace" => (
+                        if self.session.ignore_whitespace {
+                            "Showing Diff Without Whitespace".into()
+                        } else {
+                            "Ignore Whitespace Changes".into()
+                        },
+                        "Toggle ignoring leading/trailing whitespace differences".into(),
+                    ),
+                    "word-wrap" => (
+                        if self.session.preferences.word_wrap {
+                            "Word Wrap: On".into()
+                        } else {
+                            "Word Wrap: Off".into()
+                        },
+                        "Wrap long lines in Diff, File, and Blame views".into(),
+                    ),
+                    _ => ((*id).to_string(), String::new()),
+                };
+                column()
+                    .max_w(px(300.))
+                    .bg(rgb(0x1f242d))
+                    .border_1()
+                    .border_color(rgb(0x414a5c))
+                    .rounded_md()
+                    .shadow_lg()
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .child(label(title, TEXT).text_size(px(12.5)).truncate())
+                    .when(!detail.is_empty(), |c| {
+                        c.child(label(detail, MUTED).text_size(px(11.)).truncate())
+                    })
+            }
+            crate::HoveredTab::Repo(path) => {
+                let repo_name = git::name(path);
+                let is_fav = self.session.favorites.iter().any(|p| p == path);
+                let display_path = std::env::var("HOME")
+                    .ok()
+                    .and_then(|home| {
+                        path.strip_prefix(&home)
+                            .map(|rest| format!("~{rest}"))
+                    })
+                    .unwrap_or_else(|| path.clone());
+                let (branch, wip_count) = if self.repo.root == *path && self.real() {
+                    (self.repo.branch.clone(), self.repo.change_count())
+                } else if let Some(sum) = self.repo_summaries.get(path) {
+                    (sum.branch.clone(), sum.wip_count)
+                } else {
+                    ("HEAD".into(), 0)
+                };
+                let status_text = match wip_count {
+                    0 => "Working tree clean".to_string(),
+                    1 => "1 uncommitted change".to_string(),
+                    n => format!("{n} uncommitted changes"),
+                };
+                card.child(
+                    row()
+                        .gap_1p5()
+                        .child(icons::icon("icons/branch.svg", 13., TEAL))
+                        .child(
+                            label(repo_name, TEXT)
+                                .text_size(px(13.))
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .when(is_fav, |r| {
+                            r.child(label("★", 0xe0b25c).text_size(px(12.)))
+                        }),
+                )
+                .child(
+                    row()
+                        .gap_1p5()
+                        .child(icons::icon("icons/folder.svg", 12., MUTED))
+                        .child(
+                            label(display_path, MUTED)
+                                .text_size(px(11.5))
+                                .flex_1()
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .pt(px(2.))
+                        .gap_2()
+                        .child(
+                            row()
+                                .gap_1()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded_sm()
+                                .bg(rgb(0x233845))
+                                .border_1()
+                                .border_color(rgb(0x325666))
+                                .child(icons::icon("icons/branch.svg", 11., TEAL))
+                                .child(
+                                    label(branch, TEAL)
+                                        .text_size(px(11.))
+                                        .whitespace_nowrap(),
+                                ),
+                        )
+                        .child(
+                            label(
+                                status_text,
+                                if wip_count > 0 { GREEN } else { MUTED },
+                            )
+                            .text_size(px(11.))
+                            .whitespace_nowrap(),
+                        ),
+                )
+            }
+        }
+    }
+
+    pub(crate) fn tab_context_menu(
+        &self,
+        menu: &crate::TabContextMenu,
+        cx: &Context<Self>,
+    ) -> Div {
+        let path = menu.path.clone();
+        let tab_pos = self.session.open_tabs.iter().position(|p| p == &path);
+        let has_others = self.session.open_tabs.len() > 1;
+        let has_right = tab_pos.is_some_and(|idx| idx + 1 < self.session.open_tabs.len());
+        let has_closed = !self.closed_tabs.is_empty();
+        let is_fav = self.session.favorites.iter().any(|p| p == &path);
+        let sep = || gpui::div().h(px(1.)).my_1().mx_2().bg(rgb(0x343a46));
+        fn t_item(
+            btn_id: &'static str,
+            text: String,
+            cx: &Context<App>,
+            run: impl Fn(&mut App, &mut gpui::Window, &mut Context<App>) + 'static,
+        ) -> gpui::Stateful<Div> {
+            button(btn_id, text, cx, move |app, window, cx| {
+                app.tab_menu = None;
+                run(app, window, cx);
+            })
+            .h(px(26.))
+            .px_3()
+            .text_size(px(12.5))
+            .text_color(rgb(TEXT))
+        }
+        let p_close = path.clone();
+        let p_others = path.clone();
+        let p_right = path.clone();
+        let p_fav = path.clone();
+        let p_reveal = path.clone();
+        let p_copy = path.clone();
+        column()
+            .w(px(236.))
+            .bg(rgb(0x22262e))
+            .border_1()
+            .border_color(rgb(0x3f4656))
+            .rounded_lg()
+            .shadow_lg()
+            .py_1p5()
+            .child(
+                label(git::name(&path), MUTED)
+                    .px_3()
+                    .py_1()
+                    .text_size(px(11.))
+                    .truncate(),
+            )
+            .child(sep())
+            .child(t_item("tctx-close", "Close Tab".into(), cx, move |app, _, _| {
+                app.close_repo_tab(&p_close);
+            }))
+            .when(has_others, |col| {
+                col.child(t_item(
+                    "tctx-close-others",
+                    "Close Other Tabs".into(),
+                    cx,
+                    move |app, _, _| {
+                        app.close_other_repo_tabs(&p_others);
+                    },
+                ))
+            })
+            .when(has_right, |col| {
+                col.child(t_item(
+                    "tctx-close-right",
+                    "Close Tabs to the Right".into(),
+                    cx,
+                    move |app, _, _| {
+                        app.close_repo_tabs_to_right(&p_right);
+                    },
+                ))
+            })
+            .when(has_closed, |col| {
+                col.child(t_item(
+                    "tctx-reopen",
+                    "Reopen Closed Tab   ⌘⇧T".into(),
+                    cx,
+                    |app, _, _| {
+                        app.reopen_closed_tab();
+                    },
+                ))
+            })
+            .child(sep())
+            .child(t_item(
+                "tctx-fav",
+                if is_fav {
+                    "Unfavorite Repository"
+                } else {
+                    "Favorite Repository"
+                }
+                .into(),
+                cx,
+                move |app, _, _| {
+                    app.toggle_favorite(&p_fav);
+                },
+            ))
+            .child(t_item(
+                "tctx-reveal",
+                "Show in Finder".into(),
+                cx,
+                move |_, _, cx| {
+                    cx.reveal_path(std::path::Path::new(&p_reveal));
+                },
+            ))
+            .child(t_item(
+                "tctx-copy",
+                "Copy Repository Path".into(),
+                cx,
+                move |app, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(p_copy.clone()));
+                    app.notice = "Repository path copied".into();
+                    app.error = false;
+                },
+            ))
+    }
+
+}

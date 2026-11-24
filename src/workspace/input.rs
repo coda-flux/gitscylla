@@ -1,0 +1,1415 @@
+use super::*;
+
+impl App {
+    pub(crate) fn input(
+        &self,
+        field: Field,
+        placeholder: &'static str,
+        value: &str,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.input_field(field, placeholder, value, false, false, cx)
+    }
+
+    pub(super) fn dialog_input(
+        &self,
+        field: Field,
+        placeholder: &'static str,
+        value: &str,
+        masked: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.input_field(field, placeholder, value, masked, true, cx)
+    }
+
+
+    pub(super) fn field_text(&self, field: Field) -> Option<&str> {
+        match field {
+            Field::Filter => Some(self.ref_filter.as_str()),
+            Field::Summary => Some(self.summary.as_str()),
+            Field::Description => Some(self.description.as_str()),
+            Field::Name => Some(self.identity_name.as_str()),
+            Field::Email => Some(self.identity_email.as_str()),
+            Field::Value => self.dialog.as_ref().map(|d| d.value.as_str()),
+            Field::Extra => self.dialog.as_ref().map(|d| d.extra.as_str()),
+            Field::Merge => self.merge.as_ref().map(|edit| edit.text.as_str()),
+            Field::BranchSearch => Some(self.branch_search.as_str()),
+            Field::CommitSearch => Some(self.commit_search.as_str()),
+            Field::DiffSearch => Some(self.diff_search.as_str()),
+            Field::RepoSearch => Some(self.repo_search.as_str()),
+            Field::Terminal => None,
+            Field::DefaultBranch => Some(self.session.preferences.default_branch_name.as_str()),
+            Field::InitialCommits => Some(self.prefs_initial_commits_text.as_str()),
+            Field::TerminalShell => Some(self.session.preferences.terminal_shell.as_str()),
+            Field::SshKeyName => Some(self.ssh_key_name.as_str()),
+            Field::SigningKey => Some(self.gpg_signing_key.as_str()),
+            Field::PaletteQuery => Some(self.palette_query.as_str()),
+            Field::GitFlowName => Some(self.gitflow_name.as_str()),
+            Field::ConfigKey => Some(self.config_key_input.as_str()),
+            Field::ConfigVal => Some(self.config_val_input.as_str()),
+            Field::GrepQuery => Some(self.grep_query.as_str()),
+            Field::FileFilter => Some(self.file_filter.as_str()),
+            Field::StashMessage => Some(self.stash_message.as_str()),
+            Field::UpstreamBranch => Some(self.upstream_branch_input.as_str()),
+            Field::AiEndpoint => Some(self.session.preferences.ai.endpoint.as_str()),
+            Field::AiModel => Some(self.session.preferences.ai.model.as_str()),
+            Field::AiApiKey => Some(self.session.preferences.ai.api_key.as_str()),
+            Field::AiAgentCmd => Some(self.session.preferences.ai.agent_command.as_str()),
+            Field::AiAgentArgs => Some(self.session.preferences.ai.agent_args.as_str()),
+            Field::AiTimeout => Some(self.prefs_ai_timeout_text.as_str()),
+            Field::AiGlobalInstructions => {
+                Some(self.session.preferences.ai.global_instructions.as_str())
+            }
+            Field::AiCommitInstructions => {
+                Some(self.session.preferences.ai.commit_instructions.as_str())
+            }
+            Field::AiExplainInstructions => {
+                Some(self.session.preferences.ai.explain_instructions.as_str())
+            }
+        }
+    }
+
+    pub(super) fn text_index_from_position(
+        layout: &gpui::TextLayout,
+        raw: &str,
+        masked: bool,
+        pos: gpui::Point<gpui::Pixels>,
+    ) -> usize {
+        if raw.is_empty() {
+            return 0;
+        }
+        let disp_idx = match layout.index_for_position(pos) {
+            Ok(i) | Err(i) => i,
+        };
+        if masked {
+            let char_ix = disp_idx / "•".len();
+            raw.char_indices()
+                .nth(char_ix)
+                .map_or(raw.len(), |(off, _)| off)
+        } else {
+            raw.floor_char_boundary(disp_idx.min(raw.len()))
+        }
+    }
+
+    pub(super) fn word_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+        if s.is_empty() {
+            return (0, 0);
+        }
+        let idx = s.floor_char_boundary(idx.min(s.len()));
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let target_is_word = s[idx..]
+            .chars()
+            .next()
+            .or_else(|| s[..idx].chars().next_back())
+            .is_some_and(is_word);
+        let mut start = idx;
+        for (off, ch) in s[..idx].char_indices().rev() {
+            if is_word(ch) != target_is_word {
+                break;
+            }
+            start = off;
+        }
+        let mut end = idx;
+        for (rel, ch) in s[idx..].char_indices() {
+            if is_word(ch) != target_is_word {
+                break;
+            }
+            end = idx + rel + ch.len_utf8();
+        }
+        (start, end)
+    }
+
+    pub(super) fn line_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+        let idx = s.floor_char_boundary(idx.min(s.len()));
+        let start = s[..idx].rfind('\n').map_or(0, |i| i + 1);
+        let end = s[idx..].find('\n').map_or(s.len(), |i| idx + i);
+        (start, end)
+    }
+
+    pub(super) fn render_editable_text(
+        &self,
+        field: Field,
+        placeholder: &'static str,
+        raw_value: &str,
+        masked: bool,
+        multiline: bool,
+        scroll_handle: Option<ScrollHandle>,
+    ) -> (gpui::AnyElement, gpui::TextLayout) {
+        let active = self.editing == Some(field);
+        let raw_len = raw_value.len();
+        let raw_cursor = raw_value.floor_char_boundary(self.cursor.min(raw_len));
+        let raw_anchor = raw_value.floor_char_boundary(self.selection_anchor.min(raw_len));
+        let selected = active && raw_cursor != raw_anchor;
+        let sel_start = raw_cursor.min(raw_anchor);
+        let sel_end = raw_cursor.max(raw_anchor);
+        let is_placeholder = raw_value.is_empty() && !active;
+
+        let display_text = if is_placeholder {
+            placeholder.to_string()
+        } else if masked {
+            "•".repeat(raw_value.chars().count())
+        } else {
+            raw_value.to_string()
+        };
+
+        let bullet_len = "•".len();
+        let disp_cursor = if masked {
+            raw_value[..raw_cursor].chars().count() * bullet_len
+        } else {
+            raw_cursor
+        };
+        let disp_sel_start = if masked {
+            raw_value[..sel_start].chars().count() * bullet_len
+        } else {
+            sel_start
+        };
+        let disp_sel_end = if masked {
+            raw_value[..sel_end].chars().count() * bullet_len
+        } else {
+            sel_end
+        };
+
+        let mut styled = gpui::StyledText::new(display_text);
+        if selected && disp_sel_start < disp_sel_end {
+            styled = styled.with_highlights([(
+                disp_sel_start..disp_sel_end,
+                gpui::HighlightStyle {
+                    color: Some(rgb(0xffffff).into()),
+                    background_color: Some(rgb(0x3b6396).into()),
+                    ..Default::default()
+                },
+            )]);
+        }
+        let text_layout = styled.layout().clone();
+        if active && !masked {
+            *self.active_text_layout.borrow_mut() = Some((field, text_layout.clone()));
+        }
+
+        let caret_layout = text_layout.clone();
+        let reveal_flag = self.reveal_cursor.clone();
+        let elem = div()
+            .relative()
+            .flex_shrink_0()
+            .when(multiline, |d| d.w_full().pb_2())
+            .when(!multiline, |d| d.min_w_full().pr_2().whitespace_nowrap())
+            .text_color(rgb(if is_placeholder { MUTED } else { TEXT }))
+            .child(styled)
+            .when(active, |d| {
+                d.child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let caret = if raw_len == 0 {
+                                let h = (bounds.size.height - px(2.)).clamp(px(12.), px(18.));
+                                gpui::Bounds::new(
+                                    gpui::point(bounds.origin.x, bounds.origin.y + px(1.)),
+                                    gpui::size(px(1.5), h),
+                                )
+                            } else {
+                                let line_h = caret_layout.line_height();
+                                let pos = caret_layout
+                                    .position_for_index(disp_cursor)
+                                    .unwrap_or(bounds.origin);
+                                gpui::Bounds::new(
+                                    gpui::point(pos.x, pos.y + px(1.)),
+                                    gpui::size(px(1.5), (line_h - px(2.)).max(px(12.))),
+                                )
+                            };
+                            if reveal_flag.replace(false) {
+                                if let Some(ref handle) = scroll_handle {
+                                    let vp = handle.bounds();
+                                    let old_off = handle.offset();
+                                    let max = handle.max_offset();
+                                    let mut off = old_off;
+                                    if multiline {
+                                        let pad = px(6.);
+                                        if caret.bottom() > vp.bottom() - pad {
+                                            off.y -= caret.bottom() - (vp.bottom() - pad);
+                                        } else if caret.top() < vp.top() + pad {
+                                            off.y += (vp.top() + pad) - caret.top();
+                                        }
+                                        off.y = off.y.clamp(-max.height, px(0.));
+                                    } else {
+                                        let pad = px(10.);
+                                        if caret.right() > vp.right() - pad {
+                                            off.x -= caret.right() - (vp.right() - pad);
+                                        } else if caret.left() < vp.left() + pad {
+                                            off.x += (vp.left() + pad) - caret.left();
+                                        }
+                                        off.x = off.x.clamp(-max.width, px(0.));
+                                    }
+                                    if off != old_off {
+                                        handle.set_offset(off);
+                                        window.refresh();
+                                    }
+                                }
+                            }
+                            if !selected {
+                                window.paint_quad(gpui::fill(caret, rgb(0x88b4ff)));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+            .into_any_element();
+
+        (elem, text_layout)
+    }
+
+    pub(crate) fn borderless_input(
+        &self,
+        field: Field,
+        placeholder: &'static str,
+        raw_value: &str,
+        multiline: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let scroll_handle = match field {
+            Field::Summary => Some(self.summary_scroll.clone()),
+            Field::Description => Some(self.description_scroll.clone()),
+            _ => None,
+        };
+        let mut container = div()
+            .id(placeholder)
+            .flex()
+            .min_w_0()
+            .cursor(CursorStyle::IBeam)
+            .text_size(px(
+                self.session.preferences.ui_metrics.commit_input_font * self.zoom_scale(),
+            ));
+        container = if multiline {
+            container.flex_col().items_start().overflow_y_scroll()
+        } else {
+            container.items_center().overflow_x_scroll()
+        };
+        if let Some(ref handle) = scroll_handle {
+            container = container.track_scroll(handle);
+        }
+
+        let (content, text_layout) = self.render_editable_text(
+            field,
+            placeholder,
+            raw_value,
+            false,
+            multiline,
+            scroll_handle,
+        );
+        let raw_snapshot = raw_value.to_string();
+
+        container.child(content).on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |app, ev: &gpui::MouseDownEvent, window, cx| {
+                let idx = Self::text_index_from_position(
+                    &text_layout,
+                    &raw_snapshot,
+                    false,
+                    ev.position,
+                );
+                let was_active = app.editing == Some(field);
+                app.editing = Some(field);
+                if ev.click_count >= 3 {
+                    let (s, e) = if multiline {
+                        Self::line_bounds_at(&raw_snapshot, idx)
+                    } else {
+                        (0, raw_snapshot.len())
+                    };
+                    app.selection_anchor = s;
+                    app.cursor = e;
+                    app.dragging_text = None;
+                } else if ev.click_count == 2 {
+                    let (s, e) = Self::word_bounds_at(&raw_snapshot, idx);
+                    app.selection_anchor = s;
+                    app.cursor = e;
+                    app.dragging_text = None;
+                } else if ev.modifiers.shift && was_active {
+                    app.cursor = idx;
+                    app.dragging_text = Some((field, text_layout.clone(), false));
+                } else {
+                    app.cursor = idx;
+                    app.selection_anchor = idx;
+                    app.dragging_text = Some((field, text_layout.clone(), false));
+                }
+                if !app.modal_focus.is_focused(window) {
+                    app.focus.focus(window);
+                }
+                cx.notify();
+            }),
+        )
+    }
+
+    pub(crate) fn input_field(
+        &self,
+        field: Field,
+        placeholder: &'static str,
+        raw_value: &str,
+        masked: bool,
+        spacious: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let active = self.editing == Some(field);
+        let base = div()
+            .id(placeholder)
+            .flex()
+            .items_center()
+            .cursor(CursorStyle::IBeam)
+            .border_1()
+            .border_color(rgb(if active {
+                if spacious { TEAL } else { 0x688aca }
+            } else {
+                BORDER
+            }))
+            .bg(rgb(BACKGROUND))
+            .overflow_x_scroll();
+        let styled_box = if spacious {
+            base.min_h(px(34.)).px_3().py_1p5().rounded_md()
+        } else {
+            base.min_h(px(22.)).px_1().rounded_sm()
+        };
+        let (content, text_layout) =
+            self.render_editable_text(field, placeholder, raw_value, masked, false, None);
+        let raw_snapshot = raw_value.to_string();
+        styled_box.child(content).on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |app, ev: &gpui::MouseDownEvent, window, cx| {
+                let idx = Self::text_index_from_position(
+                    &text_layout,
+                    &raw_snapshot,
+                    masked,
+                    ev.position,
+                );
+                let was_active = app.editing == Some(field);
+                app.editing = Some(field);
+                if ev.click_count >= 3 {
+                    app.selection_anchor = 0;
+                    app.cursor = raw_snapshot.len();
+                    app.dragging_text = None;
+                } else if ev.click_count == 2 && !masked {
+                    let (s, e) = Self::word_bounds_at(&raw_snapshot, idx);
+                    app.selection_anchor = s;
+                    app.cursor = e;
+                    app.dragging_text = None;
+                } else if ev.modifiers.shift && was_active {
+                    app.cursor = idx;
+                    app.dragging_text = Some((field, text_layout.clone(), masked));
+                } else {
+                    app.cursor = idx;
+                    app.selection_anchor = idx;
+                    app.dragging_text = Some((field, text_layout.clone(), masked));
+                }
+                if !app.modal_focus.is_focused(window) {
+                    app.focus.focus(window);
+                }
+                cx.notify();
+            }),
+        )
+    }
+
+    pub(super) fn dismiss_modal(&mut self) {
+        if self.palette_open {
+            self.palette_open = false;
+            self.palette_query.clear();
+        } else {
+            // Match the rendering order when one modal opens another.
+            let _ = std::mem::take(&mut self.shortcuts_open)
+                || self.reflog_entries.take().is_some()
+                || self.interactive_rebase.take().is_some()
+                || self.stats_contributors.take().is_some()
+                || std::mem::take(&mut self.gitflow_open)
+                || std::mem::take(&mut self.lfs_open)
+                || std::mem::take(&mut self.bisect_open)
+                || self.git_config_entries.take().is_some()
+                || std::mem::take(&mut self.grep_open)
+                || std::mem::take(&mut self.actions_open)
+                || self.merge.take().is_some()
+                || self.dialog.take().is_some();
+        }
+        self.editing = None;
+    }
+
+    pub(super) fn handle_escape(&mut self) -> bool {
+        // 1. Floating context menus, popovers, and toolbar dropdowns.
+        let had_menu = self.commit_menu.take().is_some()
+            | self.file_menu.take().is_some()
+            | self.ref_menu.take().is_some()
+            | self.tab_menu.take().is_some()
+            | self.diff_line_menu.take().is_some()
+            | self.toolbar_prompt.take().is_some()
+            | self.hovered_tab.take().is_some()
+            | self.hovered_commit.take().is_some()
+            | std::mem::take(&mut self.actions_open)
+            | std::mem::take(&mut self.branch_menu_open)
+            | std::mem::take(&mut self.repo_menu_open)
+            | std::mem::take(&mut self.pull_menu_open)
+            | std::mem::take(&mut self.graph_columns_open);
+        if had_menu {
+            self.pending_intent_after_add_remote = None;
+            if self.editing == Some(Field::UpstreamBranch) {
+                self.editing = None;
+            }
+            if self.editing == Some(Field::BranchSearch) {
+                self.editing = None;
+                self.branch_search.clear();
+            }
+            return true;
+        }
+
+        if self.ui_tuner_open {
+            self.ui_tuner_open = false;
+            return true;
+        }
+
+        // 3. In-app search bars (diff search / commit search).
+        if self.diff_search_open {
+            self.diff_search_open = false;
+            self.diff_search.clear();
+            self.diff_search_match = None;
+            if self.editing == Some(Field::DiffSearch) {
+                self.editing = None;
+            }
+            return true;
+        }
+        if self.commit_search_open {
+            self.commit_search_open = false;
+            self.commit_search.clear();
+            if self.editing == Some(Field::CommitSearch) {
+                self.editing = None;
+            }
+            return true;
+        }
+
+        // 4. Active text input (clear filter inputs & blur).
+        if let Some(field) = self.editing.take() {
+            match field {
+                Field::Filter => self.ref_filter.clear(),
+                Field::FileFilter => self.file_filter.clear(),
+                Field::RepoSearch => self.repo_search.clear(),
+                _ => {}
+            }
+            return true;
+        }
+
+        // 5. Preferences view.
+        if self.settings {
+            self.settings = false;
+            return true;
+        }
+
+        // 6. Blame overlay, then File History / Diff View -> back to Commit Graph.
+        if self.blame_lines.take().is_some() {
+            return true;
+        }
+        if !self.file.is_empty() || self.file_history_state.is_some() {
+            self.file.clear();
+            self.file_history_state = None;
+            self.file_view = false;
+            self.binary_file = None;
+            self.comparison_data = None;
+            self.whitespace_diff = None;
+            return true;
+        }
+
+        // 7. Commit comparison mode.
+        if self.compare_commit.take().is_some() {
+            if let Some(sel) = self.selected {
+                self.select_commit(sel);
+            }
+            return true;
+        }
+
+        // 8. Active sidebar/file/repo filters or solo branch filter.
+        if !self.ref_filter.is_empty() {
+            self.ref_filter.clear();
+            return true;
+        }
+        if !self.file_filter.is_empty() {
+            self.file_filter.clear();
+            return true;
+        }
+        if self.tab == "Launchpad" && !self.repo_search.is_empty() {
+            self.repo_search.clear();
+            return true;
+        }
+        if self.solo_branch.take().is_some() {
+            return true;
+        }
+
+        // 9. Bottom drawers (activity log, then terminal when not typing inside it).
+        if self.activity_open {
+            self.activity_open = false;
+            return true;
+        }
+        if self.terminal_open {
+            self.terminal_open = false;
+            return true;
+        }
+
+        // 10. Return from Launchpad to active repository tab.
+        if self.tab == "Launchpad" && self.real() {
+            self.tab = "Graph".into();
+            return true;
+        }
+
+        false
+    }
+
+    pub(super) fn keys(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let in_modal = self.modal_focus.is_focused(window);
+        let palette_shortcut =
+            palette_shortcut_applies(key, in_modal, self.palette_open, self.dialog.is_some());
+        if in_modal {
+            cx.stop_propagation();
+            if palette_shortcut || key.key == "escape" {
+                self.dismiss_modal();
+                cx.notify();
+                return;
+            }
+            if (key.modifiers.platform || key.modifiers.control)
+                && matches!(key.key.as_str(), "c" | "C")
+                && self.editing.is_none()
+            {
+                if let Some(dialog) = &self.dialog {
+                    if !dialog.value.trim().is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(dialog.value.clone()));
+                        self.notice = "Copied dialog text to clipboard".into();
+                        self.error = false;
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+        }
+        if !in_modal && key.modifiers.control && !key.modifiers.platform && key.key == "`" {
+            self.open_or_toggle_terminal();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.editing == Some(Field::Terminal) && self.terminal_open {
+            if let Some(pty) = self.terminals.get(self.active_terminal) {
+                if key.modifiers.platform && key.key == "v" {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        pty.write_bytes(text.as_bytes());
+                    }
+                    cx.notify();
+                    return;
+                }
+                if key.modifiers.control && !key.modifiers.platform {
+                    if let Some(b) = key.key.bytes().next() {
+                        if key.key.len() == 1 && b.is_ascii_alphabetic() {
+                            let ctrl = (b.to_ascii_lowercase() - b'a') + 1;
+                            pty.write_bytes(&[ctrl]);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                if !key.modifiers.platform && !key.modifiers.control {
+                    let seq: Option<&[u8]> = match key.key.as_str() {
+                        "enter" => Some(b"\r"),
+                        "backspace" => Some(b"\x7f"),
+                        "tab" => Some(b"\t"),
+                        "escape" => Some(b"\x1b"),
+                        "up" => Some(b"\x1b[A"),
+                        "down" => Some(b"\x1b[B"),
+                        "right" => Some(b"\x1b[C"),
+                        "left" => Some(b"\x1b[D"),
+                        "home" => Some(b"\x1b[H"),
+                        "end" => Some(b"\x1b[F"),
+                        "delete" => Some(b"\x1b[3~"),
+                        _ => None,
+                    };
+                    if let Some(bytes) = seq {
+                        pty.write_bytes(bytes);
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(text) = &key.key_char {
+                        if !text.is_empty() {
+                            pty.write_bytes(text.as_bytes());
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if palette_shortcut {
+            self.toggle_command_palette();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        'shortcut: {
+            if in_modal || !(key.modifiers.platform || key.modifiers.control) {
+                break 'shortcut;
+            }
+            match key.key.as_str() {
+                "tab" if key.modifiers.control && !key.modifiers.platform => {
+                    self.switch_repo_tab_by_offset(if key.modifiers.shift { -1 } else { 1 });
+                }
+                "," if key.modifiers.control && self.dialog.is_none() => {
+                    self.open_preferences();
+                }
+                "r" | "R" if self.dialog.is_none() && self.real() => {
+                    self.start("Refresh", self.repo.root.clone(), Vec::new(), true);
+                }
+                "n" | "N" if self.dialog.is_none() && self.editing.is_none() => {
+                    self.dialog("Clone repository", "");
+                }
+                "i" | "I" if self.dialog.is_none() && self.editing.is_none() => {
+                    self.pick_init();
+                }
+                "e" | "E" if key.modifiers.shift && self.dialog.is_none() && self.real() => {
+                    let ed = self.session.preferences.external_editor.trim();
+                    let mut cmd = std::process::Command::new("open");
+                    if !ed.is_empty() && ed != "Default" {
+                        cmd.args(["-a", ed]);
+                    }
+                    if let Err(err) = cmd.arg(&self.repo.root).spawn() {
+                        self.notice = format!("Could not open editor: {err}");
+                        self.error = true;
+                    }
+                }
+                "j" | "J" if self.editing.is_none() && self.dialog.is_none() => {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                }
+                "k" | "K" if self.editing.is_none() && self.dialog.is_none() => {
+                    self.inspector_collapsed = !self.inspector_collapsed;
+                }
+                "w" | "W" if self.dialog.is_none() && !self.settings => {
+                    if !self.file.is_empty() {
+                        self.file.clear();
+                        self.file_history_state = None;
+                        self.blame_lines = None;
+                    } else if self.tab != "Launchpad" && self.real() {
+                        let current = self.repo.root.clone();
+                        self.close_repo_tab(&current);
+                    } else {
+                        break 'shortcut;
+                    }
+                }
+                "t" | "T" if self.dialog.is_none() && key.modifiers.shift => {
+                    self.reopen_closed_tab();
+                }
+                "t" | "T" if self.dialog.is_none() => {
+                    self.settings = false;
+                    self.tab = "Launchpad".into();
+                    self.refresh_repo_summaries();
+                }
+                "}" | "]" if key.key == "}" || key.modifiers.shift => {
+                    self.switch_repo_tab_by_offset(1);
+                }
+                "{" | "[" if key.key == "{" || key.modifiers.shift => {
+                    self.switch_repo_tab_by_offset(-1);
+                }
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+                    if self.editing.is_none() && self.dialog.is_none() =>
+                {
+                    self.switch_repo_tab_index(usize::from(key.key.as_bytes()[0] - b'1'));
+                }
+                "enter"
+                    if matches!(self.editing, Some(Field::Summary | Field::Description))
+                        && self.can_commit() =>
+                {
+                    self.commit();
+                }
+                "enter"
+                    if self.editing == Some(Field::StashMessage)
+                        && self.real()
+                        && !self.repo.files.is_empty() =>
+                {
+                    let msg = self.stash_message.trim().to_string();
+                    let mut args: Vec<&str> = vec!["stash", "push"];
+                    if self.stash_include_untracked {
+                        args.push("-u");
+                    }
+                    if !msg.is_empty() {
+                        args.push("-m");
+                        args.push(&msg);
+                    }
+                    self.action("Stash", &args);
+                    self.stash_message.clear();
+                    self.stash_tab_active = false;
+                    self.editing = None;
+                }
+                "=" | "+" => {
+                    self.adjust_zoom(10);
+                }
+                "-" | "_" => {
+                    self.adjust_zoom(-10);
+                }
+                "0" if self.editing.is_none() => {
+                    self.set_zoom(100);
+                }
+                "o" | "O" if key.modifiers.alt => {
+                    self.settings = false;
+                    self.tab = "Launchpad".into();
+                    self.refresh_repo_summaries();
+                }
+                "o" | "O" => self.pick_open(),
+                "b" | "B" => self.dialog("Create branch", ""),
+                "\\" if self.editing.is_none() => {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                }
+                "f" | "F" if key.modifiers.alt => {
+                    self.sidebar_collapsed = false;
+                    self.editing = Some(Field::Filter);
+                    self.cursor = self.ref_filter.len();
+                    self.selection_anchor = self.cursor;
+                }
+                "f" | "F" if key.modifiers.shift => {
+                    self.open_grep();
+                }
+                "f" | "F" => {
+                    if !self.file.is_empty() {
+                        self.diff_search_open = true;
+                        self.editing = Some(Field::DiffSearch);
+                        self.cursor = self.diff_search.len();
+                        self.selection_anchor = self.cursor;
+                    } else {
+                        self.commit_search_open = true;
+                        self.editing = Some(Field::CommitSearch);
+                        self.cursor = self.commit_search.len();
+                        self.selection_anchor = self.cursor;
+                    }
+                }
+                "l" | "L" => {
+                    let args = PullMode::FetchAll.args(self.session.preferences.auto_prune);
+                    self.action("Fetch", &args);
+                }
+                "s" | "S" if key.modifiers.shift => self.stage_all_changes_with_empty_dirs(),
+                "u" | "U" if key.modifiers.shift => {
+                    self.action("Unstage all", &["reset", "--mixed", "HEAD"])
+                }
+                "z" | "Z" if self.editing.is_none() && key.modifiers.shift => self.perform_redo(),
+                "z" | "Z" if self.editing.is_none() => self.perform_undo(),
+                "enter" if self.can_commit() => self.commit(),
+                _ => break 'shortcut,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if !in_modal
+            && key.modifiers.alt
+            && !key.modifiers.platform
+            && !key.modifiers.control
+            && self.editing.is_none()
+            && self.dialog.is_none()
+        {
+            match key.key.as_str() {
+                "down" if !self.file.is_empty() => {
+                    self.jump_diff_hunk(true);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "up" if !self.file.is_empty() => {
+                    self.jump_diff_hunk(false);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "t" | "T" if self.real() => {
+                    let term = self.session.preferences.external_terminal.trim();
+                    let app_name = if term.is_empty() || term == "Default" {
+                        "Terminal"
+                    } else {
+                        term
+                    };
+                    if let Err(err) = std::process::Command::new("open")
+                        .args(["-a", app_name, &self.repo.root])
+                        .spawn()
+                    {
+                        self.notice = format!("Could not open terminal: {err}");
+                        self.error = true;
+                    }
+                    cx.notify();
+                    return;
+                }
+                "o" | "O" if self.real() => {
+                    if let Err(err) = std::process::Command::new("open")
+                        .arg(&self.repo.root)
+                        .spawn()
+                    {
+                        self.notice = format!("Could not open Finder: {err}");
+                        self.error = true;
+                    }
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if key.key == "escape" {
+            if self.handle_escape() {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+        if !in_modal
+            && self.editing.is_none()
+            && !self.settings
+            && !self.file.is_empty()
+            && self.dialog.is_none()
+            && !self.palette_open
+            && !self.session.preferences.word_wrap
+            && !key.modifiers.platform
+            && !key.modifiers.control
+            && !key.modifiers.alt
+        {
+            match key.key.as_str() {
+                "right" => {
+                    self.diff_hscroll = (self.diff_hscroll + 64.0).min(8000.0);
+                    cx.notify();
+                    return;
+                }
+                "left" => {
+                    self.diff_hscroll = (self.diff_hscroll - 64.0).max(0.0);
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if !in_modal
+            && self.editing.is_none()
+            && !self.settings
+            && self.tab != "Launchpad"
+            && self.file.is_empty()
+            && self.dialog.is_none()
+            && !self.palette_open
+            && !key.modifiers.platform
+            && !key.modifiers.control
+        {
+            match key.key.as_str() {
+                "down" if !self.repo.commits.is_empty() => {
+                    let next = match self.selected {
+                        None => 0,
+                        Some(i) => (i + 1).min(self.repo.commits.len() - 1),
+                    };
+                    self.select_commit(next);
+                    self.scroll_history_to_commit(next);
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    match self.selected {
+                        Some(0) => {
+                            self.working_tree();
+                            self.history_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                        }
+                        Some(i) => {
+                            self.select_commit(i - 1);
+                            self.scroll_history_to_commit(i - 1);
+                        }
+                        None => {}
+                    }
+                    cx.notify();
+                    return;
+                }
+                "enter" if self.selected.is_some() => {
+                    if let Some(first) = self.commit_files.first().cloned() {
+                        self.select_file(first, false);
+                        cx.notify();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !in_modal
+            && self.editing.is_none()
+            && !self.settings
+            && self.tab != "Launchpad"
+            && self.dialog.is_none()
+            && !self.palette_open
+            && !key.modifiers.platform
+            && !key.modifiers.control
+            && !key.modifiers.alt
+            && self.file_history_state.is_some()
+        {
+            if let Some(hist) = &self.file_history_state {
+                let len = hist.entries.len();
+                let cur = hist.selected_idx;
+                match key.key.as_str() {
+                    "down" if cur + 1 < len => {
+                        self.select_file_history_commit(cur + 1);
+                        cx.notify();
+                        return;
+                    }
+                    "up" if cur > 0 => {
+                        self.select_file_history_commit(cur - 1);
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(field) = self.editing {
+            if field == Field::PaletteQuery && !key.modifiers.platform && !key.modifiers.control {
+                match key.key.as_str() {
+                    "up" => {
+                        self.palette_selected = self.palette_selected.saturating_sub(1);
+                        cx.notify();
+                        return;
+                    }
+                    "down" => {
+                        let count = self.palette_items().len();
+                        if count > 0 {
+                            self.palette_selected = (self.palette_selected + 1).min(count - 1);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    "enter" => {
+                        let items = self.palette_items();
+                        if let Some(entry) = items.get(self.palette_selected.min(items.len().saturating_sub(1))) {
+                            self.run_palette_entry(entry.clone());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if field == Field::DiffSearch
+                && key.key == "enter"
+                && !key.modifiers.platform
+                && !key.modifiers.control
+            {
+                self.jump_diff_search(!key.modifiers.shift);
+                cx.notify();
+                return;
+            }
+            if field == Field::CommitSearch
+                && key.key == "enter"
+                && !key.modifiers.platform
+                && !key.modifiers.control
+            {
+                self.jump_commit_search(!key.modifiers.shift);
+                cx.notify();
+                return;
+            }
+            if field == Field::GrepQuery
+                && key.key == "enter"
+                && !key.modifiers.platform
+                && !key.modifiers.control
+            {
+                self.run_grep();
+                cx.notify();
+                return;
+            }
+            if matches!(field, Field::Value | Field::Extra)
+                && !key.modifiers.platform
+                && !key.modifiers.control
+            {
+                if let Some(dialog) = &self.dialog {
+                    let has_extra = matches!(
+                        dialog.kind.as_str(),
+                        "Add remote"
+                            | "Edit remote URL"
+                            | "Clone repository"
+                            | "Add worktree"
+                            | "Create tag"
+                            | "Create tag at commit"
+                            | "Git Credentials"
+                    );
+                    let extra_required = matches!(
+                        dialog.kind.as_str(),
+                        "Add remote"
+                            | "Edit remote URL"
+                            | "Clone repository"
+                            | "Add worktree"
+                            | "Git Credentials"
+                    );
+                    if key.key == "tab" && has_extra {
+                        let next = if field == Field::Value {
+                            Field::Extra
+                        } else {
+                            Field::Value
+                        };
+                        let next_len = if next == Field::Value {
+                            dialog.value.len()
+                        } else {
+                            dialog.extra.len()
+                        };
+                        self.editing = Some(next);
+                        self.cursor = next_len;
+                        self.selection_anchor = next_len;
+                        cx.notify();
+                        return;
+                    }
+                    if key.key == "enter" {
+                        if field == Field::Value && extra_required && dialog.extra.trim().is_empty() {
+                            self.editing = Some(Field::Extra);
+                            self.cursor = dialog.extra.len();
+                            self.selection_anchor = dialog.extra.len();
+                            cx.notify();
+                            return;
+                        }
+                        let valid = (!dialog.value.trim().is_empty() || dialog.kind == "Save stash")
+                            && (!extra_required || !dialog.extra.trim().is_empty());
+                        if valid {
+                            self.confirm_dialog();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+            }
+            let multiline = matches!(field, Field::Description | Field::Merge);
+            let value = match field {
+                Field::Filter => Some(&mut self.ref_filter),
+                Field::Summary => Some(&mut self.summary),
+                Field::Description => Some(&mut self.description),
+                Field::Name => Some(&mut self.identity_name),
+                Field::Email => Some(&mut self.identity_email),
+                Field::Value => self.dialog.as_mut().map(|dialog| &mut dialog.value),
+                Field::Extra => self.dialog.as_mut().map(|dialog| &mut dialog.extra),
+                Field::Merge => self.merge.as_mut().map(|edit| &mut edit.text),
+                Field::BranchSearch => Some(&mut self.branch_search),
+                Field::CommitSearch => Some(&mut self.commit_search),
+                Field::DiffSearch => Some(&mut self.diff_search),
+                Field::RepoSearch => Some(&mut self.repo_search),
+                Field::Terminal => None,
+                Field::DefaultBranch => Some(&mut self.session.preferences.default_branch_name),
+                Field::InitialCommits => Some(&mut self.prefs_initial_commits_text),
+                Field::TerminalShell => Some(&mut self.session.preferences.terminal_shell),
+                Field::SshKeyName => Some(&mut self.ssh_key_name),
+                Field::SigningKey => Some(&mut self.gpg_signing_key),
+                Field::PaletteQuery => Some(&mut self.palette_query),
+                Field::GitFlowName => Some(&mut self.gitflow_name),
+                Field::ConfigKey => Some(&mut self.config_key_input),
+                Field::ConfigVal => Some(&mut self.config_val_input),
+                Field::GrepQuery => Some(&mut self.grep_query),
+                Field::FileFilter => Some(&mut self.file_filter),
+                Field::StashMessage => Some(&mut self.stash_message),
+                Field::UpstreamBranch => Some(&mut self.upstream_branch_input),
+                Field::AiEndpoint => Some(&mut self.session.preferences.ai.endpoint),
+                Field::AiModel => Some(&mut self.session.preferences.ai.model),
+                Field::AiApiKey => Some(&mut self.session.preferences.ai.api_key),
+                Field::AiAgentCmd => Some(&mut self.session.preferences.ai.agent_command),
+                Field::AiAgentArgs => Some(&mut self.session.preferences.ai.agent_args),
+                Field::AiTimeout => Some(&mut self.prefs_ai_timeout_text),
+                Field::AiGlobalInstructions => {
+                    Some(&mut self.session.preferences.ai.global_instructions)
+                }
+                Field::AiCommitInstructions => {
+                    Some(&mut self.session.preferences.ai.commit_instructions)
+                }
+                Field::AiExplainInstructions => {
+                    Some(&mut self.session.preferences.ai.explain_instructions)
+                }
+            };
+            if let Some(value) = value {
+                let cursor = value.floor_char_boundary(self.cursor.min(value.len()));
+                let anchor = value.floor_char_boundary(self.selection_anchor.min(value.len()));
+                let mut selection = cursor.min(anchor)..cursor.max(anchor);
+                let previous = value[..cursor]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(offset, _)| offset);
+                let next = value[cursor..]
+                    .chars()
+                    .next()
+                    .map_or(cursor, |ch| cursor + ch.len_utf8());
+                let command = key.modifiers.platform || key.modifiers.control;
+                let prev_word = |s: &str, pos: usize| -> usize {
+                    let mut idx = pos;
+                    let bytes = s[..pos].char_indices().rev().peekable();
+                    let mut saw_word = false;
+                    for (off, ch) in bytes {
+                        let is_word = ch.is_alphanumeric() || ch == '_';
+                        if saw_word && !is_word {
+                            return idx;
+                        }
+                        if is_word {
+                            saw_word = true;
+                        }
+                        idx = off;
+                    }
+                    0
+                };
+                let next_word = |s: &str, pos: usize| -> usize {
+                    let mut saw_word = false;
+                    for (rel, ch) in s[pos..].char_indices() {
+                        let is_word = ch.is_alphanumeric() || ch == '_';
+                        if saw_word && !is_word {
+                            return pos + rel;
+                        }
+                        if is_word {
+                            saw_word = true;
+                        }
+                    }
+                    s.len()
+                };
+                if !command && key.key == "tab" {
+                    if field == Field::Summary && !key.modifiers.shift {
+                        self.editing = Some(Field::Description);
+                        self.cursor = self.description.len();
+                        self.selection_anchor = self.cursor;
+                        self.reveal_cursor.set(true);
+                        cx.notify();
+                        return;
+                    } else if field == Field::Description && key.modifiers.shift {
+                        self.editing = Some(Field::Summary);
+                        self.cursor = self.summary.len();
+                        self.selection_anchor = self.cursor;
+                        self.reveal_cursor.set(true);
+                        cx.notify();
+                        return;
+                    }
+                }
+                if !command && key.key == "enter" && field == Field::AiTimeout {
+                    let parsed = self
+                        .prefs_ai_timeout_text
+                        .trim()
+                        .parse::<u64>()
+                        .unwrap_or(60)
+                        .clamp(1, 3600);
+                    self.session.preferences.ai.timeout_secs = parsed;
+                    self.prefs_ai_timeout_text = parsed.to_string();
+                    self.editing = None;
+                    self.save();
+                    cx.notify();
+                    return;
+                }
+                if !command && key.key == "enter" && field == Field::UpstreamBranch {
+                    self.submit_toolbar_prompt();
+                    cx.notify();
+                    return;
+                }
+                if !command && key.key == "enter" && field == Field::Summary {
+                    self.editing = Some(Field::Description);
+                    self.cursor = self.description.len();
+                    self.selection_anchor = self.cursor;
+                    self.reveal_cursor.set(true);
+                    cx.notify();
+                    return;
+                }
+                self.reveal_cursor.set(true);
+                let mut insertion = None;
+                if command {
+                    match key.key.as_str() {
+                        "a" => {
+                            self.selection_anchor = 0;
+                            self.cursor = value.len();
+                        }
+                        "left" => {
+                            self.cursor =
+                                value[..cursor].rfind('\n').map_or(0, |index| index + 1);
+                            if !key.modifiers.shift {
+                                self.selection_anchor = self.cursor;
+                            }
+                        }
+                        "right" => {
+                            self.cursor = value[cursor..]
+                                .find('\n')
+                                .map_or(value.len(), |index| cursor + index);
+                            if !key.modifiers.shift {
+                                self.selection_anchor = self.cursor;
+                            }
+                        }
+                        "up" => {
+                            self.cursor = 0;
+                            if !key.modifiers.shift {
+                                self.selection_anchor = self.cursor;
+                            }
+                        }
+                        "down" => {
+                            self.cursor = value.len();
+                            if !key.modifiers.shift {
+                                self.selection_anchor = self.cursor;
+                            }
+                        }
+                        "backspace" => {
+                            if selection.is_empty() {
+                                let line_start =
+                                    value[..cursor].rfind('\n').map_or(0, |index| index + 1);
+                                selection = line_start..cursor;
+                            }
+                            insertion = Some(String::new());
+                        }
+                        "delete" => {
+                            if selection.is_empty() {
+                                let line_end = value[cursor..]
+                                    .find('\n')
+                                    .map_or(value.len(), |index| cursor + index);
+                                selection = cursor..line_end;
+                            }
+                            insertion = Some(String::new());
+                        }
+                        "c" | "x" if !selection.is_empty() => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                value[selection.clone()].to_owned(),
+                            ));
+                            if key.key == "x" {
+                                insertion = Some(String::new());
+                            }
+                        }
+                        "v" => {
+                            insertion =
+                                cx.read_from_clipboard()
+                                    .and_then(|clip| clip.text())
+                                    .map(|text| {
+                                        if multiline {
+                                            text
+                                        } else {
+                                            text.replace(['\r', '\n'], " ")
+                                        }
+                                    })
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match key.key.as_str() {
+                        "left" | "right" | "home" | "end" => {
+                            self.cursor = match key.key.as_str() {
+                                "home" => value[..cursor].rfind('\n').map_or(0, |index| index + 1),
+                                "end" => value[cursor..]
+                                    .find('\n')
+                                    .map_or(value.len(), |index| cursor + index),
+                                "left" if key.modifiers.alt => prev_word(value, cursor),
+                                "right" if key.modifiers.alt => next_word(value, cursor),
+                                "left" if !selection.is_empty() && !key.modifiers.shift => {
+                                    selection.start
+                                }
+                                "right" if !selection.is_empty() && !key.modifiers.shift => {
+                                    selection.end
+                                }
+                                "left" => previous,
+                                _ => next,
+                            };
+                            if !key.modifiers.shift {
+                                self.selection_anchor = self.cursor;
+                            }
+                        }
+                        "up" if multiline => {
+                            let visual_next = self
+                                .active_text_layout
+                                .borrow()
+                                .as_ref()
+                                .filter(|(f, _)| *f == field)
+                                .and_then(|(_, layout)| {
+                                    let pos = layout.position_for_index(cursor)?;
+                                    let line_h = layout.line_height();
+                                    let target = gpui::point(pos.x, pos.y - line_h * 0.5);
+                                    Some(Self::text_index_from_position(
+                                        layout, value, false, target,
+                                    ))
+                                });
+                            if let Some(next_idx) = visual_next {
+                                self.cursor = next_idx;
+                            } else {
+                                let line_start =
+                                    value[..cursor].rfind('\n').map_or(0, |index| index + 1);
+                                let col = value[line_start..cursor].chars().count();
+                                if line_start > 0 {
+                                    let prev_end = line_start - 1;
+                                    let prev_start =
+                                        value[..prev_end].rfind('\n').map_or(0, |index| index + 1);
+                                    self.cursor = value[prev_start..prev_end]
+                                        .char_indices()
+                                        .nth(col)
+                                        .map_or(prev_end, |(off, _)| prev_start + off);
+                                } else {
+                                    self.cursor = 0;
+                                }
+                            }
+                            if !key.modifiers.shift {
+                                self.selection_anchor = self.cursor;
+                            }
+                        }
+                        "down" if multiline => {
+                            let visual_next = self
+                                .active_text_layout
+                                .borrow()
+                                .as_ref()
+                                .filter(|(f, _)| *f == field)
+                                .and_then(|(_, layout)| {
+                                    let pos = layout.position_for_index(cursor)?;
+                                    let line_h = layout.line_height();
+                                    let target = gpui::point(pos.x, pos.y + line_h * 1.5);
+                                    Some(Self::text_index_from_position(
+                                        layout, value, false, target,
+                                    ))
+                                });
+                            if let Some(next_idx) = visual_next {
+                                self.cursor = next_idx;
+                            } else {
+                                let line_start =
+                                    value[..cursor].rfind('\n').map_or(0, |index| index + 1);
+                                let col = value[line_start..cursor].chars().count();
+                                if let Some(rel_nl) = value[cursor..].find('\n') {
+                                    let next_start = cursor + rel_nl + 1;
+                                    let next_end = value[next_start..]
+                                        .find('\n')
+                                        .map_or(value.len(), |rel| next_start + rel);
+                                    self.cursor = value[next_start..next_end]
+                                        .char_indices()
+                                        .nth(col)
+                                        .map_or(next_end, |(off, _)| next_start + off);
+                                } else {
+                                    self.cursor = value.len();
+                                }
+                            }
+                            if !key.modifiers.shift {
+                                self.selection_anchor = self.cursor;
+                            }
+                        }
+                        "backspace" | "delete" => {
+                            if selection.is_empty() {
+                                selection = if key.key == "backspace" {
+                                    if key.modifiers.alt {
+                                        prev_word(value, cursor)..cursor
+                                    } else {
+                                        previous..cursor
+                                    }
+                                } else if key.modifiers.alt {
+                                    cursor..next_word(value, cursor)
+                                } else {
+                                    cursor..next
+                                };
+                            }
+                            insertion = Some(String::new());
+                        }
+                        "enter" if multiline => insertion = Some("\n".into()),
+                        _ => {
+                            insertion = key
+                                .key_char
+                                .as_ref()
+                                .filter(|text| !text.chars().any(char::is_control))
+                                .cloned()
+                        }
+                    }
+                }
+                if let Some(text) = insertion {
+                    self.cursor = selection.start + text.len();
+                    self.selection_anchor = self.cursor;
+                    value.replace_range(selection, &text);
+                    if field == Field::PaletteQuery {
+                        self.palette_selected = 0;
+                    }
+                    if field == Field::AiTimeout {
+                        if let Ok(parsed) = self.prefs_ai_timeout_text.trim().parse::<u64>() {
+                            self.session.preferences.ai.timeout_secs = parsed.clamp(1, 3600);
+                            self.save();
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn pick_init(&mut self) {
+        self.pending_pick = Some(crate::PendingPick::InitRepo);
+    }
+
+}

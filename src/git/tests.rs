@@ -1,0 +1,400 @@
+    use super::*;
+    #[test]
+    fn unmerged_statuses_are_excluded_from_both_staging_lists() {
+        let (files, hidden, hidden_conflicts) =
+            parse_worktree_status(b"DD dd\0AU au\0UD ud\0UA ua\0DU du\0AA aa\0UU uu\0UU \xff\0MM both\0A  staged\0 M unstaged\0?? new\0");
+        assert_eq!((hidden, hidden_conflicts), (1, 1));
+        assert_eq!(files.iter().filter(|file| file.is_conflicted()).count(), 7);
+        assert_eq!(
+            files.iter().filter(|file| file.is_staged()).map(|file| file.path.as_str()).collect::<Vec<_>>(),
+            ["both", "staged"]
+        );
+        assert_eq!(
+            files.iter().filter(|file| file.is_unstaged()).map(|file| file.path.as_str()).collect::<Vec<_>>(),
+            ["both", "unstaged", "new"]
+        );
+    }
+
+    #[test]
+    fn unmerged_index_entries_override_staged_and_unstaged_status() {
+        let mut files = vec![
+            File { path: "hidden_conflict.txt".into(), index: 'M', work: ' ' },
+            File { path: "normal.txt".into(), index: ' ', work: 'M' },
+        ];
+        let mut non_utf8_changes = 0;
+        let mut non_utf8_conflicts = 0;
+        let unmerged = b"100644 deadbeef 1\thidden_conflict.txt\0100644 deadbeef 2\thidden_conflict.txt\0100644 deadbeef 3\tomitted_conflict.txt\0100644 deadbeef 1\t\xff\0100644 deadbeef 2\t\xff\0";
+        merge_unmerged_index_entries(unmerged, &mut files, &mut non_utf8_changes, &mut non_utf8_conflicts);
+        assert_eq!((non_utf8_changes, non_utf8_conflicts), (1, 1));
+        assert_eq!(
+            files.iter().filter(|f| f.is_conflicted()).map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["hidden_conflict.txt", "omitted_conflict.txt"]
+        );
+        assert!(files.iter().filter(|f| f.is_staged()).next().is_none());
+        assert_eq!(
+            files.iter().filter(|f| f.is_unstaged()).map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["normal.txt"]
+        );
+    }
+
+    #[test]
+    fn guards_folder_patch_and_discard_against_conflicts() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap();
+        std::fs::create_dir_all(repo.path().join("dir")).unwrap();
+        let path = "dir/conflict.txt";
+        let file = repo.path().join(path);
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.org"]).unwrap();
+        let commit = |content: &str| {
+            std::fs::write(&file, content).unwrap();
+            run(root, &["add", "-A"]).unwrap();
+            run(root, &["commit", "-m", content]).unwrap();
+        };
+        commit("base\n");
+        run(root, &["switch", "-c", "other"]).unwrap();
+        commit("other\n");
+        run(root, &["switch", "main"]).unwrap();
+        commit("main\n");
+        assert!(run(root, &["merge", "other"]).is_err());
+        assert!(guard_staging_conflicts(root, &["dir"]).is_err());
+        assert!(guard_staging_conflicts(root, &["dir/"]).is_err());
+        assert!(discard_file(root, path, false).is_err());
+        let patch = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-main\n+other\n");
+        assert!(apply_hunk(root, &patch, 0, false).is_err());
+        assert!(discard_hunk(root, &patch, 0).is_err());
+        assert!(stage_line(root, &patch, 4).is_err());
+        assert!(unstage_line(root, &patch, 4).is_err());
+        assert!(discard_line(root, &patch, 4).is_err());
+        let loaded = load_with_history(root, 10).unwrap();
+        assert!(loaded.has_conflicts());
+        assert!(!loaded.files.iter().any(File::is_staged));
+        assert!(!loaded.files.iter().any(File::is_unstaged));
+        assert!(run_operation_control(root, PendingOperation::Merge, "--continue").is_err());
+        assert!(run_operation_control(root, PendingOperation::Merge, "--evil").is_err());
+        let head = head_sha(root).unwrap();
+        assert!(run_history_action(root, &["revert", "--no-edit", &head]).is_err());
+        assert!(wip_patch(root).is_err());
+        resolve_conflict_side(root, path, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "other\n");
+        let resolved = load_with_history(root, 10).unwrap();
+        assert!(!resolved.has_conflicts());
+        assert!(resolved.files.iter().any(|f| f.path == path && f.is_staged()));
+        let patch_bytes = wip_patch(root).unwrap();
+        assert!(String::from_utf8_lossy(&patch_bytes).contains("+other"));
+    }
+
+    #[test]
+    fn resolve_conflict_side_handles_delete_modify_conflicts() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap();
+        let path = "deleted_side.txt";
+        let file = repo.path().join(path);
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.org"]).unwrap();
+        std::fs::write(&file, "base\n").unwrap();
+        run(root, &["add", "-A"]).unwrap();
+        run(root, &["commit", "-m", "base"]).unwrap();
+        run(root, &["switch", "-c", "other"]).unwrap();
+        run(root, &["rm", "--", path]).unwrap();
+        run(root, &["commit", "-m", "delete"]).unwrap();
+        run(root, &["switch", "main"]).unwrap();
+        std::fs::write(&file, "edited on main\n").unwrap();
+        run(root, &["add", "-A"]).unwrap();
+        run(root, &["commit", "-m", "edit"]).unwrap();
+        assert!(run(root, &["merge", "other"]).is_err());
+        resolve_conflict_side(root, path, true).unwrap();
+        assert!(!file.exists());
+        assert!(!load_with_history(root, 10).unwrap().has_conflicts());
+        assert_eq!(
+            remote_web_url("git@github.com:org/repo.git").as_deref(),
+            Some("https://github.com/org/repo")
+        );
+        assert_eq!(
+            remote_web_url("https://user@gitlab.example.com/team/app.git/").as_deref(),
+            Some("https://gitlab.example.com/team/app")
+        );
+        assert_eq!(remote_web_url("/local/bare/repo.git"), None);
+        assert_eq!(
+            branch_remote_url("git@github.com:org/repo.git", "refs/heads/main").as_deref(),
+            Some("https://github.com/org/repo/tree/main")
+        );
+        assert_eq!(
+            branch_remote_url("https://gitlab.com/org/repo.git", "feature/x").as_deref(),
+            Some("https://gitlab.com/org/repo/-/tree/feature/x")
+        );
+        std::fs::write(repo.path().join("note.txt"), "draft\n").unwrap();
+        run(root, &["stash", "push", "--include-untracked", "-m", "first line\nsecond line"]).unwrap();
+        let loaded_with_stash = load_with_history(root, 10).unwrap();
+        assert_eq!(loaded_with_stash.stashes.len(), 1);
+        assert!(loaded_with_stash.stashes[0].contains("first line"));
+        assert!(!loaded_with_stash.stashes[0].contains('\n'));
+    }
+
+    #[test]
+    fn protects_conflicts_and_handles_literal_search_paths() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap();
+        let path = "a:b\n[c]";
+        let file = repo.path().join(path);
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.org"]).unwrap();
+        let commit = |content: &str| {
+            std::fs::write(&file, content).unwrap();
+            run(root, &["add", "-A"]).unwrap();
+            run(root, &["commit", "-m", content]).unwrap();
+        };
+        commit("base");
+        run(root, &["switch", "-c", "other"]).unwrap();
+        commit("other");
+        run(root, &["switch", "main"]).unwrap();
+        commit("-main");
+        assert_eq!(grep_files(root, "-main").unwrap(), [(path.to_string(), 1, "-main".to_string())]);
+        assert!(run(root, &["merge", "other"]).is_err());
+        assert!(guard_staging_conflicts(root, &[]).is_err());
+        assert!(guard_staging_conflicts(root, &["."]).is_err());
+        assert!(guard_staging_conflicts(root, &[path]).is_err());
+        assert!(guard_staging_conflicts(root, &["unrelated"]).is_ok());
+        let mut edit = ConflictEdit::open(root, path.to_owned()).unwrap();
+        std::fs::write(repo.path().join(".gitattributes"), "* conflict-marker-size=10\n").unwrap();
+        for markers in ["<<<<<<<\nleft\n=======\nright\n>>>>>>>", "<<<<<<<<<< HEAD\nleft\n==========\nright\n>>>>>>>>>> other"] {
+            edit.text = markers.into();
+            assert_eq!(edit.save(root).unwrap_err(), "Conflict markers remain in the result");
+        }
+        edit.text = "resolved".into();
+        std::fs::write(&file, "changed elsewhere").unwrap();
+        assert!(edit.save(root).is_err());
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &file).unwrap();
+        assert!(edit.save(root).is_err());
+        assert!(ConflictEdit::open(root, path.to_owned()).is_err());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, &edit.original).unwrap();
+        edit.save(root).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "resolved");
+    }
+
+    #[test]
+    fn interrupted_operations_can_abort_skip_and_continue() {
+        for operation in [
+            PendingOperation::Rebase,
+            PendingOperation::CherryPick,
+            PendingOperation::Merge,
+            PendingOperation::Revert,
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "quiet-{}-{}",
+                operation.command(),
+                std::process::id()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let root = dir.to_str().unwrap();
+            let git = |args: &[&str]| run(root, args).unwrap();
+            let write_commit = |content: &str| {
+                std::fs::write(dir.join("example"), content).unwrap();
+                git(&["add", "example"]);
+                git(&["commit", "-m", content]);
+            };
+            git(&["init", "-b", "main"]);
+            git(&["config", "user.name", "Test Author"]);
+            git(&["config", "user.email", "test@example.invalid"]);
+            write_commit("base");
+            git(&["switch", "-c", "feature"]);
+            write_commit("feature");
+            git(&["switch", "main"]);
+            write_commit("main");
+            let target = match operation {
+                PendingOperation::Rebase => {
+                    git(&["switch", "feature"]);
+                    "main"
+                }
+                PendingOperation::CherryPick
+                | PendingOperation::Merge
+                | PendingOperation::Revert => "feature",
+            };
+            let original_head = git(&["rev-parse", "HEAD"]);
+            let start = || {
+                let args = [operation.command(), "--", target];
+                if operation == PendingOperation::Revert {
+                    run(root, &args)
+                } else {
+                    run_history_action(root, &args)
+                }
+            };
+            for flag in ["--abort", "--skip"]
+                .into_iter()
+                .filter(|flag| *flag != "--skip" || operation.can_skip())
+            {
+                assert!(start().is_err());
+                assert_eq!(load(root).unwrap().pending_operation, Some(operation));
+                assert!(run_history_action(root, &["merge", "--", target]).is_err());
+                let wrong = if operation == PendingOperation::Merge { PendingOperation::Rebase } else { PendingOperation::Merge };
+                assert!(run_operation_control(root, wrong, "--abort").is_err());
+                run_operation_control(root, operation, flag).unwrap();
+                assert!(load(root).unwrap().pending_operation.is_none());
+                let expected_head =
+                    if flag == "--skip" && matches!(operation, PendingOperation::Rebase) {
+                        git(&["rev-parse", "main"])
+                    } else {
+                        original_head.clone()
+                    };
+                assert_eq!(git(&["rev-parse", "HEAD"]), expected_head);
+                if flag == "--skip" && matches!(operation, PendingOperation::Rebase) {
+                    git(&["reset", "--hard", original_head.trim()]);
+                }
+            }
+            assert!(start().is_err());
+            let repo = load(root).unwrap();
+            assert_eq!(
+                repo.pending_operation.unwrap().command(),
+                operation.command()
+            );
+            assert!(repo.files.iter().any(File::is_conflicted));
+            std::fs::write(dir.join("example"), "resolved").unwrap();
+            git(&["add", "example"]);
+            assert!(!load(root).unwrap().files.iter().any(File::is_conflicted));
+            run_operation_control(root, operation, "--continue").unwrap();
+            assert!(load(root).unwrap().pending_operation.is_none());
+            assert_eq!(git(&["show", "HEAD:example"]), "resolved");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn history_actions_preserve_local_files_and_apply_the_selected_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let git = |args: &[&str]| run(root, args).unwrap();
+        let local = dir.path().join("local.cfg");
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        std::fs::write(dir.path().join(".gitignore"), "local.cfg\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-m", "base"]);
+        let base = head_sha(root).unwrap();
+        git(&["switch", "-c", "topic"]);
+        std::fs::write(&local, "committed").unwrap();
+        git(&["add", "-f", "local.cfg"]);
+        git(&["commit", "-m", "topic"]);
+        let topic = head_sha(root).unwrap();
+        git(&["switch", "main"]);
+        std::fs::write(&local, "local").unwrap();
+        for args in [
+            &["merge", "--ff-only", "--", "topic"][..],
+            &["merge", "--no-ff", "--no-edit", "--", "topic"][..],
+            &["cherry-pick", "--", "topic"][..],
+            &["rebase", "--no-autostash", "--no-update-refs", "--", "topic"][..],
+        ] {
+            assert!(run_history_action(root, args).is_err(), "{args:?}");
+            assert_eq!(std::fs::read_to_string(&local).unwrap(), "local");
+            assert_eq!(head_sha(root).as_deref(), Some(base.as_str()));
+        }
+
+        std::fs::remove_file(&local).unwrap();
+        run_history_action(root, &["cherry-pick", "--no-commit", "--", "topic"]).unwrap();
+        assert_eq!(head_sha(root).as_deref(), Some(base.as_str()));
+        assert_eq!(git(&["show", ":local.cfg"]), "committed");
+        git(&["reset", "--hard", "HEAD"]);
+
+        std::fs::write(dir.path().join(".gitignore"), "dirty").unwrap();
+        assert!(run_history_action(root, &["merge", "--no-ff", "--no-edit", "--", "topic"]).is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(), "dirty");
+        git(&["restore", ".gitignore"]);
+        run_history_action(root, &["merge", "--squash", "--", "topic"]).unwrap();
+        assert_eq!(head_sha(root).as_deref(), Some(base.as_str()));
+        assert_eq!(git(&["show", ":local.cfg"]), "committed");
+        git(&["reset", "--hard", "HEAD"]);
+
+        run_history_action(root, &["merge", "--ff-only", "--", "topic"]).unwrap();
+        assert_eq!(head_sha(root).as_deref(), Some(topic.as_str()));
+    }
+
+    #[test]
+    fn repository_roundtrip_and_file_states() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("checks/git-smoke");
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.to_str().unwrap();
+        run(p, &["init", "-b", "main"]).unwrap();
+        run(p, &["config", "user.name", "Test Author"]).unwrap();
+        run(p, &["config", "user.email", "test@example.invalid"]).unwrap();
+        std::fs::write(dir.join("a file.txt"), "first\n").unwrap();
+        let r = load(p).unwrap();
+        assert_eq!(r.branch, "main");
+        assert!(r.commits.is_empty());
+        assert!(!r.has_head);
+        assert_eq!(r.files[0].path, "a file.txt");
+        assert_eq!(r.files[0].index, '?');
+        std::fs::write(dir.join("untouched.txt"), "unchanged\n").unwrap();
+        run(p, &["add", "--all"]).unwrap();
+        assert_eq!(load(p).unwrap().files[0].index, 'A');
+        run(p, &["commit", "-m", "Initial subject\n\nDetailed body"]).unwrap();
+        let r = load(p).unwrap();
+        assert_eq!(r.commits.len(), 1);
+        assert!(r.has_head);
+        assert!(r.commits[0].parents.is_empty());
+        assert!(r.commits[0].body.contains("Detailed body"));
+        assert!(r.files.is_empty());
+        run(p, &["switch", "-c", "feature"]).unwrap();
+        std::fs::write(dir.join("a file.txt"), "changed\n").unwrap();
+        assert_eq!(load(p).unwrap().files[0].work, 'M');
+        run(p, &["add", "--all"]).unwrap();
+        run(p, &["reset", "--mixed", "HEAD"]).unwrap();
+        assert_eq!(load(p).unwrap().files[0].index, ' ');
+        run(p, &["add", "--all"]).unwrap();
+        std::fs::write(dir.join("a file.txt"), "worktree version\n").unwrap();
+        assert_eq!(show_file(p, "", "a file.txt").unwrap(), "changed\n");
+        run(p, &["commit", "-m", "Second subject"]).unwrap();
+        run(p, &["restore", "--", "a file.txt"]).unwrap();
+        assert_eq!(commit_paths(p, "HEAD", false).unwrap(), ["a file.txt"]);
+        assert_eq!(
+            commit_paths(p, "HEAD", true).unwrap(),
+            ["a file.txt", "untouched.txt"]
+        );
+        let r = load(p).unwrap();
+        assert_eq!(r.commits.len(), 2);
+        assert_eq!(r.commits[0].committer, "Test Author");
+        assert!(!r.commits[0].committed_date.is_empty());
+        let (first_page, has_more) = super::history(p, 1).unwrap();
+        assert_eq!(first_page.len(), 1);
+        assert!(has_more);
+        assert_eq!(first_page[0].id, r.commits[0].id);
+        let (full_page, has_more) = super::history(p, 2).unwrap();
+        assert_eq!(full_page.len(), 2);
+        assert!(!has_more);
+        assert_eq!(r.commits[0].parents, vec![r.commits[1].id.clone()]);
+        assert_eq!(r.branch, "feature");
+        assert!(run(p, &["diff", "HEAD~1", "HEAD", "--", "a file.txt"])
+            .unwrap()
+            .contains("+changed"));
+        run(p, &["mv", "a file.txt", "renamed.txt"]).unwrap();
+        run(p, &["commit", "-m", "Rename file"]).unwrap();
+        let history = file_history(p, "HEAD", "renamed.txt").unwrap();
+        assert!(history.contains("Rename file"));
+        assert!(history.contains("Initial subject"));
+        assert!(!file_history(p, "HEAD~1", "a file.txt")
+            .unwrap()
+            .contains("Rename file"));
+        assert!(file_blame(p, "HEAD", "renamed.txt")
+            .unwrap()
+            .contains("Test Author"));
+        assert!(file_blame(p, "HEAD~1", "a file.txt")
+            .unwrap()
+            .contains("changed"));
+        run(p, &["mv", "renamed.txt", "a file.txt"]).unwrap();
+        let r = load(p).unwrap();
+        assert_eq!(r.files.len(), 2);
+        assert_eq!(r.files[0].path, "a file.txt");
+        assert_eq!(r.files[0].index, 'A');
+        assert_eq!(r.files[1].path, "renamed.txt");
+        assert_eq!(r.files[1].index, 'D');
+        assert!(run(p, &["switch", "nonexistent-branch"]).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
