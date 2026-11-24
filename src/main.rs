@@ -1240,21 +1240,25 @@ struct App {
     gitlab_mrs_filter: &'static str,
     gitlab_mrs_bg_rx: Option<mpsc::Receiver<(String, Result<Vec<gitlab::GitLabMergeRequest>, String>)>>,
     gitlab_mr_viewer: Option<GitLabMrViewerState>,
-    gitlab_mr_detail_rx: Option<mpsc::Receiver<(u64, Result<gitlab::GitLabMrDetail, String>)>>,
+    gitlab_mr_detail_rx: Option<mpsc::Receiver<(u64, u64, Result<gitlab::GitLabMrDetail, String>)>>,
     gitlab_pipelines_by_sha: HashMap<String, gitlab::GitLabPipeline>,
     gitlab_pipelines_bg_rx:
         Option<mpsc::Receiver<(String, Result<Vec<gitlab::GitLabPipeline>, String>)>>,
     gitlab_pipeline_viewer: Option<GitLabPipelineViewerState>,
-    gitlab_pipeline_jobs_rx: Option<mpsc::Receiver<(u64, Result<Vec<gitlab::GitLabJob>, String>)>>,
-    gitlab_job_log_rx: Option<mpsc::Receiver<(u64, Result<String, String>)>>,
+    gitlab_pipeline_jobs_rx:
+        Option<mpsc::Receiver<(u64, u64, Result<Vec<gitlab::GitLabJob>, String>)>>,
+    gitlab_job_log_rx: Option<mpsc::Receiver<(u64, u64, Result<String, String>)>>,
     gitlab_issues: Vec<gitlab::GitLabIssue>,
     gitlab_issues_loading: bool,
     gitlab_issues_error: Option<String>,
     gitlab_issues_open: bool,
     gitlab_issues_filter: &'static str,
-    gitlab_issues_bg_rx: Option<mpsc::Receiver<(String, Result<Vec<gitlab::GitLabIssue>, String>)>>,
+    gitlab_issues_bg_rx: Option<
+        mpsc::Receiver<(String, &'static str, Result<Vec<gitlab::GitLabIssue>, String>)>,
+    >,
     gitlab_issue_viewer: Option<GitLabIssueViewerState>,
-    gitlab_issue_detail_rx: Option<mpsc::Receiver<(u64, Result<gitlab::GitLabIssueDetail, String>)>>,
+    gitlab_issue_detail_rx:
+        Option<mpsc::Receiver<(u64, u64, Result<gitlab::GitLabIssueDetail, String>)>>,
     repo_mgmt_tab: &'static str,
     gitlab_browse_projects: Vec<gitlab::GitLabProject>,
     gitlab_browse_loading: bool,
@@ -3186,20 +3190,26 @@ impl App {
         }
         if let Some(rx) = self.gitlab_mr_detail_rx.as_ref() {
             match rx.try_recv() {
-                Ok((iid, res)) => {
+                Ok((proj_id, iid, res)) => {
                     self.gitlab_mr_detail_rx = None;
                     gitlab_changed = true;
-                    if let Some(viewer) = self.gitlab_mr_viewer.as_mut() {
-                        if viewer.mr.iid == iid {
-                            viewer.loading = false;
-                            match res {
-                                Ok(detail) => {
-                                    viewer.mr = detail.mr.clone();
-                                    viewer.detail = Some(detail);
-                                    viewer.error = None;
-                                }
-                                Err(err) => {
-                                    viewer.error = Some(err);
+                    let active_proj = match &self.gitlab_repo_state {
+                        gitlab::GitLabRepoState::Connected { project, .. } => Some(project.id),
+                        _ => None,
+                    };
+                    if active_proj == Some(proj_id) {
+                        if let Some(viewer) = self.gitlab_mr_viewer.as_mut() {
+                            if viewer.mr.iid == iid {
+                                viewer.loading = false;
+                                match res {
+                                    Ok(detail) => {
+                                        viewer.mr = detail.mr.clone();
+                                        viewer.detail = Some(detail);
+                                        viewer.error = None;
+                                    }
+                                    Err(err) => {
+                                        viewer.error = Some(err);
+                                    }
                                 }
                             }
                         }
@@ -3240,19 +3250,25 @@ impl App {
         }
         if let Some(rx) = self.gitlab_pipeline_jobs_rx.as_ref() {
             match rx.try_recv() {
-                Ok((pipeline_id, res)) => {
+                Ok((proj_id, pipeline_id, res)) => {
                     self.gitlab_pipeline_jobs_rx = None;
                     gitlab_changed = true;
-                    if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
-                        if viewer.pipeline.id == pipeline_id {
-                            viewer.loading_jobs = false;
-                            match res {
-                                Ok(jobs) => {
-                                    viewer.jobs = jobs;
-                                    viewer.jobs_error = None;
-                                }
-                                Err(err) => {
-                                    viewer.jobs_error = Some(err);
+                    let active_proj = match &self.gitlab_repo_state {
+                        gitlab::GitLabRepoState::Connected { project, .. } => Some(project.id),
+                        _ => None,
+                    };
+                    if active_proj == Some(proj_id) {
+                        if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
+                            if viewer.pipeline.id == pipeline_id {
+                                viewer.loading_jobs = false;
+                                match res {
+                                    Ok(jobs) => {
+                                        viewer.jobs = jobs;
+                                        viewer.jobs_error = None;
+                                    }
+                                    Err(err) => {
+                                        viewer.jobs_error = Some(err);
+                                    }
                                 }
                             }
                         }
@@ -3269,19 +3285,25 @@ impl App {
         }
         if let Some(rx) = self.gitlab_job_log_rx.as_ref() {
             match rx.try_recv() {
-                Ok((job_id, res)) => {
+                Ok((proj_id, job_id, res)) => {
                     self.gitlab_job_log_rx = None;
                     gitlab_changed = true;
-                    if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
-                        if viewer.selected_job.as_ref().map(|j| j.id) == Some(job_id) {
-                            viewer.loading_log = false;
-                            match res {
-                                Ok(log) => {
-                                    viewer.log_text = Some(log);
-                                    viewer.log_error = None;
-                                }
-                                Err(err) => {
-                                    viewer.log_error = Some(err);
+                    let active_proj = match &self.gitlab_repo_state {
+                        gitlab::GitLabRepoState::Connected { project, .. } => Some(project.id),
+                        _ => None,
+                    };
+                    if active_proj == Some(proj_id) {
+                        if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
+                            if viewer.selected_job.as_ref().map(|j| j.id) == Some(job_id) {
+                                viewer.loading_log = false;
+                                match res {
+                                    Ok(log) => {
+                                        viewer.log_text = Some(log);
+                                        viewer.log_error = None;
+                                    }
+                                    Err(err) => {
+                                        viewer.log_error = Some(err);
+                                    }
                                 }
                             }
                         }
@@ -3298,11 +3320,16 @@ impl App {
         }
         if let Some(rx) = self.gitlab_issues_bg_rx.as_ref() {
             match rx.try_recv() {
-                Ok((root, res)) => {
+                Ok((root, state, res)) => {
                     self.gitlab_issues_bg_rx = None;
                     self.gitlab_issues_loading = false;
                     gitlab_changed = true;
-                    if root == self.repo.root {
+                    let expected_state = if self.gitlab_issues_filter == "Closed" {
+                        "closed"
+                    } else {
+                        "opened"
+                    };
+                    if root == self.repo.root && state == expected_state {
                         match res {
                             Ok(issues) => {
                                 self.gitlab_issues = issues;
@@ -3323,20 +3350,26 @@ impl App {
         }
         if let Some(rx) = self.gitlab_issue_detail_rx.as_ref() {
             match rx.try_recv() {
-                Ok((iid, res)) => {
+                Ok((proj_id, iid, res)) => {
                     self.gitlab_issue_detail_rx = None;
                     gitlab_changed = true;
-                    if let Some(viewer) = self.gitlab_issue_viewer.as_mut() {
-                        if viewer.issue.iid == iid {
-                            viewer.loading = false;
-                            match res {
-                                Ok(detail) => {
-                                    viewer.issue = detail.issue.clone();
-                                    viewer.detail = Some(detail);
-                                    viewer.error = None;
-                                }
-                                Err(err) => {
-                                    viewer.error = Some(err);
+                    let active_proj = match &self.gitlab_repo_state {
+                        gitlab::GitLabRepoState::Connected { project, .. } => Some(project.id),
+                        _ => None,
+                    };
+                    if active_proj == Some(proj_id) {
+                        if let Some(viewer) = self.gitlab_issue_viewer.as_mut() {
+                            if viewer.issue.iid == iid {
+                                viewer.loading = false;
+                                match res {
+                                    Ok(detail) => {
+                                        viewer.issue = detail.issue.clone();
+                                        viewer.detail = Some(detail);
+                                        viewer.error = None;
+                                    }
+                                    Err(err) => {
+                                        viewer.error = Some(err);
+                                    }
                                 }
                             }
                         }
@@ -4744,7 +4777,29 @@ impl App {
         self.gitlab_has_saved_token = matches!(gitlab::load_token_keychain(&server_url), Ok(Some(_)));
     }
 
+    fn clear_gitlab_repo_runtime(&mut self) {
+        self.gitlab_bg_rx = None;
+        self.gitlab_mrs.clear();
+        self.gitlab_mrs_loading = false;
+        self.gitlab_mrs_error = None;
+        self.gitlab_mrs_bg_rx = None;
+        self.gitlab_mr_viewer = None;
+        self.gitlab_mr_detail_rx = None;
+        self.gitlab_pipelines_by_sha.clear();
+        self.gitlab_pipelines_bg_rx = None;
+        self.gitlab_pipeline_viewer = None;
+        self.gitlab_pipeline_jobs_rx = None;
+        self.gitlab_job_log_rx = None;
+        self.gitlab_issues.clear();
+        self.gitlab_issues_loading = false;
+        self.gitlab_issues_error = None;
+        self.gitlab_issues_bg_rx = None;
+        self.gitlab_issue_viewer = None;
+        self.gitlab_issue_detail_rx = None;
+    }
+
     pub(crate) fn save_gitlab_token(&mut self) {
+        let prev_url = self.session.preferences.gitlab.server_url.clone();
         let server_url = match gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url) {
             Ok(url) => url,
             Err(err) => {
@@ -4755,6 +4810,7 @@ impl App {
             }
         };
         self.session.preferences.gitlab.server_url = server_url.clone();
+        let url_changed = !prev_url.eq_ignore_ascii_case(&server_url);
         let token = self.gitlab_token_input.trim().to_string();
         if token.is_empty() {
             let has_existing = matches!(gitlab::load_token_keychain(&server_url), Ok(Some(_)));
@@ -4762,6 +4818,13 @@ impl App {
                 self.gitlab_has_saved_token = true;
                 self.gitlab_keychain_checked_url = server_url;
                 self.session.preferences.gitlab.enabled = true;
+                if url_changed {
+                    self.session.preferences.gitlab.connected_username = None;
+                    self.session.preferences.gitlab.connected_name = None;
+                }
+                self.gitlab_cache.clear();
+                self.gitlab_browse_loaded = false;
+                self.gitlab_browse_projects.clear();
                 self.gitlab_test_status = Some((true, "GitLab settings saved".into()));
                 self.notice = "GitLab settings saved".into();
                 self.error = false;
@@ -4780,6 +4843,13 @@ impl App {
                 self.gitlab_has_saved_token = true;
                 self.gitlab_keychain_checked_url = server_url;
                 self.session.preferences.gitlab.enabled = true;
+                if url_changed {
+                    self.session.preferences.gitlab.connected_username = None;
+                    self.session.preferences.gitlab.connected_name = None;
+                }
+                self.gitlab_cache.clear();
+                self.gitlab_browse_loaded = false;
+                self.gitlab_browse_projects.clear();
                 self.gitlab_test_status = Some((
                     true,
                     "Saved GitLab settings (token stored securely in macOS Keychain)".into(),
@@ -4934,19 +5004,20 @@ impl App {
         if !self.real() {
             self.gitlab_repo_checked_root.clear();
             self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
-            self.gitlab_bg_rx = None;
+            self.clear_gitlab_repo_runtime();
             return;
         }
         self.gitlab_repo_checked_root = self.repo.root.clone();
         if !self.session.preferences.gitlab.enabled {
             self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
-            self.gitlab_bg_rx = None;
+            self.clear_gitlab_repo_runtime();
             return;
         }
         let server_url = match gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url) {
             Ok(url) => url,
             Err(_) => {
                 self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
+                self.clear_gitlab_repo_runtime();
                 return;
             }
         };
@@ -4963,7 +5034,7 @@ impl App {
         }
         let Some(matched) = gitlab::detect_matching_remote(&remotes, &server_url) else {
             self.gitlab_repo_state = gitlab::GitLabRepoState::NoMatchingRemote;
-            self.gitlab_bg_rx = None;
+            self.clear_gitlab_repo_runtime();
             return;
         };
 
@@ -4972,11 +5043,11 @@ impl App {
                 self.gitlab_cache
                     .get(&server_url, &matched.project_path, gitlab::PROJECT_CACHE_TTL)
             {
+                self.clear_gitlab_repo_runtime();
                 self.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
                     remote: matched,
                     project: cached,
                 };
-                self.gitlab_bg_rx = None;
                 self.fetch_gitlab_merge_requests();
                 self.fetch_gitlab_pipelines();
                 self.fetch_gitlab_issues();
@@ -4993,9 +5064,11 @@ impl App {
             Ok(None) => {
                 self.gitlab_has_saved_token = false;
                 self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
+                self.clear_gitlab_repo_runtime();
                 return;
             }
             Err(err) => {
+                self.clear_gitlab_repo_runtime();
                 self.gitlab_repo_state = gitlab::GitLabRepoState::Error {
                     remote: matched,
                     message: err,
@@ -5006,17 +5079,10 @@ impl App {
 
         let root = self.repo.root.clone();
         let remote_for_bg = matched.clone();
+        self.clear_gitlab_repo_runtime();
         self.gitlab_repo_state = gitlab::GitLabRepoState::Detecting(matched);
         let (tx, rx) = mpsc::channel();
         self.gitlab_bg_rx = Some(rx);
-        self.gitlab_mrs.clear();
-        self.gitlab_mrs_error = None;
-        self.gitlab_mr_viewer = None;
-        self.gitlab_pipelines_by_sha.clear();
-        self.gitlab_pipeline_viewer = None;
-        self.gitlab_issues.clear();
-        self.gitlab_issues_error = None;
-        self.gitlab_issue_viewer = None;
         std::thread::spawn(move || {
             let res = gitlab::fetch_project(&server_url, &token, &remote_for_bg.project_path);
             let _ = tx.send((root, remote_for_bg, res));
@@ -5053,6 +5119,8 @@ impl App {
             _ => return,
         };
         let iid = mr.iid;
+        self.gitlab_pipeline_viewer = None;
+        self.gitlab_issue_viewer = None;
         self.gitlab_mr_viewer = Some(GitLabMrViewerState {
             mr,
             loading: true,
@@ -5080,7 +5148,7 @@ impl App {
         self.gitlab_mr_detail_rx = Some(rx);
         std::thread::spawn(move || {
             let res = gitlab::fetch_merge_request_detail(&server_url, &token, project_id, iid);
-            let _ = tx.send((iid, res));
+            let _ = tx.send((project_id, iid, res));
         });
     }
 
@@ -5113,6 +5181,7 @@ impl App {
         };
         let pipeline_id = pipeline.id;
         self.gitlab_mr_viewer = None;
+        self.gitlab_issue_viewer = None;
         self.gitlab_pipeline_viewer = Some(GitLabPipelineViewerState {
             pipeline,
             loading_jobs: true,
@@ -5143,7 +5212,7 @@ impl App {
         self.gitlab_pipeline_jobs_rx = Some(rx);
         std::thread::spawn(move || {
             let res = gitlab::fetch_pipeline_jobs(&server_url, &token, project_id, pipeline_id);
-            let _ = tx.send((pipeline_id, res));
+            let _ = tx.send((project_id, pipeline_id, res));
         });
     }
 
@@ -5181,7 +5250,7 @@ impl App {
         self.gitlab_job_log_rx = Some(rx);
         std::thread::spawn(move || {
             let res = gitlab::fetch_job_trace(&server_url, &token, project_id, job_id);
-            let _ = tx.send((job_id, res));
+            let _ = tx.send((project_id, job_id, res));
         });
     }
 
@@ -5210,7 +5279,7 @@ impl App {
         self.gitlab_issues_bg_rx = Some(rx);
         std::thread::spawn(move || {
             let res = gitlab::fetch_issues(&server_url, &token, project_id, state);
-            let _ = tx.send((root, res));
+            let _ = tx.send((root, state, res));
         });
     }
 
@@ -5248,7 +5317,7 @@ impl App {
         self.gitlab_issue_detail_rx = Some(rx);
         std::thread::spawn(move || {
             let res = gitlab::fetch_issue_detail(&server_url, &token, project_id, iid);
-            let _ = tx.send((iid, res));
+            let _ = tx.send((project_id, iid, res));
         });
     }
 

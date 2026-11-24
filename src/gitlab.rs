@@ -666,24 +666,61 @@ pub fn parse_git_remote_v_lines(lines: &[String]) -> Vec<(String, String)> {
     fetch_entries
 }
 
+/// Open a GitLab web URL in the default browser after validating it uses `http://` or `https://`.
+pub fn open_web_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Refused to open invalid web URL".into());
+    }
+    Command::new("open")
+        .args(["--", trimmed])
+        .spawn()
+        .map_err(|e| format!("Failed to open browser: {e}"))?;
+    Ok(())
+}
+
+/// Extract any relative base path from a normalized server URL (e.g. `https://host/gitlab` -> `Some("gitlab")`).
+fn server_base_path(normalized_server_url: &str) -> Option<&str> {
+    let rest = normalized_server_url
+        .strip_prefix("https://")
+        .or_else(|| normalized_server_url.strip_prefix("http://"))?;
+    let (_, path) = rest.split_once('/')?;
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 /// Find the best local Git remote that points to the configured GitLab server.
 /// Matches across schemes (e.g. SSH remote with HTTP or HTTPS GitLab server URL),
-/// resolves `~/.ssh/config` `HostName` aliases, and prefers `origin` when multiple remotes match.
+/// strips any relative server base path (e.g. `/gitlab`), resolves `~/.ssh/config`
+/// `HostName` aliases, and prefers `origin` when multiple remotes match.
 pub fn detect_matching_remote(
     remotes: &[(String, String)],
     server_url: &str,
 ) -> Option<DetectedRemote> {
     let normalized = normalize_server_url(server_url).ok()?;
     let target_host = extract_host(&normalized)?;
+    let base_path = server_base_path(&normalized);
     let mut fallback: Option<DetectedRemote> = None;
 
     for (name, url) in remotes {
-        if let Some((host, project_path)) = parse_remote_host_and_path(url) {
+        if let Some((host, mut project_path)) = parse_remote_host_and_path(url) {
             let matches_host = host == target_host
                 || resolve_ssh_hostname(&host)
                     .map(|resolved| resolved == target_host)
                     .unwrap_or(false);
             if matches_host {
+                if let Some(bp) = base_path {
+                    let prefix = format!("{bp}/");
+                    if project_path.len() > prefix.len()
+                        && project_path[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                    {
+                        project_path = project_path[prefix.len()..].to_string();
+                    }
+                }
                 let matched = DetectedRemote {
                     remote_name: name.clone(),
                     remote_url: url.clone(),
@@ -866,7 +903,11 @@ pub fn delete_token_keychain(_server_url: &str) -> Result<(), String> {
 
 /// Strictly read-only HTTP GET helper using `curl -K -` so the token never appears in `ps`.
 fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String> {
-    let token = token.trim();
+    let token: String = token
+        .trim()
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n')
+        .collect();
     if token.is_empty() {
         return Err("No GitLab Personal Access Token configured".into());
     }
@@ -919,6 +960,9 @@ fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String
     let status: u16 = status_str.parse().unwrap_or(0);
     match status {
         200..=299 => Ok(body.to_string()),
+        301 | 302 | 307 | 308 => Err(format!(
+            "GitLab redirected the request (HTTP {status}). Check whether your Server URL should use https:// or a different base path."
+        )),
         401 => Err("GitLab rejected the token (401 Unauthorized). Check that your Personal Access Token is valid and not expired.".into()),
         403 => Err("GitLab denied access (403 Forbidden). Make sure your token has the `read_api` scope.".into()),
         404 => Err("GitLab project or endpoint not found (404). Verify the server URL and project access.".into()),
@@ -1287,6 +1331,14 @@ mod tests {
         let matched_v = detect_matching_remote(&parsed, "https://gitlab.example.com").unwrap();
         assert_eq!(matched_v.remote_name, "origin");
         assert_eq!(matched_v.project_path, "team/sub/app");
+
+        let sub_path_remotes = vec![(
+            "origin".into(),
+            "https://corp.example.com/gitlab/team/app.git".into(),
+        )];
+        let matched_sub =
+            detect_matching_remote(&sub_path_remotes, "https://corp.example.com/gitlab").unwrap();
+        assert_eq!(matched_sub.project_path, "team/app");
     }
 
     #[test]

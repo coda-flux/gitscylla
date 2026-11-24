@@ -1058,11 +1058,16 @@ impl App {
                             .when(!web_url.is_empty(), |r| {
                                 r.child(outlined(
                                     simple("mr-open-browser", "Open in Browser", cx, move |app| {
-                                        let _ = std::process::Command::new("open")
-                                            .arg(&web_url)
-                                            .spawn();
-                                        app.notice = "Opened Merge Request in browser".into();
-                                        app.error = false;
+                                        match gitlab::open_web_url(&web_url) {
+                                            Ok(()) => {
+                                                app.notice = "Opened Merge Request in browser".into();
+                                                app.error = false;
+                                            }
+                                            Err(err) => {
+                                                app.notice = err;
+                                                app.error = true;
+                                            }
+                                        }
                                     }),
                                     false,
                                 ))
@@ -1281,8 +1286,10 @@ impl App {
                             } else {
                                 ch.old_path.clone()
                             };
+                            let total_diff_lines = ch.diff.lines().count();
                             let diff_lines: Vec<String> =
                                 ch.diff.lines().take(200).map(str::to_string).collect();
+                            let diff_truncated = total_diff_lines > 200;
                             column()
                                 .rounded_md()
                                 .bg(rgb(0x1c1e24))
@@ -1329,7 +1336,19 @@ impl App {
                                                 row_el = row_el.bg(rgb(bg_col));
                                             }
                                             row_el.child(line)
-                                        })),
+                                        }))
+                                        .when(diff_truncated, |col| {
+                                            col.child(
+                                                label(
+                                                    format!(
+                                                        "… diff truncated (showing first 200 of {total_diff_lines} lines — open in browser for full diff)"
+                                                    ),
+                                                    MUTED,
+                                                )
+                                                .pt_1()
+                                                .text_size(px(10.5)),
+                                            )
+                                        }),
                                 )
                         }))
                     }),
@@ -1410,11 +1429,16 @@ impl App {
                                         "Open in Browser",
                                         cx,
                                         move |app| {
-                                            let _ = std::process::Command::new("open")
-                                                .arg(&web_url)
-                                                .spawn();
-                                            app.notice = "Opened pipeline in browser".into();
-                                            app.error = false;
+                                            match gitlab::open_web_url(&web_url) {
+                                                Ok(()) => {
+                                                    app.notice = "Opened pipeline in browser".into();
+                                                    app.error = false;
+                                                }
+                                                Err(err) => {
+                                                    app.notice = err;
+                                                    app.error = true;
+                                                }
+                                            }
                                         },
                                     ),
                                     false,
@@ -1564,11 +1588,16 @@ impl App {
                                                 "Open Job in Browser",
                                                 cx,
                                                 move |app| {
-                                                    let _ = std::process::Command::new("open")
-                                                        .arg(&selected_job_url)
-                                                        .spawn();
-                                                    app.notice = "Opened job in browser".into();
-                                                    app.error = false;
+                                                    match gitlab::open_web_url(&selected_job_url) {
+                                                        Ok(()) => {
+                                                            app.notice = "Opened job in browser".into();
+                                                            app.error = false;
+                                                        }
+                                                        Err(err) => {
+                                                            app.notice = err;
+                                                            app.error = true;
+                                                        }
+                                                    }
                                                 },
                                             )
                                             .text_size(px(11.)),
@@ -1597,6 +1626,7 @@ impl App {
                                         label(err.clone(), 0xe88b8b).into_any_element()
                                     } else {
                                         let text = viewer.log_text.as_deref().unwrap_or("");
+                                        let total_log_lines = text.lines().count();
                                         let lines: Vec<String> = text
                                             .lines()
                                             .rev()
@@ -1611,6 +1641,18 @@ impl App {
                                         } else {
                                             column()
                                                 .gap(px(1.))
+                                                .when(total_log_lines > 400, |col| {
+                                                    col.child(
+                                                        label(
+                                                            format!(
+                                                                "Showing last 400 of {total_log_lines} lines (open job in browser for full log)"
+                                                            ),
+                                                            MUTED,
+                                                        )
+                                                        .pb_1()
+                                                        .text_size(px(10.5)),
+                                                    )
+                                                })
                                                 .children(lines.into_iter().map(|line| {
                                                     gpui::div()
                                                         .text_color(rgb(TEXT))
@@ -1708,11 +1750,16 @@ impl App {
                                         "Open in Browser",
                                         cx,
                                         move |app| {
-                                            let _ = std::process::Command::new("open")
-                                                .arg(&web_url)
-                                                .spawn();
-                                            app.notice = "Opened GitLab issue in browser".into();
-                                            app.error = false;
+                                            match gitlab::open_web_url(&web_url) {
+                                                Ok(()) => {
+                                                    app.notice = "Opened GitLab issue in browser".into();
+                                                    app.error = false;
+                                                }
+                                                Err(err) => {
+                                                    app.notice = err;
+                                                    app.error = true;
+                                                }
+                                            }
                                         },
                                     ),
                                     false,

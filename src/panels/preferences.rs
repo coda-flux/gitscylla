@@ -340,11 +340,16 @@ impl App {
                                                             "Open in Browser",
                                                             cx,
                                                             move |app| {
-                                                                let _ = std::process::Command::new("open")
-                                                                    .arg(&web_url)
-                                                                    .spawn();
-                                                                app.notice = "Opened GitLab project in browser".into();
-                                                                app.error = false;
+                                                                match gitlab::open_web_url(&web_url) {
+                                                                    Ok(()) => {
+                                                                        app.notice = "Opened GitLab project in browser".into();
+                                                                        app.error = false;
+                                                                    }
+                                                                    Err(err) => {
+                                                                        app.notice = err;
+                                                                        app.error = true;
+                                                                    }
+                                                                }
                                                             },
                                                         )
                                                         .text_size(px(11.)),
