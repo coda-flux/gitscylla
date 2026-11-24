@@ -1594,12 +1594,23 @@ impl App {
                                                 .text_size(px(10.5)),
                                             )
                                             .child(
-                                                simple("gitlab-mrs-refresh", "↻", cx, |app| {
-                                                    app.fetch_gitlab_merge_requests();
-                                                })
-                                                .px_1()
-                                                .text_size(px(11.))
-                                                .text_color(rgb(MUTED)),
+                                                div()
+                                                    .id("gitlab-mrs-refresh")
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|st| st.bg(rgb(0x343c4b)).text_color(rgb(TEXT)))
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(MUTED))
+                                                    .child("↻")
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Left,
+                                                        cx.listener(|app, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            app.fetch_gitlab_merge_requests();
+                                                            cx.notify();
+                                                        }),
+                                                    ),
                                             ),
                                     )
                                     .when(self.gitlab_mrs_open, |sec| {
@@ -1825,12 +1836,23 @@ impl App {
                                                 .text_size(px(10.5)),
                                             )
                                             .child(
-                                                simple("gitlab-issues-refresh", "↻", cx, |app| {
-                                                    app.fetch_gitlab_issues();
-                                                })
-                                                .px_1()
-                                                .text_size(px(11.))
-                                                .text_color(rgb(MUTED)),
+                                                div()
+                                                    .id("gitlab-issues-refresh")
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .hover(|st| st.bg(rgb(0x343c4b)).text_color(rgb(TEXT)))
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(MUTED))
+                                                    .child("↻")
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Left,
+                                                        cx.listener(|app, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            app.fetch_gitlab_issues();
+                                                            cx.notify();
+                                                        }),
+                                                    ),
                                             ),
                                     )
                                     .when(self.gitlab_issues_open, |sec| {

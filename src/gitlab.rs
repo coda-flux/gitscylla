@@ -34,6 +34,15 @@ pub struct GitLabConfig {
     pub connected_username: Option<String>,
     #[serde(default)]
     pub connected_name: Option<String>,
+    /// Auto-refresh interval in seconds for CI/CD pipelines (`0` = manual only).
+    #[serde(default)]
+    pub pipeline_poll_secs: u64,
+    /// Auto-refresh interval in seconds for Merge Requests (`0` = manual only).
+    #[serde(default)]
+    pub mr_poll_secs: u64,
+    /// Auto-refresh interval in seconds for Issues (`0` = manual only).
+    #[serde(default)]
+    pub issue_poll_secs: u64,
 }
 
 impl Default for GitLabConfig {
@@ -43,6 +52,9 @@ impl Default for GitLabConfig {
             server_url: default_server_url(),
             connected_username: None,
             connected_name: None,
+            pipeline_poll_secs: 0,
+            mr_poll_secs: 0,
+            issue_poll_secs: 0,
         }
     }
 }
@@ -1649,5 +1661,23 @@ mod tests {
         assert!(ctx.contains("Prevents duplicate requests."));
         assert!(patch.contains("diff --git a/src/app.rs b/src/app.rs"));
         assert!(patch.contains("+fn guard() {}"));
+    }
+
+    #[test]
+    fn gitlab_config_polling_intervals_default_off_and_roundtrip() {
+        let legacy: GitLabConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(legacy.pipeline_poll_secs, 0);
+        assert_eq!(legacy.mr_poll_secs, 0);
+        assert_eq!(legacy.issue_poll_secs, 0);
+
+        let custom = GitLabConfig {
+            pipeline_poll_secs: 30,
+            mr_poll_secs: 60,
+            issue_poll_secs: 300,
+            ..GitLabConfig::default()
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: GitLabConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, custom);
     }
 }

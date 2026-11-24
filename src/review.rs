@@ -1,14 +1,29 @@
 use crate::workspace::{column, label, row, BACKGROUND, BORDER, MUTED, PANEL, TEAL, TEXT};
 use gpui::{
     div, point, prelude::*, px, rgb, size, App, Bounds, ClipboardItem, Context, FocusHandle,
-    FontStyle, FontWeight, HighlightStyle, KeyDownEvent, ScrollHandle, StrikethroughStyle,
-    StyledText, TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowOptions,
+    FontStyle, FontWeight, HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, ScrollHandle, StrikethroughStyle, StyledText, TextLayout,
+    TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowOptions,
 };
-use std::ops::Range;
+use std::{cell::RefCell, ops::Range, rc::Rc};
+
+struct SegmentLayout {
+    text: String,
+    layout: TextLayout,
+    separator: &'static str,
+}
+
+struct SelectionRenderCtx {
+    selection: Option<((usize, usize), (usize, usize))>,
+    segments: Rc<RefCell<Vec<SegmentLayout>>>,
+}
 
 struct Review {
     content: ReviewContent,
     focus: FocusHandle,
+    selection: Option<((usize, usize), (usize, usize))>,
+    dragging: bool,
+    segments: Rc<RefCell<Vec<SegmentLayout>>>,
 }
 
 struct ReviewContent {
@@ -38,6 +53,8 @@ pub(crate) fn show(title: &str, text: &str, cx: &mut App) -> gpui::Result<()> {
     {
         return handle.update(cx, |review, window, cx| {
             review.content.replace_text(text);
+            review.selection = None;
+            review.dragging = false;
             window.set_window_title(title);
             window.activate_window();
             cx.notify();
@@ -71,6 +88,9 @@ pub(crate) fn show(title: &str, text: &str, cx: &mut App) -> gpui::Result<()> {
                 Review {
                     content: ReviewContent::new(text),
                     focus,
+                    selection: None,
+                    dragging: false,
+                    segments: Rc::new(RefCell::new(Vec::new())),
                 }
             })
         },
@@ -621,9 +641,186 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
     (plain, highlights)
 }
 
-fn styled_markdown_text(input: &str) -> StyledText {
-    let (plain, highlights) = parse_inline_markdown(input);
-    StyledText::new(plain).with_highlights(highlights)
+fn apply_selection_highlight(
+    base: Vec<(Range<usize>, HighlightStyle)>,
+    sel: Range<usize>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if sel.start >= sel.end {
+        return base;
+    }
+    let sel_bg = Some(rgb(0x2d5a88).into());
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(base.len() + 2);
+    let mut cursor = sel.start;
+
+    for (range, style) in base {
+        if range.end <= sel.start || range.start >= sel.end {
+            if range.start >= sel.end && cursor < sel.end {
+                out.push((
+                    cursor..sel.end,
+                    HighlightStyle {
+                        background_color: sel_bg,
+                        ..Default::default()
+                    },
+                ));
+                cursor = sel.end;
+            }
+            out.push((range, style));
+            continue;
+        }
+        if range.start < sel.start {
+            out.push((range.start..sel.start, style));
+        }
+        let ov_start = range.start.max(sel.start);
+        let ov_end = range.end.min(sel.end);
+        if cursor < ov_start {
+            out.push((
+                cursor..ov_start,
+                HighlightStyle {
+                    background_color: sel_bg,
+                    ..Default::default()
+                },
+            ));
+        }
+        if ov_start < ov_end {
+            let mut merged = style;
+            merged.background_color = sel_bg;
+            out.push((ov_start..ov_end, merged));
+            cursor = ov_end;
+        }
+        if range.end > sel.end {
+            out.push((sel.end..range.end, style));
+        }
+    }
+    if cursor < sel.end {
+        out.push((
+            cursor..sel.end,
+            HighlightStyle {
+                background_color: sel_bg,
+                ..Default::default()
+            },
+        ));
+    }
+    out.sort_by_key(|(r, _)| r.start);
+    out
+}
+
+fn segment_selection_range(
+    selection: Option<((usize, usize), (usize, usize))>,
+    seg_id: usize,
+    len: usize,
+) -> Option<Range<usize>> {
+    let ((s_seg, s_off), (e_seg, e_off)) = selection?;
+    if seg_id < s_seg || seg_id > e_seg || len == 0 {
+        return None;
+    }
+    let start = if seg_id == s_seg { s_off.min(len) } else { 0 };
+    let end = if seg_id == e_seg { e_off.min(len) } else { len };
+    (start < end).then_some(start..end)
+}
+
+fn extract_selected_text(
+    segments: &[(String, &'static str)],
+    start: (usize, usize),
+    end: (usize, usize),
+) -> String {
+    if segments.is_empty() || start >= end {
+        return String::new();
+    }
+    let (s_seg, s_off) = start;
+    let (e_seg, e_off) = end;
+    let last_seg = e_seg.min(segments.len() - 1);
+    let mut out = String::new();
+    for (idx, (text, sep)) in segments.iter().enumerate().take(last_seg + 1).skip(s_seg) {
+        let from = if idx == s_seg {
+            text.floor_char_boundary(s_off.min(text.len()))
+        } else {
+            0
+        };
+        let to = if idx == e_seg {
+            text.floor_char_boundary(e_off.min(text.len()))
+        } else {
+            text.len()
+        };
+        if from <= to {
+            out.push_str(&text[from..to]);
+        }
+        if idx < last_seg {
+            out.push_str(sep);
+        }
+    }
+    out
+}
+
+fn word_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+    if s.is_empty() {
+        return (0, 0);
+    }
+    let idx = s.floor_char_boundary(idx.min(s.len()));
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let target_is_word = s[idx..]
+        .chars()
+        .next()
+        .or_else(|| s[..idx].chars().next_back())
+        .is_some_and(is_word);
+    let start = s[..idx]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, ch)| is_word(ch) == target_is_word)
+        .last()
+        .map_or(idx, |(off, _)| off);
+    let end = s[idx..]
+        .char_indices()
+        .take_while(|&(_, ch)| is_word(ch) == target_is_word)
+        .last()
+        .map_or(idx, |(off, ch)| idx + off + ch.len_utf8());
+    (start, end)
+}
+
+fn selectable_markdown_text(
+    input: &str,
+    separator: &'static str,
+    sel_ctx: Option<&SelectionRenderCtx>,
+) -> StyledText {
+    let (plain, mut highlights) = parse_inline_markdown(input);
+    if let Some(ctx) = sel_ctx {
+        let mut segs = ctx.segments.borrow_mut();
+        let seg_id = segs.len();
+        if let Some(sel_range) = segment_selection_range(ctx.selection, seg_id, plain.len()) {
+            highlights = apply_selection_highlight(highlights, sel_range);
+        }
+        let styled = StyledText::new(plain.clone()).with_highlights(highlights);
+        segs.push(SegmentLayout {
+            text: plain,
+            layout: styled.layout().clone(),
+            separator,
+        });
+        styled
+    } else {
+        StyledText::new(plain).with_highlights(highlights)
+    }
+}
+
+fn selectable_plain_text(
+    plain: String,
+    separator: &'static str,
+    sel_ctx: Option<&SelectionRenderCtx>,
+) -> StyledText {
+    if let Some(ctx) = sel_ctx {
+        let mut segs = ctx.segments.borrow_mut();
+        let seg_id = segs.len();
+        let highlights = segment_selection_range(ctx.selection, seg_id, plain.len())
+            .map(|r| apply_selection_highlight(Vec::new(), r))
+            .unwrap_or_default();
+        let styled = StyledText::new(plain.clone()).with_highlights(highlights);
+        segs.push(SegmentLayout {
+            text: plain,
+            layout: styled.layout().clone(),
+            separator,
+        });
+        styled
+    } else {
+        StyledText::new(plain)
+    }
 }
 
 pub(crate) fn render_markdown(text: &str) -> gpui::Div {
@@ -635,10 +832,17 @@ pub(crate) fn render_markdown(text: &str) -> gpui::Div {
         .flex_col()
         .gap_1p5()
         .text_size(px(12.5))
-        .children(blocks.iter().map(render_markdown_block))
+        .children(
+            blocks
+                .iter()
+                .map(|b| render_markdown_block_with_selection(b, None)),
+        )
 }
 
-fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
+fn render_markdown_block_with_selection(
+    block: &MdBlock,
+    sel_ctx: Option<&SelectionRenderCtx>,
+) -> gpui::AnyElement {
     match block {
         MdBlock::Heading { level, text } => {
             let (size_px, top_pad, divider) = match level {
@@ -653,7 +857,7 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                 .text_size(px(size_px))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(0xf4f7fb))
-                .child(styled_markdown_text(text));
+                .child(selectable_markdown_text(text, "\n\n", sel_ctx));
             if divider {
                 el = el.border_b_1().border_color(rgb(BORDER));
             }
@@ -687,12 +891,14 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                     )
                 })
                 .child(if is_diff {
+                    let lines: Vec<&str> = code.lines().collect();
+                    let last_idx = lines.len().saturating_sub(1);
                     column()
                         .w_full()
                         .py_2()
                         .font_family("Menlo")
                         .text_size(px(12.))
-                        .children(code.lines().map(|line| {
+                        .children(lines.into_iter().enumerate().map(|(li, line)| {
                             let (fg, bg) = if line.starts_with("@@") {
                                 (TEAL, Some(0x1e2938))
                             } else if line.starts_with("+++")
@@ -707,15 +913,17 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                             } else {
                                 (0xdbe3ee, None)
                             };
+                            let sep = if li == last_idx { "\n\n" } else { "\n" };
+                            let line_text = if line.is_empty() {
+                                " ".to_string()
+                            } else {
+                                line.to_string()
+                            };
                             let mut row_div = div()
                                 .w_full()
                                 .px_3()
                                 .text_color(rgb(fg))
-                                .child(if line.is_empty() {
-                                    " ".to_string()
-                                } else {
-                                    line.to_string()
-                                });
+                                .child(selectable_plain_text(line_text, sep, sel_ctx));
                             if let Some(bg_hex) = bg {
                                 row_div = row_div.bg(rgb(bg_hex));
                             }
@@ -728,7 +936,7 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                         .font_family("Menlo")
                         .text_size(px(12.))
                         .text_color(rgb(0xdbe3ee))
-                        .child(code.clone())
+                        .child(selectable_plain_text(code.clone(), "\n\n", sel_ctx))
                         .into_any_element()
                 })
                 .into_any_element()
@@ -745,7 +953,7 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                     .flex_1()
                     .min_w_0()
                     .text_color(rgb(TEXT))
-                    .child(styled_markdown_text(text)),
+                    .child(selectable_markdown_text(text, "\n", sel_ctx)),
             )
             .into_any_element(),
         MdBlock::TaskItem {
@@ -770,7 +978,7 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                     .flex_1()
                     .min_w_0()
                     .text_color(rgb(if *checked { MUTED } else { TEXT }))
-                    .child(styled_markdown_text(text)),
+                    .child(selectable_markdown_text(text, "\n", sel_ctx)),
             )
             .into_any_element(),
         MdBlock::Table { headers, rows } => column()
@@ -786,7 +994,8 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                     .bg(rgb(0x212733))
                     .border_b_1()
                     .border_color(rgb(BORDER))
-                    .children(headers.iter().map(|h| {
+                    .children(headers.iter().enumerate().map(|(ci, h)| {
+                        let sep = if ci + 1 == headers.len() { "\n" } else { "\t" };
                         div()
                             .flex_1()
                             .min_w_0()
@@ -795,16 +1004,22 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                             .font_weight(FontWeight::BOLD)
                             .text_size(px(12.))
                             .text_color(rgb(0xf4f7fb))
-                            .child(styled_markdown_text(h))
+                            .child(selectable_markdown_text(h, sep, sel_ctx))
                     })),
             )
             .children(rows.iter().enumerate().map(|(ri, r)| {
                 let col_count = headers.len().max(r.len());
+                let is_last_row = ri + 1 == rows.len();
                 row()
                     .w_full()
                     .when(ri > 0, |el| el.border_t_1().border_color(rgb(0x272d38)))
                     .children((0..col_count).map(|ci| {
                         let cell = r.get(ci).map(String::as_str).unwrap_or("");
+                        let sep = if ci + 1 == col_count {
+                            if is_last_row { "\n\n" } else { "\n" }
+                        } else {
+                            "\t"
+                        };
                         div()
                             .flex_1()
                             .min_w_0()
@@ -812,7 +1027,7 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                             .py_1p5()
                             .text_size(px(12.))
                             .text_color(rgb(TEXT))
-                            .child(styled_markdown_text(cell))
+                            .child(selectable_markdown_text(cell, sep, sel_ctx))
                     }))
             }))
             .into_any_element(),
@@ -830,7 +1045,7 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
                     .flex_1()
                     .min_w_0()
                     .text_color(rgb(TEXT))
-                    .child(styled_markdown_text(text)),
+                    .child(selectable_markdown_text(text, "\n", sel_ctx)),
             )
             .into_any_element(),
         MdBlock::Blockquote { text } => div()
@@ -843,7 +1058,7 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
             .bg(rgb(0x1e2530))
             .rounded_r_sm()
             .text_color(rgb(0xc5cedb))
-            .child(styled_markdown_text(text))
+            .child(selectable_markdown_text(text, "\n\n", sel_ctx))
             .into_any_element(),
         MdBlock::HorizontalRule => div()
             .w_full()
@@ -854,14 +1069,97 @@ fn render_markdown_block(block: &MdBlock) -> gpui::AnyElement {
         MdBlock::Paragraph { text } => div()
             .w_full()
             .text_color(rgb(TEXT))
-            .child(styled_markdown_text(text))
+            .child(selectable_markdown_text(text, "\n\n", sel_ctx))
             .into_any_element(),
     }
 }
 
 impl Review {
+    fn normalized_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = self.selection?;
+        if a == b {
+            None
+        } else if a <= b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.normalized_selection()?;
+        let segs = self.segments.borrow();
+        let pairs: Vec<(String, &'static str)> = segs
+            .iter()
+            .map(|s| (s.text.clone(), s.separator))
+            .collect();
+        let text = extract_selected_text(&pairs, start, end);
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn hit_test(&self, pos: Point<Pixels>) -> Option<(usize, usize)> {
+        let segs = self.segments.borrow();
+        if segs.is_empty() {
+            return None;
+        }
+        let mut best_idx = 0usize;
+        let mut best_dist = f32::INFINITY;
+        let py = f32::from(pos.y);
+        let px_val = f32::from(pos.x);
+
+        for (idx, seg) in segs.iter().enumerate() {
+            let b = seg.layout.bounds();
+            let top = f32::from(b.origin.y);
+            let bottom = f32::from(b.origin.y + b.size.height);
+            let left = f32::from(b.origin.x);
+            let right = f32::from(b.origin.x + b.size.width);
+            let dy = if py < top {
+                top - py
+            } else if py > bottom {
+                py - bottom
+            } else {
+                0.0
+            };
+            let dx = if px_val < left {
+                left - px_val
+            } else if px_val > right {
+                px_val - right
+            } else {
+                0.0
+            };
+            let dist = dy * 1000.0 + dx;
+            if dist < best_dist {
+                best_dist = dist;
+                best_idx = idx;
+            }
+        }
+        let seg = &segs[best_idx];
+        let b = seg.layout.bounds();
+        let off = if py < f32::from(b.origin.y) {
+            0
+        } else if py > f32::from(b.origin.y + b.size.height) {
+            seg.text.len()
+        } else {
+            let raw_idx = match seg.layout.index_for_position(pos) {
+                Ok(i) | Err(i) => i,
+            };
+            seg.text.floor_char_boundary(raw_idx.min(seg.text.len()))
+        };
+        Some((best_idx, off))
+    }
+
+    fn select_all(&mut self) {
+        let segs = self.segments.borrow();
+        if let Some(last) = segs.last() {
+            self.selection = Some(((0, 0), (segs.len() - 1, last.text.len())));
+        }
+    }
+
     fn copy(&self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.content.text.clone()));
+        let text = self
+            .selected_text()
+            .unwrap_or_else(|| self.content.text.clone());
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     fn keys(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -870,6 +1168,10 @@ impl Review {
             "escape" => window.remove_window(),
             "w" if key.modifiers.platform => window.remove_window(),
             "c" if key.modifiers.platform || key.modifiers.control => self.copy(cx),
+            "a" if key.modifiers.platform || key.modifiers.control => {
+                self.select_all();
+                cx.notify();
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -878,6 +1180,20 @@ impl Review {
 
 impl Render for Review {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let norm_sel = self.normalized_selection();
+        let has_selection = norm_sel.is_some();
+        self.segments.borrow_mut().clear();
+        let sel_ctx = SelectionRenderCtx {
+            selection: norm_sel,
+            segments: self.segments.clone(),
+        };
+        let rendered_blocks: Vec<gpui::AnyElement> = self
+            .content
+            .blocks
+            .iter()
+            .map(|b| render_markdown_block_with_selection(b, Some(&sel_ctx)))
+            .collect();
+
         column()
             .size_full()
             .bg(rgb(PANEL))
@@ -887,6 +1203,15 @@ impl Render for Review {
             .gap_3()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::keys))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|review, _, _, cx| {
+                    if review.dragging {
+                        review.dragging = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .id("review-message")
@@ -899,35 +1224,92 @@ impl Render for Review {
                     .rounded_md()
                     .border_1()
                     .border_color(rgb(BORDER))
-                    .child(
-                        column()
-                            .w_full()
-                            .gap_2()
-                            .children(self.content.blocks.iter().map(render_markdown_block)),
-                    ),
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|review, event: &MouseDownEvent, window, cx| {
+                            review.focus.focus(window);
+                            if let Some((seg_idx, byte_off)) = review.hit_test(event.position) {
+                                if event.click_count >= 3 {
+                                    let seg_len = review
+                                        .segments
+                                        .borrow()
+                                        .get(seg_idx)
+                                        .map_or(0, |s| s.text.len());
+                                    review.selection = Some(((seg_idx, 0), (seg_idx, seg_len)));
+                                    review.dragging = false;
+                                } else if event.click_count == 2 {
+                                    let (ws, we) = review
+                                        .segments
+                                        .borrow()
+                                        .get(seg_idx)
+                                        .map_or((byte_off, byte_off), |s| {
+                                            word_bounds_at(&s.text, byte_off)
+                                        });
+                                    review.selection = Some(((seg_idx, ws), (seg_idx, we)));
+                                    review.dragging = false;
+                                } else if event.modifiers.shift {
+                                    let anchor = review
+                                        .selection
+                                        .map_or((seg_idx, byte_off), |(a, _)| a);
+                                    review.selection = Some((anchor, (seg_idx, byte_off)));
+                                    review.dragging = true;
+                                } else {
+                                    review.selection =
+                                        Some(((seg_idx, byte_off), (seg_idx, byte_off)));
+                                    review.dragging = true;
+                                }
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|review, event: &MouseMoveEvent, _, cx| {
+                        if !review.dragging {
+                            return;
+                        }
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            review.dragging = false;
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(pos_idx) = review.hit_test(event.position) {
+                            let anchor = review.selection.map_or(pos_idx, |(a, _)| a);
+                            if review.selection != Some((anchor, pos_idx)) {
+                                review.selection = Some((anchor, pos_idx));
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .child(column().w_full().gap_2().children(rendered_blocks)),
             )
             .child(
                 row()
                     .justify_end()
                     .gap_2()
-                    .children([("Copy", false), ("Close", true)].map(|(text, close)| {
-                        label(text, TEXT)
-                            .id(text)
-                            .px_3()
-                            .py_1()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(BORDER)))
-                            .on_click(cx.listener(move |review, _, window, cx| {
-                                if close {
-                                    window.remove_window();
-                                } else {
-                                    review.copy(cx);
-                                }
-                            }))
-                    })),
+                    .children(
+                        [
+                            (if has_selection { "Copy Selection" } else { "Copy" }, false),
+                            ("Close", true),
+                        ]
+                        .map(|(text, close)| {
+                            label(text, TEXT)
+                                .id(text)
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(BORDER)))
+                                .on_click(cx.listener(move |review, _, window, cx| {
+                                    if close {
+                                        window.remove_window();
+                                    } else {
+                                        review.copy(cx);
+                                    }
+                                }))
+                        }),
+                    ),
             )
     }
 }
@@ -1040,5 +1422,27 @@ let x = 1;\r\n\
             parse_inline_markdown("Keep snake_case_var and _italic_ plus ![shot](a.png)");
         assert_eq!(plain, "Keep snake_case_var and italic plus [Image: shot]");
         assert_eq!(highlights.len(), 2);
+    }
+
+    #[test]
+    fn extracts_selected_text_across_segments_and_merges_selection_highlights() {
+        let segs = vec![
+            ("Summary heading".to_string(), "\n\n"),
+            ("First finding details".to_string(), "\n"),
+            ("Second finding".to_string(), "\n\n"),
+        ];
+        assert_eq!(
+            extract_selected_text(&segs, (0, 8), (1, 13)),
+            "heading\n\nFirst finding"
+        );
+        assert_eq!(extract_selected_text(&segs, (1, 6), (1, 13)), "finding");
+
+        let (_, base) = parse_inline_markdown("See **bold** text");
+        let merged = apply_selection_highlight(base, 2..10);
+        // Ensure strictly sorted, non-overlapping highlight ranges covering the selection.
+        for pair in merged.windows(2) {
+            assert!(pair[0].0.end <= pair[1].0.start);
+        }
+        assert!(merged.iter().any(|(r, st)| r.start >= 2 && r.end <= 10 && st.background_color.is_some()));
     }
 }

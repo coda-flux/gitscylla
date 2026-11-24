@@ -660,7 +660,7 @@ impl App {
                     self.open_preferences();
                 }
                 "r" | "R" if self.dialog.is_none() && self.real() => {
-                    self.start("Refresh", self.repo.root.clone(), Vec::new(), true);
+                    self.refresh_workspace_and_gitlab();
                 }
                 "n" | "N" if self.dialog.is_none() && self.editing.is_none() => {
                     self.dialog("Clone repository", "");

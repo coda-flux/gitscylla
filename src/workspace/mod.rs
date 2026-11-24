@@ -150,6 +150,9 @@ impl App {
                         return true;
                     };
                     let path = root.update(cx, |app, cx| {
+                        if app.poll_gitlab_timers() {
+                            cx.notify();
+                        }
                         if (app.task.is_some()
                             || !app.toasts.is_empty()
                             || app.has_pending_gitlab_work())

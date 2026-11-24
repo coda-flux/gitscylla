@@ -261,6 +261,123 @@ impl App {
                             .bg(rgb(PANEL))
                             .border_1()
                             .border_color(rgb(BORDER))
+                            .gap_2p5()
+                            .child(
+                                label("Auto-Refresh Polling Intervals (Read-Only)", TEXT)
+                                    .text_size(px(13.)),
+                            )
+                            .child(
+                                label(
+                                    "Choose how often to check GitLab for updates while a GitLab repository is open. Set to Off for manual refresh only.",
+                                    MUTED,
+                                )
+                                .text_size(px(11.5)),
+                            )
+                            .child(
+                                row()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(label("Pipelines", TEXT).w(px(120.)).text_size(px(12.)))
+                                    .child(row().gap_1p5().flex_wrap().children(
+                                        [(0u64, "Off"), (15, "15s"), (30, "30s"), (60, "1m"), (300, "5m")]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, (secs, text))| {
+                                                outlined(
+                                                    simple(
+                                                        ("gl-poll-pipe", i),
+                                                        text,
+                                                        cx,
+                                                        move |app| {
+                                                            app.session
+                                                                .preferences
+                                                                .gitlab
+                                                                .pipeline_poll_secs = secs;
+                                                            app.gitlab_last_pipeline_poll =
+                                                                std::time::Instant::now();
+                                                            app.save();
+                                                        },
+                                                    )
+                                                    .text_size(px(11.)),
+                                                    gl.pipeline_poll_secs == secs,
+                                                )
+                                            }),
+                                    )),
+                            )
+                            .child(
+                                row()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(
+                                        label("Merge Requests", TEXT)
+                                            .w(px(120.))
+                                            .text_size(px(12.)),
+                                    )
+                                    .child(row().gap_1p5().flex_wrap().children(
+                                        [(0u64, "Off"), (30, "30s"), (60, "1m"), (120, "2m"), (300, "5m")]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, (secs, text))| {
+                                                outlined(
+                                                    simple(
+                                                        ("gl-poll-mr", i),
+                                                        text,
+                                                        cx,
+                                                        move |app| {
+                                                            app.session
+                                                                .preferences
+                                                                .gitlab
+                                                                .mr_poll_secs = secs;
+                                                            app.gitlab_last_mr_poll =
+                                                                std::time::Instant::now();
+                                                            app.save();
+                                                        },
+                                                    )
+                                                    .text_size(px(11.)),
+                                                    gl.mr_poll_secs == secs,
+                                                )
+                                            }),
+                                    )),
+                            )
+                            .child(
+                                row()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(label("Issues", TEXT).w(px(120.)).text_size(px(12.)))
+                                    .child(row().gap_1p5().flex_wrap().children(
+                                        [(0u64, "Off"), (60, "1m"), (120, "2m"), (300, "5m"), (600, "10m")]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(i, (secs, text))| {
+                                                outlined(
+                                                    simple(
+                                                        ("gl-poll-issue", i),
+                                                        text,
+                                                        cx,
+                                                        move |app| {
+                                                            app.session
+                                                                .preferences
+                                                                .gitlab
+                                                                .issue_poll_secs = secs;
+                                                            app.gitlab_last_issue_poll =
+                                                                std::time::Instant::now();
+                                                            app.save();
+                                                        },
+                                                    )
+                                                    .text_size(px(11.)),
+                                                    gl.issue_poll_secs == secs,
+                                                )
+                                            }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        column()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(BORDER))
                             .gap_2()
                             .child(
                                 row()
