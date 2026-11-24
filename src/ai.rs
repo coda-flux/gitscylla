@@ -949,14 +949,25 @@ fn append_commit_paragraph(result: &mut String, lines: &mut Vec<&str>) {
     }
 }
 
+pub type StatusReporter = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
+
+fn report_status(status: Option<&StatusReporter>, phase: &'static str) {
+    if let Some(cb) = status {
+        cb(phase);
+    }
+}
+
 fn post_json_curl(
     url: &str,
     headers: &[(&str, String)],
     payload: &str,
     timeout_secs: u64,
+    status: Option<&StatusReporter>,
 ) -> Result<String, String> {
+    use std::io::Read;
     let secs = timeout_secs.clamp(1, 3600);
     let secs_str = secs.to_string();
+    report_status(status, "Processing prompt…");
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
@@ -985,23 +996,54 @@ fn post_json_curl(
             .write_all(payload.as_bytes())
             .map_err(|e| format!("Failed to send AI request payload: {e}"))?;
     }
-    let output = child
-        .wait_with_output()
+    report_status(status, "Thinking…");
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let status_out = status.cloned();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut reported = false;
+        if let Some(ref mut r) = stdout_pipe {
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if !reported {
+                    report_status(status_out.as_ref(), "Answering…");
+                    reported = true;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let exit_status = child
+        .wait()
         .map_err(|e| format!("AI request failed: {e}"))?;
-    if !output.status.success() {
-        if output.status.code() == Some(28) {
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    if !exit_status.success() {
+        if exit_status.code() == Some(28) {
             return Err(format!(
                 "AI request timed out after {secs} seconds (increase Response Timeout in Preferences → AI)."
             ));
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("AI request failed (exit {})", output.status)
+            format!("AI request failed (exit {exit_status})")
         } else {
             format!("AI request failed: {stderr}")
         });
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 pub fn parse_openai_response(body: &str) -> Result<String, String> {
@@ -1078,7 +1120,16 @@ pub fn parse_google_response(body: &str) -> Result<String, String> {
 
 /// Perform a user-initiated OpenAI-compatible Chat Completions request via macOS `curl`.
 /// Never runs automatically; only called on explicit user action.
+#[allow(dead_code)]
 pub fn call_openai_compatible(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
+    call_openai_compatible_with_status(cfg, prompt, None)
+}
+
+fn call_openai_compatible_with_status(
+    cfg: &AiConfig,
+    prompt: &str,
+    status: Option<&StatusReporter>,
+) -> Result<String, String> {
     let endpoint = cfg.endpoint.trim();
     if endpoint.is_empty() {
         return Err("AI endpoint URL is empty. Configure it in Preferences → AI.".into());
@@ -1106,11 +1157,15 @@ pub fn call_openai_compatible(cfg: &AiConfig, prompt: &str) -> Result<String, St
         headers.push(("HTTP-Referer", "https://gitscylla.local".into()));
         headers.push(("X-Title", "GitScylla".into()));
     }
-    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs())?;
+    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs(), status)?;
     parse_openai_response(&body)
 }
 
-fn call_anthropic(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
+fn call_anthropic(
+    cfg: &AiConfig,
+    prompt: &str,
+    status: Option<&StatusReporter>,
+) -> Result<String, String> {
     let endpoint = if cfg.endpoint.trim().is_empty() {
         AiProvider::Anthropic.default_endpoint()
     } else {
@@ -1138,11 +1193,15 @@ fn call_anthropic(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
         ("x-api-key", key),
         ("anthropic-version", "2023-06-01".to_string()),
     ];
-    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs())?;
+    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs(), status)?;
     parse_anthropic_response(&body)
 }
 
-fn call_google(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
+fn call_google(
+    cfg: &AiConfig,
+    prompt: &str,
+    status: Option<&StatusReporter>,
+) -> Result<String, String> {
     let endpoint = if cfg.endpoint.trim().is_empty() {
         AiProvider::Google.default_endpoint()
     } else {
@@ -1165,7 +1224,7 @@ fn call_google(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
     })
     .to_string();
     let headers = [("x-goog-api-key", key)];
-    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs())?;
+    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs(), status)?;
     parse_google_response(&body)
 }
 
@@ -1173,15 +1232,28 @@ fn wait_child_with_timeout(
     mut child: std::process::Child,
     timeout_secs: u64,
     binary: &str,
+    status: Option<&StatusReporter>,
 ) -> Result<(std::process::ExitStatus, String, String), String> {
     use std::io::Read;
     let secs = timeout_secs.clamp(1, 3600);
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
+    let status_out = status.cloned();
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut reported = false;
         if let Some(ref mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if !reported {
+                    report_status(status_out.as_ref(), "Answering…");
+                    reported = true;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
         }
         String::from_utf8_lossy(&buf).trim().to_string()
     });
@@ -1286,6 +1358,7 @@ fn call_coding_agent(
     prompt: &str,
     repo_root: Option<&str>,
     review: bool,
+    status: Option<&StatusReporter>,
 ) -> Result<String, String> {
     let binary = cfg.resolved_agent_command();
     if binary.is_empty() {
@@ -1296,6 +1369,7 @@ fn call_coding_agent(
             "Could not find `{binary}` in PATH. Install it or set its full path in Preferences → AI."
         )
     })?;
+    report_status(status, "Processing prompt…");
     let (args, pass_prompt_via_stdin) = coding_agent_args(cfg, prompt, review);
     let mut cmd = Command::new(&resolved);
     cmd.args(&args)
@@ -1320,15 +1394,16 @@ fn call_coding_agent(
                 .map_err(|e| format!("Failed to send prompt to `{binary}`: {e}"))?;
         }
     }
-    let (status, stdout, stderr) =
-        wait_child_with_timeout(child, cfg.effective_timeout_secs(), &binary)?;
-    if !status.success() {
+    report_status(status, "Thinking…");
+    let (exit_status, stdout, stderr) =
+        wait_child_with_timeout(child, cfg.effective_timeout_secs(), &binary, status)?;
+    if !exit_status.success() {
         return Err(if !stderr.is_empty() {
             format!("`{binary}` failed: {stderr}")
         } else if !stdout.is_empty() {
             format!("`{binary}` failed: {stdout}")
         } else {
-            format!("`{binary}` exited with {status}")
+            format!("`{binary}` exited with {exit_status}")
         });
     }
     if stdout.is_empty() {
@@ -1340,27 +1415,47 @@ fn call_coding_agent(
 /// Unified user-initiated AI call dispatching to the configured API provider or CLI coding agent.
 /// Never runs automatically; only called on explicit user action.
 /// Reviews use tool-free API requests by default. Coding agents require explicit opt-in.
+#[allow(dead_code)]
 pub fn call_review_ai(cfg: &AiConfig, prompt: &str, repo_root: &str) -> Result<String, String> {
+    call_review_ai_with_status(cfg, prompt, repo_root, None)
+}
+
+pub fn call_review_ai_with_status(
+    cfg: &AiConfig,
+    prompt: &str,
+    repo_root: &str,
+    status: Option<StatusReporter>,
+) -> Result<String, String> {
     if cfg.provider.is_agent() {
         if cfg.allow_agent_reviews {
-            return call_coding_agent(cfg, prompt, Some(repo_root), true);
+            return call_coding_agent(cfg, prompt, Some(repo_root), true, status.as_ref());
         }
         return Err("AI review requires a tool-free API provider. To use your coding agent, enable Allow coding agents for AI reviews in Preferences → AI.".into());
     }
-    call_ai(cfg, prompt, Some(repo_root))
+    call_ai_with_status(cfg, prompt, Some(repo_root), status)
 }
 
 pub fn call_ai(cfg: &AiConfig, prompt: &str, repo_root: Option<&str>) -> Result<String, String> {
+    call_ai_with_status(cfg, prompt, repo_root, None)
+}
+
+pub fn call_ai_with_status(
+    cfg: &AiConfig,
+    prompt: &str,
+    repo_root: Option<&str>,
+    status: Option<StatusReporter>,
+) -> Result<String, String> {
+    let status_ref = status.as_ref();
     match cfg.provider {
-        AiProvider::Anthropic => call_anthropic(cfg, prompt),
-        AiProvider::Google => call_google(cfg, prompt),
+        AiProvider::Anthropic => call_anthropic(cfg, prompt, status_ref),
+        AiProvider::Google => call_google(cfg, prompt, status_ref),
         AiProvider::OpenAi | AiProvider::OpenRouter | AiProvider::OpenAiCompatible => {
-            call_openai_compatible(cfg, prompt)
+            call_openai_compatible_with_status(cfg, prompt, status_ref)
         }
         AiProvider::ClaudeCode
         | AiProvider::CodexCli
         | AiProvider::AntigravityCli
-        | AiProvider::CustomAgent => call_coding_agent(cfg, prompt, repo_root, false),
+        | AiProvider::CustomAgent => call_coding_agent(cfg, prompt, repo_root, false, status_ref),
     }
 }
 
@@ -1652,5 +1747,26 @@ mod tests {
         let p3 = build_stash_message_prompt("+wip", "Keep short");
         assert!(p3.contains("+wip"));
         assert!(p3.contains("Keep short"));
+    }
+
+    #[test]
+    fn reports_ai_progress_phases_in_order() {
+        let cfg = AiConfig {
+            provider: AiProvider::CustomAgent,
+            agent_command: "/bin/cat".into(),
+            timeout_secs: 10,
+            ..AiConfig::default()
+        };
+        let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let phases_cb = phases.clone();
+        let reporter: StatusReporter = std::sync::Arc::new(move |phase| {
+            phases_cb.lock().unwrap().push(phase);
+        });
+        let out = call_ai_with_status(&cfg, "hello world", None, Some(reporter)).unwrap();
+        assert_eq!(out, "hello world");
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec!["Processing prompt…", "Thinking…", "Answering…"]
+        );
     }
 }

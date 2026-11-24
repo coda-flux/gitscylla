@@ -4243,9 +4243,26 @@ impl App {
 
     fn start_ai_generation(&mut self, title: &str) {
         self.ai_busy = true;
-        self.notice = title.into();
+        self.notice = format!("{title} · Processing prompt…");
         self.error = false;
-        self.ai_generation_toast = Some(self.push_toast(ToastVariant::Loading, title, "", 0));
+        self.ai_generation_toast = Some(self.push_toast(
+            ToastVariant::Loading,
+            title,
+            "Processing prompt…",
+            0,
+        ));
+    }
+
+    fn update_ai_generation_status(&mut self, status: &str) {
+        let Some(id) = self.ai_generation_toast else {
+            return;
+        };
+        if let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id) {
+            if toast.content != status {
+                toast.content = status.into();
+                self.notice = format!("{} · {status}", toast.title);
+            }
+        }
     }
 
     fn finish_ai_generation(&mut self, title: &str, error: Option<String>) {
@@ -4263,8 +4280,64 @@ impl App {
                 .unwrap_or("");
             self.push_toast(ToastVariant::Error, title, detail.to_string(), 8_000);
         } else {
-            self.push_toast(ToastVariant::Success, title, "", 4_000);
+            self.push_toast(ToastVariant::Success, title, "Done", 4_000);
         }
+    }
+
+    fn spawn_ai_with_status<T: Send + 'static>(
+        &mut self,
+        title: &str,
+        work: impl FnOnce(ai::StatusReporter) -> Result<T, String> + Send + 'static,
+        on_done: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_ai_generation(title);
+        cx.notify();
+        let (status_tx, status_rx) = mpsc::channel::<&'static str>();
+        let (result_tx, result_rx) = mpsc::channel::<Result<T, String>>();
+        let reporter: ai::StatusReporter = std::sync::Arc::new(move |phase| {
+            let _ = status_tx.send(phase);
+        });
+        std::thread::spawn(move || {
+            let res = work(reporter);
+            let _ = result_tx.send(res);
+        });
+        cx.spawn(async move |app, cx| {
+            loop {
+                let mut latest_status: Option<&'static str> = None;
+                while let Ok(phase) = status_rx.try_recv() {
+                    latest_status = Some(phase);
+                }
+                if let Some(phase) = latest_status {
+                    let _ = app.update(cx, |app, cx| {
+                        app.update_ai_generation_status(phase);
+                        cx.notify();
+                    });
+                }
+                match result_rx.try_recv() {
+                    Ok(res) => {
+                        let _ = app.update(cx, |app, cx| {
+                            on_done(app, res, cx);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let _ = app.update(cx, |app, cx| {
+                            on_done(app, Err("AI task ended unexpectedly.".into()), cx);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(50))
+                            .await;
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn generate_stash_message_ai(&mut self, cx: &mut Context<Self>) {
@@ -4293,28 +4366,21 @@ impl App {
         let root = self.repo.root.clone();
         let instructions = ai::combine_instructions(&cfg.global_instructions, "");
         let prompt = ai::build_stash_message_prompt(&diff, &instructions);
-        self.start_ai_generation("Generating stash message…");
-        cx.notify();
-        cx.spawn(async move |app, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { ai::call_ai(&cfg, &prompt, Some(&root)) })
-                .await;
-            let _ = app.update(cx, |app, cx| {
-                match res {
-                    Ok(raw) => {
-                        let (summary, _) = ai::parse_tagged_response(&raw);
-                        app.stash_message = summary;
-                        app.finish_ai_generation("Generated stash message", None);
-                    }
-                    Err(err) => {
-                        app.finish_ai_generation("Could not generate stash message", Some(err));
-                    }
+        self.spawn_ai_with_status(
+            "Generating stash message…",
+            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            |app, res, _cx| match res {
+                Ok(raw) => {
+                    let (summary, _) = ai::parse_tagged_response(&raw);
+                    app.stash_message = summary;
+                    app.finish_ai_generation("Generated stash message", None);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Err(err) => {
+                    app.finish_ai_generation("Could not generate stash message", Some(err));
+                }
+            },
+            cx,
+        );
     }
 
     pub(crate) fn generate_commit_message_ai(&mut self, cx: &mut Context<Self>) {
@@ -4375,29 +4441,22 @@ impl App {
             &prior_author_messages,
             &instructions,
         );
-        self.start_ai_generation("Generating commit message…");
-        cx.notify();
-        cx.spawn(async move |app, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { ai::call_ai(&cfg, &prompt, Some(&root)) })
-                .await;
-            let _ = app.update(cx, |app, cx| {
-                match res {
-                    Ok(raw) => {
-                        let (summary, body) = ai::parse_commit_message_response(&raw);
-                        app.summary = summary;
-                        app.description = body;
-                        app.finish_ai_generation("Generated commit message", None);
-                    }
-                    Err(err) => {
-                        app.finish_ai_generation("Could not generate commit message", Some(err));
-                    }
+        self.spawn_ai_with_status(
+            "Generating commit message…",
+            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            |app, res, _cx| match res {
+                Ok(raw) => {
+                    let (summary, body) = ai::parse_commit_message_response(&raw);
+                    app.summary = summary;
+                    app.description = body;
+                    app.finish_ai_generation("Generated commit message", None);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Err(err) => {
+                    app.finish_ai_generation("Could not generate commit message", Some(err));
+                }
+            },
+            cx,
+        );
     }
 
     pub(crate) fn explain_commit_ai(&mut self, cx: &mut Context<Self>) {
@@ -4450,39 +4509,28 @@ impl App {
         let instructions =
             ai::combine_instructions(&cfg.global_instructions, &cfg.explain_instructions);
         let prompt = ai::build_explain_commit_prompt(&diff, &message, &instructions);
-        self.ai_busy = true;
-        self.notice = format!("Explaining commit {short}…");
-        self.error = false;
-        cx.spawn(async move |app, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { ai::call_ai(&cfg, &prompt, Some(&root)) })
-                .await;
-            let _ = app.update(cx, |app, cx| {
-                app.ai_busy = false;
-                match res {
-                    Ok(raw) => {
-                        let (summary, body) = ai::parse_tagged_response(&raw);
-                        let formatted = if body.is_empty() {
-                            summary
-                        } else if summary.is_empty() {
-                            body
-                        } else {
-                            format!("{summary}\n\n{body}")
-                        };
-                        app.notice = format!("Explained commit {short}");
-                        app.error = false;
-                        app.dialog("Details", &formatted);
-                    }
-                    Err(err) => {
-                        app.notice = err;
-                        app.error = true;
-                    }
+        self.spawn_ai_with_status(
+            &format!("Explaining commit {short}…"),
+            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            move |app, res, _cx| match res {
+                Ok(raw) => {
+                    let (summary, body) = ai::parse_tagged_response(&raw);
+                    let formatted = if body.is_empty() {
+                        summary
+                    } else if summary.is_empty() {
+                        body
+                    } else {
+                        format!("{summary}\n\n{body}")
+                    };
+                    app.finish_ai_generation(&format!("Explained commit {short}"), None);
+                    app.dialog("Details", &formatted);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Err(err) => {
+                    app.finish_ai_generation(&format!("Could not explain commit {short}"), Some(err));
+                }
+            },
+            cx,
+        );
     }
 
     pub(crate) fn review_commit_ai(&mut self, commit_index: usize, cx: &mut Context<Self>) {
@@ -4564,53 +4612,47 @@ impl App {
         }
         let cfg = self.session.preferences.ai.clone();
         let root = self.repo.root.clone();
-        self.start_ai_generation(&format!("Reviewing {target}…"));
-        cx.notify();
-        cx.spawn(async move |app, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let diff = load_diff(&root)?;
-                    let limitation = diff.rename_warning.map(|warning| {
-                        format!("Review input is incomplete. Modified renames may appear as additions or deletions.\n{warning}")
-                    });
-                    if diff.patch.trim().is_empty() {
-                        return Err(limitation.unwrap_or_else(|| "There are no changes to review.".into()));
-                    }
-                    let context = match &limitation {
-                        Some(warning) => format!("{context}\n\n{warning}"),
-                        None => context,
-                    };
-                    let instructions = ai::combine_instructions(&cfg.global_instructions, "");
-                    let prompt = ai::build_review_prompt(subject, &context, &diff.patch, &instructions);
-                    let review = ai::call_review_ai(&cfg, &prompt, &root)?;
-                    if review.trim().is_empty() {
-                        return Err("The AI returned an empty review.".into());
-                    }
-                    Ok((review, limitation))
-                })
-                .await;
-            let _ = app.update(cx, |app, cx| {
-                match result {
-                    Ok((review, limitation)) => {
-                        app.finish_ai_generation(&format!("Reviewed {target}"), None);
-                        let heading = match limitation {
-                            Some(warning) => format!("{target}\n\n{warning}"),
-                            None => target,
-                        };
-                        let text = format!("{heading}\n\n{}", review.trim());
-                        review::with_workspace_fallback(
-                            review::show(title, &text, cx),
-                            &text,
-                            |text| app.dialog(title, text),
-                        );
-                    }
-                    Err(err) => app.finish_ai_generation(&format!("Could not review {target}"), Some(err)),
+        let review_title = format!("Reviewing {target}…");
+        self.spawn_ai_with_status(
+            &review_title,
+            move |status| {
+                let diff = load_diff(&root)?;
+                let limitation = diff.rename_warning.map(|warning| {
+                    format!("Review input is incomplete. Modified renames may appear as additions or deletions.\n{warning}")
+                });
+                if diff.patch.trim().is_empty() {
+                    return Err(limitation.unwrap_or_else(|| "There are no changes to review.".into()));
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                let context = match &limitation {
+                    Some(warning) => format!("{context}\n\n{warning}"),
+                    None => context,
+                };
+                let instructions = ai::combine_instructions(&cfg.global_instructions, "");
+                let prompt = ai::build_review_prompt(subject, &context, &diff.patch, &instructions);
+                let review = ai::call_review_ai_with_status(&cfg, &prompt, &root, Some(status))?;
+                if review.trim().is_empty() {
+                    return Err("The AI returned an empty review.".into());
+                }
+                Ok((review, limitation))
+            },
+            move |app, result, cx| match result {
+                Ok((review, limitation)) => {
+                    app.finish_ai_generation(&format!("Reviewed {target}"), None);
+                    let heading = match limitation {
+                        Some(warning) => format!("{target}\n\n{warning}"),
+                        None => target,
+                    };
+                    let text = format!("{heading}\n\n{}", review.trim());
+                    review::with_workspace_fallback(
+                        review::show(title, &text, cx),
+                        &text,
+                        |text| app.dialog(title, text),
+                    );
+                }
+                Err(err) => app.finish_ai_generation(&format!("Could not review {target}"), Some(err)),
+            },
+            cx,
+        );
     }
 
     fn toggle_amend(&mut self) {
