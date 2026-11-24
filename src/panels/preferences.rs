@@ -210,6 +210,12 @@ impl App {
                             .gap_2()
                             .flex_wrap()
                             .child(outlined(
+                                simple("pref-gitlab-save-token", "Save", cx, |app| {
+                                    app.save_gitlab_token();
+                                }),
+                                true,
+                            ))
+                            .child(outlined(
                                 button(
                                     "pref-gitlab-test",
                                     if self.gitlab_testing {
@@ -222,12 +228,6 @@ impl App {
                                         app.test_gitlab_connection(cx);
                                     },
                                 ),
-                                true,
-                            ))
-                            .child(outlined(
-                                simple("pref-gitlab-save-token", "Save Token to Keychain", cx, |app| {
-                                    app.save_gitlab_token();
-                                }),
                                 false,
                             ))
                             .when(self.gitlab_has_saved_token || gl.connected_username.is_some(), |r| {

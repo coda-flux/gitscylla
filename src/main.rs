@@ -4755,6 +4755,18 @@ impl App {
         self.session.preferences.gitlab.server_url = server_url.clone();
         let token = self.gitlab_token_input.trim().to_string();
         if token.is_empty() {
+            let has_existing = matches!(gitlab::load_token_keychain(&server_url), Ok(Some(_)));
+            if has_existing {
+                self.gitlab_has_saved_token = true;
+                self.gitlab_keychain_checked_url = server_url;
+                self.session.preferences.gitlab.enabled = true;
+                self.gitlab_test_status = Some((true, "GitLab settings saved".into()));
+                self.notice = "GitLab settings saved".into();
+                self.error = false;
+                self.save();
+                self.detect_gitlab_project(true);
+                return;
+            }
             self.gitlab_test_status = Some((false, "Enter a GitLab Personal Access Token first".into()));
             self.notice = "Enter a GitLab Personal Access Token first".into();
             self.error = true;
@@ -4768,9 +4780,9 @@ impl App {
                 self.session.preferences.gitlab.enabled = true;
                 self.gitlab_test_status = Some((
                     true,
-                    "Read-only token saved securely in macOS Keychain".into(),
+                    "Saved GitLab settings (token stored securely in macOS Keychain)".into(),
                 ));
-                self.notice = "GitLab token saved to macOS Keychain".into();
+                self.notice = "GitLab settings saved".into();
                 self.error = false;
                 self.save();
                 self.detect_gitlab_project(true);
@@ -4875,38 +4887,34 @@ impl App {
                 app.gitlab_testing = false;
                 match res {
                     Ok(user) => {
-                        if token_was_typed {
-                            if let Err(err) = gitlab::save_token_keychain(&server_url, &token) {
-                                app.gitlab_test_status = Some((false, err.clone()));
-                                app.notice = err;
-                                app.error = true;
-                                cx.notify();
-                                return;
-                            }
-                            app.gitlab_token_input.clear();
-                        }
-                        app.gitlab_has_saved_token = true;
-                        app.gitlab_keychain_checked_url = server_url.clone();
-                        app.session.preferences.gitlab.enabled = true;
-                        app.session.preferences.gitlab.connected_username = Some(user.username.clone());
-                        app.session.preferences.gitlab.connected_name = if user.name.trim().is_empty() {
-                            None
-                        } else {
-                            Some(user.name.clone())
-                        };
                         let display = if user.name.trim().is_empty() {
                             format!("@{}", user.username)
                         } else {
                             format!("{} (@{})", user.name, user.username)
                         };
-                        app.gitlab_test_status = Some((
-                            true,
-                            format!("Connected (read-only) as {display}"),
-                        ));
-                        app.notice = format!("GitLab connected as @{}", user.username);
-                        app.error = false;
-                        app.save();
-                        app.detect_gitlab_project(true);
+                        if token_was_typed {
+                            app.gitlab_test_status = Some((
+                                true,
+                                format!(
+                                    "Test succeeded (read-only) as {display} — click Save to keep it"
+                                ),
+                            ));
+                            app.notice = format!("GitLab test succeeded as @{} (not saved yet)", user.username);
+                            app.error = false;
+                        } else {
+                            app.session.preferences.gitlab.connected_username = Some(user.username.clone());
+                            app.session.preferences.gitlab.connected_name = if user.name.trim().is_empty() {
+                                None
+                            } else {
+                                Some(user.name.clone())
+                            };
+                            app.gitlab_test_status = Some((
+                                true,
+                                format!("Connected (read-only) as {display}"),
+                            ));
+                            app.notice = format!("GitLab connected as @{}", user.username);
+                            app.error = false;
+                        }
                     }
                     Err(err) => {
                         app.gitlab_test_status = Some((false, err.clone()));
