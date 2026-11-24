@@ -522,6 +522,16 @@ pub fn discard_all_changes(root: &str) -> Result<String, String> {
 }
 
 pub fn guard_reset_obstructions(root: &str, target: &str, ignored_only: bool) -> Result<(), String> {
+    guard_history_obstructions(root, target, ignored_only, "Reset", false)
+}
+
+fn guard_history_obstructions(
+    root: &str,
+    target: &str,
+    ignored_only: bool,
+    operation: &str,
+    replay: bool,
+) -> Result<(), String> {
     use std::collections::{HashMap, HashSet};
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
@@ -534,11 +544,19 @@ pub fn guard_reset_obstructions(root: &str, target: &str, ignored_only: bool) ->
         return Ok(());
     }
     let (tree, _) = git_output(root, &["rev-parse", "--verify", "--end-of-options", &format!("{target}^{{tree}}")])?;
-    let (tracked, _) = git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", tree.trim_end(), "--"])?;
+    let (mut tracked, _) = git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", tree.trim_end(), "--"])?;
+    if replay {
+        let range = format!("{target}..HEAD");
+        let (paths, _) = git_bytes(root, &[
+            "log", "--format=", "--name-only", "-z", "--no-renames",
+            "--diff-filter=AMT", "--no-merges", &range, "--",
+        ])?;
+        tracked.extend(paths);
+    }
     let tracked: HashSet<_> = tracked.split(|byte| *byte == 0).filter(|path| !path.is_empty()).collect();
     let root = Path::new(root);
     let kind = if ignored_only { "ignored" } else { "untracked" };
-    let obstruction = |path: &Path| format!("Reset would overwrite the {kind} path {}.", path.display());
+    let obstruction = |path: &Path| format!("{operation} would overwrite the {kind} path {}.", path.display());
     let mut visited = HashSet::new();
     let mut ignored_identities = HashMap::new();
     let mut ignored_leaves = HashMap::new();
@@ -742,6 +760,59 @@ pub fn guard_history_operation(root: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
+    let (command, options) = args.split_first().ok_or("Missing Git operation.")?;
+    guard_history_operation(root)?;
+    let target = options.last().ok_or("Missing Git operation target.")?;
+    let (revision, _) = git_output(
+        root,
+        &["rev-parse", "--verify", "--end-of-options", &format!("{target}^{{commit}}")],
+    )?;
+    let revision = revision.trim_end();
+    match *command {
+        "merge" => {
+            guard_history_obstructions(root, revision, true, "Merge", false)?;
+            // Git's merge abort may be unable to restore pre-existing edits.
+            if !options.contains(&"--ff-only") {
+                let (changes, _) = git_bytes(root, &["status", "--porcelain", "-uno", "--ignore-submodules=none"])?;
+                if !changes.is_empty() {
+                    return Err("Commit or stash tracked changes before merging.".into());
+                }
+            }
+            let mut args = vec!["-c", "submodule.recurse=false", "merge", "--no-autostash", "--no-overwrite-ignore"];
+            args.extend_from_slice(options);
+            run(root, &args)
+        }
+        "cherry-pick" => {
+            guard_history_obstructions(root, revision, true, "Cherry-pick", false)?;
+            let mut args = vec!["-c", "submodule.recurse=false", "cherry-pick"];
+            let flags = &options[..options.len() - 1];
+            args.extend_from_slice(flags.strip_suffix(&["--"]).unwrap_or(flags));
+            args.extend(["--", revision]);
+            run(root, &args)
+        }
+        "rebase" => {
+            guard_history_obstructions(root, revision, true, "Rebase", true)?;
+            let mut args = vec!["-c", "submodule.recurse=false", "rebase", "--merge"];
+            args.extend_from_slice(&options[..options.len() - 1]);
+            args.push(revision);
+            run(root, &args)
+        }
+        _ => Err("Unsupported Git history operation.".into()),
+    }
+}
+
+pub fn run_operation_control(
+    root: &str,
+    operation: PendingOperation,
+    flag: &str,
+) -> Result<String, String> {
+    if pending_operation(root) != Some(operation) {
+        return Err("The Git operation changed. Review the repository and try again.".into());
+    }
+    run(root, &["-c", "submodule.recurse=false", operation.command(), flag])
 }
 
 pub fn guard_history_target(root: &str, expected: &(Option<String>, Option<String>)) -> Result<(), String> {
@@ -1241,6 +1312,7 @@ pub fn run_interactive_rebase(
     if !is_own_git_repo_root(root) {
         return Err("Reopen the repository before rebasing.".into());
     }
+    guard_history_obstructions(root, base, true, "Rebase", true)?;
     let directory = private_git_tempdir()?;
     let todo_path = directory.path().join("todo");
     let expected_path = directory.path().join("expected");
@@ -1281,7 +1353,7 @@ pub fn run_interactive_rebase(
     let out = git_command()
         .arg("-C")
         .arg(root)
-        .args(["-c", "core.quotepath=false", "-c", "core.editor=true", "-c", "rebase.abbreviateCommands=false", "-c", "core.commentChar=#", "rebase", "-i", "--no-update-refs", "--no-autostash", "--no-rebase-merges", "--", base])
+        .args(["-c", "submodule.recurse=false", "-c", "core.quotepath=false", "-c", "core.editor=true", "-c", "rebase.abbreviateCommands=false", "-c", "core.commentChar=#", "rebase", "-i", "--no-update-refs", "--no-autostash", "--no-rebase-merges", "--", base])
         .env("GIT_SEQUENCE_EDITOR", editor)
         .env("GITSCYLLA_TODO", todo_path)
         .env("GITSCYLLA_EXPECTED", expected_path)
@@ -3197,13 +3269,24 @@ mod tests {
                 | PendingOperation::Revert => "feature",
             };
             let original_head = git(&["rev-parse", "HEAD"]);
+            let start = || {
+                let args = [operation.command(), "--", target];
+                if operation == PendingOperation::Revert {
+                    run(root, &args)
+                } else {
+                    run_history_action(root, &args)
+                }
+            };
             for flag in ["--abort", "--skip"]
                 .into_iter()
                 .filter(|flag| *flag != "--skip" || operation.can_skip())
             {
-                assert!(run(root, &[operation.command(), target]).is_err());
+                assert!(start().is_err());
                 assert_eq!(load(root).unwrap().pending_operation, Some(operation));
-                git(&["-c", "core.editor=true", operation.command(), flag]);
+                assert!(run_history_action(root, &["merge", "--", target]).is_err());
+                let wrong = if operation == PendingOperation::Merge { PendingOperation::Rebase } else { PendingOperation::Merge };
+                assert!(run_operation_control(root, wrong, "--abort").is_err());
+                run_operation_control(root, operation, flag).unwrap();
                 assert!(load(root).unwrap().pending_operation.is_none());
                 let expected_head =
                     if flag == "--skip" && matches!(operation, PendingOperation::Rebase) {
@@ -3216,7 +3299,7 @@ mod tests {
                     git(&["reset", "--hard", original_head.trim()]);
                 }
             }
-            assert!(run(root, &[operation.command(), target]).is_err());
+            assert!(start().is_err());
             let repo = load(root).unwrap();
             assert_eq!(
                 repo.pending_operation.unwrap().command(),
@@ -3226,11 +3309,61 @@ mod tests {
             std::fs::write(dir.join("example"), "resolved").unwrap();
             git(&["add", "example"]);
             assert!(!load(root).unwrap().files.iter().any(File::is_conflicted));
-            git(&["-c", "core.editor=true", operation.command(), "--continue"]);
+            run_operation_control(root, operation, "--continue").unwrap();
             assert!(load(root).unwrap().pending_operation.is_none());
             assert_eq!(git(&["show", "HEAD:example"]), "resolved");
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn history_actions_preserve_local_files_and_apply_the_selected_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let git = |args: &[&str]| run(root, args).unwrap();
+        let local = dir.path().join("local.cfg");
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        std::fs::write(dir.path().join(".gitignore"), "local.cfg\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-m", "base"]);
+        let base = head_sha(root).unwrap();
+        git(&["switch", "-c", "topic"]);
+        std::fs::write(&local, "committed").unwrap();
+        git(&["add", "-f", "local.cfg"]);
+        git(&["commit", "-m", "topic"]);
+        let topic = head_sha(root).unwrap();
+        git(&["switch", "main"]);
+        std::fs::write(&local, "local").unwrap();
+        for args in [
+            &["merge", "--ff-only", "--", "topic"][..],
+            &["merge", "--no-ff", "--no-edit", "--", "topic"][..],
+            &["cherry-pick", "--", "topic"][..],
+            &["rebase", "--no-autostash", "--no-update-refs", "--", "topic"][..],
+        ] {
+            assert!(run_history_action(root, args).is_err(), "{args:?}");
+            assert_eq!(std::fs::read_to_string(&local).unwrap(), "local");
+            assert_eq!(head_sha(root).as_deref(), Some(base.as_str()));
+        }
+
+        std::fs::remove_file(&local).unwrap();
+        run_history_action(root, &["cherry-pick", "--no-commit", "--", "topic"]).unwrap();
+        assert_eq!(head_sha(root).as_deref(), Some(base.as_str()));
+        assert_eq!(git(&["show", ":local.cfg"]), "committed");
+        git(&["reset", "--hard", "HEAD"]);
+
+        std::fs::write(dir.path().join(".gitignore"), "dirty").unwrap();
+        assert!(run_history_action(root, &["merge", "--no-ff", "--no-edit", "--", "topic"]).is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(), "dirty");
+        git(&["restore", ".gitignore"]);
+        run_history_action(root, &["merge", "--squash", "--", "topic"]).unwrap();
+        assert_eq!(head_sha(root).as_deref(), Some(base.as_str()));
+        assert_eq!(git(&["show", ":local.cfg"]), "committed");
+        git(&["reset", "--hard", "HEAD"]);
+
+        run_history_action(root, &["merge", "--ff-only", "--", "topic"]).unwrap();
+        assert_eq!(head_sha(root).as_deref(), Some(topic.as_str()));
     }
 
     #[test]

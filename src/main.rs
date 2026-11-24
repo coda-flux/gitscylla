@@ -536,7 +536,7 @@ pub(crate) struct RebaseStep {
 #[derive(Clone, Debug)]
 pub(crate) struct InteractiveRebaseState {
     root: String,
-    branch: String,
+    target: (Option<String>, Option<String>),
     pub(crate) base: String,
     pub(crate) steps: Vec<RebaseStep>,
 }
@@ -840,6 +840,7 @@ struct Dialog {
     discard_file_snapshot: Option<Result<git::DiscardFileSnapshot, String>>,
     stash_snapshot: Option<Vec<String>>,
     history_target: Option<(String, Option<String>)>,
+    pending_operation: Option<git::PendingOperation>,
     repository: Option<String>,
     kind: String,
     value: String,
@@ -1320,7 +1321,7 @@ impl App {
         self.start("Opening repository", path, vec![], true);
     }
     fn start(&mut self, label: &str, path: String, args: Vec<String>, reload: bool) {
-        self.start_git_task(label, path, args, reload, 0, None);
+        self.start_git_task(label, path, args, reload, 0, None, None);
     }
 
     fn start_git_task(
@@ -1331,12 +1332,13 @@ impl App {
         reload: bool,
         undo_direction: i8,
         pull_upstream: Option<git::PullUpstream>,
+        interactive_rebase: Option<InteractiveRebaseState>,
     ) {
         if self.task.is_some() {
             return;
         }
-        let undo_before = if self.real() && self.repo.root == path && !args.is_empty() {
-            git::head_sha(&path).map(|sha| (sha, self.repo.branch.clone()))
+        let undo_before = if self.real() && self.repo.root == path && (!args.is_empty() || interactive_rebase.is_some()) {
+            git::head_sha(&path).map(|sha| (sha, git::current_branch(&path).unwrap_or_else(|| "Detached HEAD".into())))
         } else {
             None
         };
@@ -1400,7 +1402,10 @@ impl App {
         let hard_reset = label == "Reset Hard";
         let drop_commit = label == "Drop commit";
         let existing_repo = self.real() && self.repo.root == path && label != "Initialize repository";
-        let history_target = (reset || drop_commit || discard_all)
+        let history_action = matches!(args.first().map(String::as_str), Some("merge" | "rebase" | "cherry-pick"));
+        let operation_control = matches!(label, "Abort operation" | "Skip commit") || label.starts_with("Continue ");
+        let expected_operation = self.repo.pending_operation;
+        let history_target = (reset || drop_commit || discard_all || history_action || operation_control)
             .then(|| (git::current_branch(&path), git::head_sha(&path)));
         let amend_target = if label == "Commit" {
             self.draft_before_amend.as_ref().map(|draft| draft.target.clone())
@@ -1409,6 +1414,8 @@ impl App {
         };
         let command_summary = if discard_all {
             "Discard tracked changes and clean untracked files".to_string()
+        } else if interactive_rebase.is_some() {
+            "git rebase -i".to_string()
         } else if args.is_empty() {
             "git status / log".to_string()
         } else {
@@ -1463,7 +1470,9 @@ impl App {
                 }
                 if let Some(expected) = &history_target {
                     git::guard_history_target(&path, expected)?;
-                    git::guard_history_operation(&path)?;
+                    if !operation_control {
+                        git::guard_history_operation(&path)?;
+                    }
                 }
                 if let Some(expected) = &amend_target {
                     git::guard_history_target(&path, expected)?;
@@ -1494,12 +1503,22 @@ impl App {
                 }
                 let out = if discard_all {
                     git::discard_all_changes(&path)?
+                } else if let Some(state) = interactive_rebase {
+                    git::guard_history_target(&path, &state.target)?;
+                    let todo: Vec<_> = state.steps.iter().map(|step| format!("{} {}", step.action, step.sha)).collect();
+                    git::run_interactive_rebase(&path, &state.base, &todo)?
+                } else if operation_control {
+                    let operation = expected_operation.ok_or("There is no Git operation in progress.")?;
+                    let flag = args.last().ok_or("Missing Git recovery action.")?;
+                    git::run_operation_control(&path, operation, flag)?
                 } else if args.is_empty() {
                     String::new()
                 } else {
                     let args: Vec<&str> = args.iter().map(String::as_str).collect();
                     if matches!(args.first(), Some(&("fetch" | "pull" | "push" | "submodule"))) {
                         git::run_network_action(&path, &args)?
+                    } else if history_action {
+                        git::run_history_action(&path, &args)?
                     } else {
                         git::run(&path, &args)?
                     }
@@ -1619,7 +1638,7 @@ impl App {
             args.splice(1..1, ["--no-overwrite-ignore".into(), "--no-guess".into(), "--no-recurse-submodules".into()]);
         }
         self.start_git_task(
-            &format!("{verb} {}", entry.label), root, args, true, direction, None,
+            &format!("{verb} {}", entry.label), root, args, true, direction, None, None,
         );
     }
 
@@ -2079,14 +2098,14 @@ impl App {
         }
         let context = (|| {
             let base = git::run(&self.repo.root, &["rev-parse", "--verify", "--end-of-options", &format!("{base}^{{commit}}")])?;
-            let branch = git::run(&self.repo.root, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
+            let target = (git::current_branch(&self.repo.root), git::head_sha(&self.repo.root));
             let commits = git::rebase_commits(&self.repo.root, base.trim())?;
-            Ok((base.trim().to_string(), branch, commits))
+            Ok((base.trim().to_string(), target, commits))
         })();
         match context {
-            Ok((base, branch, commits)) if !commits.is_empty() => {
+            Ok((base, target, commits)) if !commits.is_empty() => {
                 self.interactive_rebase = Some(InteractiveRebaseState {
-                    base, branch, root: self.repo.root.clone(),
+                    base, target, root: self.repo.root.clone(),
                     steps: commits
                         .into_iter()
                         .map(|(sha, subject)| RebaseStep {
@@ -2115,24 +2134,14 @@ impl App {
         if !self.real() || self.task.is_some() {
             return;
         }
-        if state.root != self.repo.root || !git::run(&state.root, &["rev-parse", "--symbolic-full-name", "HEAD"])
-            .is_ok_and(|branch| branch == state.branch) {
-            self.notice = "The active branch changed. Reopen the rebase editor.".into();
+        if state.root != self.repo.root {
+            self.notice = "The active repository changed. Reopen the rebase editor.".into();
             self.error = true;
             return;
         }
-        let todo: Vec<String> = state
-            .steps
-            .iter()
-            .map(|s| format!("{} {}", s.action, s.sha))
-            .collect();
-        match git::run_interactive_rebase(&self.repo.root, &state.base, &todo) {
-            Ok(_) => self.action("Interactive rebase", &[]),
-            Err(err) => {
-                self.notice = err;
-                self.error = true;
-            }
-        }
+        self.start_git_task(
+            "Interactive rebase", state.root.clone(), vec![], true, 0, None, Some(state),
+        );
     }
 
     fn solo_branch(&mut self, branch: &str, remote: bool) {
@@ -3058,11 +3067,13 @@ impl App {
                             }
                             let operation_started = self.repo.pending_operation.is_none()
                                 && repo.pending_operation.is_some();
+                            let conflicts_started = !self.repo.files.iter().any(git::File::is_conflicted)
+                                && repo.files.iter().any(git::File::is_conflicted);
                             self.repo = repo;
                         self.last_repo_fingerprint = None;
                         self.bg_sync_rx = None;
                         self.last_sync_check = std::time::Instant::now();
-                            if operation_started || self.selected.is_some() {
+                            if operation_started || conflicts_started || self.selected.is_some() {
                                 self.working_tree();
                             }
                         }
@@ -3100,8 +3111,14 @@ impl App {
         let history_target = matches!(
             kind,
             "Reset Hard" | "Reset Mixed" | "Reset Soft" | "Drop commit" | "Discard all changes"
+                | "Merge branch" | "Rebase onto branch" | "Cherry-pick commit" | "Skip commit" | "Abort operation"
         )
-            .then(|| (self.repo.branch.clone(), git::head_sha(&self.repo.root)));
+            .then(|| (git::current_branch(&self.repo.root).unwrap_or_else(|| "Detached HEAD".into()), git::head_sha(&self.repo.root)));
+        let pending_operation = if matches!(kind, "Skip commit" | "Abort operation") {
+            self.repo.pending_operation
+        } else {
+            None
+        };
         let stash_snapshot = matches!(kind,
             "Apply stash" | "Pop stash" | "Drop stash" | "Clear all stashes" | "Create branch from stash")
             .then(|| self.repo.stash_ids.clone());
@@ -3125,6 +3142,7 @@ impl App {
             .then(|| git::DiscardFileSnapshot::read(&self.repo.root, value));
         self.dialog = Some(Dialog {
             history_target,
+            pending_operation,
             ref_snapshot,
             discard_file_snapshot,
             stash_snapshot,
@@ -3304,6 +3322,7 @@ impl App {
                     true,
                     0,
                     Some(git::PullUpstream { local_branch, remote, remote_branch: target_branch }),
+                    None,
                 );
             }
             UpstreamPromptIntent::SetUpstreamOnly => {
@@ -4637,7 +4656,7 @@ impl App {
             return;
         }
         if let Some((branch, head)) = &d.history_target {
-            if (head.is_none() && d.kind != "Discard all changes") || git::head_sha(&self.repo.root) != *head ||
+            if (head.is_none() && !matches!(d.kind.as_str(), "Discard all changes" | "Merge branch")) || git::head_sha(&self.repo.root) != *head ||
                 git::current_branch(&self.repo.root).as_deref().unwrap_or("Detached HEAD") != branch {
                 self.notice = "The current branch or commit changed. Reopen the action to review it.".into();
                 self.error = true;
@@ -4679,7 +4698,7 @@ impl App {
                 }
                 let local_ref = format!("refs/heads/{v}");
                 let target = if self.repo.branches.iter().any(|name| name == v) { &local_ref } else { v };
-                args.extend(["--no-overwrite-ignore", "--", target]);
+                args.extend(["--", target]);
                 self.action("Merge branch", &args);
             }
             "Run maintenance" => self.action("Maintenance", &["maintenance", "run", "--auto"]),
@@ -4849,7 +4868,12 @@ impl App {
                 }
             }
             "Skip commit" | "Abort operation" => {
-                if let Some(operation) = self.repo.pending_operation {
+                if d.pending_operation != self.repo.pending_operation {
+                    self.notice = "The Git operation changed. Review the repository and try again.".into();
+                    self.error = true;
+                    return;
+                }
+                if let Some(operation) = d.pending_operation {
                     let flag = if d.kind == "Skip commit" {
                         if !operation.can_skip() {
                             return;

@@ -3443,7 +3443,7 @@ impl App {
                             app.compare_ref_with_head(&reference);
                         }
                         "Fast-forward current branch" => {
-                            app.action("Fast-forward", &["merge", "--ff-only", "--no-overwrite-ignore", "--", &format!("refs/heads/{val}")])
+                            app.action("Fast-forward", &["merge", "--ff-only", "--", &format!("refs/heads/{val}")])
                         }
                         "Push" => {
                             app.push_branch(&val, false);
@@ -3474,7 +3474,7 @@ impl App {
                         "Rebase onto branch" => {
                             app.action("Rebase", &["rebase", "--no-update-refs", "--no-autostash", "--", &format!("refs/heads/{val}")])
                         }
-                        "Interactive rebase onto branch" => app.open_interactive_rebase(&val),
+                        "Interactive rebase onto branch" => app.open_interactive_rebase(&format!("refs/heads/{val}")),
                         "Create worktree from branch" => {
                             app.dialog("Add worktree", "");
                             if let Some(d) = &mut app.dialog {
@@ -3489,7 +3489,7 @@ impl App {
                             app.checkout_remote_branch(&val);
                         }
                         "Merge remote branch" => {
-                            app.action("Merge", &["merge", "--no-edit", "--no-overwrite-ignore", "--", &format!("refs/remotes/{val}")])
+                            app.action("Merge", &["merge", "--no-edit", "--", &format!("refs/remotes/{val}")])
                         }
                         "Fetch remote" | "Edit remote URL" | "Remove remote" => {
                             let remote = if kind == "Remote branch actions" {
