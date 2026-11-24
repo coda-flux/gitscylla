@@ -139,8 +139,7 @@ impl App {
                                                 gitlab::DEFAULT_SERVER_URL.into();
                                             app.gitlab_keychain_checked_url.clear();
                                             app.load_gitlab_keychain_status();
-                                            app.save();
-                                            app.detect_gitlab_project(true);
+                                            app.gitlab_test_status = None;
                                         })
                                         .text_size(px(11.)),
                                         false,

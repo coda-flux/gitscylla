@@ -1223,6 +1223,7 @@ struct App {
     gitlab_show_token: bool,
     gitlab_testing: bool,
     gitlab_test_status: Option<(bool, String)>,
+    gitlab_last_tested_user: Option<(String, String, Option<String>)>,
     gitlab_repo_state: gitlab::GitLabRepoState,
     gitlab_repo_checked_root: String,
     gitlab_cache: gitlab::GitLabProjectCache,
@@ -1508,6 +1509,7 @@ impl App {
             gitlab_show_token: false,
             gitlab_testing: false,
             gitlab_test_status: None,
+            gitlab_last_tested_user: None,
             gitlab_repo_state: gitlab::GitLabRepoState::NotConfigured,
             gitlab_repo_checked_root: String::new(),
             gitlab_cache: gitlab::GitLabProjectCache::default(),
@@ -4816,9 +4818,17 @@ impl App {
             let has_existing = matches!(gitlab::load_token_keychain(&server_url), Ok(Some(_)));
             if has_existing {
                 self.gitlab_has_saved_token = true;
-                self.gitlab_keychain_checked_url = server_url;
+                self.gitlab_keychain_checked_url = server_url.clone();
                 self.session.preferences.gitlab.enabled = true;
-                if url_changed {
+                if let Some((tested_url, user, name)) = self.gitlab_last_tested_user.as_ref() {
+                    if tested_url.eq_ignore_ascii_case(&server_url) {
+                        self.session.preferences.gitlab.connected_username = Some(user.clone());
+                        self.session.preferences.gitlab.connected_name = name.clone();
+                    } else if url_changed {
+                        self.session.preferences.gitlab.connected_username = None;
+                        self.session.preferences.gitlab.connected_name = None;
+                    }
+                } else if url_changed {
                     self.session.preferences.gitlab.connected_username = None;
                     self.session.preferences.gitlab.connected_name = None;
                 }
@@ -4841,9 +4851,17 @@ impl App {
             Ok(()) => {
                 self.gitlab_token_input.clear();
                 self.gitlab_has_saved_token = true;
-                self.gitlab_keychain_checked_url = server_url;
+                self.gitlab_keychain_checked_url = server_url.clone();
                 self.session.preferences.gitlab.enabled = true;
-                if url_changed {
+                if let Some((tested_url, user, name)) = self.gitlab_last_tested_user.as_ref() {
+                    if tested_url.eq_ignore_ascii_case(&server_url) {
+                        self.session.preferences.gitlab.connected_username = Some(user.clone());
+                        self.session.preferences.gitlab.connected_name = name.clone();
+                    } else if url_changed {
+                        self.session.preferences.gitlab.connected_username = None;
+                        self.session.preferences.gitlab.connected_name = None;
+                    }
+                } else if url_changed {
                     self.session.preferences.gitlab.connected_username = None;
                     self.session.preferences.gitlab.connected_name = None;
                 }
@@ -4876,6 +4894,7 @@ impl App {
         self.session.preferences.gitlab.enabled = false;
         self.session.preferences.gitlab.connected_username = None;
         self.session.preferences.gitlab.connected_name = None;
+        self.gitlab_last_tested_user = None;
         self.gitlab_test_status = Some((true, "Disconnected from GitLab and removed Keychain token".into()));
         self.gitlab_cache.clear();
         self.gitlab_bg_rx = None;
@@ -4959,6 +4978,16 @@ impl App {
                 app.gitlab_testing = false;
                 match res {
                     Ok(user) => {
+                        let clean_name = if user.name.trim().is_empty() {
+                            None
+                        } else {
+                            Some(user.name.clone())
+                        };
+                        app.gitlab_last_tested_user = Some((
+                            server_url.clone(),
+                            user.username.clone(),
+                            clean_name.clone(),
+                        ));
                         let display = if user.name.trim().is_empty() {
                             format!("@{}", user.username)
                         } else {
@@ -4975,11 +5004,7 @@ impl App {
                             app.error = false;
                         } else {
                             app.session.preferences.gitlab.connected_username = Some(user.username.clone());
-                            app.session.preferences.gitlab.connected_name = if user.name.trim().is_empty() {
-                                None
-                            } else {
-                                Some(user.name.clone())
-                            };
+                            app.session.preferences.gitlab.connected_name = clean_name;
                             app.gitlab_test_status = Some((
                                 true,
                                 format!("Connected (read-only) as {display}"),

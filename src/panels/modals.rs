@@ -147,6 +147,11 @@ impl App {
                 app.load_gitlab_keychain_status();
             }),
             ("GitLab: Refresh Project", |app| {
+                if !app.session.preferences.gitlab.enabled {
+                    app.notice = "Enable GitLab in Preferences → Integrations first".into();
+                    app.error = false;
+                    return;
+                }
                 app.detect_gitlab_project(true);
                 app.notice = "Refreshing GitLab project…".into();
                 app.error = false;

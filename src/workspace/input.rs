@@ -1010,6 +1010,16 @@ impl App {
                 cx.notify();
                 return;
             }
+            if field == Field::RepoSearch
+                && key.key == "enter"
+                && !key.modifiers.platform
+                && !key.modifiers.control
+                && self.repo_mgmt_tab == "GitLab"
+            {
+                self.fetch_gitlab_browse_projects();
+                cx.notify();
+                return;
+            }
             if matches!(field, Field::Value | Field::Extra)
                 && !key.modifiers.platform
                 && !key.modifiers.control
