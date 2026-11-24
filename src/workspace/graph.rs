@@ -1027,6 +1027,10 @@ impl App {
                                     .get(index.saturating_sub(1))
                                     .is_some_and(|prev| prev.date != commit.date));
                         let mut rail_opt = Some(rail);
+                        let commit_pipeline = app
+                            .gitlab_pipelines_by_sha
+                            .get(&commit.id)
+                            .cloned();
                         let mut msg_cell_opt = Some(
                             row()
                                 .flex_1()
@@ -1038,6 +1042,30 @@ impl App {
                                 .border_l_1()
                                 .border_color(rgb(0x282d36))
                                 .overflow_hidden()
+                                .when_some(commit_pipeline, |r, pipeline| {
+                                    let (sym, status_lbl, fg, bg) = pipeline.status_display();
+                                    r.child(
+                                        div()
+                                            .id(("commit-pipeline", index))
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .py(px(1.))
+                                            .rounded_sm()
+                                            .bg(rgb(bg))
+                                            .text_size(px(10.))
+                                            .text_color(rgb(fg))
+                                            .cursor_pointer()
+                                            .child(format!("{sym} {status_lbl}"))
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Left,
+                                                cx.listener(move |app, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    app.open_gitlab_pipeline(pipeline.clone());
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    )
+                                })
                                 .child(
                                     label(
                                         commit.subject.clone(),

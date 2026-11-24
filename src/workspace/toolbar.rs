@@ -1661,6 +1661,11 @@ impl App {
                                                     |(mr_idx, mr)| {
                                                         let mr_click = mr.clone();
                                                         let is_draft = mr.is_draft();
+                                                        let mr_pipe_badge = mr.sha.as_ref().and_then(|sha| {
+                                                            self.gitlab_pipelines_by_sha
+                                                                .get(sha)
+                                                                .map(|p| p.status_display())
+                                                        });
                                                         let branch_summary = format!(
                                                             "{} → {}",
                                                             mr.source_branch, mr.target_branch
@@ -1693,6 +1698,16 @@ impl App {
                                                                         .text_size(px(11.))
                                                                         .flex_shrink_0(),
                                                                     )
+                                                                    .when_some(mr_pipe_badge, |r, (sym, _, fg, bg)| {
+                                                                        r.child(
+                                                                            label(sym, fg)
+                                                                                .text_size(px(9.5))
+                                                                                .px_1()
+                                                                                .rounded_sm()
+                                                                                .bg(rgb(bg))
+                                                                                .flex_shrink_0(),
+                                                                        )
+                                                                    })
                                                                     .when(is_draft, |r| {
                                                                         r.child(
                                                                             label(

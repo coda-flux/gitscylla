@@ -224,6 +224,125 @@ pub struct GitLabMrDetail {
     pub changes: Vec<GitLabMrChange>,
 }
 
+/// CI/CD Pipeline summary returned by `GET /api/v4/projects/:id/pipelines`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GitLabPipeline {
+    pub id: u64,
+    #[serde(default)]
+    pub iid: Option<u64>,
+    #[serde(default)]
+    pub sha: String,
+    #[serde(default, rename = "ref")]
+    pub ref_name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub web_url: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl GitLabPipeline {
+    /// Returns `(symbol, human_label, fg_color, bg_color)` for this pipeline status.
+    pub fn status_display(&self) -> (&'static str, &'static str, u32, u32) {
+        pipeline_status_display(&self.status)
+    }
+}
+
+/// Shared status badge styling for pipelines and jobs.
+pub fn pipeline_status_display(status: &str) -> (&'static str, &'static str, u32, u32) {
+    match status {
+        "success" => ("✓", "Passed", 0xd8f5dc, 0x224634),
+        "failed" => ("✕", "Failed", 0xffd2d2, 0x4a2228),
+        "running" => ("●", "Running", 0x9cd6ff, 0x1e354d),
+        "pending" | "waiting_for_resource" | "preparing" => ("◔", "Pending", 0xf7d794, 0x3d331d),
+        "canceled" => ("⊘", "Canceled", 0xc4cad6, 0x2e333d),
+        "skipped" => ("»", "Skipped", 0x9ba3b4, 0x272c35),
+        "manual" => ("▶", "Manual", 0xd0e2ff, 0x263244),
+        "created" => ("○", "Created", 0x9ba3b4, 0x272c35),
+        _ => ("•", "Unknown", 0x9ba3b4, 0x272c35),
+    }
+}
+
+/// CI/CD Job summary returned by `GET /api/v4/projects/:id/pipelines/:pipeline_id/jobs`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct GitLabJob {
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub web_url: String,
+    #[serde(default)]
+    pub allow_failure: bool,
+}
+
+impl GitLabJob {
+    pub fn status_display(&self) -> (&'static str, &'static str, u32, u32) {
+        pipeline_status_display(&self.status)
+    }
+
+    pub fn formatted_duration(&self) -> String {
+        format_duration_secs(self.duration)
+    }
+}
+
+pub fn format_duration_secs(duration: Option<f64>) -> String {
+    let Some(secs) = duration else {
+        return "—".into();
+    };
+    if !secs.is_finite() || secs < 0.0 {
+        return "—".into();
+    }
+    let total = secs.round() as u64;
+    if total < 60 {
+        format!("{total}s")
+    } else if total < 3600 {
+        format!("{}m {:02}s", total / 60, total % 60)
+    } else {
+        format!("{}h {:02}m", total / 3600, (total % 3600) / 60)
+    }
+}
+
+/// Strip ANSI escape sequences from raw GitLab CI job logs for readable plain-text display.
+pub fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            } else if chars.peek() == Some(&']') {
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+        } else if ch != '\r' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// A local Git remote that matches the configured GitLab server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedRemote {
@@ -590,14 +709,14 @@ pub fn delete_token_keychain(_server_url: &str) -> Result<(), String> {
 }
 
 /// Strictly read-only HTTP GET helper using `curl -K -` so the token never appears in `ps`.
-fn gitlab_get_json(url: &str, token: &str) -> Result<String, String> {
+fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String> {
     let token = token.trim();
     if token.is_empty() {
         return Err("No GitLab Personal Access Token configured".into());
     }
     let escaped_token = token.replace('\\', "\\\\").replace('"', "\\\"");
     let config_stdin = format!(
-        "request = \"GET\"\nheader = \"PRIVATE-TOKEN: {escaped_token}\"\nheader = \"Accept: application/json\"\n"
+        "request = \"GET\"\nheader = \"PRIVATE-TOKEN: {escaped_token}\"\nheader = \"Accept: {accept}\"\n"
     );
 
     let mut child = Command::new("curl")
@@ -656,6 +775,10 @@ fn gitlab_get_json(url: &str, token: &str) -> Result<String, String> {
             }
         }
     }
+}
+
+fn gitlab_get_json(url: &str, token: &str) -> Result<String, String> {
+    gitlab_get_raw(url, token, "application/json")
 }
 
 /// Parse `/api/v4/user` JSON response.
@@ -754,6 +877,60 @@ pub fn fetch_merge_request_detail(
         .unwrap_or_default();
 
     Ok(GitLabMrDetail { mr, notes, changes })
+}
+
+/// Parse `/api/v4/projects/:id/pipelines` JSON response.
+pub fn parse_pipelines_json(body: &str) -> Result<Vec<GitLabPipeline>, String> {
+    serde_json::from_str::<Vec<GitLabPipeline>>(body)
+        .map_err(|e| format!("Unexpected GitLab pipelines response: {e}"))
+}
+
+/// Parse `/api/v4/projects/:id/pipelines/:pipeline_id/jobs` JSON response.
+pub fn parse_jobs_json(body: &str) -> Result<Vec<GitLabJob>, String> {
+    serde_json::from_str::<Vec<GitLabJob>>(body)
+        .map_err(|e| format!("Unexpected GitLab jobs response: {e}"))
+}
+
+/// Fetch recent CI/CD pipelines via read-only `GET /api/v4/projects/:id/pipelines`.
+pub fn fetch_pipelines(
+    server_url: &str,
+    token: &str,
+    project_id: u64,
+) -> Result<Vec<GitLabPipeline>, String> {
+    let base = normalize_server_url(server_url)?;
+    let url = format!(
+        "{base}/api/v4/projects/{project_id}/pipelines?per_page=100&order_by=updated_at&sort=desc"
+    );
+    let body = gitlab_get_json(&url, token)?;
+    parse_pipelines_json(&body)
+}
+
+/// Fetch jobs for a pipeline via read-only `GET /api/v4/projects/:id/pipelines/:pipeline_id/jobs`.
+pub fn fetch_pipeline_jobs(
+    server_url: &str,
+    token: &str,
+    project_id: u64,
+    pipeline_id: u64,
+) -> Result<Vec<GitLabJob>, String> {
+    let base = normalize_server_url(server_url)?;
+    let url = format!(
+        "{base}/api/v4/projects/{project_id}/pipelines/{pipeline_id}/jobs?per_page=100"
+    );
+    let body = gitlab_get_json(&url, token)?;
+    parse_jobs_json(&body)
+}
+
+/// Fetch plain-text job output log via read-only `GET /api/v4/projects/:id/jobs/:job_id/trace`.
+pub fn fetch_job_trace(
+    server_url: &str,
+    token: &str,
+    project_id: u64,
+    job_id: u64,
+) -> Result<String, String> {
+    let base = normalize_server_url(server_url)?;
+    let url = format!("{base}/api/v4/projects/{project_id}/jobs/{job_id}/trace");
+    let raw = gitlab_get_raw(&url, token, "text/plain")?;
+    Ok(strip_ansi_codes(&raw))
 }
 
 #[cfg(test)]
@@ -936,5 +1113,51 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].new_path, "src/lib.rs");
         assert!(changes[0].diff.contains("+fn b() {}"));
+    }
+
+    #[test]
+    fn parses_pipelines_jobs_durations_and_strips_ansi() {
+        let pipelines = parse_pipelines_json(
+            r#"[
+                {
+                    "id": 501,
+                    "iid": 12,
+                    "sha": "abcdef1234567890",
+                    "ref": "main",
+                    "status": "success",
+                    "web_url": "https://gitlab.com/team/app/-/pipelines/501",
+                    "created_at": "2026-11-24T10:00:00Z",
+                    "updated_at": "2026-11-24T10:02:00Z"
+                }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(pipelines.len(), 1);
+        assert_eq!(pipelines[0].id, 501);
+        assert_eq!(pipelines[0].ref_name, "main");
+        assert_eq!(pipelines[0].status_display().1, "Passed");
+
+        let jobs = parse_jobs_json(
+            r#"[
+                {
+                    "id": 9001,
+                    "name": "cargo test",
+                    "stage": "test",
+                    "status": "failed",
+                    "duration": 72.4,
+                    "web_url": "https://gitlab.com/team/app/-/jobs/9001",
+                    "allow_failure": false
+                }
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].stage, "test");
+        assert_eq!(jobs[0].formatted_duration(), "1m 12s");
+        assert_eq!(format_duration_secs(Some(42.0)), "42s");
+        assert_eq!(format_duration_secs(None), "—");
+
+        let clean = strip_ansi_codes("\x1b[32mPASS\x1b[0m line 1\r\n\x1b[31;1mFAIL\x1b[0m line 2");
+        assert_eq!(clean, "PASS line 1\nFAIL line 2");
     }
 }

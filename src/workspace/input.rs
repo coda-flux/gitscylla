@@ -424,6 +424,7 @@ impl App {
                 || self.git_config_entries.take().is_some()
                 || std::mem::take(&mut self.grep_open)
                 || self.gitlab_mr_viewer.take().is_some()
+                || self.gitlab_pipeline_viewer.take().is_some()
                 || std::mem::take(&mut self.actions_open)
                 || self.merge.take().is_some()
                 || self.dialog.take().is_some();

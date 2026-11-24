@@ -987,6 +987,10 @@ impl App {
             .map(|d| d.notes.iter().filter(|n| !n.system).cloned().collect())
             .unwrap_or_default();
         let status_text = mr.status_label();
+        let mr_pipeline = mr
+            .sha
+            .as_ref()
+            .and_then(|sha| self.gitlab_pipelines_by_sha.get(sha).cloned());
         let status_color = match status_text {
             "Ready to merge" => GREEN,
             "Draft" | "Checking…" | "Pipeline running" => 0xe0b25c,
@@ -1071,6 +1075,25 @@ impl App {
                             .border_color(rgb(BORDER))
                             .text_size(px(11.)),
                     )
+                    .when_some(mr_pipeline, |r, pipe| {
+                        let (sym, plabel, fg, bg) = pipe.status_display();
+                        r.child(
+                            simple(
+                                "mr-open-pipeline",
+                                format!("{sym} Pipeline: {plabel}"),
+                                cx,
+                                move |app| {
+                                    app.open_gitlab_pipeline(pipe.clone());
+                                },
+                            )
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(rgb(bg))
+                            .text_color(rgb(fg))
+                            .text_size(px(11.)),
+                        )
+                    })
                     .child(
                         label(
                             format!("{} → {}", mr.source_branch, mr.target_branch),
@@ -1295,6 +1318,294 @@ impl App {
                                 )
                         }))
                     }),
+            )
+    }
+
+    pub(crate) fn gitlab_pipeline_modal(&self, cx: &Context<Self>) -> Div {
+        let Some(viewer) = self.gitlab_pipeline_viewer.as_ref() else {
+            return column();
+        };
+        let pipeline = &viewer.pipeline;
+        let (sym, status_lbl, status_fg, status_bg) = pipeline.status_display();
+        let web_url = pipeline.web_url.clone();
+        let short_sha: String = pipeline.sha.chars().take(8).collect();
+
+        // Group jobs by stage while preserving stage order.
+        let mut stages: Vec<(String, Vec<gitlab::GitLabJob>)> = Vec::new();
+        for job in &viewer.jobs {
+            if let Some((_, list)) = stages.iter_mut().find(|(s, _)| s == &job.stage) {
+                list.push(job.clone());
+            } else {
+                stages.push((job.stage.clone(), vec![job.clone()]));
+            }
+        }
+        let selected_job_id = viewer.selected_job.as_ref().map(|j| j.id);
+        let selected_job_url = viewer
+            .selected_job
+            .as_ref()
+            .map(|j| j.web_url.clone())
+            .unwrap_or_default();
+
+        column()
+            .w(px(900.))
+            .max_h(px(640.))
+            .p_4()
+            .gap_3()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_md()
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                label(format!("Pipeline #{}", pipeline.id), TEXT)
+                                    .text_size(px(16.)),
+                            )
+                            .child(
+                                label(format!("{sym} {status_lbl}"), status_fg)
+                                    .bg(rgb(status_bg))
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_sm()
+                                    .text_size(px(11.)),
+                            )
+                            .child(
+                                label("READ-ONLY", 0xd8f5dc)
+                                    .bg(rgb(0x284b3a))
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded_sm()
+                                    .text_size(px(10.)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .when(!web_url.is_empty(), |r| {
+                                r.child(outlined(
+                                    simple(
+                                        "pipe-open-browser",
+                                        "Open in Browser",
+                                        cx,
+                                        move |app| {
+                                            let _ = std::process::Command::new("open")
+                                                .arg(&web_url)
+                                                .spawn();
+                                            app.notice = "Opened pipeline in browser".into();
+                                            app.error = false;
+                                        },
+                                    ),
+                                    false,
+                                ))
+                            })
+                            .child(outlined(
+                                simple("pipe-close", "Close", cx, |app| {
+                                    app.gitlab_pipeline_viewer = None;
+                                }),
+                                false,
+                            )),
+                    ),
+            )
+            .child(
+                row()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        label(format!("Ref: {}", pipeline.ref_name), TEAL)
+                            .font_family("Menlo")
+                            .text_size(px(11.5)),
+                    )
+                    .when(!short_sha.is_empty(), |r| {
+                        r.child(
+                            label(format!("Commit: {short_sha}"), MUTED)
+                                .font_family("Menlo")
+                                .text_size(px(11.5)),
+                        )
+                    })
+                    .child(
+                        label(format!("{} jobs", viewer.jobs.len()), MUTED).text_size(px(11.5)),
+                    ),
+            )
+            .when_some(viewer.jobs_error.as_ref(), |col, err| {
+                col.child(label(err.clone(), 0xe88b8b).text_size(px(12.)))
+            })
+            .child(
+                row()
+                    .flex_1()
+                    .min_h(px(360.))
+                    .max_h(px(490.))
+                    .gap_3()
+                    .child(
+                        column()
+                            .id("pipe-stages-pane")
+                            .w(px(290.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .overflow_y_scroll()
+                            .p_2()
+                            .gap_2()
+                            .rounded_md()
+                            .bg(rgb(0x1c1e24))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .when(viewer.loading_jobs, |col| {
+                                col.child(label("Loading pipeline jobs…", MUTED).text_size(px(12.)))
+                            })
+                            .when(!viewer.loading_jobs && stages.is_empty(), |col| {
+                                col.child(
+                                    label("No jobs found for this pipeline.", MUTED)
+                                        .text_size(px(12.)),
+                                )
+                            })
+                            .children(stages.into_iter().enumerate().map(|(si, (stage, jobs))| {
+                                column()
+                                    .gap_1()
+                                    .child(
+                                        label(stage.to_uppercase(), MUTED)
+                                            .text_size(px(10.5))
+                                            .px_1(),
+                                    )
+                                    .children(jobs.into_iter().enumerate().map(|(ji, job)| {
+                                        let (jsym, _, jfg, jbg) = job.status_display();
+                                        let dur = job.formatted_duration();
+                                        let is_sel = selected_job_id == Some(job.id);
+                                        let job_click = job.clone();
+                                        simple(
+                                            ("pipe-job", si * 100 + ji),
+                                            "",
+                                            cx,
+                                            move |app| {
+                                                app.select_gitlab_job(job_click.clone());
+                                            },
+                                        )
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_1p5()
+                                        .rounded_sm()
+                                        .bg(rgb(if is_sel { SELECTED } else { 0x232731 }))
+                                        .child(
+                                            label(jsym, jfg)
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(rgb(jbg))
+                                                .text_size(px(10.))
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            label(job.name, TEXT)
+                                                .text_size(px(11.5))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            label(dur, MUTED)
+                                                .text_size(px(10.5))
+                                                .flex_shrink_0(),
+                                        )
+                                    }))
+                            })),
+                    )
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .rounded_md()
+                            .bg(rgb(0x181a20))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .child(
+                                row()
+                                    .px_3()
+                                    .py_2()
+                                    .justify_between()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        label(
+                                            viewer
+                                                .selected_job
+                                                .as_ref()
+                                                .map(|j| format!("Job Log · {}", j.name))
+                                                .unwrap_or_else(|| "Job Log".into()),
+                                            TEXT,
+                                        )
+                                        .text_size(px(12.)),
+                                    )
+                                    .when(!selected_job_url.is_empty(), |r| {
+                                        r.child(outlined(
+                                            simple(
+                                                "pipe-open-job-web",
+                                                "Open Job in Browser",
+                                                cx,
+                                                move |app| {
+                                                    let _ = std::process::Command::new("open")
+                                                        .arg(&selected_job_url)
+                                                        .spawn();
+                                                    app.notice = "Opened job in browser".into();
+                                                    app.error = false;
+                                                },
+                                            )
+                                            .text_size(px(11.)),
+                                            false,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                column()
+                                    .id("pipe-job-log")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .p_2p5()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.))
+                                    .child(if viewer.selected_job.is_none() {
+                                        label(
+                                            "Select a job on the left to inspect its read-only output log.",
+                                            MUTED,
+                                        )
+                                        .into_any_element()
+                                    } else if viewer.loading_log {
+                                        label("Loading job log…", TEAL).into_any_element()
+                                    } else if let Some(err) = viewer.log_error.as_ref() {
+                                        label(err.clone(), 0xe88b8b).into_any_element()
+                                    } else {
+                                        let text = viewer.log_text.as_deref().unwrap_or("");
+                                        let lines: Vec<String> = text
+                                            .lines()
+                                            .rev()
+                                            .take(400)
+                                            .collect::<Vec<_>>()
+                                            .into_iter()
+                                            .rev()
+                                            .map(str::to_string)
+                                            .collect();
+                                        if lines.is_empty() {
+                                            label("(Log is empty)", MUTED).into_any_element()
+                                        } else {
+                                            column()
+                                                .gap(px(1.))
+                                                .children(lines.into_iter().map(|line| {
+                                                    gpui::div()
+                                                        .text_color(rgb(TEXT))
+                                                        .child(line)
+                                                }))
+                                                .into_any_element()
+                                        }
+                                    }),
+                            ),
+                    ),
             )
     }
 }
