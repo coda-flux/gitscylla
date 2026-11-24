@@ -4950,13 +4950,17 @@ impl App {
                 return;
             }
         };
-        let remotes: Vec<(String, String)> = self
-            .repo
-            .remotes
-            .iter()
-            .map(|r| (r.clone(), git::remote_url(&self.repo.root, r)))
-            .filter(|(_, url)| !url.trim().is_empty())
-            .collect();
+        let mut remotes = gitlab::parse_git_remote_v_lines(&self.repo.remotes);
+        if remotes.is_empty() {
+            remotes = self
+                .repo
+                .remotes
+                .iter()
+                .filter_map(|r| r.split_whitespace().next())
+                .map(|name| (name.to_string(), git::remote_url(&self.repo.root, name)))
+                .filter(|(_, url)| !url.trim().is_empty())
+                .collect();
+        }
         let Some(matched) = gitlab::detect_matching_remote(&remotes, &server_url) else {
             self.gitlab_repo_state = gitlab::GitLabRepoState::NoMatchingRemote;
             self.gitlab_bg_rx = None;

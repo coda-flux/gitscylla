@@ -625,6 +625,47 @@ fn resolve_ssh_hostname(alias: &str) -> Option<String> {
     resolve_ssh_hostname_from_config(alias, &text)
 }
 
+/// Parse lines from `git remote -v` (e.g. `"origin\tgit@gitlab.com:team/app.git (fetch)"`)
+/// into deduplicated `(remote_name, remote_url)` pairs, preferring `(fetch)` entries.
+pub fn parse_git_remote_v_lines(lines: &[String]) -> Vec<(String, String)> {
+    let mut fetch_entries: Vec<(String, String)> = Vec::new();
+    let mut other_entries: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, rest)) = trimmed
+            .split_once('\t')
+            .or_else(|| trimmed.split_once(char::is_whitespace))
+        else {
+            continue;
+        };
+        let name = name.trim();
+        let rest = rest.trim();
+        if name.is_empty() || rest.is_empty() {
+            continue;
+        }
+        if let Some(url) = rest.strip_suffix("(fetch)") {
+            let url = url.trim();
+            if !url.is_empty() && !fetch_entries.iter().any(|(n, _)| n == name) {
+                fetch_entries.push((name.to_string(), url.to_string()));
+            }
+        } else {
+            let url = rest.strip_suffix("(push)").unwrap_or(rest).trim();
+            if !url.is_empty() && !other_entries.iter().any(|(n, _)| n == name) {
+                other_entries.push((name.to_string(), url.to_string()));
+            }
+        }
+    }
+    for (name, url) in other_entries {
+        if !fetch_entries.iter().any(|(n, _)| n == &name) {
+            fetch_entries.push((name, url));
+        }
+    }
+    fetch_entries
+}
+
 /// Find the best local Git remote that points to the configured GitLab server.
 /// Matches across schemes (e.g. SSH remote with HTTP or HTTPS GitLab server URL),
 /// resolves `~/.ssh/config` `HostName` aliases, and prefers `origin` when multiple remotes match.
@@ -1235,6 +1276,17 @@ mod tests {
             resolve_ssh_hostname_from_config("gitlab-lan", ssh_cfg).as_deref(),
             Some("192.0.2.10")
         );
+
+        let remote_v_lines = vec![
+            "origin\tgit@gitlab.example.com:team/sub/app.git (fetch)".to_string(),
+            "origin\tgit@gitlab.example.com:team/sub/app.git (push)".to_string(),
+            "backup\thttps://github.com/team/app.git (fetch)".to_string(),
+        ];
+        let parsed = parse_git_remote_v_lines(&remote_v_lines);
+        assert_eq!(parsed.len(), 2);
+        let matched_v = detect_matching_remote(&parsed, "https://gitlab.example.com").unwrap();
+        assert_eq!(matched_v.remote_name, "origin");
+        assert_eq!(matched_v.project_path, "team/sub/app");
     }
 
     #[test]

@@ -856,7 +856,9 @@ impl App {
                                                 let bare = name
                                                     .split_once('/')
                                                     .filter(|(r, _)| {
-                                                        app.repo.remotes.iter().any(|rem| rem == r)
+                                                        app.repo.remotes.iter().any(|rem| {
+                                                            rem.split_whitespace().next() == Some(*r)
+                                                        })
                                                     })
                                                     .map(|(_, b)| b)
                                                     .unwrap_or(name.as_str());
