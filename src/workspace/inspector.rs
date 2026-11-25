@@ -87,14 +87,14 @@ impl App {
                 .child(icons::icon("icons/folder.svg", 13., 0x8ea4c8))
                 .child(
                     label(folder_label, 0xc7cedb)
-                        .text_size(px(12.))
+                        .text_size(crate::tpx(12.))
                         .flex_1()
                         .min_w_0()
                         .truncate(),
                 )
                 .child(
                     label(file_count.to_string(), MUTED)
-                        .text_size(px(10.5))
+                        .text_size(crate::tpx(10.5))
                         .px_1(),
                 ),
             )
@@ -182,7 +182,7 @@ impl App {
                                 .bg(rgb(0x213a44))
                                 .border_b_1()
                                 .border_color(rgb(BORDER))
-                                .child(label(format!("Comparing {other_short} ↔ {short}"), TEAL).text_size(px(12.)))
+                                .child(label(format!("Comparing {other_short} ↔ {short}"), TEAL).text_size(crate::tpx(12.)))
                                 .child(spacer())
                                 .child(outlined(
                                     simple("clear-compare", "Clear", cx, |app| {
@@ -190,7 +190,7 @@ impl App {
                                             app.select_commit(sel);
                                         }
                                     })
-                                    .text_size(px(11.)),
+                                    .text_size(crate::tpx(11.)),
                                     false,
                                 )),
                         )
@@ -241,7 +241,7 @@ impl App {
                                     .px_2()
                                     .ml_2()
                                     .rounded_sm()
-                                    .text_size(px(10.5))
+                                    .text_size(crate::tpx(10.5))
                                     .truncate(),
                             )
                         })
@@ -274,7 +274,7 @@ impl App {
                                     cx.write_to_clipboard(ClipboardItem::new_string(id.clone()))
                                 })
                                 .px_1()
-                                .text_size(px(11.)),
+                                .text_size(crate::tpx(11.)),
                             )
                             .child(
                                 button("copy-msg", "Copy Msg", cx, move |app, _, cx| {
@@ -283,7 +283,7 @@ impl App {
                                     app.error = false;
                                 })
                                 .px_1()
-                                .text_size(px(11.)),
+                                .text_size(crate::tpx(11.)),
                             )
                             .child(outlined(
                                 button(
@@ -293,7 +293,7 @@ impl App {
                                     |app, _, cx| app.explain_commit_ai(cx),
                                 )
                                 .px_1p5()
-                                .text_size(px(11.))
+                                .text_size(crate::tpx(11.))
                                 .text_color(rgb(0xc4b5fd)),
                                 false,
                             ))
@@ -305,7 +305,7 @@ impl App {
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(0x414a5c)))
-                                    .text_size(px(11.))
+                                    .text_size(crate::tpx(11.))
                                     .child("Actions")
                                     .on_mouse_down(
                                         gpui::MouseButton::Left,
@@ -383,7 +383,7 @@ impl App {
                                                 ))
                                                 .child(
                                                     label(pill.name, fg)
-                                                        .text_size(px(11.))
+                                                        .text_size(crate::tpx(11.))
                                                         .whitespace_nowrap(),
                                                 )
                                         })),
@@ -414,7 +414,7 @@ impl App {
                                         .child(commit.author.clone())
                                         .child(
                                             label(format!("authored {}", commit.date), MUTED)
-                                                .text_size(px(12.)),
+                                                .text_size(crate::tpx(12.)),
                                         ),
                                 )
                                 .when(commit.parents.len() == 1, |r| {
@@ -423,13 +423,13 @@ impl App {
                                     r.child(
                                         row()
                                             .gap_1()
-                                            .child(label("parent:", MUTED).text_size(px(11.5)))
+                                            .child(label("parent:", MUTED).text_size(crate::tpx(11.5)))
                                             .child(
                                                 simple("commit-parent-inline", pshort, cx, move |app| {
                                                     app.select_parent(&pid);
                                                 })
                                                 .px_1()
-                                                .text_size(px(11.5))
+                                                .text_size(crate::tpx(11.5))
                                                 .text_color(rgb(TEXT)),
                                             ),
                                     )
@@ -460,7 +460,7 @@ impl App {
                                                         format!("committed {}", commit.committed_date),
                                                         MUTED,
                                                     )
-                                                    .text_size(px(12.)),
+                                                    .text_size(crate::tpx(12.)),
                                                 ),
                                         ),
                                 )
@@ -470,7 +470,7 @@ impl App {
                             let coauthors = git::parse_coauthors(&commit.body).join(", ");
                             details.child(
                                 label(format!("Co-authored by {coauthors}"), MUTED)
-                                    .text_size(px(11.)),
+                                    .text_size(crate::tpx(11.)),
                             )
                         })
                         .when(commit.parents.len() > 1, |details| {
@@ -517,27 +517,27 @@ impl App {
                                 .gap_3()
                                 .flex_wrap()
                                 .when(added > 0, |r| {
-                                    r.child(label(format!("+ {added} added"), GREEN).text_size(px(12.)))
+                                    r.child(label(format!("+ {added} added"), GREEN).text_size(crate::tpx(12.)))
                                 })
                                 .when(modified > 0, |r| {
-                                    r.child(label(format!("✎ {modified} modified"), 0xe0b25c).text_size(px(12.)))
+                                    r.child(label(format!("✎ {modified} modified"), 0xe0b25c).text_size(crate::tpx(12.)))
                                 })
                                 .when(deleted > 0, |r| {
-                                    r.child(label(format!("− {deleted} deleted"), 0xe87b7b).text_size(px(12.)))
+                                    r.child(label(format!("− {deleted} deleted"), 0xe87b7b).text_size(crate::tpx(12.)))
                                 })
                                 .when(renamed > 0, |r| {
-                                    r.child(label(format!("→ {renamed} renamed"), TEAL).text_size(px(12.)))
+                                    r.child(label(format!("→ {renamed} renamed"), TEAL).text_size(crate::tpx(12.)))
                                 })
                                 .when(
                                     added == 0 && modified == 0 && deleted == 0 && renamed == 0,
-                                    |r| r.child(label("0 changed files", MUTED).text_size(px(12.))),
+                                    |r| r.child(label("0 changed files", MUTED).text_size(crate::tpx(12.))),
                                 )
                                 .when(total_ins > 0 || total_del > 0, |r| {
                                     r.child(
                                         row()
                                             .gap_1p5()
                                             .font_family("Menlo")
-                                            .text_size(px(11.))
+                                            .text_size(crate::tpx(11.))
                                             .when(total_ins > 0, |s| {
                                                 s.child(label(format!("+{total_ins}"), GREEN))
                                             })
@@ -698,7 +698,7 @@ impl App {
                                                                         .flex_none()
                                                                         .gap_1()
                                                                         .font_family("Menlo")
-                                                                        .text_size(px(10.5))
+                                                                        .text_size(crate::tpx(10.5))
                                                                         .when(ins > 0, |s| {
                                                                             s.child(label(format!("+{ins}"), GREEN))
                                                                         })
@@ -784,7 +784,7 @@ impl App {
                                                         .flex_none()
                                                         .gap_1()
                                                         .font_family("Menlo")
-                                                        .text_size(px(10.5))
+                                                        .text_size(crate::tpx(10.5))
                                                         .when(ins > 0, |s| {
                                                             s.child(label(format!("+{ins}"), GREEN))
                                                         })
@@ -866,13 +866,13 @@ impl App {
                         .bg(rgb(0x3a2f1d))
                         .border_b_1()
                         .border_color(rgb(0x6b5328))
-                        .child(label("⚠ You are in a detached HEAD state", 0xf2c97d).text_size(px(11.5)))
+                        .child(label("⚠ You are in a detached HEAD state", 0xf2c97d).text_size(crate::tpx(11.5)))
                         .child(spacer())
                         .child(outlined(
                             simple("detached-create-branch", "Create branch", cx, |app| {
                                 app.dialog("Create branch", "");
                             })
-                            .text_size(px(11.))
+                            .text_size(crate::tpx(11.))
                             .text_color(rgb(0xf2c97d)),
                             false,
                         )),
@@ -1054,13 +1054,13 @@ impl App {
                                                 )
                                                 .child(simple(("conflict-ours", index), "Ours", cx, move |app| {
                                                     app.resolve_conflict_side(&ours_path, false);
-                                                }).flex_shrink_0().text_size(px(10.5)))
+                                                }).flex_shrink_0().text_size(crate::tpx(10.5)))
                                                 .child(simple(("conflict-theirs", index), "Theirs", cx, move |app| {
                                                     app.resolve_conflict_side(&theirs_path, true);
-                                                }).flex_shrink_0().text_size(px(10.5)))
+                                                }).flex_shrink_0().text_size(crate::tpx(10.5)))
                                                 .child(simple(("external-conflict", index), "External", cx, move |app| {
                                                     app.external_merge(&external_path);
-                                                }).flex_shrink_0().text_size(px(10.5)))
+                                                }).flex_shrink_0().text_size(crate::tpx(10.5)))
                                         }))
                                         .when(self.repo.non_utf8_conflicts > 0, |list| {
                                             list.child(label("Use the terminal for paths with invalid UTF-8.", MUTED))
@@ -1330,7 +1330,7 @@ impl App {
                                                                         .when(is_dir_entry, |r| {
                                                                             r.child(
                                                                                 label("empty", MUTED)
-                                                                                    .text_size(px(10.))
+                                                                                    .text_size(crate::tpx(10.))
                                                                                     .px_1()
                                                                                     .rounded_sm()
                                                                                     .bg(rgb(0x232934)),
@@ -1350,7 +1350,7 @@ impl App {
                                                                         .when(is_dir_entry, |r| {
                                                                             r.child(
                                                                                 label("empty", MUTED)
-                                                                                    .text_size(px(10.))
+                                                                                    .text_size(crate::tpx(10.))
                                                                                     .px_1()
                                                                                     .rounded_sm()
                                                                                     .bg(rgb(0x232934)),
@@ -1389,7 +1389,7 @@ impl App {
                                                                     0x295e40
                                                                 }))
                                                             })
-                                                            .text_size(px(10.5))
+                                                            .text_size(crate::tpx(10.5))
                                                             .text_color(rgb(if staged {
                                                                 0xffc2c2
                                                             } else {
@@ -1933,7 +1933,7 @@ impl App {
                                             )
                                             .px_1p5()
                                             .min_h(px(22.))
-                                            .text_size(px(12.))
+                                            .text_size(crate::tpx(12.))
                                             .text_color(rgb(0xc4b5fd)),
                                             false,
                                         )),
@@ -2025,7 +2025,7 @@ impl App {
                                     )
                                     .child(
                                         label(remaining.to_string(), count_color)
-                                            .text_size(px(11.5))
+                                            .text_size(crate::tpx(11.5))
                                             .font_family("Menlo"),
                                     )
                                     .child(outlined(
@@ -2037,7 +2037,7 @@ impl App {
                                         )
                                         .px_1p5()
                                         .min_h(px(22.))
-                                        .text_size(px(12.))
+                                        .text_size(crate::tpx(12.))
                                         .text_color(rgb(0xc4b5fd)),
                                         false,
                                     )),
@@ -2072,7 +2072,7 @@ impl App {
                                 )
                                 .px_0()
                                 .gap_1()
-                                .text_size(px(12.))
+                                .text_size(crate::tpx(12.))
                                 .text_color(rgb(MUTED))
                                 .child(icons::icon(
                                     if self.commit_options_open {
@@ -2094,7 +2094,7 @@ impl App {
                                         cx,
                                         |app| app.commit_no_verify = !app.commit_no_verify,
                                     )
-                                    .text_size(px(12.)),
+                                    .text_size(crate::tpx(12.)),
                                 )
                                 .child(
                                     checkbox(
@@ -2104,7 +2104,7 @@ impl App {
                                         cx,
                                         |app| app.commit_signoff = !app.commit_signoff,
                                     )
-                                    .text_size(px(12.)),
+                                    .text_size(crate::tpx(12.)),
                                 )
                                 .child(
                                     checkbox(
@@ -2114,7 +2114,7 @@ impl App {
                                         cx,
                                         |app| app.commit_no_gpg_sign = !app.commit_no_gpg_sign,
                                     )
-                                    .text_size(px(12.)),
+                                    .text_size(crate::tpx(12.)),
                                 )
                                 .when(self.real(), |opts| {
                                     opts.child(
@@ -2125,7 +2125,7 @@ impl App {
                                                 cx,
                                                 Self::load_commit_template,
                                             )
-                                            .text_size(px(11.)),
+                                            .text_size(crate::tpx(11.)),
                                             false,
                                         ),
                                     )
@@ -2153,7 +2153,7 @@ impl App {
                                                 format!("⚠ Git hooks not installed ({})", warn.tool),
                                                 0xf5b942,
                                             )
-                                            .text_size(px(11.5))
+                                            .text_size(crate::tpx(11.5))
                                             .font_weight(gpui::FontWeight::SEMIBOLD),
                                         )
                                         .child(spacer())
@@ -2162,13 +2162,13 @@ impl App {
                                                 app.hooks_warning_dismissed
                                                     .insert(app.repo.root.clone());
                                             })
-                                            .text_size(px(10.5))
+                                            .text_size(crate::tpx(10.5))
                                             .text_color(rgb(MUTED)),
                                         ),
                                 )
                                 .child(
                                     label(warn.detail, 0xe8d5a8)
-                                        .text_size(px(11.)),
+                                        .text_size(crate::tpx(11.)),
                                 )
                                 .child(
                                     row()
@@ -2186,7 +2186,7 @@ impl App {
                                                 .border_1()
                                                 .border_color(rgb(0x523e18))
                                                 .font_family("Menlo")
-                                                .text_size(px(10.5))
+                                                .text_size(crate::tpx(10.5))
                                                 .text_color(rgb(0xf5d487))
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
@@ -2209,7 +2209,7 @@ impl App {
                                                     );
                                                 },
                                             )
-                                            .text_size(px(10.5)),
+                                            .text_size(crate::tpx(10.5)),
                                             false,
                                         )),
                                 ),

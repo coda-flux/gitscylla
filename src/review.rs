@@ -831,7 +831,7 @@ pub(crate) fn render_markdown(text: &str) -> gpui::Div {
         .flex()
         .flex_col()
         .gap_1p5()
-        .text_size(px(12.5))
+        .text_size(crate::tpx(12.5))
         .children(
             blocks
                 .iter()
@@ -854,7 +854,7 @@ fn render_markdown_block_with_selection(
             let mut el = div()
                 .pt(px(top_pad))
                 .pb(px(if divider { 4. } else { 1. }))
-                .text_size(px(size_px))
+                .text_size(crate::tpx(size_px))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(0xf4f7fb))
                 .child(selectable_markdown_text(text, "\n\n", sel_ctx));
@@ -885,7 +885,7 @@ fn render_markdown_block_with_selection(
                             .bg(rgb(0x1e242e))
                             .border_b_1()
                             .border_color(rgb(BORDER))
-                            .text_size(px(11.))
+                            .text_size(crate::tpx(11.))
                             .text_color(rgb(MUTED))
                             .child(display_lang),
                     )
@@ -897,7 +897,7 @@ fn render_markdown_block_with_selection(
                         .w_full()
                         .py_2()
                         .font_family("Menlo")
-                        .text_size(px(12.))
+                        .text_size(crate::tpx(12.))
                         .children(lines.into_iter().enumerate().map(|(li, line)| {
                             let (fg, bg) = if line.starts_with("@@") {
                                 (TEAL, Some(0x1e2938))
@@ -934,7 +934,7 @@ fn render_markdown_block_with_selection(
                     div()
                         .p_3()
                         .font_family("Menlo")
-                        .text_size(px(12.))
+                        .text_size(crate::tpx(12.))
                         .text_color(rgb(0xdbe3ee))
                         .child(selectable_plain_text(code.clone(), "\n\n", sel_ctx))
                         .into_any_element()
@@ -1002,7 +1002,7 @@ fn render_markdown_block_with_selection(
                             .px_2p5()
                             .py_1p5()
                             .font_weight(FontWeight::BOLD)
-                            .text_size(px(12.))
+                            .text_size(crate::tpx(12.))
                             .text_color(rgb(0xf4f7fb))
                             .child(selectable_markdown_text(h, sep, sel_ctx))
                     })),
@@ -1025,7 +1025,7 @@ fn render_markdown_block_with_selection(
                             .min_w_0()
                             .px_2p5()
                             .py_1p5()
-                            .text_size(px(12.))
+                            .text_size(crate::tpx(12.))
                             .text_color(rgb(TEXT))
                             .child(selectable_markdown_text(cell, sep, sel_ctx))
                     }))
@@ -1198,7 +1198,7 @@ impl Render for Review {
             .size_full()
             .bg(rgb(PANEL))
             .text_color(rgb(TEXT))
-            .text_size(px(13.))
+            .text_size(crate::tpx(crate::current_render_review_font()))
             .p_4()
             .gap_3()
             .track_focus(&self.focus)

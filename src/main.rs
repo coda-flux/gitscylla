@@ -276,6 +276,18 @@ fn default_file_row_h() -> f32 { 28.0 }
 fn default_section_header_h() -> f32 { 34.0 }
 fn default_panel_pad() -> f32 { 12.0 }
 fn default_diff_line_h() -> f32 { 19.0 }
+fn default_gitlab_list_font() -> f32 { 11.5 }
+fn default_gitlab_list_meta_font() -> f32 { 10.0 }
+fn default_gitlab_list_max_h() -> f32 { 210.0 }
+fn default_pipeline_badge_font() -> f32 { 10.0 }
+fn default_gitlab_modal_font() -> f32 { 12.0 }
+fn default_gitlab_log_font() -> f32 { 11.0 }
+fn default_editor_font() -> f32 { 12.0 }
+fn default_editor_gutter_pad() -> f32 { 22.0 }
+fn default_merge_code_font() -> f32 { 11.5 }
+fn default_merge_output_h() -> f32 { 210.0 }
+fn default_review_font() -> f32 { 13.0 }
+fn default_terminal_font() -> f32 { 12.0 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct UiMetrics {
@@ -315,6 +327,30 @@ pub(crate) struct UiMetrics {
     pub(crate) panel_pad: f32,
     #[serde(default = "default_diff_line_h")]
     pub(crate) diff_line_h: f32,
+    #[serde(default = "default_gitlab_list_font")]
+    pub(crate) gitlab_list_font: f32,
+    #[serde(default = "default_gitlab_list_meta_font")]
+    pub(crate) gitlab_list_meta_font: f32,
+    #[serde(default = "default_gitlab_list_max_h")]
+    pub(crate) gitlab_list_max_h: f32,
+    #[serde(default = "default_pipeline_badge_font")]
+    pub(crate) pipeline_badge_font: f32,
+    #[serde(default = "default_gitlab_modal_font")]
+    pub(crate) gitlab_modal_font: f32,
+    #[serde(default = "default_gitlab_log_font")]
+    pub(crate) gitlab_log_font: f32,
+    #[serde(default = "default_editor_font")]
+    pub(crate) editor_font: f32,
+    #[serde(default = "default_editor_gutter_pad")]
+    pub(crate) editor_gutter_pad: f32,
+    #[serde(default = "default_merge_code_font")]
+    pub(crate) merge_code_font: f32,
+    #[serde(default = "default_merge_output_h")]
+    pub(crate) merge_output_h: f32,
+    #[serde(default = "default_review_font")]
+    pub(crate) review_font: f32,
+    #[serde(default = "default_terminal_font")]
+    pub(crate) terminal_font: f32,
 }
 
 impl Default for UiMetrics {
@@ -338,6 +374,18 @@ impl Default for UiMetrics {
             section_header_h: default_section_header_h(),
             panel_pad: default_panel_pad(),
             diff_line_h: default_diff_line_h(),
+            gitlab_list_font: default_gitlab_list_font(),
+            gitlab_list_meta_font: default_gitlab_list_meta_font(),
+            gitlab_list_max_h: default_gitlab_list_max_h(),
+            pipeline_badge_font: default_pipeline_badge_font(),
+            gitlab_modal_font: default_gitlab_modal_font(),
+            gitlab_log_font: default_gitlab_log_font(),
+            editor_font: default_editor_font(),
+            editor_gutter_pad: default_editor_gutter_pad(),
+            merge_code_font: default_merge_code_font(),
+            merge_output_h: default_merge_output_h(),
+            review_font: default_review_font(),
+            terminal_font: default_terminal_font(),
         }
     }
 }
@@ -362,6 +410,18 @@ pub(crate) enum UiMetricKey {
     SectionHeaderH,
     PanelPad,
     DiffLineH,
+    GitLabListFont,
+    GitLabListMetaFont,
+    GitLabListMaxH,
+    PipelineBadgeFont,
+    GitLabModalFont,
+    GitLabLogFont,
+    EditorFont,
+    EditorGutterPad,
+    MergeCodeFont,
+    MergeOutputH,
+    ReviewFont,
+    TerminalFont,
 }
 
 impl UiMetricKey {
@@ -385,6 +445,18 @@ impl UiMetricKey {
             Self::SectionHeaderH => "Pane header height",
             Self::PanelPad => "Panel horizontal padding",
             Self::DiffLineH => "Diff & file line height",
+            Self::GitLabListFont => "MR & Issues title font",
+            Self::GitLabListMetaFont => "MR & Issues metadata font",
+            Self::GitLabListMaxH => "MR & Issues list max height",
+            Self::PipelineBadgeFont => "Pipeline badge font",
+            Self::GitLabModalFont => "GitLab popup body font",
+            Self::GitLabLogFont => "Pipeline job log font",
+            Self::EditorFont => "In-app editor code font",
+            Self::EditorGutterPad => "Editor line-number gutter pad",
+            Self::MergeCodeFont => "3-way merge code font",
+            Self::MergeOutputH => "3-way merge output height",
+            Self::ReviewFont => "AI review text font",
+            Self::TerminalFont => "Terminal font",
         }
     }
 
@@ -408,6 +480,18 @@ impl UiMetricKey {
             Self::SectionHeaderH => (22.0, 46.0),
             Self::PanelPad => (4.0, 24.0),
             Self::DiffLineH => (13.0, 32.0),
+            Self::GitLabListFont => (8.5, 18.0),
+            Self::GitLabListMetaFont => (8.0, 15.0),
+            Self::GitLabListMaxH => (100.0, 500.0),
+            Self::PipelineBadgeFont => (8.0, 16.0),
+            Self::GitLabModalFont => (9.0, 18.0),
+            Self::GitLabLogFont => (8.5, 18.0),
+            Self::EditorFont => (9.0, 22.0),
+            Self::EditorGutterPad => (8.0, 48.0),
+            Self::MergeCodeFont => (9.0, 20.0),
+            Self::MergeOutputH => (120.0, 420.0),
+            Self::ReviewFont => (9.5, 20.0),
+            Self::TerminalFont => (9.0, 20.0),
         }
     }
 
@@ -436,6 +520,18 @@ impl UiMetricKey {
             Self::SectionHeaderH => m.section_header_h,
             Self::PanelPad => m.panel_pad,
             Self::DiffLineH => m.diff_line_h,
+            Self::GitLabListFont => m.gitlab_list_font,
+            Self::GitLabListMetaFont => m.gitlab_list_meta_font,
+            Self::GitLabListMaxH => m.gitlab_list_max_h,
+            Self::PipelineBadgeFont => m.pipeline_badge_font,
+            Self::GitLabModalFont => m.gitlab_modal_font,
+            Self::GitLabLogFont => m.gitlab_log_font,
+            Self::EditorFont => m.editor_font,
+            Self::EditorGutterPad => m.editor_gutter_pad,
+            Self::MergeCodeFont => m.merge_code_font,
+            Self::MergeOutputH => m.merge_output_h,
+            Self::ReviewFont => m.review_font,
+            Self::TerminalFont => m.terminal_font,
         }
     }
 
@@ -462,6 +558,18 @@ impl UiMetricKey {
             Self::SectionHeaderH => m.section_header_h = v,
             Self::PanelPad => m.panel_pad = v,
             Self::DiffLineH => m.diff_line_h = v,
+            Self::GitLabListFont => m.gitlab_list_font = v,
+            Self::GitLabListMetaFont => m.gitlab_list_meta_font = v,
+            Self::GitLabListMaxH => m.gitlab_list_max_h = v,
+            Self::PipelineBadgeFont => m.pipeline_badge_font = v,
+            Self::GitLabModalFont => m.gitlab_modal_font = v,
+            Self::GitLabLogFont => m.gitlab_log_font = v,
+            Self::EditorFont => m.editor_font = v,
+            Self::EditorGutterPad => m.editor_gutter_pad = v,
+            Self::MergeCodeFont => m.merge_code_font = v,
+            Self::MergeOutputH => m.merge_output_h = v,
+            Self::ReviewFont => m.review_font = v,
+            Self::TerminalFont => m.terminal_font = v,
         }
     }
 }
@@ -6984,6 +7092,34 @@ impl App {
     fn preview_stash(&mut self, stash: &str) {
         self.select_stash(stash);
     }
+}
+
+static RENDER_ZOOM_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x3f80_0000); // 1.0f32
+static RENDER_REVIEW_FONT_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x4150_0000); // 13.0f32
+
+pub(crate) fn set_render_zoom(scale: f32) {
+    let clamped = scale.clamp(0.5, 2.0);
+    RENDER_ZOOM_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn set_render_review_font(size: f32) {
+    let clamped = size.clamp(9.5, 20.0);
+    RENDER_REVIEW_FONT_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn current_render_review_font() -> f32 {
+    f32::from_bits(RENDER_REVIEW_FONT_BITS.load(std::sync::atomic::Ordering::Relaxed))
+        .clamp(9.5, 20.0)
+}
+
+pub(crate) fn current_render_zoom() -> f32 {
+    f32::from_bits(RENDER_ZOOM_BITS.load(std::sync::atomic::Ordering::Relaxed)).clamp(0.5, 2.0)
+}
+
+pub(crate) fn tpx(size: f32) -> gpui::Pixels {
+    px((size * current_render_zoom()).max(7.0))
 }
 
 #[derive(Clone, Debug)]

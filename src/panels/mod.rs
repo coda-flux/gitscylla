@@ -153,7 +153,7 @@ impl App {
                     "Click an action to run it now, or click its circle to set the default button action",
                     MUTED,
                 )
-                .text_size(px(11.))
+                .text_size(crate::tpx(11.))
                 .px_2()
                 .py_1(),
             )
@@ -231,7 +231,7 @@ impl App {
                                         TEXT
                                     },
                                 )
-                                .text_size(px(12.5))
+                                .text_size(crate::tpx(12.5))
                                 .truncate(),
                             ),
                     )
@@ -242,7 +242,7 @@ impl App {
                         "Pull options are unavailable while HEAD is detached",
                         0xe0b25c,
                     )
-                    .text_size(px(10.5))
+                    .text_size(crate::tpx(10.5))
                     .px_2()
                     .pt_1(),
                 )
@@ -294,7 +294,7 @@ impl App {
                                     app.editing = Some(Field::Terminal);
                                 })
                                 .px_1()
-                                .text_size(px(12.)),
+                                .text_size(crate::tpx(12.)),
                             )
                             .child(
                                 simple(("term-tab-close", idx), "×", cx, move |app| {
@@ -330,7 +330,7 @@ impl App {
                                     },
                                 )
                                 .px_1()
-                                .text_size(px(12.))
+                                .text_size(crate::tpx(12.))
                                 .text_color(rgb(if self.git_console_active { TEAL } else { MUTED })),
                             ),
                     )
@@ -338,7 +338,7 @@ impl App {
                     .when(self.git_console_active, |bar| {
                         bar.child(
                             label("Live Git commands · Newest first", MUTED)
-                                .text_size(px(11.))
+                                .text_size(crate::tpx(11.))
                                 .pr_2(),
                         )
                     })
@@ -354,7 +354,7 @@ impl App {
                                         .spawn();
                                 }
                             })
-                            .text_size(px(11.))
+                            .text_size(crate::tpx(11.))
                             .text_color(rgb(MUTED)),
                         )
                     })
@@ -463,7 +463,7 @@ impl App {
                         .px_3()
                         .py_2()
                         .font_family("Menlo")
-                        .text_size(px(12.0 * self.zoom_scale()))
+                        .text_size(crate::tpx(self.session.preferences.ui_metrics.terminal_font))
                         .cursor(gpui::CursorStyle::IBeam)
                         .on_mouse_down(
                             gpui::MouseButton::Left,
@@ -474,7 +474,10 @@ impl App {
                             }),
                         )
                         .children({
-                            let term_row_h = (15.5 * self.zoom_scale()).round().max(11.0);
+                            let term_row_h = ((self.session.preferences.ui_metrics.terminal_font * 1.3)
+                                * self.zoom_scale())
+                                .round()
+                                .max(11.0);
                             rows.into_iter().map(move |r| {
                                 row()
                                     .h(px(term_row_h))
@@ -554,7 +557,7 @@ impl App {
                 row()
                     .justify_between()
                     .items_center()
-                    .child(label("Repository Management", TEXT).text_size(px(18.)))
+                    .child(label("Repository Management", TEXT).text_size(crate::tpx(18.)))
                     .child(
                         row()
                             .gap_1p5()
@@ -562,7 +565,7 @@ impl App {
                                 simple("rm-tab-local", "Local", cx, |app| {
                                     app.repo_mgmt_tab = "Local";
                                 })
-                                .text_size(px(12.)),
+                                .text_size(crate::tpx(12.)),
                                 !is_gitlab_tab,
                             ))
                             .child(outlined(
@@ -577,7 +580,7 @@ impl App {
                                     }
                                 })
                                 .gap_1p5()
-                                .text_size(px(12.))
+                                .text_size(crate::tpx(12.))
                                 .child(icons::icon("icons/cloud.svg", 12., TEAL))
                                 .child(label("GitLab", TEXT)),
                                 is_gitlab_tab,
@@ -654,7 +657,7 @@ impl App {
                                     app.fetch_gitlab_browse_projects();
                                 },
                             )
-                            .text_size(px(12.)),
+                            .text_size(crate::tpx(12.)),
                             true,
                         ))
                         .child(
@@ -663,7 +666,7 @@ impl App {
                                 .px_2()
                                 .py(px(2.))
                                 .rounded_sm()
-                                .text_size(px(10.)),
+                                .text_size(crate::tpx(10.)),
                         ),
                 )
                 .when(!gl_connected, |c| {
@@ -675,13 +678,13 @@ impl App {
                             .border_1()
                             .border_color(rgb(BORDER))
                             .gap_2()
-                            .child(label("Connect GitLab to browse projects", TEXT).text_size(px(14.)))
+                            .child(label("Connect GitLab to browse projects", TEXT).text_size(crate::tpx(14.)))
                             .child(
                                 label(
                                     "Add a read-only GitLab Personal Access Token (read_api scope) in Preferences → Integrations to browse your groups and projects, copy clone URLs, or clone locally.",
                                     MUTED,
                                 )
-                                .text_size(px(12.)),
+                                .text_size(crate::tpx(12.)),
                             )
                             .child(
                                 row().child(outlined(
@@ -701,7 +704,7 @@ impl App {
                     )
                 })
                 .when_some(self.gitlab_browse_error.as_ref(), |c, err| {
-                    c.child(label(err.clone(), 0xe88b8b).text_size(px(12.)))
+                    c.child(label(err.clone(), 0xe88b8b).text_size(crate::tpx(12.)))
                 })
                 .when(gl_connected, |c| {
                     c.child(
@@ -718,7 +721,7 @@ impl App {
                                 |list| {
                                     list.child(
                                         label("No accessible GitLab projects match your search.", MUTED)
-                                            .text_size(px(12.)),
+                                            .text_size(crate::tpx(12.)),
                                     )
                                 },
                             )
@@ -761,12 +764,12 @@ impl App {
                                                     .min_w_0()
                                                     .child(
                                                         label(proj.path_with_namespace, TEXT)
-                                                            .text_size(px(13.))
+                                                            .text_size(crate::tpx(13.))
                                                             .truncate(),
                                                     )
                                                     .child(
                                                         label(meta.join(" · "), MUTED)
-                                                            .text_size(px(11.))
+                                                            .text_size(crate::tpx(11.))
                                                             .flex_shrink_0(),
                                                     ),
                                             )
@@ -787,7 +790,7 @@ impl App {
                                                                     );
                                                                 },
                                                             )
-                                                            .text_size(px(11.)),
+                                                            .text_size(crate::tpx(11.)),
                                                             true,
                                                         ))
                                                     })
@@ -807,7 +810,7 @@ impl App {
                                                                     app.error = false;
                                                                 },
                                                             )
-                                                            .text_size(px(11.)),
+                                                            .text_size(crate::tpx(11.)),
                                                             false,
                                                         ))
                                                     })
@@ -827,7 +830,7 @@ impl App {
                                                                     app.error = false;
                                                                 },
                                                             )
-                                                            .text_size(px(11.)),
+                                                            .text_size(crate::tpx(11.)),
                                                             false,
                                                         ))
                                                     })
@@ -852,14 +855,14 @@ impl App {
                                                                     }
                                                                 },
                                                             )
-                                                            .text_size(px(11.)),
+                                                            .text_size(crate::tpx(11.)),
                                                             false,
                                                         ))
                                                     }),
                                             ),
                                     )
                                     .when_some(desc, |card, d| {
-                                        card.child(label(d, MUTED).text_size(px(11.5)).truncate())
+                                        card.child(label(d, MUTED).text_size(crate::tpx(11.5)).truncate())
                                     })
                             })),
                     )
@@ -890,7 +893,7 @@ impl App {
                         false,
                     ))
                     .child(spacer())
-                    .child(label("Local workspaces · Zero telemetry", MUTED).text_size(px(12.))),
+                    .child(label("Local workspaces · Zero telemetry", MUTED).text_size(crate::tpx(12.))),
             )
             .child(
                 row()
@@ -1016,7 +1019,7 @@ impl App {
                                         label("No matches", MUTED)
                                             .px_5()
                                             .py_3()
-                                            .text_size(px(12.)),
+                                            .text_size(crate::tpx(12.)),
                                     )
                                 })
                                 .children(items.into_iter().enumerate().map(|(idx, path)| {
@@ -1071,7 +1074,7 @@ impl App {
                                                         .child(icons::icon("icons/branch.svg", 12., MUTED))
                                                         .child(
                                                             label(sum.branch.clone(), TEXT)
-                                                                .text_size(px(12.)),
+                                                                .text_size(crate::tpx(12.)),
                                                         )
                                                         .when(sum.wip_count > 0, |badge| {
                                                             badge.child(
@@ -1079,7 +1082,7 @@ impl App {
                                                                     format!("+ {}", sum.wip_count),
                                                                     GREEN,
                                                                 )
-                                                                .text_size(px(12.)),
+                                                                .text_size(crate::tpx(12.)),
                                                             )
                                                         }),
                                                 )
@@ -1165,7 +1168,7 @@ impl App {
                         simple("activity-clear", "Clear", cx, |app| {
                             app.activity_log.clear();
                         })
-                        .text_size(px(11.))
+                        .text_size(crate::tpx(11.))
                         .text_color(rgb(MUTED)),
                     )
                     .child(
@@ -1185,7 +1188,7 @@ impl App {
                     .py_2()
                     .gap_1()
                     .font_family("Menlo")
-                    .text_size(px(12.))
+                    .text_size(crate::tpx(12.))
                     .when(self.activity_log.is_empty(), |col| {
                         col.child(label("No Git operations recorded in this session yet.", MUTED))
                     })
@@ -1321,6 +1324,33 @@ impl App {
                     crate::UiMetricKey::GraphNodeSize,
                     crate::UiMetricKey::GraphLaneStep,
                     crate::UiMetricKey::GraphHeaderH,
+                    crate::UiMetricKey::PipelineBadgeFont,
+                ],
+            ),
+            (
+                "GitLab Panes & Popups",
+                &[
+                    crate::UiMetricKey::GitLabListFont,
+                    crate::UiMetricKey::GitLabListMetaFont,
+                    crate::UiMetricKey::GitLabListMaxH,
+                    crate::UiMetricKey::GitLabModalFont,
+                    crate::UiMetricKey::GitLabLogFont,
+                ],
+            ),
+            (
+                "In-App & Merge Editors",
+                &[
+                    crate::UiMetricKey::EditorFont,
+                    crate::UiMetricKey::EditorGutterPad,
+                    crate::UiMetricKey::MergeCodeFont,
+                    crate::UiMetricKey::MergeOutputH,
+                ],
+            ),
+            (
+                "Review & Terminal",
+                &[
+                    crate::UiMetricKey::ReviewFont,
+                    crate::UiMetricKey::TerminalFont,
                 ],
             ),
             (
@@ -1348,7 +1378,7 @@ impl App {
         for (group_title, keys) in groups {
             let mut sec = column().gap_2().child(
                 label((*group_title).to_uppercase(), TEAL)
-                    .text_size(px(10.5))
+                    .text_size(crate::tpx(10.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD),
             );
             for &key in *keys {
@@ -1373,14 +1403,14 @@ impl App {
                         .child(
                             row()
                                 .justify_between()
-                                .child(label(key.label(), TEXT).text_size(px(11.5)))
+                                .child(label(key.label(), TEXT).text_size(crate::tpx(11.5)))
                                 .child(
                                     row()
                                         .gap_1p5()
                                         .child(
                                             label(val_text, if is_custom { TEAL } else { MUTED })
                                                 .font_family("Menlo")
-                                                .text_size(px(11.)),
+                                                .text_size(crate::tpx(11.)),
                                         )
                                         .when(is_custom, |r| {
                                             r.child(
@@ -1394,7 +1424,7 @@ impl App {
                                                 .min_h(px(16.))
                                                 .h(px(16.))
                                                 .px_1()
-                                                .text_size(px(10.5))
+                                                .text_size(crate::tpx(10.5))
                                                 .text_color(rgb(MUTED)),
                                             )
                                         }),
@@ -1525,7 +1555,7 @@ impl App {
                             cx.notify();
                         }),
                     )
-                    .child(label("UI Size Tuner", TEXT).text_size(px(12.5)))
+                    .child(label("UI Size Tuner", TEXT).text_size(crate::tpx(12.5)))
                     .child(spacer())
                     .child(outlined(
                         simple("ui-tuner-reset-all", "Reset All", cx, |app| {
@@ -1535,7 +1565,7 @@ impl App {
                         .min_h(px(20.))
                         .h(px(20.))
                         .px_2()
-                        .text_size(px(11.))
+                        .text_size(crate::tpx(11.))
                         .text_color(rgb(MUTED)),
                         false,
                     ))
@@ -1546,7 +1576,7 @@ impl App {
                         .min_h(px(20.))
                         .h(px(20.))
                         .px_1p5()
-                        .text_size(px(14.))
+                        .text_size(crate::tpx(14.))
                         .text_color(rgb(MUTED)),
                     ),
             )
@@ -1561,7 +1591,7 @@ impl App {
                     .border_color(rgb(BORDER))
                     .child(
                         label("Drag title to move · Drag corner to resize", MUTED)
-                            .text_size(px(10.)),
+                            .text_size(crate::tpx(10.)),
                     )
                     .child(spacer())
                     .child(
@@ -1572,7 +1602,7 @@ impl App {
                             .items_center()
                             .justify_center()
                             .cursor(gpui::CursorStyle::ResizeUpLeftDownRight)
-                            .text_size(px(11.))
+                            .text_size(crate::tpx(11.))
                             .text_color(rgb(MUTED))
                             .child("◢")
                             .on_mouse_down(
@@ -1638,7 +1668,7 @@ impl App {
                         )
                         .h(px(28.))
                         .px_3()
-                        .text_size(px(12.5))
+                        .text_size(crate::tpx(12.5))
                         .when(is_active, |b| b.bg(rgb(0x2d4a3a)))
                     })),
             )
@@ -1650,7 +1680,7 @@ impl App {
                 })
                 .h(px(26.))
                 .px_3()
-                .text_size(px(12.5)),
+                .text_size(crate::tpx(12.5)),
             )
             .child(
                 button("repo-pop-clone", "Clone Repository…", cx, |app, _, _| {
@@ -1659,7 +1689,7 @@ impl App {
                 })
                 .h(px(26.))
                 .px_3()
-                .text_size(px(12.5)),
+                .text_size(crate::tpx(12.5)),
             )
             .child(
                 button("repo-pop-init", "Initialize Repository…", cx, |app, _, _| {
@@ -1668,7 +1698,7 @@ impl App {
                 })
                 .h(px(26.))
                 .px_3()
-                .text_size(px(12.5)),
+                .text_size(crate::tpx(12.5)),
             )
     }
 }

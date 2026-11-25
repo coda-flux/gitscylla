@@ -40,7 +40,7 @@ impl App {
             .child(
                 row()
                     .flex_shrink_0()
-                    .child(label("Keyboard Shortcuts", TEXT).text_size(px(18.)))
+                    .child(label("Keyboard Shortcuts", TEXT).text_size(crate::tpx(18.)))
                     .child(spacer())
                     .child(simple("close-shortcuts", "×", cx, |app| {
                         app.shortcuts_open = false;
@@ -63,7 +63,7 @@ impl App {
                             .child(
                                 label(k, TEAL)
                                     .font_family("Menlo")
-                                    .text_size(px(12.))
+                                    .text_size(crate::tpx(12.))
                                     .px_2()
                                     .bg(rgb(BACKGROUND))
                                     .rounded_sm(),
@@ -305,7 +305,7 @@ impl App {
                         )
                         .flex_1(),
                     )
-                    .child(label("⌘P", MUTED).font_family("Menlo").text_size(px(11.)))
+                    .child(label("⌘P", MUTED).font_family("Menlo").text_size(crate::tpx(11.)))
                     .child(simple("close-palette", "×", cx, |app| {
                         app.palette_open = false;
                         app.palette_query.clear();
@@ -352,7 +352,7 @@ impl App {
                         .child(label(title, color).flex_1().truncate())
                         .child(
                             label(badge, MUTED)
-                                .text_size(px(10.5))
+                                .text_size(crate::tpx(10.5))
                                 .px_2()
                                 .bg(rgb(BACKGROUND))
                                 .rounded_sm(),
@@ -366,7 +366,7 @@ impl App {
                     .border_color(rgb(BORDER))
                     .child(
                         label("↑↓ Navigate   ·   Enter Run   ·   Esc Close", MUTED)
-                            .text_size(px(11.)),
+                            .text_size(crate::tpx(11.)),
                     ),
             )
     }
@@ -384,7 +384,7 @@ impl App {
             .gap_3()
             .child(
                 row()
-                    .child(label("Repository Reflog (Local History)", TEXT).text_size(px(18.)))
+                    .child(label("Repository Reflog (Local History)", TEXT).text_size(crate::tpx(18.)))
                     .child(spacer())
                     .child(simple("close-reflog", "×", cx, |app| {
                         app.reflog_entries = None;
@@ -408,13 +408,13 @@ impl App {
                             .child(
                                 label(sha.chars().take(7).collect::<String>(), TEAL)
                                     .font_family("Menlo")
-                                    .text_size(px(12.))
+                                    .text_size(crate::tpx(12.))
                                     .w(px(64.)),
                             )
                             .child(
                                 label(selector.clone(), MUTED)
                                     .font_family("Menlo")
-                                    .text_size(px(11.))
+                                    .text_size(crate::tpx(11.))
                                     .w(px(80.)),
                             )
                             .child(label(msg.clone(), TEXT).flex_1().truncate())
@@ -423,7 +423,7 @@ impl App {
                                     app.reflog_entries = None;
                                     app.dialog("Checkout commit", &sha_co);
                                 })
-                                .text_size(px(11.)),
+                                .text_size(crate::tpx(11.)),
                                 false,
                             ))
                             .child(outlined(
@@ -431,7 +431,7 @@ impl App {
                                     app.reflog_entries = None;
                                     app.dialog("Reset Mixed", &sha_reset);
                                 })
-                                .text_size(px(11.)),
+                                .text_size(crate::tpx(11.)),
                                 false,
                             ))
                     })),
@@ -460,7 +460,7 @@ impl App {
                             format!("Interactive Rebase onto {short_base} ({count} commits)"),
                             TEXT,
                         )
-                        .text_size(px(17.)),
+                        .text_size(crate::tpx(17.)),
                     )
                     .child(spacer())
                     .child(simple("close-irebase", "×", cx, |app| {
@@ -472,7 +472,7 @@ impl App {
                     "Click an action to cycle pick → squash → fixup → drop, or reorder commits with ↑ / ↓.",
                     MUTED,
                 )
-                .text_size(px(12.)),
+                .text_size(crate::tpx(12.)),
             )
             .child(
                 column()
@@ -514,7 +514,7 @@ impl App {
                             .child(
                                 label(step.sha.chars().take(7).collect::<String>(), TEAL)
                                     .font_family("Menlo")
-                                    .text_size(px(12.))
+                                    .text_size(crate::tpx(12.))
                                     .w(px(64.)),
                             )
                             .child(label(step.subject.clone(), TEXT).flex_1().truncate())
@@ -574,7 +574,7 @@ impl App {
             .gap_3()
             .child(
                 row()
-                    .child(label("Repository Statistics", TEXT).text_size(px(18.)))
+                    .child(label("Repository Statistics", TEXT).text_size(crate::tpx(18.)))
                     .child(spacer())
                     .child(simple("close-stats", "×", cx, |app| {
                         app.stats_contributors = None;
@@ -589,11 +589,11 @@ impl App {
                         .bg(rgb(BACKGROUND))
                         .border_1()
                         .border_color(rgb(BORDER))
-                        .child(label(v, TEAL).text_size(px(18.)))
-                        .child(label(k, MUTED).text_size(px(11.)))
+                        .child(label(v, TEAL).text_size(crate::tpx(18.)))
+                        .child(label(k, MUTED).text_size(crate::tpx(11.)))
                 })),
             )
-            .child(label("Contributors (All Branches)", MUTED).text_size(px(12.)))
+            .child(label("Contributors (All Branches)", MUTED).text_size(crate::tpx(12.)))
             .child(
                 column()
                     .id("stats-contributors")
@@ -607,7 +607,7 @@ impl App {
                             .border_b_1()
                             .border_color(rgb(0x2d323c))
                             .child(label(author.clone(), TEXT).flex_1())
-                            .child(label(format!("{count} commits"), GREEN).text_size(px(12.)))
+                            .child(label(format!("{count} commits"), GREEN).text_size(crate::tpx(12.)))
                     })),
             )
     }
@@ -624,7 +624,7 @@ impl App {
             .gap_3()
             .child(
                 row()
-                    .child(label("Git Flow", TEXT).text_size(px(18.)))
+                    .child(label("Git Flow", TEXT).text_size(crate::tpx(18.)))
                     .child(spacer())
                     .child(simple("close-gitflow", "×", cx, |app| {
                         app.gitflow_open = false;
@@ -635,7 +635,7 @@ impl App {
                     "Defaults: main, develop, feature/, release/, hotfix/ (saved in local Git config).",
                     MUTED,
                 )
-                .text_size(px(12.)),
+                .text_size(crate::tpx(12.)),
             )
             .child(outlined(
                 simple("gf-init", "Initialize Git Flow (write config & create develop)", cx, |app| {
@@ -741,7 +741,7 @@ impl App {
             .gap_2()
             .child(
                 row()
-                    .child(label("Git LFS", TEXT).text_size(px(18.)))
+                    .child(label("Git LFS", TEXT).text_size(crate::tpx(18.)))
                     .child(spacer())
                     .child(simple("close-lfs", "×", cx, |app| {
                         app.lfs_open = false;
@@ -784,7 +784,7 @@ impl App {
             .gap_2()
             .child(
                 row()
-                    .child(label("Git Bisect", TEXT).text_size(px(18.)))
+                    .child(label("Git Bisect", TEXT).text_size(crate::tpx(18.)))
                     .child(spacer())
                     .child(simple("close-bisect", "×", cx, |app| {
                         app.bisect_open = false;
@@ -799,7 +799,7 @@ impl App {
                     },
                     if active { TEAL } else { MUTED },
                 )
-                .text_size(px(12.)),
+                .text_size(crate::tpx(12.)),
             )
             .children(items.into_iter().enumerate().map(|(idx, (label_text, args))| {
                 outlined(
@@ -825,7 +825,7 @@ impl App {
             .gap_3()
             .child(
                 row()
-                    .child(label("Repository Git Config (.git/config)", TEXT).text_size(px(18.)))
+                    .child(label("Repository Git Config (.git/config)", TEXT).text_size(crate::tpx(18.)))
                     .child(spacer())
                     .child(simple("close-gitconfig", "×", cx, |app| {
                         app.git_config_entries = None;
@@ -873,7 +873,7 @@ impl App {
                     .overflow_y_scroll()
                     .gap_1()
                     .font_family("Menlo")
-                    .text_size(px(12.))
+                    .text_size(crate::tpx(12.))
                     .children(entries.iter().enumerate().map(|(idx, (k, v))| {
                         let key_unset = k.clone();
                         row()
@@ -923,7 +923,7 @@ impl App {
             .gap_3()
             .child(
                 row()
-                    .child(label("Search in Repository Files (git grep)", TEXT).text_size(px(18.)))
+                    .child(label("Search in Repository Files (git grep)", TEXT).text_size(crate::tpx(18.)))
                     .child(spacer())
                     .child(simple("close-grep", "×", cx, |app| {
                         app.grep_open = false;
@@ -951,7 +951,7 @@ impl App {
                     format!("{} matches", self.grep_results.len()),
                     MUTED,
                 )
-                .text_size(px(11.)),
+                .text_size(crate::tpx(11.)),
             )
             .child(
                 column()
@@ -960,7 +960,7 @@ impl App {
                     .overflow_y_scroll()
                     .gap_1()
                     .font_family("Menlo")
-                    .text_size(px(12.))
+                    .text_size(crate::tpx(12.))
                     .children(self.grep_results.iter().enumerate().map(|(idx, (path, line_no, snippet))| {
                         let target = path.clone();
                         simple(("grep-hit", idx), "", cx, move |app| {
@@ -1017,6 +1017,7 @@ impl App {
             .border_color(rgb(BORDER))
             .rounded_md()
             .shadow_lg()
+            .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_modal_font))
             .child(
                 row()
                     .justify_between()
@@ -1049,10 +1050,10 @@ impl App {
                                     cx.notify();
                                 }),
                             )
-                            .child(label(format!("!{}", mr.iid), TEAL).text_size(px(16.)))
+                            .child(label(format!("!{}", mr.iid), TEAL).text_size(crate::tpx(16.)))
                             .child(
                                 label(mr.title.clone(), TEXT)
-                                    .text_size(px(16.))
+                                    .text_size(crate::tpx(16.))
                                     .flex_1()
                                     .min_w_0()
                                     .truncate(),
@@ -1063,7 +1064,7 @@ impl App {
                                     .px_2()
                                     .py(px(2.))
                                     .rounded_sm()
-                                    .text_size(px(10.))
+                                    .text_size(crate::tpx(10.))
                                     .flex_shrink_0(),
                             ),
                     )
@@ -1124,7 +1125,7 @@ impl App {
                             .bg(rgb(0x232934))
                             .border_1()
                             .border_color(rgb(BORDER))
-                            .text_size(px(11.)),
+                            .text_size(crate::tpx(11.)),
                     )
                     .when_some(mr_pipeline, |r, pipe| {
                         let (sym, plabel, fg, bg) = pipe.status_display();
@@ -1142,7 +1143,7 @@ impl App {
                             .rounded_sm()
                             .bg(rgb(bg))
                             .text_color(rgb(fg))
-                            .text_size(px(11.)),
+                            .text_size(crate::tpx(11.)),
                         )
                     })
                     .child(
@@ -1151,11 +1152,11 @@ impl App {
                             TEXT,
                         )
                         .font_family("Menlo")
-                        .text_size(px(11.5)),
+                        .text_size(crate::tpx(11.5)),
                     )
                     .child(
                         label(format!("by {}", mr.author.display_name()), MUTED)
-                            .text_size(px(11.5)),
+                            .text_size(crate::tpx(11.5)),
                     )
                     .children(mr.labels.iter().take(6).map(|lbl| {
                         label(lbl.clone(), 0xd0e2ff)
@@ -1163,7 +1164,7 @@ impl App {
                             .py(px(1.))
                             .rounded_sm()
                             .bg(rgb(0x2b3b52))
-                            .text_size(px(10.5))
+                            .text_size(crate::tpx(10.5))
                     })),
             )
             .child(
@@ -1183,7 +1184,7 @@ impl App {
                                 }
                             },
                         )
-                        .text_size(px(12.)),
+                        .text_size(crate::tpx(12.)),
                         active_tab == "Overview",
                     ))
                     .child(outlined(
@@ -1197,12 +1198,12 @@ impl App {
                                 }
                             },
                         )
-                        .text_size(px(12.)),
+                        .text_size(crate::tpx(12.)),
                         active_tab == "Changes",
                     )),
             )
             .when_some(viewer.error.as_ref(), |col, err| {
-                col.child(label(err.clone(), 0xe88b8b).text_size(px(12.)))
+                col.child(label(err.clone(), 0xe88b8b).text_size(crate::tpx(12.)))
             })
             .child(
                 column()
@@ -1228,11 +1229,11 @@ impl App {
                                 .border_1()
                                 .border_color(rgb(BORDER))
                                 .gap_2()
-                                .child(label("Description", MUTED).text_size(px(11.)))
+                                .child(label("Description", MUTED).text_size(crate::tpx(11.)))
                                 .child(match desc {
                                     Some(md) => review::render_markdown(md).into_any_element(),
                                     None => label("No description provided.", MUTED)
-                                        .text_size(px(12.))
+                                        .text_size(crate::tpx(12.))
                                         .into_any_element(),
                                 }),
                         )
@@ -1248,11 +1249,11 @@ impl App {
                                         },
                                         MUTED,
                                     )
-                                    .text_size(px(11.5)),
+                                    .text_size(crate::tpx(11.5)),
                                 )
                                 .when(!viewer.loading && user_notes.is_empty(), |col| {
                                     col.child(
-                                        label("No review comments yet.", MUTED).text_size(px(12.)),
+                                        label("No review comments yet.", MUTED).text_size(crate::tpx(12.)),
                                     )
                                 })
                                 .children(user_notes.into_iter().map(|note| {
@@ -1276,11 +1277,11 @@ impl App {
                                                 .items_center()
                                                 .child(
                                                     label(note.author.display_name(), TEXT)
-                                                        .text_size(px(11.5)),
+                                                        .text_size(crate::tpx(11.5)),
                                                 )
                                                 .when_some(resolved_tag, |r, (tag, col)| {
                                                     r.child(
-                                                        label(tag, col).text_size(px(10.5)),
+                                                        label(tag, col).text_size(crate::tpx(10.5)),
                                                     )
                                                 }),
                                         )
@@ -1295,12 +1296,12 @@ impl App {
                             .map(|d| d.changes.clone())
                             .unwrap_or_default();
                         body.when(viewer.loading, |b| {
-                            b.child(label("Loading changed files…", MUTED).text_size(px(12.)))
+                            b.child(label("Loading changed files…", MUTED).text_size(crate::tpx(12.)))
                         })
                         .when(!viewer.loading && changes.is_empty(), |b| {
                             b.child(
                                 label("No file diffs returned for this Merge Request.", MUTED)
-                                    .text_size(px(12.)),
+                                    .text_size(crate::tpx(12.)),
                             )
                         })
                         .children(changes.into_iter().map(|ch| {
@@ -1337,11 +1338,11 @@ impl App {
                                         .items_center()
                                         .border_b_1()
                                         .border_color(rgb(BORDER))
-                                        .child(label(badge.0, badge.1).text_size(px(10.5)))
+                                        .child(label(badge.0, badge.1).text_size(crate::tpx(10.5)))
                                         .child(
                                             label(path_label, TEXT)
                                                 .font_family("Menlo")
-                                                .text_size(px(11.5))
+                                                .text_size(crate::tpx(11.5))
                                                 .flex_1()
                                                 .truncate(),
                                         ),
@@ -1350,7 +1351,7 @@ impl App {
                                     column()
                                         .p_2()
                                         .font_family("Menlo")
-                                        .text_size(px(11.))
+                                        .text_size(crate::tpx(11.))
                                         .children(diff_lines.into_iter().map(|line| {
                                             let (fg, bg) = if line.starts_with('+')
                                                 && !line.starts_with("+++")
@@ -1380,7 +1381,7 @@ impl App {
                                                     MUTED,
                                                 )
                                                 .pt_1()
-                                                .text_size(px(10.5)),
+                                                .text_size(crate::tpx(10.5)),
                                             )
                                         }),
                                 )
@@ -1401,7 +1402,7 @@ impl App {
                     .pr(px(3.))
                     .pb(px(1.))
                     .cursor_nwse_resize()
-                    .text_size(px(10.))
+                    .text_size(crate::tpx(10.))
                     .text_color(rgb(MUTED))
                     .child("◢")
                     .on_mouse_down(
@@ -1457,6 +1458,7 @@ impl App {
             .border_color(rgb(BORDER))
             .rounded_md()
             .shadow_lg()
+            .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_modal_font))
             .child(
                 row()
                     .justify_between()
@@ -1491,7 +1493,7 @@ impl App {
                             )
                             .child(
                                 label(format!("Pipeline #{}", pipeline.id), TEXT)
-                                    .text_size(px(16.)),
+                                    .text_size(crate::tpx(16.)),
                             )
                             .child(
                                 label(format!("{sym} {status_lbl}"), status_fg)
@@ -1499,7 +1501,7 @@ impl App {
                                     .px_2()
                                     .py(px(2.))
                                     .rounded_sm()
-                                    .text_size(px(11.)),
+                                    .text_size(crate::tpx(11.)),
                             )
                             .child(
                                 label("READ-ONLY", 0xd8f5dc)
@@ -1507,7 +1509,7 @@ impl App {
                                     .px_2()
                                     .py(px(2.))
                                     .rounded_sm()
-                                    .text_size(px(10.)),
+                                    .text_size(crate::tpx(10.)),
                             ),
                     )
                     .child(
@@ -1550,21 +1552,21 @@ impl App {
                     .child(
                         label(format!("Ref: {}", pipeline.ref_name), TEAL)
                             .font_family("Menlo")
-                            .text_size(px(11.5)),
+                            .text_size(crate::tpx(11.5)),
                     )
                     .when(!short_sha.is_empty(), |r| {
                         r.child(
                             label(format!("Commit: {short_sha}"), MUTED)
                                 .font_family("Menlo")
-                                .text_size(px(11.5)),
+                                .text_size(crate::tpx(11.5)),
                         )
                     })
                     .child(
-                        label(format!("{} jobs", viewer.jobs.len()), MUTED).text_size(px(11.5)),
+                        label(format!("{} jobs", viewer.jobs.len()), MUTED).text_size(crate::tpx(11.5)),
                     ),
             )
             .when_some(viewer.jobs_error.as_ref(), |col, err| {
-                col.child(label(err.clone(), 0xe88b8b).text_size(px(12.)))
+                col.child(label(err.clone(), 0xe88b8b).text_size(crate::tpx(12.)))
             })
             .child(
                 row()
@@ -1585,12 +1587,12 @@ impl App {
                             .border_1()
                             .border_color(rgb(BORDER))
                             .when(viewer.loading_jobs, |col| {
-                                col.child(label("Loading pipeline jobs…", MUTED).text_size(px(12.)))
+                                col.child(label("Loading pipeline jobs…", MUTED).text_size(crate::tpx(12.)))
                             })
                             .when(!viewer.loading_jobs && stages.is_empty(), |col| {
                                 col.child(
                                     label("No jobs found for this pipeline.", MUTED)
-                                        .text_size(px(12.)),
+                                        .text_size(crate::tpx(12.)),
                                 )
                             })
                             .children(stages.into_iter().enumerate().map(|(si, (stage, jobs))| {
@@ -1598,7 +1600,7 @@ impl App {
                                     .gap_1()
                                     .child(
                                         label(stage.to_uppercase(), MUTED)
-                                            .text_size(px(10.5))
+                                            .text_size(crate::tpx(10.5))
                                             .px_1(),
                                     )
                                     .children(jobs.into_iter().enumerate().map(|(ji, job)| {
@@ -1625,19 +1627,19 @@ impl App {
                                                 .px_1()
                                                 .rounded_sm()
                                                 .bg(rgb(jbg))
-                                                .text_size(px(10.))
+                                                .text_size(crate::tpx(10.))
                                                 .flex_shrink_0(),
                                         )
                                         .child(
                                             label(job.name, TEXT)
-                                                .text_size(px(11.5))
+                                                .text_size(crate::tpx(11.5))
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate(),
                                         )
                                         .child(
                                             label(dur, MUTED)
-                                                .text_size(px(10.5))
+                                                .text_size(crate::tpx(10.5))
                                                 .flex_shrink_0(),
                                         )
                                     }))
@@ -1669,7 +1671,7 @@ impl App {
                                                 .unwrap_or_else(|| "Job Log".into()),
                                             TEXT,
                                         )
-                                        .text_size(px(12.)),
+                                        .text_size(crate::tpx(12.)),
                                     )
                                     .when(!selected_job_url.is_empty(), |r| {
                                         r.child(outlined(
@@ -1690,7 +1692,7 @@ impl App {
                                                     }
                                                 },
                                             )
-                                            .text_size(px(11.)),
+                                            .text_size(crate::tpx(11.)),
                                             false,
                                         ))
                                     }),
@@ -1703,7 +1705,7 @@ impl App {
                                     .overflow_y_scroll()
                                     .p_2p5()
                                     .font_family("Menlo")
-                                    .text_size(px(11.))
+                                    .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_log_font))
                                     .child(if viewer.selected_job.is_none() {
                                         label(
                                             "Select a job on the left to inspect its read-only output log.",
@@ -1740,7 +1742,7 @@ impl App {
                                                             MUTED,
                                                         )
                                                         .pb_1()
-                                                        .text_size(px(10.5)),
+                                                        .text_size(crate::tpx(10.5)),
                                                     )
                                                 })
                                                 .children(lines.into_iter().map(|line| {
@@ -1768,7 +1770,7 @@ impl App {
                     .pr(px(3.))
                     .pb(px(1.))
                     .cursor_nwse_resize()
-                    .text_size(px(10.))
+                    .text_size(crate::tpx(10.))
                     .text_color(rgb(MUTED))
                     .child("◢")
                     .on_mouse_down(
@@ -1828,6 +1830,7 @@ impl App {
             .border_color(rgb(BORDER))
             .rounded_md()
             .shadow_lg()
+            .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_modal_font))
             .child(
                 row()
                     .justify_between()
@@ -1865,11 +1868,11 @@ impl App {
                                     format!("#{}", issue.iid),
                                     if issue.is_open() { GREEN } else { MUTED },
                                 )
-                                .text_size(px(16.)),
+                                .text_size(crate::tpx(16.)),
                             )
                             .child(
                                 label(issue.title.clone(), TEXT)
-                                    .text_size(px(16.))
+                                    .text_size(crate::tpx(16.))
                                     .flex_1()
                                     .min_w_0()
                                     .truncate(),
@@ -1880,7 +1883,7 @@ impl App {
                                     .px_2()
                                     .py(px(2.))
                                     .rounded_sm()
-                                    .text_size(px(10.))
+                                    .text_size(crate::tpx(10.))
                                     .flex_shrink_0(),
                             ),
                     )
@@ -1932,14 +1935,14 @@ impl App {
                         .py(px(2.))
                         .rounded_sm()
                         .bg(rgb(if issue.is_open() { 0x224634 } else { 0x2e333d }))
-                        .text_size(px(11.)),
+                        .text_size(crate::tpx(11.)),
                     )
                     .child(
                         label(format!("by {}", issue.author.display_name()), MUTED)
-                            .text_size(px(11.5)),
+                            .text_size(crate::tpx(11.5)),
                     )
                     .when_some(assignees_str, |r, a| {
-                        r.child(label(format!("Assigned: {a}"), TEXT).text_size(px(11.5)))
+                        r.child(label(format!("Assigned: {a}"), TEXT).text_size(crate::tpx(11.5)))
                     })
                     .when_some(milestone_title, |r, ms| {
                         r.child(
@@ -1948,7 +1951,7 @@ impl App {
                                 .py(px(1.))
                                 .rounded_sm()
                                 .bg(rgb(0x232934))
-                                .text_size(px(10.5)),
+                                .text_size(crate::tpx(10.5)),
                         )
                     })
                     .children(issue.labels.iter().take(6).map(|lbl| {
@@ -1957,11 +1960,11 @@ impl App {
                             .py(px(1.))
                             .rounded_sm()
                             .bg(rgb(0x2b3b52))
-                            .text_size(px(10.5))
+                            .text_size(crate::tpx(10.5))
                     })),
             )
             .when_some(viewer.error.as_ref(), |col, err| {
-                col.child(label(err.clone(), 0xe88b8b).text_size(px(12.)))
+                col.child(label(err.clone(), 0xe88b8b).text_size(crate::tpx(12.)))
             })
             .child(
                 column()
@@ -1979,7 +1982,7 @@ impl App {
                             .border_1()
                             .border_color(rgb(BORDER))
                             .gap_2()
-                            .child(label("Description", MUTED).text_size(px(11.)))
+                            .child(label("Description", MUTED).text_size(crate::tpx(11.)))
                             .child(
                                 match issue
                                     .description
@@ -1989,7 +1992,7 @@ impl App {
                                 {
                                     Some(md) => review::render_markdown(md).into_any_element(),
                                     None => label("No description provided.", MUTED)
-                                        .text_size(px(12.))
+                                        .text_size(crate::tpx(12.))
                                         .into_any_element(),
                                 },
                             ),
@@ -2006,10 +2009,10 @@ impl App {
                                     },
                                     MUTED,
                                 )
-                                .text_size(px(11.5)),
+                                .text_size(crate::tpx(11.5)),
                             )
                             .when(!viewer.loading && user_notes.is_empty(), |col| {
-                                col.child(label("No comments yet.", MUTED).text_size(px(12.)))
+                                col.child(label("No comments yet.", MUTED).text_size(crate::tpx(12.)))
                             })
                             .children(user_notes.into_iter().map(|note| {
                                 column()
@@ -2020,7 +2023,7 @@ impl App {
                                     .border_color(rgb(BORDER))
                                     .gap_1p5()
                                     .child(
-                                        label(note.author.display_name(), TEXT).text_size(px(11.5)),
+                                        label(note.author.display_name(), TEXT).text_size(crate::tpx(11.5)),
                                     )
                                     .child(review::render_markdown(&note.body))
                             })),
@@ -2040,7 +2043,7 @@ impl App {
                     .pr(px(3.))
                     .pb(px(1.))
                     .cursor_nwse_resize()
-                    .text_size(px(10.))
+                    .text_size(crate::tpx(10.))
                     .text_color(rgb(MUTED))
                     .child("◢")
                     .on_mouse_down(

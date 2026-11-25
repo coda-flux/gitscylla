@@ -96,7 +96,7 @@ impl App {
                     ))
                     .child(
                         label("Launchpad", if launchpad_active { TEXT } else { MUTED })
-                            .text_size(px(12.5)),
+                            .text_size(crate::tpx(12.5)),
                     ),
             )
             .children(open_tabs.into_iter().enumerate().map(|(idx, (path, title, is_active))| {
@@ -173,7 +173,7 @@ impl App {
                     ))
                     .child(
                         label(title, if selected { TEXT } else { MUTED })
-                            .text_size(px(12.5))
+                            .text_size(crate::tpx(12.5))
                             .whitespace_nowrap(),
                     )
                     .when(!path.is_empty(), |tab| {
@@ -185,7 +185,7 @@ impl App {
                                 .justify_center()
                                 .size(px(18.))
                                 .rounded_sm()
-                                .text_size(px(13.))
+                                .text_size(crate::tpx(13.))
                                 .text_color(rgb(MUTED))
                                 .hover(|s| s.bg(rgb(0x414857)).text_color(rgb(TEXT)))
                                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
@@ -215,7 +215,7 @@ impl App {
                             .size(px(24.))
                             .rounded_sm()
                             .cursor_pointer()
-                            .text_size(px(15.))
+                            .text_size(crate::tpx(15.))
                             .text_color(rgb(MUTED))
                             .hover(|s| s.bg(rgb(0x2b303b)).text_color(rgb(TEXT)))
                             .on_hover(cx.listener({
@@ -259,7 +259,7 @@ impl App {
                                     .rounded(px(4.))
                                     .flex_shrink_0(),
                             )
-                            .child(label("GitScylla", MUTED).text_size(px(12.))),
+                            .child(label("GitScylla", MUTED).text_size(crate::tpx(12.))),
                     )
                     .child(
                         div()
@@ -358,7 +358,7 @@ impl App {
                 }))
                 .child(
                     label(title, if enabled { TEXT } else { MUTED })
-                        .text_size(px(toolbar_font))
+                        .text_size(crate::tpx(toolbar_font))
                         .whitespace_nowrap(),
                 )
                 .child(icons::icon(
@@ -385,7 +385,7 @@ impl App {
                     .child(
                         column()
                             .max_w(px(138.))
-                            .child(label("repository", MUTED).text_size(px(11.)))
+                            .child(label("repository", MUTED).text_size(crate::tpx(11.)))
                             .child(
                                 simple("repo-open", "", cx, |app| {
                                     app.branch_menu_open = false;
@@ -411,7 +411,7 @@ impl App {
                     .child(
                         column()
                             .max_w(px(132.))
-                            .child(label("branch", MUTED).text_size(px(11.)))
+                            .child(label("branch", MUTED).text_size(crate::tpx(11.)))
                             .child(
                                 simple("current-branch", "", cx, |app| {
                                     app.repo_menu_open = false;
@@ -591,7 +591,7 @@ impl App {
                         .bg(rgb(0x233149))
                         .border_b_1()
                         .border_color(rgb(0x3b537d))
-                        .child(label(msg, TEXT).text_size(px(12.5)))
+                        .child(label(msg, TEXT).text_size(crate::tpx(12.5)))
                         .child(
                             simple("prompt-add-remote-yes", "Yes", cx, |app| {
                                 app.toolbar_prompt = None;
@@ -602,7 +602,7 @@ impl App {
                             .rounded(px(3.))
                             .bg(rgb(0x2d6cdf))
                             .hover(|s| s.bg(rgb(0x3b7bf0)))
-                            .text_size(px(12.))
+                            .text_size(crate::tpx(12.))
                             .text_color(rgb(0xffffff)),
                         )
                         .child(
@@ -615,7 +615,7 @@ impl App {
                             .rounded(px(3.))
                             .bg(rgb(0xd9413d))
                             .hover(|s| s.bg(rgb(0xe6534f)))
-                            .text_size(px(12.))
+                            .text_size(crate::tpx(12.))
                             .text_color(rgb(0xffffff)),
                         ),
                 )
@@ -647,7 +647,7 @@ impl App {
                             .gap_2()
                             .items_center()
                             .justify_center()
-                            .child(label(msg, TEXT).text_size(px(12.5)))
+                            .child(label(msg, TEXT).text_size(crate::tpx(12.5)))
                             .child(
                                 simple("upstream-remote-select", "", cx, |app| {
                                     if let Some(crate::ToolbarPrompt::SetUpstream {
@@ -668,12 +668,12 @@ impl App {
                                 .hover(|s| s.border_color(rgb(0x5b657a)))
                                 .justify_between()
                                 .gap_2()
-                                .child(label(remote.clone(), TEXT).text_size(px(12.)))
+                                .child(label(remote.clone(), TEXT).text_size(crate::tpx(12.)))
                                 .child(icons::icon("icons/caret-down.svg", 11., MUTED)),
                             )
                             .child(
                                 label("/", TEXT)
-                                    .text_size(px(14.))
+                                    .text_size(crate::tpx(14.))
                                     .px_1(),
                             )
                             .child(
@@ -687,7 +687,7 @@ impl App {
                             .when_some(error, |r, err| {
                                 r.child(
                                     label(err, 0xe87b7b)
-                                        .text_size(px(11.5))
+                                        .text_size(crate::tpx(11.5))
                                         .whitespace_nowrap(),
                                 )
                             })
@@ -700,7 +700,7 @@ impl App {
                                 .rounded(px(3.))
                                 .bg(rgb(0x09944a))
                                 .hover(|s| s.bg(rgb(0x10b35a)))
-                                .text_size(px(12.))
+                                .text_size(crate::tpx(12.))
                                 .text_color(rgb(0xffffff)),
                             )
                             .child(
@@ -715,7 +715,7 @@ impl App {
                                 .rounded(px(3.))
                                 .bg(rgb(0xd9413d))
                                 .hover(|s| s.bg(rgb(0xe6534f)))
-                                .text_size(px(12.))
+                                .text_size(crate::tpx(12.))
                                 .text_color(rgb(0xffffff)),
                             ),
                     );
@@ -728,7 +728,7 @@ impl App {
                             .gap_1p5()
                             .items_center()
                             .justify_center()
-                            .child(label("Select remote:", MUTED).text_size(px(11.5)))
+                            .child(label("Select remote:", MUTED).text_size(crate::tpx(11.5)))
                             .children(remotes.into_iter().enumerate().map(|(i, r_name)| {
                                 let is_sel = r_name == remote;
                                 let picked = r_name.clone();
@@ -749,7 +749,7 @@ impl App {
                                 .bg(rgb(if is_sel { SELECTED } else { 0x181c24 }))
                                 .border_1()
                                 .border_color(rgb(if is_sel { TEAL } else { 0x3f4656 }))
-                                .text_size(px(11.5))
+                                .text_size(crate::tpx(11.5))
                             })),
                     );
                 }
@@ -881,7 +881,7 @@ impl App {
                         cx.notify();
                     }))
                     .child(icons::icon(icon_path, 15., MUTED))
-                    .child(label(count.to_string(), MUTED).text_size(px(10.)))
+                    .child(label(count.to_string(), MUTED).text_size(crate::tpx(10.)))
             }))
     }
 
@@ -1097,11 +1097,11 @@ impl App {
                                                     MUTED,
                                                 ))
                                                 .child(icons::icon(icon_path, 13., MUTED))
-                                                .child(label(group, MUTED).text_size(px(11.5)))
+                                                .child(label(group, MUTED).text_size(crate::tpx(11.5)))
                                                 .child(spacer())
                                                 .child(
                                                     label(count.to_string(), MUTED)
-                                                        .text_size(px(11.)),
+                                                        .text_size(crate::tpx(11.)),
                                                 ),
                                             )
                                             .child(
@@ -1213,7 +1213,7 @@ impl App {
                                                     .px_1p5()
                                                     .gap_1p5()
                                                     .when(is_current, |r| {
-                                                        r.child(label("✓", GREEN).text_size(px(11.)))
+                                                        r.child(label("✓", GREEN).text_size(crate::tpx(11.)))
                                                     })
                                                     .when(is_branch_group, |r| {
                                                         r.child(icons::icon(
@@ -1433,14 +1433,14 @@ impl App {
                                                                     ))
                                                                     .child(
                                                                         label(folder_label, MUTED)
-                                                                            .text_size(px(11.5))
+                                                                            .text_size(crate::tpx(11.5))
                                                                             .flex_1()
                                                                             .min_w_0()
                                                                             .truncate(),
                                                                     )
                                                                     .child(
                                                                         label(file_count.to_string(), MUTED)
-                                                                            .text_size(px(10.5)),
+                                                                            .text_size(crate::tpx(10.5)),
                                                                     ),
                                                                 )
                                                                 .into_any_element(),
@@ -1578,7 +1578,7 @@ impl App {
                                             .child(icons::icon("icons/cloud.svg", 12., TEAL))
                                             .child(
                                                 label("MERGE REQUESTS", MUTED)
-                                                    .text_size(px(11.))
+                                                    .text_size(crate::tpx(11.))
                                                     .flex_1()
                                                     .truncate(),
                                             )
@@ -1591,7 +1591,7 @@ impl App {
                                                     },
                                                     MUTED,
                                                 )
-                                                .text_size(px(10.5)),
+                                                .text_size(crate::tpx(10.5)),
                                             )
                                             .child(
                                                 div()
@@ -1600,7 +1600,7 @@ impl App {
                                                     .rounded_sm()
                                                     .cursor_pointer()
                                                     .hover(|st| st.bg(rgb(0x343c4b)).text_color(rgb(TEXT)))
-                                                    .text_size(px(11.))
+                                                    .text_size(crate::tpx(11.))
                                                     .text_color(rgb(MUTED))
                                                     .child("↻")
                                                     .on_mouse_down(
@@ -1633,7 +1633,7 @@ impl App {
                                                         .px_1p5()
                                                         .py(px(1.))
                                                         .rounded_sm()
-                                                        .text_size(px(10.))
+                                                        .text_size(crate::tpx(10.))
                                                         .bg(rgb(if active {
                                                             SELECTED
                                                         } else {
@@ -1650,7 +1650,7 @@ impl App {
                                         .child(
                                             column()
                                                 .id("gitlab-mrs-list")
-                                                .max_h(px(210.))
+                                                .max_h(px(self.session.preferences.ui_metrics.gitlab_list_max_h))
                                                 .overflow_y_scroll()
                                                 .pb_1()
                                                 .when_some(
@@ -1660,7 +1660,7 @@ impl App {
                                                             label(err.clone(), 0xe88b8b)
                                                                 .px_2p5()
                                                                 .py_1()
-                                                                .text_size(px(11.)),
+                                                                .text_size(crate::tpx(11.)),
                                                         )
                                                     },
                                                 )
@@ -1679,7 +1679,7 @@ impl App {
                                                             )
                                                             .px_2p5()
                                                             .py_1()
-                                                            .text_size(px(11.)),
+                                                            .text_size(crate::tpx(11.)),
                                                         )
                                                     },
                                                 )
@@ -1722,13 +1722,13 @@ impl App {
                                                                             format!("!{}", mr.iid),
                                                                             TEAL,
                                                                         )
-                                                                        .text_size(px(11.))
+                                                                        .text_size(crate::tpx(11.))
                                                                         .flex_shrink_0(),
                                                                     )
                                                                     .when_some(mr_pipe_badge, |r, (sym, _, fg, bg)| {
                                                                         r.child(
                                                                             label(sym, fg)
-                                                                                .text_size(px(9.5))
+                                                                                .text_size(crate::tpx(9.5))
                                                                                 .px_1()
                                                                                 .rounded_sm()
                                                                                 .bg(rgb(bg))
@@ -1741,7 +1741,7 @@ impl App {
                                                                                 "Draft",
                                                                                 0xe0b25c,
                                                                             )
-                                                                            .text_size(px(9.5))
+                                                                            .text_size(crate::tpx(9.5))
                                                                             .px_1()
                                                                             .rounded_sm()
                                                                             .bg(rgb(0x3a3220))
@@ -1750,7 +1750,7 @@ impl App {
                                                                     })
                                                                     .child(
                                                                         label(mr.title, TEXT)
-                                                                            .text_size(px(11.5))
+                                                                            .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_font))
                                                                             .flex_1()
                                                                             .min_w_0()
                                                                             .truncate(),
@@ -1758,7 +1758,7 @@ impl App {
                                                             )
                                                             .child(
                                                                 label(branch_summary, MUTED)
-                                                                    .text_size(px(10.))
+                                                                    .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_meta_font))
                                                                     .truncate(),
                                                             )
                                                     },
@@ -1820,7 +1820,7 @@ impl App {
                                             .child(icons::icon("icons/list.svg", 12., TEAL))
                                             .child(
                                                 label("ISSUES", MUTED)
-                                                    .text_size(px(11.))
+                                                    .text_size(crate::tpx(11.))
                                                     .flex_1()
                                                     .truncate(),
                                             )
@@ -1833,7 +1833,7 @@ impl App {
                                                     },
                                                     MUTED,
                                                 )
-                                                .text_size(px(10.5)),
+                                                .text_size(crate::tpx(10.5)),
                                             )
                                             .child(
                                                 div()
@@ -1842,7 +1842,7 @@ impl App {
                                                     .rounded_sm()
                                                     .cursor_pointer()
                                                     .hover(|st| st.bg(rgb(0x343c4b)).text_color(rgb(TEXT)))
-                                                    .text_size(px(11.))
+                                                    .text_size(crate::tpx(11.))
                                                     .text_color(rgb(MUTED))
                                                     .child("↻")
                                                     .on_mouse_down(
@@ -1882,7 +1882,7 @@ impl App {
                                                         .px_1p5()
                                                         .py(px(1.))
                                                         .rounded_sm()
-                                                        .text_size(px(10.))
+                                                        .text_size(crate::tpx(10.))
                                                         .bg(rgb(if active {
                                                             SELECTED
                                                         } else {
@@ -1899,7 +1899,7 @@ impl App {
                                         .child(
                                             column()
                                                 .id("gitlab-issues-list")
-                                                .max_h(px(210.))
+                                                .max_h(px(self.session.preferences.ui_metrics.gitlab_list_max_h))
                                                 .overflow_y_scroll()
                                                 .pb_1()
                                                 .when_some(
@@ -1909,7 +1909,7 @@ impl App {
                                                             label(err.clone(), 0xe88b8b)
                                                                 .px_2p5()
                                                                 .py_1()
-                                                                .text_size(px(11.)),
+                                                                .text_size(crate::tpx(11.)),
                                                         )
                                                     },
                                                 )
@@ -1928,7 +1928,7 @@ impl App {
                                                             )
                                                             .px_2p5()
                                                             .py_1()
-                                                            .text_size(px(11.)),
+                                                            .text_size(crate::tpx(11.)),
                                                         )
                                                     },
                                                 )
@@ -1977,12 +1977,12 @@ impl App {
                                                                                     MUTED
                                                                                 },
                                                                             )
-                                                                            .text_size(px(11.))
+                                                                            .text_size(crate::tpx(11.))
                                                                             .flex_shrink_0(),
                                                                         )
                                                                         .child(
                                                                             label(issue.title, TEXT)
-                                                                                .text_size(px(11.5))
+                                                                                .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_font))
                                                                                 .flex_1()
                                                                                 .min_w_0()
                                                                                 .truncate(),
@@ -1990,7 +1990,7 @@ impl App {
                                                                 )
                                                                 .child(
                                                                     label(meta_text, MUTED)
-                                                                        .text_size(px(10.))
+                                                                        .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_meta_font))
                                                                         .truncate(),
                                                                 )
                                                         },

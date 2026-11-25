@@ -146,7 +146,7 @@ impl App {
                 label(value.clone(), MUTED)
                     .px_3()
                     .py_1()
-                    .text_size(px(11.))
+                    .text_size(crate::tpx(11.))
                     .truncate(),
             )
             .child(gpui::div().h(px(1.)).my_1().mx_2().bg(rgb(0x343a46)));
@@ -414,7 +414,7 @@ impl App {
                 })
                 .h(px(26.))
                 .px_3()
-                .text_size(px(12.5))
+                .text_size(crate::tpx(12.5))
                 .text_color(rgb(if destructive { 0xe87b7b } else { TEXT })),
             );
         }
@@ -462,7 +462,7 @@ impl App {
             })
             .h(px(26.))
             .px_3()
-            .text_size(px(12.5))
+            .text_size(crate::tpx(12.5))
             .text_color(rgb(TEXT))
         }
         let p_diff = path.clone();
@@ -704,7 +704,7 @@ impl App {
             .h(px(26.))
             .px_3()
             .overflow_hidden()
-            .text_size(px(12.5))
+            .text_size(crate::tpx(12.5))
             .text_color(rgb(TEXT))
             .child(label(text, TEXT).flex_1().min_w_0().truncate())
         }
@@ -814,7 +814,7 @@ impl App {
                 .h(px(26.))
                 .px_3()
                 .overflow_hidden()
-                .text_size(px(12.5))
+                .text_size(crate::tpx(12.5))
                 .child(
                     label(format!("Reset {branch} to this commit"), TEXT)
                         .flex_1()
@@ -859,7 +859,7 @@ impl App {
                     .h(px(26.))
                     .px_3()
                     .overflow_hidden()
-                    .text_size(px(12.5))
+                    .text_size(crate::tpx(12.5))
                     .child(label("Drop commit", 0xe87b7b).flex_1().min_w_0().truncate()),
                 )
             })
@@ -987,19 +987,19 @@ impl App {
                     row()
                         .gap_1p5()
                         .child(icons::icon("icons/launchpad.svg", 13., TEAL))
-                        .child(label("Launchpad", TEXT).text_size(px(13.))),
+                        .child(label("Launchpad", TEXT).text_size(crate::tpx(13.))),
                 )
                 .child(
                     label(
                         "Browse open, favorite, and recent repositories",
                         MUTED,
                     )
-                    .text_size(px(11.5)),
+                    .text_size(crate::tpx(11.5)),
                 ),
             crate::HoveredTab::NewTab => card
-                .child(label("New Tab", TEXT).text_size(px(13.)))
+                .child(label("New Tab", TEXT).text_size(crate::tpx(13.)))
                 .child(
-                    label("Open a repository or Launchpad (⌘T)", MUTED).text_size(px(11.5)),
+                    label("Open a repository or Launchpad (⌘T)", MUTED).text_size(crate::tpx(11.5)),
                 ),
             crate::HoveredTab::Toolbar(id) => {
                 let (title, detail): (String, String) = match *id {
@@ -1121,9 +1121,9 @@ impl App {
                     .px_3()
                     .py_2()
                     .gap_1()
-                    .child(label(title, TEXT).text_size(px(12.5)).truncate())
+                    .child(label(title, TEXT).text_size(crate::tpx(12.5)).truncate())
                     .when(!detail.is_empty(), |c| {
-                        c.child(label(detail, MUTED).text_size(px(11.)).truncate())
+                        c.child(label(detail, MUTED).text_size(crate::tpx(11.)).truncate())
                     })
             }
             crate::HoveredTab::Repo(path) => {
@@ -1154,12 +1154,12 @@ impl App {
                         .child(icons::icon("icons/branch.svg", 13., TEAL))
                         .child(
                             label(repo_name, TEXT)
-                                .text_size(px(13.))
+                                .text_size(crate::tpx(13.))
                                 .flex_1()
                                 .truncate(),
                         )
                         .when(is_fav, |r| {
-                            r.child(label("★", 0xe0b25c).text_size(px(12.)))
+                            r.child(label("★", 0xe0b25c).text_size(crate::tpx(12.)))
                         }),
                 )
                 .child(
@@ -1168,7 +1168,7 @@ impl App {
                         .child(icons::icon("icons/folder.svg", 12., MUTED))
                         .child(
                             label(display_path, MUTED)
-                                .text_size(px(11.5))
+                                .text_size(crate::tpx(11.5))
                                 .flex_1()
                                 .truncate(),
                         ),
@@ -1189,7 +1189,7 @@ impl App {
                                 .child(icons::icon("icons/branch.svg", 11., TEAL))
                                 .child(
                                     label(branch, TEAL)
-                                        .text_size(px(11.))
+                                        .text_size(crate::tpx(11.))
                                         .whitespace_nowrap(),
                                 ),
                         )
@@ -1198,7 +1198,7 @@ impl App {
                                 status_text,
                                 if wip_count > 0 { GREEN } else { MUTED },
                             )
-                            .text_size(px(11.))
+                            .text_size(crate::tpx(11.))
                             .whitespace_nowrap(),
                         ),
                 )
@@ -1230,7 +1230,7 @@ impl App {
             })
             .h(px(26.))
             .px_3()
-            .text_size(px(12.5))
+            .text_size(crate::tpx(12.5))
             .text_color(rgb(TEXT))
         }
         let p_close = path.clone();
@@ -1251,7 +1251,7 @@ impl App {
                 label(git::name(&path), MUTED)
                     .px_3()
                     .py_1()
-                    .text_size(px(11.))
+                    .text_size(crate::tpx(11.))
                     .truncate(),
             )
             .child(sep())

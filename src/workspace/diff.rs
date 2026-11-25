@@ -271,7 +271,7 @@ impl App {
                     Some(i) => format!("{}/{}", i + 1, data.hunks.len()),
                     None => format!("{} hunks", data.hunks.len()),
                 };
-                bar.child(label(text, MUTED).text_size(px(11.)).px_1())
+                bar.child(label(text, MUTED).text_size(crate::tpx(11.)).px_1())
             })
             .children(
                 [("previous-hunk", "↑", false), ("next-hunk", "↓", true)]
@@ -428,7 +428,7 @@ impl App {
             .overflow_scroll()
             .track_scroll(&self.diff_scroll)
             .font_family("Menlo")
-            .text_size(px(code_font));
+            .text_size(crate::tpx(code_font));
         let inspection = self
             .file_inspection
             .as_ref()
@@ -603,7 +603,7 @@ impl App {
                     .h_full()
                     .min_h_0()
                     .font_family("Menlo")
-                    .text_size(px(code_font))
+                    .text_size(crate::tpx(code_font))
                     .into_any_element()
                 }
                 Ok(lines) => {
@@ -815,7 +815,7 @@ impl App {
                 .h_full()
                 .min_h_0()
                 .font_family("Menlo")
-                .text_size(px(code_font))
+                .text_size(crate::tpx(code_font))
                 .into_any_element()
             } else {
                 content
@@ -937,12 +937,12 @@ impl App {
                         .border_1()
                         .border_color(rgb(BORDER))
                         .child(icons::icon("icons/file.svg", 28., MUTED))
-                        .child(label(bin.kind, TEXT).text_size(px(15.)))
-                        .child(label(bin.path.clone(), MUTED).text_size(px(12.)))
+                        .child(label(bin.kind, TEXT).text_size(crate::tpx(15.)))
+                        .child(label(bin.path.clone(), MUTED).text_size(crate::tpx(12.)))
                         .child(
                             label(size_summary, TEAL)
                                 .font_family("Menlo")
-                                .text_size(px(12.)),
+                                .text_size(crate::tpx(12.)),
                         )
                         .when_some(
                             (!both_previews).then_some(bin.new_dims.or(bin.old_dims)).flatten(),
@@ -950,7 +950,7 @@ impl App {
                                 card.child(
                                     label(format!("{w} × {h} px"), MUTED)
                                         .font_family("Menlo")
-                                        .text_size(px(11.)),
+                                        .text_size(crate::tpx(11.)),
                                 )
                             },
                         )
@@ -965,7 +965,7 @@ impl App {
                                         column()
                                             .items_center()
                                             .gap_1p5()
-                                            .child(label(old_label.clone(), 0xe87b7b).text_size(px(11.)))
+                                            .child(label(old_label.clone(), 0xe87b7b).text_size(crate::tpx(11.)))
                                             .child(
                                                 div()
                                                     .p_2()
@@ -985,7 +985,7 @@ impl App {
                                         column()
                                             .items_center()
                                             .gap_1p5()
-                                            .child(label(new_label.clone(), GREEN).text_size(px(11.)))
+                                            .child(label(new_label.clone(), GREEN).text_size(crate::tpx(11.)))
                                             .child(
                                                 div()
                                                     .p_2()
@@ -1130,12 +1130,12 @@ impl App {
                                 },
                                 TEXT,
                             )
-                            .text_size(px(15.)),
+                            .text_size(crate::tpx(15.)),
                         )
                         .child(
                             label(dir_display, TEAL)
                                 .font_family("Menlo")
-                                .text_size(px(12.5)),
+                                .text_size(crate::tpx(12.5)),
                         )
                         .child(
                             label(
@@ -1146,7 +1146,7 @@ impl App {
                                 },
                                 MUTED,
                             )
-                            .text_size(px(12.)),
+                            .text_size(crate::tpx(12.)),
                         )
                         .child(
                             row()
@@ -1459,7 +1459,7 @@ impl App {
                                         .child(
                                             label(entry.subject.clone(), TEXT)
                                                 .flex_1()
-                                                .text_size(px(12.))
+                                                .text_size(crate::tpx(12.))
                                                 .overflow_hidden()
                                                 .whitespace_nowrap(),
                                         )
@@ -1467,7 +1467,7 @@ impl App {
                                             label(entry.short_sha.clone(), MUTED)
                                                 .flex_none()
                                                 .font_family("Menlo")
-                                                .text_size(px(11.)),
+                                                .text_size(crate::tpx(11.)),
                                         ),
                                 )
                                 .child(
@@ -1475,7 +1475,7 @@ impl App {
                                         format!("{} by {}", entry.date, entry.author),
                                         MUTED,
                                     )
-                                    .text_size(px(11.))
+                                    .text_size(crate::tpx(11.))
                                     .overflow_hidden()
                                     .whitespace_nowrap(),
                                 ),
@@ -1548,7 +1548,7 @@ impl App {
                         .py(px(1.))
                         .rounded_sm()
                         .bg(rgb(0x3b2f17))
-                        .text_size(px(10.5))
+                        .text_size(crate::tpx(10.5))
                         .text_color(rgb(0xf59e0b))
                         .child("● Unsaved"),
                 )
@@ -1573,7 +1573,7 @@ impl App {
                             simple("editor-find-btn", "Find / Replace", cx, |app| {
                                 app.open_editor_find(true);
                             })
-                            .text_size(px(11.5)),
+                            .text_size(crate::tpx(11.5)),
                             false,
                         ))
                         .child(
@@ -1585,14 +1585,14 @@ impl App {
                             .px_2p5()
                             .py(px(2.))
                             .rounded_sm()
-                            .text_size(px(11.5)),
+                            .text_size(crate::tpx(11.5)),
                         )
                         .when(editor_dirty, |hdr| {
                             hdr.child(outlined(
                                 simple("editor-revert-btn", "Revert", cx, |app| {
                                     app.revert_file_editor();
                                 })
-                                .text_size(px(11.5)),
+                                .text_size(crate::tpx(11.5)),
                                 false,
                             ))
                         })
@@ -1600,7 +1600,7 @@ impl App {
                             simple("editor-done-btn", "View Diff", cx, |app| {
                                 app.close_file_editor();
                             })
-                            .text_size(px(11.5)),
+                            .text_size(crate::tpx(11.5)),
                             false,
                         ))
                     })
@@ -1610,7 +1610,7 @@ impl App {
                                 app.open_file_editor(file_for_edit.clone());
                             })
                             .text_color(rgb(TEAL))
-                            .text_size(px(11.5)),
+                            .text_size(crate::tpx(11.5)),
                             false,
                         ))
                     })
@@ -1688,7 +1688,7 @@ impl App {
                                     d.extra = rev.clone();
                                 }
                             })
-                            .text_size(px(11.)),
+                            .text_size(crate::tpx(11.)),
                             false,
                         ))
                     })
@@ -1729,7 +1729,10 @@ impl App {
                 0
             };
             let gutter_digits = line_count.to_string().len().max(4);
-            let gutter_w = ((gutter_digits as f32) * 8.0 + 22.0).max(52.0);
+            let editor_font = self.session.preferences.ui_metrics.editor_font;
+            let gutter_w = ((gutter_digits as f32) * (editor_font * 0.67)
+                + self.session.preferences.ui_metrics.editor_gutter_pad)
+                .max(44.0);
             let gutter_text: String = (1..=line_count)
                 .map(|n| format!("{n:>gutter_digits$}"))
                 .collect::<Vec<_>>()
@@ -1780,7 +1783,7 @@ impl App {
                                 .px_1()
                                 .text_color(rgb(MUTED)),
                             )
-                            .child(label("Find", MUTED).w(px(52.)).text_size(px(11.5)))
+                            .child(label("Find", MUTED).w(px(52.)).text_size(crate::tpx(11.5)))
                             .child(
                                 div()
                                     .w(px(240.))
@@ -1800,7 +1803,7 @@ impl App {
                                     .border_1()
                                     .border_color(rgb(if case_on { TEAL } else { 0x3b4252 }))
                                     .bg(rgb(if case_on { 0x1a3840 } else { 0x181c24 }))
-                                    .text_size(px(11.))
+                                    .text_size(crate::tpx(11.))
                                     .text_color(rgb(if case_on { TEAL } else { MUTED }))
                                     .cursor_pointer()
                                     .child("Aa")
@@ -1820,14 +1823,14 @@ impl App {
                                 simple("editor-find-prev", "↑", cx, |app| {
                                     app.jump_editor_match(false);
                                 })
-                                .text_size(px(11.)),
+                                .text_size(crate::tpx(11.)),
                                 false,
                             ))
                             .child(outlined(
                                 simple("editor-find-next", "↓", cx, |app| {
                                     app.jump_editor_match(true);
                                 })
-                                .text_size(px(11.)),
+                                .text_size(crate::tpx(11.)),
                                 false,
                             ))
                             .when(!match_status.is_empty(), |r| {
@@ -1836,7 +1839,7 @@ impl App {
                                         match_status.clone(),
                                         if has_matches { TEXT } else { 0xe87b7b },
                                     )
-                                    .text_size(px(11.)),
+                                    .text_size(crate::tpx(11.)),
                                 )
                             })
                             .child(spacer())
@@ -1851,7 +1854,7 @@ impl App {
                                 .gap_1p5()
                                 .items_center()
                                 .child(div().w(px(20.)).flex_shrink_0())
-                                .child(label("Replace", MUTED).w(px(52.)).text_size(px(11.5)))
+                                .child(label("Replace", MUTED).w(px(52.)).text_size(crate::tpx(11.5)))
                                 .child(
                                     div().w(px(240.)).child(self.input(
                                         Field::EditorReplace,
@@ -1864,14 +1867,14 @@ impl App {
                                     simple("editor-replace-one", "Replace", cx, |app| {
                                         app.replace_current_editor_match();
                                     })
-                                    .text_size(px(11.)),
+                                    .text_size(crate::tpx(11.)),
                                     false,
                                 ))
                                 .child(outlined(
                                     simple("editor-replace-all", "Replace All", cx, |app| {
                                         app.replace_all_editor_matches();
                                     })
-                                    .text_size(px(11.)),
+                                    .text_size(crate::tpx(11.)),
                                     false,
                                 )),
                         )
@@ -1925,7 +1928,7 @@ impl App {
                                     .min_h_full()
                                     .items_start()
                                     .font_family("Menlo")
-                                    .text_size(px(12. * self.zoom_scale()))
+                                    .text_size(crate::tpx(editor_font))
                                     .child(
                                         div()
                                             .w(px(gutter_w))
@@ -1973,7 +1976,7 @@ impl App {
                             .bg(rgb(HEADER))
                             .border_t_1()
                             .border_color(rgb(BORDER))
-                            .text_size(px(11.))
+                            .text_size(crate::tpx(11.))
                             .child(label("IN-APP EDITOR", TEAL).font_weight(gpui::FontWeight::SEMIBOLD))
                             .child(label(lang_label, 0x89b4fa))
                             .child(label(
@@ -2083,20 +2086,20 @@ impl App {
                                                         },
                                                         MUTED,
                                                     )
-                                                    .text_size(px(11.)),
+                                                    .text_size(crate::tpx(11.)),
                                                 )
                                                 .child(outlined(
                                                     simple("diff-find-prev", "↑", cx, |app| {
                                                         app.jump_diff_search(false);
                                                     })
-                                                    .text_size(px(11.)),
+                                                    .text_size(crate::tpx(11.)),
                                                     false,
                                                 ))
                                                 .child(outlined(
                                                     simple("diff-find-next", "↓", cx, |app| {
                                                         app.jump_diff_search(true);
                                                     })
-                                                    .text_size(px(11.)),
+                                                    .text_size(crate::tpx(11.)),
                                                     false,
                                                 ))
                                                 .child(spacer())

@@ -71,7 +71,7 @@ impl App {
             .bg(rgb(PANEL))
             .border_b_1()
             .border_color(rgb(0x2d323c))
-            .text_size(px(11.))
+            .text_size(crate::tpx(11.))
             .text_color(rgb(MUTED));
         let drag_src_pos = self
             .dragging_graph_col
@@ -290,7 +290,7 @@ impl App {
                                         .border_1()
                                         .border_color(rgb(0x323a48))
                                         .font_family("Menlo")
-                                        .text_size(px(11.)),
+                                        .text_size(crate::tpx(11.)),
                                 )
                                 .when(app.repo.change_count() > 0, |r| {
                                     let mut added = 0usize;
@@ -314,31 +314,31 @@ impl App {
                                     r.when(conflicted > 0, |r| {
                                         r.child(
                                             label(format!("! {conflicted}"), 0xf59e0b)
-                                                .text_size(px(12.)),
+                                                .text_size(crate::tpx(12.)),
                                         )
                                     })
                                     .when(added > 0, |r| {
                                         r.child(
                                             label(format!("+ {added}"), GREEN)
-                                                .text_size(px(12.)),
+                                                .text_size(crate::tpx(12.)),
                                         )
                                     })
                                     .when(modified > 0, |r| {
                                         r.child(
                                             label(format!("✎ {modified}"), 0xe0b25c)
-                                                .text_size(px(12.)),
+                                                .text_size(crate::tpx(12.)),
                                         )
                                     })
                                     .when(deleted > 0, |r| {
                                         r.child(
                                             label(format!("− {deleted}"), 0xe87b7b)
-                                                .text_size(px(12.)),
+                                                .text_size(crate::tpx(12.)),
                                         )
                                     })
                                     .when(renamed > 0, |r| {
                                         r.child(
                                             label(format!("→ {renamed}"), TEAL)
-                                                .text_size(px(12.)),
+                                                .text_size(crate::tpx(12.)),
                                         )
                                     })
                                     .when(app.repo.non_utf8_changes > 0, |r| {
@@ -347,7 +347,7 @@ impl App {
                                                 format!("⚠ {} hidden", app.repo.non_utf8_changes),
                                                 0xf2c97d,
                                             )
-                                            .text_size(px(12.)),
+                                            .text_size(crate::tpx(12.)),
                                         )
                                     })
                                 });
@@ -398,7 +398,7 @@ impl App {
                                             "This repository has no commits yet — stage files or create an initial commit to start branching.",
                                             MUTED,
                                         )
-                                        .text_size(px(11.5))
+                                        .text_size(crate::tpx(11.5))
                                         .truncate(),
                                     )
                                     .child(spacer())
@@ -421,7 +421,7 @@ impl App {
                                         )
                                         .h(px(22.))
                                         .px_2p5()
-                                        .text_size(px(11.))
+                                        .text_size(crate::tpx(11.))
                                         .text_color(rgb(GREEN)),
                                         false,
                                     ))
@@ -945,7 +945,7 @@ impl App {
                                                 .px_1p5()
                                                 .py(px(1.))
                                                 .rounded_sm()
-                                                .text_size(px(11.))
+                                                .text_size(crate::tpx(11.))
                                                 .cursor_pointer()
                                                 .when(kind == RefPillKind::Tag, |p| {
                                                     p.child(icons::icon("icons/tag.svg", 10., fg))
@@ -974,7 +974,7 @@ impl App {
                                                             .px_1()
                                                             .rounded_sm()
                                                             .bg(rgb(0x284b3a))
-                                                            .text_size(px(9.5))
+                                                            .text_size(crate::tpx(9.5))
                                                             .text_color(rgb(0xd8f5dc))
                                                             .cursor_pointer()
                                                             .child(format!("!{iid}"))
@@ -1046,7 +1046,7 @@ impl App {
                                                 .bg(rgb(0x2b3446))
                                                 .border_1()
                                                 .border_color(rgb(0x414d63))
-                                                .text_size(px(10.5)),
+                                                .text_size(crate::tpx(10.5)),
                                         )
                                     })
                                     .child(div().flex_1().h(px(2.)).bg(rgb(node_color)))
@@ -1062,7 +1062,7 @@ impl App {
                                             .px_1p5()
                                             .py(px(1.))
                                             .rounded_sm()
-                                            .text_size(px(11.))
+                                            .text_size(crate::tpx(11.))
                                             .opacity(0.5)
                                             .child(icons::icon(
                                                 "icons/git-branch.svg",
@@ -1223,7 +1223,7 @@ impl App {
                                                     .py(px(1.))
                                                     .rounded_sm()
                                                     .bg(rgb(bg))
-                                                    .text_size(px(10.))
+                                                    .text_size(crate::tpx(app.session.preferences.ui_metrics.pipeline_badge_font))
                                                     .text_color(rgb(fg))
                                                     .cursor_pointer()
                                                     .child(text)
@@ -1242,7 +1242,7 @@ impl App {
                                         .when(extra_pipes > 0, |r| {
                                             r.child(
                                                 label(format!("+{extra_pipes}"), MUTED)
-                                                    .text_size(px(10.))
+                                                    .text_size(crate::tpx(10.))
                                                     .flex_shrink_0(),
                                             )
                                         });
@@ -1335,7 +1335,7 @@ impl App {
                                 format!("{match_count} of {} commits", self.repo.commits.len()),
                                 MUTED,
                             )
-                            .text_size(px(11.)),
+                            .text_size(crate::tpx(11.)),
                         )
                         .child(outlined(
                             simple("commit-search-prev", "↑", cx, |app| {
@@ -1371,7 +1371,7 @@ impl App {
                             simple("stop-solo", "Stop Soloing", cx, |app| {
                                 app.solo_branch = None;
                             })
-                            .text_size(px(11.)),
+                            .text_size(crate::tpx(11.)),
                             false,
                         )),
                 )
@@ -1395,7 +1395,7 @@ impl App {
                             simple("show-hidden-branches", "Show All", cx, |app| {
                                 app.hidden_branches.clear();
                             })
-                            .text_size(px(11.)),
+                            .text_size(crate::tpx(11.)),
                             false,
                         )),
                 )
@@ -1411,7 +1411,7 @@ impl App {
                         .bg(rgb(HEADER))
                         .border_b_1()
                         .border_color(rgb(BORDER))
-                        .text_size(px(11.))
+                        .text_size(crate::tpx(11.))
                         .child(label("Graph columns:", MUTED))
                         .child(checkbox("col-ref", show_ref, "Branch / Tag", cx, |app| {
                             app.session.preferences.show_col_ref =
@@ -1447,7 +1447,7 @@ impl App {
                             ))
                         })
                         .child(spacer())
-                        .child(label("Drag headers to reorder", MUTED).text_size(px(10.5)))
+                        .child(label("Drag headers to reorder", MUTED).text_size(crate::tpx(10.5)))
                         .child(outlined(
                             simple("reset-graph-cols", "Reset Layout", cx, |app| {
                                 app.session.preferences.graph_col_order =
@@ -1460,7 +1460,7 @@ impl App {
                                 app.session.preferences.pipeline_col_width = 96.0;
                                 app.save();
                             })
-                            .text_size(px(10.5)),
+                            .text_size(crate::tpx(10.5)),
                             false,
                         )),
                 )

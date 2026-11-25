@@ -29,7 +29,7 @@ impl App {
                     app.save();
                 })
                 .gap_1p5()
-                .text_size(px(14.))
+                .text_size(crate::tpx(14.))
                 .h(px(32.))
                 .child(icons::icon("icons/chevron-left.svg", 14., TEXT))
                 .child(label("Exit Preferences", TEXT)),
@@ -38,7 +38,7 @@ impl App {
                 column()
                     .pt_2()
                     .gap_1()
-                    .child(label("Preferences", MUTED).text_size(px(11.)).px_2())
+                    .child(label("Preferences", MUTED).text_size(crate::tpx(11.)).px_2())
                     .children(categories.into_iter().enumerate().map(|(idx, (cat, icon_path))| {
                         let active = self.prefs_section == cat;
                         simple(("pref-cat", idx), "", cx, move |app| {
@@ -78,14 +78,14 @@ impl App {
                         row()
                             .gap_2()
                             .items_center()
-                            .child(label("Integrations · GitLab", TEXT).text_size(px(20.)))
+                            .child(label("Integrations · GitLab", TEXT).text_size(crate::tpx(20.)))
                             .child(
                                 label("READ-ONLY", 0xd8f5dc)
                                     .bg(rgb(0x284b3a))
                                     .px_2()
                                     .py(px(2.))
                                     .rounded_sm()
-                                    .text_size(px(10.)),
+                                    .text_size(crate::tpx(10.)),
                             ),
                     )
                     .child(
@@ -96,13 +96,13 @@ impl App {
                             .border_1()
                             .border_color(rgb(0x2e5e4e))
                             .gap_1()
-                            .child(label("Read-Only & Keychain Safety", GREEN).text_size(px(13.)))
+                            .child(label("Read-Only & Keychain Safety", GREEN).text_size(crate::tpx(13.)))
                             .child(
                                 label(
                                     "GitLab integration is strictly read-only (HTTP GET only). Your Personal Access Token only needs the `read_api` scope and is stored in the macOS Keychain—never saved in plain text. No GitLab requests run unless you enable and connect an account.",
                                     MUTED,
                                 )
-                                .text_size(px(12.)),
+                                .text_size(crate::tpx(12.)),
                             ),
                     )
                     .child(checkbox(
@@ -120,7 +120,7 @@ impl App {
                     .child(
                         column()
                             .gap_1()
-                            .child(label("GitLab Server URL", MUTED).text_size(px(12.)))
+                            .child(label("GitLab Server URL", MUTED).text_size(crate::tpx(12.)))
                             .child(
                                 row()
                                     .gap_2()
@@ -141,7 +141,7 @@ impl App {
                                             app.load_gitlab_keychain_status();
                                             app.gitlab_test_status = None;
                                         })
-                                        .text_size(px(11.)),
+                                        .text_size(crate::tpx(11.)),
                                         false,
                                     )),
                             )
@@ -150,7 +150,7 @@ impl App {
                                     "Supports https://gitlab.com or any self-hosted GitLab server URL (http:// or https://).",
                                     MUTED,
                                 )
-                                .text_size(px(11.)),
+                                .text_size(crate::tpx(11.)),
                             ),
                     )
                     .child(
@@ -165,12 +165,12 @@ impl App {
                                             "Personal Access Token (read_api scope)",
                                             MUTED,
                                         )
-                                        .text_size(px(12.)),
+                                        .text_size(crate::tpx(12.)),
                                     )
                                     .when(self.gitlab_has_saved_token, |r| {
                                         r.child(
                                             label("✓ Saved in macOS Keychain", GREEN)
-                                                .text_size(px(11.)),
+                                                .text_size(crate::tpx(11.)),
                                         )
                                     }),
                             )
@@ -199,7 +199,7 @@ impl App {
                                             cx,
                                             |app| app.gitlab_show_token = !app.gitlab_show_token,
                                         )
-                                        .text_size(px(11.)),
+                                        .text_size(crate::tpx(11.)),
                                         false,
                                     )),
                             ),
@@ -244,14 +244,14 @@ impl App {
                             row()
                                 .gap_2()
                                 .items_center()
-                                .child(label("Connected Account:", MUTED).text_size(px(12.)))
-                                .child(label(who, GREEN).text_size(px(12.))),
+                                .child(label("Connected Account:", MUTED).text_size(crate::tpx(12.)))
+                                .child(label(who, GREEN).text_size(crate::tpx(12.))),
                         )
                     })
                     .when_some(self.gitlab_test_status.as_ref(), |col, (ok, msg)| {
                         col.child(
                             label(msg.clone(), if *ok { GREEN } else { 0xe88b8b })
-                                .text_size(px(12.)),
+                                .text_size(crate::tpx(12.)),
                         )
                     })
                     .child(
@@ -264,20 +264,20 @@ impl App {
                             .gap_2p5()
                             .child(
                                 label("Auto-Refresh Polling Intervals (Read-Only)", TEXT)
-                                    .text_size(px(13.)),
+                                    .text_size(crate::tpx(13.)),
                             )
                             .child(
                                 label(
                                     "Choose how often to check GitLab for updates while a GitLab repository is open. Set to Off for manual refresh only.",
                                     MUTED,
                                 )
-                                .text_size(px(11.5)),
+                                .text_size(crate::tpx(11.5)),
                             )
                             .child(
                                 row()
                                     .gap_3()
                                     .items_center()
-                                    .child(label("Pipelines", TEXT).w(px(120.)).text_size(px(12.)))
+                                    .child(label("Pipelines", TEXT).w(px(120.)).text_size(crate::tpx(12.)))
                                     .child(row().gap_1p5().flex_wrap().children(
                                         [(0u64, "Off"), (15, "15s"), (30, "30s"), (60, "1m"), (300, "5m")]
                                             .into_iter()
@@ -298,7 +298,7 @@ impl App {
                                                             app.save();
                                                         },
                                                     )
-                                                    .text_size(px(11.)),
+                                                    .text_size(crate::tpx(11.)),
                                                     gl.pipeline_poll_secs == secs,
                                                 )
                                             }),
@@ -311,7 +311,7 @@ impl App {
                                     .child(
                                         label("Merge Requests", TEXT)
                                             .w(px(120.))
-                                            .text_size(px(12.)),
+                                            .text_size(crate::tpx(12.)),
                                     )
                                     .child(row().gap_1p5().flex_wrap().children(
                                         [(0u64, "Off"), (30, "30s"), (60, "1m"), (120, "2m"), (300, "5m")]
@@ -333,7 +333,7 @@ impl App {
                                                             app.save();
                                                         },
                                                     )
-                                                    .text_size(px(11.)),
+                                                    .text_size(crate::tpx(11.)),
                                                     gl.mr_poll_secs == secs,
                                                 )
                                             }),
@@ -343,7 +343,7 @@ impl App {
                                 row()
                                     .gap_3()
                                     .items_center()
-                                    .child(label("Issues", TEXT).w(px(120.)).text_size(px(12.)))
+                                    .child(label("Issues", TEXT).w(px(120.)).text_size(crate::tpx(12.)))
                                     .child(row().gap_1p5().flex_wrap().children(
                                         [(0u64, "Off"), (60, "1m"), (120, "2m"), (300, "5m"), (600, "10m")]
                                             .into_iter()
@@ -364,7 +364,7 @@ impl App {
                                                             app.save();
                                                         },
                                                     )
-                                                    .text_size(px(11.)),
+                                                    .text_size(crate::tpx(11.)),
                                                     gl.issue_poll_secs == secs,
                                                 )
                                             }),
@@ -383,7 +383,7 @@ impl App {
                                 row()
                                     .justify_between()
                                     .items_center()
-                                    .child(label("Current Repository Detection", TEXT).text_size(px(13.)))
+                                    .child(label("Current Repository Detection", TEXT).text_size(crate::tpx(13.)))
                                     .child(outlined(
                                         simple(
                                             "pref-gitlab-refresh",
@@ -400,7 +400,7 @@ impl App {
                                                 app.detect_gitlab_project(true);
                                             },
                                         )
-                                        .text_size(px(11.)),
+                                        .text_size(crate::tpx(11.)),
                                         false,
                                     )),
                             )
@@ -413,7 +413,7 @@ impl App {
                                     },
                                     MUTED,
                                 )
-                                .text_size(px(12.))
+                                .text_size(crate::tpx(12.))
                                 .into_any_element(),
                                 gitlab::GitLabRepoState::NoMatchingRemote => {
                                     let repo_label = std::path::Path::new(&self.repo.root)
@@ -424,7 +424,7 @@ impl App {
                                         format!("No remote in {repo_label} matches {}.", gl.server_url),
                                         MUTED,
                                     )
-                                    .text_size(px(12.))
+                                    .text_size(crate::tpx(12.))
                                     .into_any_element()
                                 }
                                 gitlab::GitLabRepoState::Detecting(remote) => label(
@@ -434,7 +434,7 @@ impl App {
                                     ),
                                     TEAL,
                                 )
-                                .text_size(px(12.))
+                                .text_size(crate::tpx(12.))
                                 .into_any_element(),
                                 gitlab::GitLabRepoState::Connected { remote, project } => {
                                     let web_url = project.web_url.clone();
@@ -459,7 +459,7 @@ impl App {
                                                         format!("✓ {}", project.path_with_namespace),
                                                         GREEN,
                                                     )
-                                                    .text_size(px(12.)),
+                                                    .text_size(crate::tpx(12.)),
                                                 )
                                                 .when(!web_url.is_empty(), |r| {
                                                     r.child(outlined(
@@ -480,13 +480,13 @@ impl App {
                                                                 }
                                                             },
                                                         )
-                                                        .text_size(px(11.)),
+                                                        .text_size(crate::tpx(11.)),
                                                         false,
                                                     ))
                                                 }),
                                         )
                                         .child(
-                                            label(details.join(" · "), MUTED).text_size(px(11.)),
+                                            label(details.join(" · "), MUTED).text_size(crate::tpx(11.)),
                                         )
                                         .into_any_element()
                                 }
@@ -500,16 +500,16 @@ impl App {
                                             ),
                                             0xe0b25c,
                                         )
-                                        .text_size(px(12.)),
+                                        .text_size(crate::tpx(12.)),
                                     )
-                                    .child(label(message.clone(), 0xe88b8b).text_size(px(11.)))
+                                    .child(label(message.clone(), 0xe88b8b).text_size(crate::tpx(11.)))
                                     .into_any_element(),
                             }),
                     )
             }
             "Profiles" => column()
                 .gap_4()
-                .child(label("Profiles & Git Identity", TEXT).text_size(px(20.)))
+                .child(label("Profiles & Git Identity", TEXT).text_size(crate::tpx(20.)))
                 .child(
                     column()
                         .p_3()
@@ -518,13 +518,13 @@ impl App {
                         .border_1()
                         .border_color(rgb(0x2e5e4e))
                         .gap_1()
-                        .child(label("Privacy Guarantee", GREEN).text_size(px(13.)))
+                        .child(label("Privacy Guarantee", GREEN).text_size(crate::tpx(13.)))
                         .child(
                             label(
                                 "GitScylla collects zero telemetry, zero crash reports, and makes zero automatic background network requests. All settings stay locally on this device.",
                                 MUTED,
                             )
-                            .text_size(px(12.)),
+                            .text_size(crate::tpx(12.)),
                         ),
                 )
                 .child(
@@ -574,7 +574,7 @@ impl App {
                 ),
             "UI Customization" => column()
                 .gap_4()
-                .child(label("UI Customization", TEXT).text_size(px(20.)))
+                .child(label("UI Customization", TEXT).text_size(crate::tpx(20.)))
                 .child(
                     row()
                         .gap_4()
@@ -667,13 +667,13 @@ impl App {
                 .max_w(px(760.))
                 .min_w_0()
                 .gap_4()
-                .child(label("AI", TEXT).text_size(px(20.)))
+                .child(label("AI", TEXT).text_size(crate::tpx(20.)))
                 .child(
                     label(
                         "Connect OpenAI, Anthropic, Google Gemini, OpenRouter, local Ollama/LM Studio, or your installed CLI coding agents (Claude Code, Codex CLI, Antigravity). Requests only run when you explicitly click an AI button.",
                         MUTED,
                     )
-                    .text_size(px(12.)),
+                    .text_size(crate::tpx(12.)),
                 )
                 .child(checkbox(
                     "pref-ai-enabled",
@@ -702,14 +702,14 @@ impl App {
                             ))
                             .child(
                                 label("Coding agents can use tools with the permissions you give them.", MUTED)
-                                    .text_size(px(11.)),
+                                    .text_size(crate::tpx(11.)),
                             ),
                     )
                 })
                 .child(
                     column()
                         .gap_1p5()
-                        .child(label("API Providers", MUTED).text_size(px(12.)))
+                        .child(label("API Providers", MUTED).text_size(crate::tpx(12.)))
                         .child(row().gap_1p5().flex_wrap().children(
                             ai::AiProvider::API_PROVIDERS.into_iter().enumerate().map(|(i, p)| {
                                 outlined(
@@ -718,12 +718,12 @@ impl App {
                                         app.ai_fetched_models.clear();
                                         app.save();
                                     })
-                                    .text_size(px(12.)),
+                                    .text_size(crate::tpx(12.)),
                                     prefs.ai.provider == p,
                                 )
                             }),
                         ))
-                        .child(label("Local Coding Agents (CLI)", MUTED).text_size(px(12.)).pt_1())
+                        .child(label("Local Coding Agents (CLI)", MUTED).text_size(crate::tpx(12.)).pt_1())
                         .child(row().gap_1p5().flex_wrap().children(
                             ai::AiProvider::AGENT_PROVIDERS.into_iter().enumerate().map(|(i, p)| {
                                 let installed = p == ai::AiProvider::CustomAgent
@@ -744,7 +744,7 @@ impl App {
                                                 app.fetch_ai_models(cx);
                                             }
                                         })
-                                        .text_size(px(12.)),
+                                        .text_size(crate::tpx(12.)),
                                         selected,
                                     )
                                     .into_any_element()
@@ -759,7 +759,7 @@ impl App {
                                         .bg(rgb(0x1f232b))
                                         .border_1()
                                         .border_color(rgb(0x2a2f3a))
-                                        .text_size(px(12.))
+                                        .text_size(crate::tpx(12.))
                                         .text_color(rgb(0x555d6e))
                                         .child(format!("{} (not installed)", p.label()))
                                         .into_any_element()
@@ -771,7 +771,7 @@ impl App {
                     col.child(
                         column()
                             .gap_1()
-                            .child(label("Endpoint URL", MUTED).text_size(px(12.)))
+                            .child(label("Endpoint URL", MUTED).text_size(crate::tpx(12.)))
                             .child(
                                 self.input(
                                     Field::AiEndpoint,
@@ -816,7 +816,7 @@ impl App {
                         };
                         column()
                             .gap_1p5()
-                            .child(label("Model", MUTED).text_size(px(12.)))
+                            .child(label("Model", MUTED).text_size(crate::tpx(12.)))
                             .child(
                                 row()
                                     .gap_2()
@@ -840,7 +840,7 @@ impl App {
                                             cx,
                                             |app, _, cx| app.fetch_ai_models(cx),
                                         )
-                                        .text_size(px(11.5))
+                                        .text_size(crate::tpx(11.5))
                                         .text_color(rgb(TEAL)),
                                         false,
                                     )),
@@ -859,7 +859,7 @@ impl App {
                                         },
                                         MUTED,
                                     )
-                                    .text_size(px(11.)),
+                                    .text_size(crate::tpx(11.)),
                                 )
                                 .child(
                                     gpui::div()
@@ -883,7 +883,7 @@ impl App {
                                                                 m_click.clone();
                                                             app.save();
                                                         })
-                                                        .text_size(px(11.))
+                                                        .text_size(crate::tpx(11.))
                                                         .text_color(rgb(if selected { TEXT } else { MUTED })),
                                                         selected,
                                                     )
@@ -896,7 +896,7 @@ impl App {
                     .child(
                         column()
                             .gap_1()
-                            .child(label(env_hint, MUTED).text_size(px(12.)))
+                            .child(label(env_hint, MUTED).text_size(crate::tpx(12.)))
                             .child(
                                 row()
                                     .gap_2()
@@ -918,7 +918,7 @@ impl App {
                                             cx,
                                             |app| app.ai_show_key = !app.ai_show_key,
                                         )
-                                        .text_size(px(11.)),
+                                        .text_size(crate::tpx(11.)),
                                         false,
                                     )),
                             ),
@@ -931,7 +931,7 @@ impl App {
                             .child(
                                 row()
                                     .gap_2()
-                                    .child(label("CLI Command or Full Path", MUTED).text_size(px(12.)))
+                                    .child(label("CLI Command or Full Path", MUTED).text_size(crate::tpx(12.)))
                                     .child(label(
                                         if cli_found {
                                             "✓ Installed"
@@ -939,7 +939,7 @@ impl App {
                                             "Not found in PATH"
                                         },
                                         if cli_found { GREEN } else { 0xe0b25c },
-                                    ).text_size(px(11.))),
+                                    ).text_size(crate::tpx(11.))),
                             )
                             .child(
                                 self.input(
@@ -955,7 +955,7 @@ impl App {
                                     "Uses your existing local login/subscription for the selected coding agent CLI. Prompts are passed via stdin in the active repository folder.",
                                     MUTED,
                                 )
-                                .text_size(px(11.)),
+                                .text_size(crate::tpx(11.)),
                             ),
                     )
                     .child({
@@ -981,7 +981,7 @@ impl App {
                         };
                         column()
                             .gap_1p5()
-                            .child(label("Model Override (optional)", MUTED).text_size(px(12.)))
+                            .child(label("Model Override (optional)", MUTED).text_size(crate::tpx(12.)))
                             .child(
                                 row()
                                     .gap_2()
@@ -1006,7 +1006,7 @@ impl App {
                                                 cx,
                                                 |app, _, cx| app.fetch_ai_models(cx),
                                             )
-                                            .text_size(px(11.5))
+                                            .text_size(crate::tpx(11.5))
                                             .text_color(rgb(TEAL)),
                                             false,
                                         ))
@@ -1022,7 +1022,7 @@ impl App {
                                         ),
                                         MUTED,
                                     )
-                                    .text_size(px(11.)),
+                                    .text_size(crate::tpx(11.)),
                                 )
                                 .child(
                                     gpui::div()
@@ -1046,7 +1046,7 @@ impl App {
                                                                 m_click.clone();
                                                             app.save();
                                                         })
-                                                        .text_size(px(11.))
+                                                        .text_size(crate::tpx(11.))
                                                         .text_color(rgb(if selected { TEXT } else { MUTED })),
                                                         selected,
                                                     )
@@ -1060,7 +1060,7 @@ impl App {
                         col.child(
                             column()
                                 .gap_1()
-                                .child(label("Extra CLI Arguments (optional)", MUTED).text_size(px(12.)))
+                                .child(label("Extra CLI Arguments (optional)", MUTED).text_size(crate::tpx(12.)))
                                 .child(
                                     self.input(
                                         Field::AiAgentArgs,
@@ -1076,7 +1076,7 @@ impl App {
                 .child(
                     column()
                         .gap_1p5()
-                        .child(label("Response Timeout (seconds)", MUTED).text_size(px(12.)))
+                        .child(label("Response Timeout (seconds)", MUTED).text_size(crate::tpx(12.)))
                         .child(
                             row()
                                 .gap_2()
@@ -1107,7 +1107,7 @@ impl App {
                                                     app.save();
                                                 },
                                             )
-                                            .text_size(px(11.5))
+                                            .text_size(crate::tpx(11.5))
                                             .text_color(rgb(if active { TEXT } else { MUTED })),
                                             active,
                                         )
@@ -1119,7 +1119,7 @@ impl App {
                                 "Maximum time to wait for an AI API response or CLI coding agent before cancelling (1–3600 seconds).",
                                 MUTED,
                             )
-                            .text_size(px(11.)),
+                            .text_size(crate::tpx(11.)),
                         ),
                 )
                 .child(
@@ -1136,7 +1136,7 @@ impl App {
                                 cx,
                                 |app, _, cx| app.test_ai_connection(cx),
                             )
-                            .text_size(px(12.))
+                            .text_size(crate::tpx(12.))
                             .text_color(rgb(TEAL)),
                             false,
                         )),
@@ -1144,7 +1144,7 @@ impl App {
                 .child(
                     column()
                         .gap_1p5()
-                        .child(label("Global Instructions", MUTED).text_size(px(12.)))
+                        .child(label("Global Instructions", MUTED).text_size(crate::tpx(12.)))
                         .child(row().gap_1p5().flex_wrap().children(
                             [
                                 "Keep responses concise",
@@ -1166,7 +1166,7 @@ impl App {
                                             app.save();
                                         }
                                     })
-                                    .text_size(px(11.))
+                                    .text_size(crate::tpx(11.))
                                     .text_color(rgb(MUTED)),
                                     false,
                                 )
@@ -1185,7 +1185,7 @@ impl App {
                 .child(
                     column()
                         .gap_1p5()
-                        .child(label("Commit Message Generation Instructions", MUTED).text_size(px(12.)))
+                        .child(label("Commit Message Generation Instructions", MUTED).text_size(crate::tpx(12.)))
                         .child(row().gap_1p5().flex_wrap().children(
                             [
                                 "Conventional commits format",
@@ -1208,7 +1208,7 @@ impl App {
                                             app.save();
                                         }
                                     })
-                                    .text_size(px(11.))
+                                    .text_size(crate::tpx(11.))
                                     .text_color(rgb(MUTED)),
                                     false,
                                 )
@@ -1227,7 +1227,7 @@ impl App {
                 .child(
                     column()
                         .gap_1p5()
-                        .child(label("Explain Changes Instructions", MUTED).text_size(px(12.)))
+                        .child(label("Explain Changes Instructions", MUTED).text_size(crate::tpx(12.)))
                         .child(row().gap_1p5().flex_wrap().children(
                             [
                                 "Explain business impact",
@@ -1249,7 +1249,7 @@ impl App {
                                             app.save();
                                         }
                                     })
-                                    .text_size(px(11.))
+                                    .text_size(crate::tpx(11.))
                                     .text_color(rgb(MUTED)),
                                     false,
                                 )
@@ -1268,8 +1268,8 @@ impl App {
             }
             "External Tools" => column()
                 .gap_4()
-                .child(label("External Tools", TEXT).text_size(px(20.)))
-                .child(label("Merge Tool", MUTED).text_size(px(13.)))
+                .child(label("External Tools", TEXT).text_size(crate::tpx(20.)))
+                .child(label("Merge Tool", MUTED).text_size(crate::tpx(13.)))
                 .child(
                     row()
                         .gap_4()
@@ -1297,7 +1297,7 @@ impl App {
                             }),
                         )),
                 )
-                .child(label("Diff Tool", MUTED).text_size(px(13.)))
+                .child(label("Diff Tool", MUTED).text_size(crate::tpx(13.)))
                 .child(
                     row()
                         .gap_4()
@@ -1324,7 +1324,7 @@ impl App {
                             }),
                         )),
                 )
-                .child(label("Editor", MUTED).text_size(px(13.)))
+                .child(label("Editor", MUTED).text_size(crate::tpx(13.)))
                 .child(
                     row()
                         .gap_4()
@@ -1352,7 +1352,7 @@ impl App {
                             }),
                         )),
                 )
-                .child(label("Terminal", MUTED).text_size(px(13.)))
+                .child(label("Terminal", MUTED).text_size(crate::tpx(13.)))
                 .child(
                     row()
                         .gap_4()
@@ -1374,13 +1374,13 @@ impl App {
                 ),
             "SSH" => column()
                 .gap_4()
-                .child(label("SSH Keys (Local ~/.ssh)", TEXT).text_size(px(20.)))
+                .child(label("SSH Keys (Local ~/.ssh)", TEXT).text_size(crate::tpx(20.)))
                 .child(
                     label(
                         "Manage local SSH public keys without uploading credentials to any external service.",
                         MUTED,
                     )
-                    .text_size(px(12.)),
+                    .text_size(crate::tpx(12.)),
                 )
                 .child(
                     row()
@@ -1450,7 +1450,7 @@ impl App {
                                 .flex_1()
                                 .min_w_0()
                                 .child(label(name.clone(), TEXT))
-                                .child(label(format!("{preview}…"), MUTED).text_size(px(11.))),
+                                .child(label(format!("{preview}…"), MUTED).text_size(crate::tpx(11.))),
                         )
                         .child(outlined(
                             simple(
@@ -1478,7 +1478,7 @@ impl App {
                 })),
             "Commit Signing" => column()
                 .gap_4()
-                .child(label("Commit Signing", TEXT).text_size(px(20.)))
+                .child(label("Commit Signing", TEXT).text_size(crate::tpx(20.)))
                 .child(
                     row()
                         .gap_4()
@@ -1555,7 +1555,7 @@ impl App {
                 ),
             "Editor" => column()
                 .gap_4()
-                .child(label("Editor & Diff View", TEXT).text_size(px(20.)))
+                .child(label("Editor & Diff View", TEXT).text_size(crate::tpx(20.)))
                 .child(
                     row()
                         .gap_4()
@@ -1639,7 +1639,7 @@ impl App {
                 ),
             "In-App Terminal" => column()
                 .gap_4()
-                .child(label("In-App Terminal", TEXT).text_size(px(20.)))
+                .child(label("In-App Terminal", TEXT).text_size(crate::tpx(20.)))
                 .child(
                     row()
                         .gap_4()
@@ -1669,7 +1669,7 @@ impl App {
                 ),
             _ => column()
                 .gap_4()
-                .child(label("General", TEXT).text_size(px(20.)))
+                .child(label("General", TEXT).text_size(crate::tpx(20.)))
                 .child(
                     row()
                         .gap_4()
@@ -1680,7 +1680,7 @@ impl App {
                                     "Automatic background fetching is disabled so no network requests happen without your action.",
                                     MUTED,
                                 )
-                                .text_size(px(11.)),
+                                .text_size(crate::tpx(11.)),
                             ),
                         ),
                 )
@@ -1755,7 +1755,7 @@ impl App {
                                         "Sets the default branch name when initializing new repositories.",
                                         MUTED,
                                     )
-                                    .text_size(px(11.)),
+                                    .text_size(crate::tpx(11.)),
                                 ),
                         ),
                 )
@@ -1858,7 +1858,7 @@ impl App {
                                         "Minimum 500. Additional commits load when you scroll or click Load older commits.",
                                         MUTED,
                                     )
-                                    .text_size(px(11.)),
+                                    .text_size(crate::tpx(11.)),
                                 ),
                         ),
                 )
@@ -1917,7 +1917,7 @@ impl App {
                                 )
                                 .child(
                                     label("The Git executable GitScylla uses to execute Git commands", MUTED)
-                                        .text_size(px(11.)),
+                                        .text_size(crate::tpx(11.)),
                                 ),
                         ),
                 )
