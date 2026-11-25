@@ -2652,10 +2652,7 @@ impl App {
                                 Some((a, b, s)) => {
                                     let lo = a.min(b);
                                     let hi = a.max(b);
-                                    if index >= lo
-                                        && index <= hi
-                                        && (layout != DiffLayout::Split || s == addition)
-                                    {
+                                    if index >= lo && index <= hi {
                                         (lo, hi, s, lo != hi)
                                     } else {
                                         app.diff_line_selection = Some((index, index, addition));

@@ -318,7 +318,8 @@ impl App {
     fn merge_conflict_modal(&self, edit: &git::ConflictEdit, cx: &Context<Self>) -> Div {
         let total = edit.total_hunks();
         let resolved = edit.resolved_hunks();
-        let all_resolved = total > 0 && resolved == total;
+        let no_markers = !edit.has_conflict_markers();
+        let all_resolved = (total > 0 && resolved == total) || no_markers;
         let path = edit.path.clone();
         let ours_label = edit.ours_label.clone();
         let theirs_label = edit.theirs_label.clone();

@@ -517,6 +517,18 @@ impl ConflictEdit {
         };
     }
 
+    pub fn has_conflict_markers(&self) -> bool {
+        self.text.lines().any(|line| {
+            let line = line.trim_end();
+            let Some(marker @ (b'<' | b'=' | b'>' | b'|')) = line.bytes().next() else {
+                return false;
+            };
+            let count = line.bytes().take_while(|&byte| byte == marker).count();
+            count >= 7
+                && (count == line.len() || (marker != b'=' && line.as_bytes()[count] == b' '))
+        })
+    }
+
     pub fn save(&self, root: &str) -> Result<(), String> {
         use std::io::Write;
         use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
@@ -4305,8 +4317,9 @@ fn apply_lines_patch(
     {
         return Err("Apply this change as a whole file.".into());
     }
-    let mut patch = lines[..header].join("\n");
-    patch.push('\n');
+    let mut hunks_patch = String::new();
+    let mut total_before = 0usize;
+    let mut total_after = 0usize;
     let anchor_field = if reverse { 2 } else { 1 };
     let anchor_prefix = if reverse { '+' } else { '-' };
     let mut offset = 0_isize;
@@ -4503,9 +4516,38 @@ fn apply_lines_patch(
         let (source_count, target_count) = if reverse { (after, before) } else { (before, after) };
         let target = base + offset + isize::from(source_count == 0) - isize::from(target_count == 0);
         let (old, new) = if reverse { (target, base) } else { (base, target) };
-        patch.push_str(&format!("@@ -{old},{before} +{new},{after} @@\n{body}"));
+        hunks_patch.push_str(&format!("@@ -{old},{before} +{new},{after} @@\n{body}"));
+        total_before += before as usize;
+        total_after += after as usize;
         offset += target_count - source_count;
     }
+    let partial_on_both_sides = total_before > 0 && total_after > 0;
+    let file_path = patch_target_paths(&lines[..header].join("\n"))
+        .into_iter()
+        .next();
+    let mut patch = String::new();
+    for &hdr_line in &lines[..header] {
+        if partial_on_both_sides
+            && (hdr_line.starts_with("new file mode ") || hdr_line.starts_with("deleted file mode "))
+        {
+            continue;
+        }
+        if partial_on_both_sides && hdr_line == "--- /dev/null" {
+            if let Some(ref p) = file_path {
+                patch.push_str(&format!("--- a/{p}\n"));
+                continue;
+            }
+        }
+        if partial_on_both_sides && hdr_line == "+++ /dev/null" {
+            if let Some(ref p) = file_path {
+                patch.push_str(&format!("+++ b/{p}\n"));
+                continue;
+            }
+        }
+        patch.push_str(hdr_line);
+        patch.push('\n');
+    }
+    patch.push_str(&hunks_patch);
     // Git checks the whole patch before changing the index or working tree.
     apply_patch(root, &patch, cached, reverse)
 }

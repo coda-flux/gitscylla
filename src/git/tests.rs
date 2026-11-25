@@ -694,3 +694,22 @@
         let saved = std::fs::read(&path).unwrap();
         assert_eq!(saved, b"top\r\ntheirs_line\r\nours_line\r\nbottom\r\n");
     }
+
+    #[test]
+    fn partial_unstage_on_newly_added_file_keeps_remaining_lines_in_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.invalid"]).unwrap();
+        std::fs::write(dir.path().join("init.txt"), "init\n").unwrap();
+        run(root, &["add", "init.txt"]).unwrap();
+        run(root, &["commit", "-m", "init"]).unwrap();
+
+        std::fs::write(dir.path().join("brand_new.txt"), "one\ntwo\nthree\n").unwrap();
+        run(root, &["add", "brand_new.txt"]).unwrap();
+        let staged = run(root, &["diff", "--cached", "--", "brand_new.txt"]).unwrap();
+        let two_idx = staged.lines().position(|l| l == "+two").unwrap();
+        unstage_line(root, &staged, two_idx).unwrap();
+        assert_eq!(run(root, &["show", ":brand_new.txt"]).unwrap(), "one\nthree\n");
+    }
