@@ -2368,7 +2368,40 @@ impl Render for App {
                             .rounded_sm()
                             .text_size(crate::tpx(10.)),
                     )
-                    .child(label("0.1.0", MUTED).text_size(crate::tpx(11.))),
+                    .child(
+                        div()
+                            .id("status-build-id")
+                            .px_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0x282e3a)).text_color(rgb(TEXT)))
+                            .font_family("Menlo")
+                            .text_size(crate::tpx(10.5))
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "{}.{}",
+                                env!("CARGO_PKG_VERSION"),
+                                env!("GITSCYLLA_BUILD_NUMBER")
+                            ))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|app, _, _, cx| {
+                                    let full = format!(
+                                        "GitScylla {}.{}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        env!("GITSCYLLA_BUILD_NUMBER")
+                                    );
+                                    cx.write_to_clipboard(ClipboardItem::new_string(full.clone()));
+                                    app.show_toast(
+                                        ToastVariant::Info,
+                                        "Copied Version",
+                                        full,
+                                        2200,
+                                    );
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
             )
             .when(self.repo_menu_open && !self.settings, |root| {
                 root.child(
