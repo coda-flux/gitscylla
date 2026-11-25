@@ -2004,19 +2004,16 @@ pub fn branch_exclusive_commit_ids(
 ) -> Result<std::collections::HashSet<String>, String> {
     let count = format!("--max-count={limit}");
     let exclude = format!("--exclude={branch}");
-    let out = run(
-        root,
-        &[
-            "rev-list",
-            &count,
-            branch,
-            "--not",
-            &exclude,
-            "--exclude=refs/stash",
-            "--all",
-            "--",
-        ],
-    )?;
+    let head_is_branch = run(root, &["symbolic-ref", "-q", "HEAD"])
+        .ok()
+        .map(|s| s.trim() == branch)
+        .unwrap_or(false);
+    let mut args = vec!["rev-list", count.as_str(), branch, "--not", exclude.as_str()];
+    if head_is_branch {
+        args.push("--exclude=HEAD");
+    }
+    args.extend(["--exclude=refs/stash", "--all", "--"]);
+    let out = run(root, &args)?;
     Ok(out
         .lines()
         .map(|l| l.trim().to_string())

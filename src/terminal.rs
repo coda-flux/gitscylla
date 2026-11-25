@@ -861,4 +861,72 @@ mod tests {
         assert!(scr.scrollback.is_empty());
         assert!(scr.snapshot(false).iter().all(|r| r.spans.is_empty()));
     }
+
+    #[test]
+    fn terminal_alt_screen_preserves_primary_grid_and_cursor() {
+        let mut scr = TerminalScreen::new(4, 20);
+        scr.feed(b"primary-line\r\nsecond");
+        let saved_row = scr.cursor_row;
+        let saved_col = scr.cursor_col;
+
+        // Enter alternate screen, draw content, exit back to primary
+        scr.feed(b"\x1b[?1049hALT-SCREEN\r\nrow2\r\nrow3\r\nrow4\r\nrow5");
+        let alt_rows = scr.snapshot(false);
+        assert!(alt_rows
+            .iter()
+            .any(|r| r.spans.iter().any(|s| s.text.contains("row5"))));
+        assert!(scr.scrollback.is_empty(), "alt screen should not push into primary scrollback");
+
+        scr.feed(b"\x1b[?1049l");
+        assert_eq!(scr.cursor_row, saved_row);
+        assert_eq!(scr.cursor_col, saved_col);
+        let restored = scr.snapshot(false);
+        assert_eq!(restored[0].spans[0].text, "primary-line");
+        assert_eq!(restored[1].spans[0].text, "second");
+    }
+
+    #[test]
+    fn terminal_handles_256_color_rgb_inverse_and_reset() {
+        let mut scr = TerminalScreen::new(4, 40);
+        scr.feed(b"\x1b[38;5;196mR\x1b[38;2;10;20;30m\x1b[48;2;40;50;60mT\x1b[7mI\x1b[0mN");
+        let rows = scr.snapshot(false);
+        let spans = &rows[0].spans;
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[0].text, "R");
+        assert_eq!(spans[0].fg, xterm256(196));
+        assert_eq!(spans[1].text, "T");
+        assert_eq!(spans[1].fg, 0x0a141e);
+        assert_eq!(spans[1].bg, Some(0x28323c));
+        // Inverse swaps fg and bg
+        assert_eq!(spans[2].text, "I");
+        assert_eq!(spans[2].fg, 0x28323c);
+        assert_eq!(spans[2].bg, Some(0x0a141e));
+        // Reset restores defaults
+        assert_eq!(spans[3].text, "N");
+        assert_eq!(spans[3].fg, DEFAULT_FG);
+        assert_eq!(spans[3].bg, None);
+    }
+
+    #[test]
+    fn terminal_handles_split_utf8_cursor_visibility_and_scrollback_cap() {
+        let mut scr = TerminalScreen::new(4, 20);
+        // Feed multi-byte UTF-8 one byte at a time
+        for &b in "café 🚀 漢".as_bytes() {
+            scr.feed(&[b]);
+        }
+        let rows = scr.snapshot(false);
+        assert_eq!(rows[0].spans[0].text, "café 🚀 漢");
+
+        // Cursor visibility toggle
+        scr.feed(b"\x1b[?25l");
+        assert!(!scr.cursor_visible);
+        scr.feed(b"\x1b[?25h");
+        assert!(scr.cursor_visible);
+
+        // Scrollback cap (500)
+        for i in 0..550 {
+            scr.feed(format!("\r\nline-{i}").as_bytes());
+        }
+        assert_eq!(scr.scrollback.len(), 500);
+    }
 }

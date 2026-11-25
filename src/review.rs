@@ -1445,4 +1445,21 @@ let x = 1;\r\n\
         }
         assert!(merged.iter().any(|(r, st)| r.start >= 2 && r.end <= 10 && st.background_color.is_some()));
     }
+
+    #[test]
+    fn parses_blockquotes_horizontal_rules_and_reversed_selection_order() {
+        let md = "> Quoted note\n>\n> Second line\n\n---\n\n1. First step\n2. Second step\n";
+        let blocks = parse_markdown_blocks(md);
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Blockquote { .. })));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::HorizontalRule)));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::NumberedItem { .. })));
+
+        let segs = vec![
+            ("Alpha line".to_string(), "\n"),
+            ("Beta line".to_string(), "\n"),
+        ];
+        // Inverted range yields empty string; forward range extracts across segments
+        assert_eq!(extract_selected_text(&segs, (1, 4), (0, 6)), "");
+        assert_eq!(extract_selected_text(&segs, (0, 6), (1, 4)), "line\nBeta");
+    }
 }

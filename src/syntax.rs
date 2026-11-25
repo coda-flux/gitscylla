@@ -1222,4 +1222,49 @@ mod tests {
         assert!(toml.iter().any(|(_, c)| *c == NUMBER));
         assert!(toml.iter().any(|(_, c)| *c == COMMENT));
     }
+
+    #[test]
+    fn highlights_go_html_css_markdown_and_escaped_strings() {
+        let go_line = r#"package main // entry "escaped \"quote\"""#;
+        let go = highlight_line(go_line, "main.go");
+        assert!(go.iter().any(|(r, c)| &go_line[r.clone()] == "package" && *c == KEYWORD));
+        assert!(go.iter().any(|(_, c)| *c == COMMENT));
+
+        let html_line = r#"<div class="box">hi</div>"#;
+        let html = highlight_line(html_line, "index.html");
+        assert!(!html.is_empty());
+
+        let md_line = "## Heading with `code`";
+        let md = highlight_line(md_line, "README.md");
+        assert!(!md.is_empty());
+
+        assert!(highlight_line("", "main.rs").is_empty());
+        assert!(highlight_line("   \t  ", "main.rs").is_empty());
+    }
+
+    #[test]
+    fn intraline_diff_handles_identical_different_and_unicode_lines() {
+        assert_eq!(intraline_diff_ranges("same line", "same line"), (None, None));
+
+        // Wholly dissimilar lines suppress noisy full-line intraline highlight
+        assert_eq!(intraline_diff_ranges("alpha", "omega"), (None, None));
+
+        // Partial modification highlights only the differing middle span
+        let (o, n) = intraline_diff_ranges("fn alpha_value()", "fn omega_value()");
+        assert_eq!(o.as_ref().map(|r| &"fn alpha_value()"[r.clone()]), Some("alph"));
+        assert_eq!(n.as_ref().map(|r| &"fn omega_value()"[r.clone()]), Some("omeg"));
+
+        // Pure insertion
+        let (o, n) = intraline_diff_ranges("hello world", "hello brave world");
+        assert_eq!(o, None);
+        assert_eq!(n.as_ref().map(|r| &"hello brave world"[r.clone()]), Some("brave "));
+
+        // Multi-byte UTF-8 boundary safe
+        let old = "café naïve";
+        let new = "café résumé";
+        let (o, n) = intraline_diff_ranges(old, new);
+        assert!(o.is_some() && n.is_some());
+        let _ = &old[o.unwrap()];
+        let _ = &new[n.unwrap()];
+    }
 }

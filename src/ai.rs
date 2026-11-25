@@ -2102,4 +2102,27 @@ mod tests {
         let truncated = truncate_diff(&utf8_diff, 15);
         assert!(truncated.contains("[diff truncated at 14 bytes"));
     }
+
+    #[test]
+    fn review_and_stash_prompts_respect_max_prompt_chars_and_unlimited_mode() {
+        let large_diff = "a".repeat(200);
+        // Unlimited (0) keeps entire diff without truncation banner
+        let unlimited = build_review_prompt("PR #1", "ctx", &large_diff, "Be brief", 0);
+        assert!(unlimited.contains(&large_diff));
+        assert!(!unlimited.contains("[diff truncated"));
+
+        // Explicit cap truncates diff and preserves context & instructions
+        let capped = build_review_prompt("PR #1", "ctx", &large_diff, "Be brief", 50);
+        assert!(capped.contains("PR #1"));
+        assert!(capped.contains("Be brief"));
+        assert!(capped.contains("[diff truncated at 50 bytes"));
+
+        let stash = build_stash_message_prompt(&large_diff, "short", 40);
+        assert!(stash.contains("[diff truncated at 40 bytes"));
+
+        assert_eq!(combine_instructions("", ""), "None");
+        assert_eq!(combine_instructions("Global", ""), "Global");
+        assert_eq!(combine_instructions("", "Specific"), "Specific");
+        assert_eq!(combine_instructions("Global", "Specific"), "Global\nSpecific");
+    }
 }

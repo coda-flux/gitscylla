@@ -1715,4 +1715,15 @@ mod panels_tests {
         assert_eq!(fuzzy_match_score("gc", "Git Console"), Some(2));
         assert_eq!(fuzzy_match_score("xyz", "Git Console"), None);
     }
+
+    #[test]
+    fn fuzzy_match_score_handles_case_subsequence_and_unicode() {
+        let prefix = fuzzy_match_score("git", "GIT Status").unwrap();
+        let substr = fuzzy_match_score("stat", "GIT Status").unwrap();
+        let subseq = fuzzy_match_score("gsts", "GIT Status").unwrap();
+        assert!(prefix < substr);
+        assert!(substr < subseq);
+        assert_eq!(fuzzy_match_score("café", "Café Menu"), Some(0));
+        assert_eq!(fuzzy_match_score("zzzz", "short"), None);
+    }
 }

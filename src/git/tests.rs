@@ -834,3 +834,219 @@
             assert!(w.install_hint.contains("chmod +x"));
         }
     }
+
+    #[test]
+    fn interactive_rebase_picks_drops_and_fixups_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("a.txt"), "base\n").unwrap();
+        run(root, &["add", "a.txt"]).unwrap();
+        run(root, &["commit", "-m", "base"]).unwrap();
+        let base_sha = head_sha(root).unwrap();
+
+        std::fs::write(dir.path().join("a.txt"), "base\nkeep1\n").unwrap();
+        run(root, &["add", "a.txt"]).unwrap();
+        run(root, &["commit", "-m", "first"]).unwrap();
+
+        std::fs::write(dir.path().join("drop.txt"), "temporary\n").unwrap();
+        run(root, &["add", "drop.txt"]).unwrap();
+        run(root, &["commit", "-m", "drop-me"]).unwrap();
+
+        std::fs::write(dir.path().join("a.txt"), "base\nkeep1\nfixup2\n").unwrap();
+        run(root, &["add", "a.txt"]).unwrap();
+        run(root, &["commit", "-m", "fixup-first"]).unwrap();
+
+        let commits = rebase_commits(root, &base_sha).unwrap();
+        assert_eq!(commits.len(), 3);
+        assert_eq!(commits[0].1, "first");
+        assert_eq!(commits[1].1, "drop-me");
+        assert_eq!(commits[2].1, "fixup-first");
+
+        // Reject malformed rebase instructions
+        assert!(run_interactive_rebase(root, &base_sha, &["exec rm -rf /".into()]).is_err());
+
+        // Pick first, drop second, fixup third into first
+        let plan = vec![
+            format!("pick {}", commits[0].0),
+            format!("drop {}", commits[1].0),
+            format!("fixup {}", commits[2].0),
+        ];
+        run_interactive_rebase(root, &base_sha, &plan).unwrap();
+
+        let after = rebase_commits(root, &base_sha).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].1, "first");
+        assert!(!dir.path().join("drop.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "base\nkeep1\nfixup2\n"
+        );
+    }
+
+    #[test]
+    fn binary_kind_detection_and_image_dimensions_parse_headers() {
+        // PNG header (120 x 80)
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png.extend_from_slice(&120u32.to_be_bytes());
+        png.extend_from_slice(&80u32.to_be_bytes());
+        assert_eq!(detect_binary_kind("icon.bin", &png), "PNG Image");
+        assert_eq!(image_dimensions(&png), Some((120, 80)));
+
+        // GIF89a header (320 x 240)
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&320u16.to_le_bytes());
+        gif.extend_from_slice(&240u16.to_le_bytes());
+        assert_eq!(detect_binary_kind("anim.dat", &gif), "GIF Image");
+        assert_eq!(image_dimensions(&gif), Some((320, 240)));
+
+        // BMP header (64 x 48)
+        let mut bmp = vec![0u8; 26];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[18..22].copy_from_slice(&64i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-48i32).to_le_bytes());
+        assert_eq!(detect_binary_kind("pic.bin", &bmp), "BMP Image");
+        assert_eq!(image_dimensions(&bmp), Some((64, 48)));
+
+        // JPEG SOF0 header (640 x 480)
+        let jpeg = [
+            0xff, 0xd8, // SOI
+            0xff, 0xc0, // SOF0
+            0x00, 0x0b, // length
+            0x08, // precision
+            0x01, 0xe0, // height = 480
+            0x02, 0x80, // width = 640
+            0x03, 0x00,
+        ];
+        assert_eq!(detect_binary_kind("photo.dat", &jpeg), "JPEG Image");
+        assert_eq!(image_dimensions(&jpeg), Some((640, 480)));
+        assert_eq!(image_dimensions(b"not an image"), None);
+
+        // Other binary signatures and extension fallbacks
+        assert_eq!(detect_binary_kind("f", b"RIFF\x00\x00\x00\x00WEBP"), "WebP Image");
+        assert_eq!(detect_binary_kind("f", b"%PDF-1.7"), "PDF Document");
+        assert_eq!(detect_binary_kind("f", b"PK\x03\x04"), "ZIP Archive");
+        assert_eq!(detect_binary_kind("f", &[0x1f, 0x8b, 0x08]), "GZIP Archive");
+        assert_eq!(detect_binary_kind("f", b"\x00asm\x01\x00"), "WebAssembly Module");
+        assert_eq!(detect_binary_kind("f", b"SQLite format 3\0"), "SQLite Database");
+        assert_eq!(detect_binary_kind("f", b"\x7fELF"), "ELF Executable");
+        assert_eq!(detect_binary_kind("f", &[0xcf, 0xfa, 0xed, 0xfe]), "Mach-O Binary");
+        assert_eq!(detect_binary_kind("font.woff2", b"xxxx"), "Font File");
+        assert_eq!(detect_binary_kind("clip.mp4", b"xxxx"), "Video File");
+        assert_eq!(detect_binary_kind("unknown.xyz", b"xxxx"), "Binary File");
+
+        assert!(is_image_path("assets/Logo.PNG"));
+        assert!(is_image_path("photo.webp"));
+        assert!(!is_image_path("src/main.rs"));
+    }
+
+    #[test]
+    fn branch_comparison_grep_contributors_and_reflog() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Alice"]).unwrap();
+        run(root, &["config", "user.email", "alice@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("app.rs"), "fn main() { println!(\"hello\"); }\n").unwrap();
+        run(root, &["add", "app.rs"]).unwrap();
+        run(root, &["commit", "-m", "initial"]).unwrap();
+
+        run(root, &["checkout", "-b", "feature"]).unwrap();
+        std::fs::write(dir.path().join("feat.rs"), "pub fn needle_token() -> i32 { 7 }\n").unwrap();
+        run(root, &["add", "feat.rs"]).unwrap();
+        run(root, &["commit", "-m", "add feature"]).unwrap();
+        let feat_sha = head_sha(root).unwrap();
+
+        let main_ids = branch_commit_ids(root, "main", 50).unwrap();
+        let feat_ids = branch_commit_ids(root, "feature", 50).unwrap();
+        assert_eq!(main_ids.len(), 1);
+        assert_eq!(feat_ids.len(), 2);
+
+        let exclusive = branch_exclusive_commit_ids(root, "refs/heads/feature", 50).unwrap();
+        assert_eq!(exclusive.len(), 1);
+        assert!(exclusive.contains(&feat_sha));
+
+        let diff = compare_revisions(root, "main", "feature").unwrap();
+        assert!(diff.contains("feat.rs"));
+
+        let hits = grep_files(root, "needle_token").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "feat.rs");
+        assert_eq!(hits[0].1, 1);
+
+        let contribs = contributors(root).unwrap();
+        assert_eq!(contribs.len(), 1);
+        assert_eq!(contribs[0].0, 2);
+        assert!(contribs[0].1.contains("Alice"));
+
+        let log = reflog(root).unwrap();
+        assert!(log.len() >= 2);
+    }
+
+    #[test]
+    fn conflict_editor_toggle_accept_all_reset_and_branch_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+
+        let path = dir.path().join("m.txt");
+        std::fs::write(&path, "top\na\nmid1\nmid2\nmid3\nmid4\nb\nend\n").unwrap();
+        run(root, &["add", "m.txt"]).unwrap();
+        run(root, &["commit", "-m", "base"]).unwrap();
+
+        run(root, &["checkout", "-b", "side"]).unwrap();
+        std::fs::write(&path, "top\na-theirs\nmid1\nmid2\nmid3\nmid4\nb-theirs\nend\n").unwrap();
+        run(root, &["add", "m.txt"]).unwrap();
+        run(root, &["commit", "-m", "side"]).unwrap();
+
+        run(root, &["switch", "main"]).unwrap();
+        std::fs::write(&path, "top\na-ours\nmid1\nmid2\nmid3\nmid4\nb-ours\nend\n").unwrap();
+        run(root, &["add", "m.txt"]).unwrap();
+        run(root, &["commit", "-m", "main"]).unwrap();
+        assert!(run(root, &["merge", "side"]).is_err());
+
+        let mut edit = ConflictEdit::open(root, "m.txt".into()).unwrap();
+        assert_eq!(edit.total_hunks(), 2);
+        assert_eq!(edit.resolved_hunks(), 0);
+
+        // Toggle ours on -> both -> theirs -> unresolved
+        edit.toggle_hunk_side(0, false);
+        assert_eq!(edit.resolved_hunks(), 1);
+        edit.toggle_hunk_side(0, true);
+        assert!(edit.text.contains("a-ours\na-theirs"));
+        edit.toggle_hunk_side(0, false);
+        assert!(!edit.text.contains("a-ours"));
+        assert!(edit.text.contains("a-theirs"));
+        edit.toggle_hunk_side(0, true);
+        assert_eq!(edit.resolved_hunks(), 0);
+
+        edit.accept_all(HunkChoice::Ours);
+        assert_eq!(edit.resolved_hunks(), 2);
+        assert!(!edit.has_conflict_markers());
+        assert_eq!(edit.text, "top\na-ours\nmid1\nmid2\nmid3\nmid4\nb-ours\nend\n");
+
+        edit.reset_choices();
+        assert_eq!(edit.resolved_hunks(), 0);
+        assert!(edit.has_conflict_markers());
+
+        // Branch name validation, literal ignore patterns, and remote URLs
+        assert!(is_valid_branch_name("feature/my-branch"));
+        assert!(!is_valid_branch_name("bad..name"));
+        assert!(!is_valid_branch_name("has space"));
+        assert_eq!(literal_ignore_pattern("src/[test]*.rs"), "/src/\\[test\\]\\*.rs");
+        assert_eq!(
+            branch_remote_url("git@github.com:org/repo.git", "feat/ui").as_deref(),
+            Some("https://github.com/org/repo/tree/feat/ui")
+        );
+        assert_eq!(
+            branch_remote_url("https://gitlab.example.com/team/app.git", "main").as_deref(),
+            Some("https://gitlab.example.com/team/app/-/tree/main")
+        );
+    }
