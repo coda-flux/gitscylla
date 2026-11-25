@@ -2132,6 +2132,89 @@ impl App {
                                 })
                             }),
                     )
+                    .when_some(self.active_missing_hooks_warning().cloned(), |col, warn| {
+                        let cmd_copy = warn.install_hint.clone();
+                        col.child(
+                            column()
+                                .w_full()
+                                .p_2()
+                                .gap_1()
+                                .rounded_md()
+                                .bg(rgb(0x2e2516))
+                                .border_1()
+                                .border_color(rgb(0x7c5c20))
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            label(
+                                                format!("⚠ Git hooks not installed ({})", warn.tool),
+                                                0xf5b942,
+                                            )
+                                            .text_size(px(11.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD),
+                                        )
+                                        .child(spacer())
+                                        .child(
+                                            simple("dismiss-hooks-warn", "Dismiss", cx, |app| {
+                                                app.hooks_warning_dismissed
+                                                    .insert(app.repo.root.clone());
+                                            })
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(MUTED)),
+                                        ),
+                                )
+                                .child(
+                                    label(warn.detail, 0xe8d5a8)
+                                        .text_size(px(11.)),
+                                )
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .px_1p5()
+                                                .py(px(2.))
+                                                .rounded_sm()
+                                                .bg(rgb(0x1f1910))
+                                                .border_1()
+                                                .border_color(rgb(0x523e18))
+                                                .font_family("Menlo")
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(0xf5d487))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(warn.install_hint),
+                                        )
+                                        .child(outlined(
+                                            button(
+                                                "copy-hooks-cmd",
+                                                "Copy",
+                                                cx,
+                                                move |app, _, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        cmd_copy.clone(),
+                                                    ));
+                                                    app.show_toast(
+                                                        ToastVariant::Success,
+                                                        "Copied Command",
+                                                        cmd_copy.clone(),
+                                                        2200,
+                                                    );
+                                                },
+                                            )
+                                            .text_size(px(10.5)),
+                                            false,
+                                        )),
+                                ),
+                        )
+                    })
                     .child({
                         let has_unstaged =
                             self.real() && staged_count == 0 && !self.repo.has_conflicts()

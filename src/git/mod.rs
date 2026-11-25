@@ -97,6 +97,14 @@ impl File {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingHooksWarning {
+    pub tool: String,
+    pub config_path: String,
+    pub install_hint: String,
+    pub detail: String,
+}
+
 #[derive(Clone, Default)]
 pub struct Repo {
     pub has_head: bool,
@@ -116,6 +124,7 @@ pub struct Repo {
     pub submodules: Vec<String>,
     pub ignored_files: Vec<String>,
     pub is_bisecting: bool,
+    pub missing_hooks_warning: Option<MissingHooksWarning>,
     pub files: Vec<File>,
     pub non_utf8_changes: usize,
     pub non_utf8_conflicts: usize,
@@ -3739,6 +3748,247 @@ fn merge_unmerged_index_entries(
     }
 }
 
+const STANDARD_GIT_HOOKS: &[&str] = &[
+    "pre-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-push",
+];
+
+fn is_executable_hook_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn hooks_dir_has_installed(hooks_dir: &Path, needle: Option<&str>) -> bool {
+    for name in STANDARD_GIT_HOOKS {
+        let p = hooks_dir.join(name);
+        if !is_executable_hook_file(&p) {
+            continue;
+        }
+        let Some(needle) = needle else {
+            return true;
+        };
+        if let Ok(contents) = std::fs::read_to_string(&p) {
+            if contents.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn dir_standard_hook_files(dir: &Path) -> Vec<String> {
+    STANDARD_GIT_HOOKS
+        .iter()
+        .filter(|name| dir.join(name).is_file())
+        .map(|name| (*name).to_string())
+        .collect()
+}
+
+pub fn detect_missing_git_hooks(root: &str) -> Option<MissingHooksWarning> {
+    let root_path = Path::new(root);
+    if !root_path.is_dir() {
+        return None;
+    }
+
+    let configured_hooks_path = run(root, &["config", "--get", "core.hooksPath"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let hooks_dir = if let Some(ref cfg) = configured_hooks_path {
+        let p = Path::new(cfg);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root_path.join(p)
+        }
+    } else if let Ok(raw) = run(root, &["rev-parse", "--git-path", "hooks"]) {
+        let p = Path::new(raw.trim());
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root_path.join(p)
+        }
+    } else {
+        root_path.join(".git").join("hooks")
+    };
+
+    // 1. pre-commit framework (.pre-commit-config.yaml / .yml)
+    for cfg_name in [".pre-commit-config.yaml", ".pre-commit-config.yml"] {
+        if root_path.join(cfg_name).is_file() {
+            if !hooks_dir_has_installed(&hooks_dir, Some("pre-commit")) {
+                return Some(MissingHooksWarning {
+                    tool: "pre-commit".into(),
+                    config_path: cfg_name.into(),
+                    install_hint: "pre-commit install".into(),
+                    detail: format!(
+                        "This repository has {cfg_name}, but pre-commit hooks are not installed."
+                    ),
+                });
+            }
+            return None;
+        }
+    }
+
+    // 2. Husky (.husky/ directory with hook scripts, or package.json referencing husky)
+    let husky_dir = root_path.join(".husky");
+    let husky_hooks = if husky_dir.is_dir() {
+        dir_standard_hook_files(&husky_dir)
+    } else {
+        Vec::new()
+    };
+    let pkg_has_husky = root_path
+        .join("package.json")
+        .is_file()
+        .then(|| std::fs::read_to_string(root_path.join("package.json")).ok())
+        .flatten()
+        .is_some_and(|txt| txt.contains("\"husky\""));
+
+    if !husky_hooks.is_empty() || pkg_has_husky {
+        let husky_configured_via_path = configured_hooks_path
+            .as_deref()
+            .is_some_and(|p| p.contains(".husky"))
+            && hooks_dir.is_dir();
+        if !husky_configured_via_path && !hooks_dir_has_installed(&hooks_dir, Some("husky")) {
+            let cfg = if !husky_hooks.is_empty() {
+                ".husky/"
+            } else {
+                "package.json"
+            };
+            return Some(MissingHooksWarning {
+                tool: "Husky".into(),
+                config_path: cfg.into(),
+                install_hint: "npx husky install".into(),
+                detail: format!(
+                    "This repository is configured for Husky ({cfg}), but its git hooks are not installed."
+                ),
+            });
+        }
+        return None;
+    }
+
+    // 3. Lefthook
+    for cfg_name in [
+        "lefthook.yml",
+        ".lefthook.yml",
+        "lefthook.toml",
+        ".lefthook.toml",
+        "lefthook.json",
+        ".lefthook.json",
+    ] {
+        if root_path.join(cfg_name).is_file() {
+            if !hooks_dir_has_installed(&hooks_dir, Some("lefthook")) {
+                return Some(MissingHooksWarning {
+                    tool: "Lefthook".into(),
+                    config_path: cfg_name.into(),
+                    install_hint: "lefthook install".into(),
+                    detail: format!(
+                        "This repository has {cfg_name}, but Lefthook git hooks are not installed."
+                    ),
+                });
+            }
+            return None;
+        }
+    }
+
+    // 4. Overcommit (.overcommit.yml)
+    if root_path.join(".overcommit.yml").is_file() {
+        if !hooks_dir_has_installed(&hooks_dir, Some("overcommit")) {
+            return Some(MissingHooksWarning {
+                tool: "Overcommit".into(),
+                config_path: ".overcommit.yml".into(),
+                install_hint: "overcommit --install".into(),
+                detail: "This repository has .overcommit.yml, but Overcommit git hooks are not installed."
+                    .into(),
+            });
+        }
+        return None;
+    }
+
+    // 5. Repo-tracked hooks directory (.githooks/ or githooks/)
+    for dir_name in [".githooks", "githooks"] {
+        let tracked_dir = root_path.join(dir_name);
+        if !tracked_dir.is_dir() {
+            continue;
+        }
+        let tracked_hooks = dir_standard_hook_files(&tracked_dir);
+        if tracked_hooks.is_empty() {
+            continue;
+        }
+        let same_dir = std::fs::canonicalize(&tracked_dir).ok()
+            == std::fs::canonicalize(&hooks_dir).ok();
+        let installed_in_effective_dir = tracked_hooks
+            .iter()
+            .any(|name| is_executable_hook_file(&hooks_dir.join(name)));
+        if !same_dir && !installed_in_effective_dir {
+            return Some(MissingHooksWarning {
+                tool: "Git Hooks".into(),
+                config_path: format!("{dir_name}/"),
+                install_hint: format!("git config core.hooksPath {dir_name}"),
+                detail: format!(
+                    "This repository includes hooks in {dir_name}/, but core.hooksPath is not configured and they are not installed."
+                ),
+            });
+        }
+        if same_dir && !installed_in_effective_dir {
+            return Some(MissingHooksWarning {
+                tool: "Git Hooks".into(),
+                config_path: format!("{dir_name}/"),
+                install_hint: format!("chmod +x {dir_name}/*"),
+                detail: format!(
+                    "Hooks in {dir_name}/ are configured, but none of them are executable."
+                ),
+            });
+        }
+        return None;
+    }
+
+    // 6. Explicit core.hooksPath pointing to a missing dir or non-executable hooks
+    if let Some(cfg) = configured_hooks_path {
+        if !hooks_dir.is_dir() {
+            return Some(MissingHooksWarning {
+                tool: "core.hooksPath".into(),
+                config_path: cfg.clone(),
+                install_hint: format!("git config core.hooksPath {cfg}"),
+                detail: format!("core.hooksPath is set to '{cfg}', but that directory does not exist."),
+            });
+        }
+        let present = dir_standard_hook_files(&hooks_dir);
+        if !present.is_empty()
+            && !present
+                .iter()
+                .any(|name| is_executable_hook_file(&hooks_dir.join(name)))
+        {
+            return Some(MissingHooksWarning {
+                tool: "Git Hooks".into(),
+                config_path: cfg.clone(),
+                install_hint: format!("chmod +x {cfg}/*"),
+                detail: format!(
+                    "Hooks exist in '{cfg}', but none of them are executable."
+                ),
+            });
+        }
+    }
+
+    None
+}
+
 pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
     let root = worktree_root(path)?;
     let branch = current_branch(&root).unwrap_or_else(|| "Detached HEAD".into());
@@ -3799,6 +4049,7 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
         submodules: parse_submodules(&root),
         ignored_files,
         is_bisecting: is_bisecting(&root),
+        missing_hooks_warning: detect_missing_git_hooks(&root),
         root,
     })
 }

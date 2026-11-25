@@ -1165,6 +1165,7 @@ struct App {
     commit_no_verify: bool,
     commit_signoff: bool,
     commit_no_gpg_sign: bool,
+    hooks_warning_dismissed: std::collections::HashSet<String>,
     push_after_commit: bool,
     commit_failure_output: String,
     toolbar_prompt: Option<ToolbarPrompt>,
@@ -1466,6 +1467,7 @@ impl App {
             commit_no_verify: false,
             commit_signoff: false,
             commit_no_gpg_sign: false,
+            hooks_warning_dismissed: std::collections::HashSet::new(),
             push_after_commit: false,
             commit_failure_output: String::new(),
             toolbar_prompt: None,
@@ -6460,7 +6462,32 @@ impl App {
         self.commit();
     }
 
+    pub(crate) fn active_missing_hooks_warning(&self) -> Option<&git::MissingHooksWarning> {
+        if !self.real()
+            || self.commit_no_verify
+            || self.hooks_warning_dismissed.contains(&self.repo.root)
+        {
+            return None;
+        }
+        self.repo.missing_hooks_warning.as_ref()
+    }
+
     fn commit(&mut self) {
+        if !self.can_commit() {
+            return;
+        }
+        if let Some(warn) = self.active_missing_hooks_warning().cloned() {
+            let prompt = format!(
+                "{}\n\nRecommended: run `{}` in the terminal before committing.\n\nDo you want to commit anyway?",
+                warn.detail, warn.install_hint
+            );
+            self.dialog("Commit without Git hooks", &prompt);
+            return;
+        }
+        self.execute_commit();
+    }
+
+    fn execute_commit(&mut self) {
         if !self.can_commit() {
             return;
         }
@@ -6520,6 +6547,10 @@ impl App {
             _ => d.value.trim(),
         };
         match d.kind.as_str() {
+            "Commit without Git hooks" => {
+                self.hooks_warning_dismissed.insert(self.repo.root.clone());
+                self.execute_commit();
+            }
             "Create branch" => {
                 if v.is_empty() || v.starts_with('-') {
                     self.notice = "Enter a valid branch name that does not start with '-'.".into();
