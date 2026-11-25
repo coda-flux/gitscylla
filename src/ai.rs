@@ -1255,7 +1255,7 @@ fn post_json_curl(
 
 #[derive(Default)]
 struct SseStreamTracker {
-    line_buf: String,
+    raw_buf: Vec<u8>,
     thinking_chars: usize,
     answer_chars: usize,
     saw_sse: bool,
@@ -1263,11 +1263,15 @@ struct SseStreamTracker {
 }
 
 impl SseStreamTracker {
+    fn drain_next_line(&mut self) -> Option<String> {
+        let nl = self.raw_buf.iter().position(|&b| b == b'\n')?;
+        let line_bytes: Vec<u8> = self.raw_buf.drain(..=nl).collect();
+        Some(String::from_utf8_lossy(&line_bytes[..nl]).trim().to_string())
+    }
+
     fn feed_openai(&mut self, chunk: &[u8], status: Option<&StatusReporter>) {
-        self.line_buf.push_str(&String::from_utf8_lossy(chunk));
-        while let Some(nl) = self.line_buf.find('\n') {
-            let line = self.line_buf[..nl].trim().to_string();
-            self.line_buf.drain(..=nl);
+        self.raw_buf.extend_from_slice(chunk);
+        while let Some(line) = self.drain_next_line() {
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };
@@ -1308,10 +1312,8 @@ impl SseStreamTracker {
     }
 
     fn feed_anthropic(&mut self, chunk: &[u8], status: Option<&StatusReporter>) {
-        self.line_buf.push_str(&String::from_utf8_lossy(chunk));
-        while let Some(nl) = self.line_buf.find('\n') {
-            let line = self.line_buf[..nl].trim().to_string();
-            self.line_buf.drain(..=nl);
+        self.raw_buf.extend_from_slice(chunk);
+        while let Some(line) = self.drain_next_line() {
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };
@@ -1485,7 +1487,7 @@ fn call_openai_compatible_with_status(
         },
     )?;
     if let Ok(mut guard) = tracker.lock() {
-        if !guard.line_buf.is_empty() {
+        if !guard.raw_buf.is_empty() {
             guard.feed_openai(b"\n", status);
         }
         if guard.saw_sse && !guard.answer.is_empty() {
@@ -1544,7 +1546,7 @@ fn call_anthropic(
         },
     )?;
     if let Ok(mut guard) = tracker.lock() {
-        if !guard.line_buf.is_empty() {
+        if !guard.raw_buf.is_empty() {
             guard.feed_anthropic(b"\n", status);
         }
         if guard.saw_sse && !guard.answer.is_empty() {
@@ -2359,5 +2361,17 @@ mod tests {
 
         assert!(parse_composed_commits_response("not json", &files).is_err());
         assert!(parse_composed_commits_response(r#"{"commits":[]}"#, &files).is_err());
+    }
+
+    #[test]
+    fn sse_stream_tracker_preserves_multibyte_utf8_split_across_chunks() {
+        let mut tracker = SseStreamTracker::default();
+        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"café — 🚀\"}}]}\n";
+        // Feed 1 byte at a time to simulate arbitrary TCP chunk splits inside multi-byte UTF-8
+        for &b in line.as_bytes() {
+            tracker.feed_openai(&[b], None);
+        }
+        assert!(tracker.saw_sse);
+        assert_eq!(tracker.answer, "café — 🚀");
     }
 }
