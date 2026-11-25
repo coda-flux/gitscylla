@@ -52,7 +52,7 @@ fn titlebar_drag_area(area: Div) -> Div {
         cx.stop_propagation();
         match event.click_count {
             1 if !window.is_fullscreen() => window.start_window_move(),
-            2 => window.toggle_fullscreen(),
+            2 if !window.is_fullscreen() => window.zoom_window(),
             _ => {}
         }
     })
