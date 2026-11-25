@@ -232,19 +232,24 @@ fn normalize_gitlab_html(input: &str) -> String {
     ] {
         s = s.replace(strip_tag, "\n");
     }
-    // Convert `<summary>Title</summary>` into a bold line.
-    while let Some(start) = s.find("<summary>") {
+    // Convert `<summary>Title</summary>` into a bold line (advancing cursor so it always terminates).
+    let mut search_from = 0usize;
+    while let Some(rel) = s[search_from..].find("<summary>") {
+        let start = search_from + rel;
         let after = start + "<summary>".len();
         if let Some(end_rel) = s[after..].find("</summary>") {
             let title = s[after..after + end_rel].trim().to_string();
             let replacement = format!("\n**{title}**\n\n");
             s.replace_range(start..after + end_rel + "</summary>".len(), &replacement);
+            search_from = start + replacement.len();
         } else {
             break;
         }
     }
-    // Convert `<a href="url">label</a>` into `[label](url)`.
-    while let Some(start) = s.find("<a ") {
+    // Convert `<a href="url">label</a>` into `[label](url)` (advancing cursor so nested/malformed tags never loop).
+    let mut search_from = 0usize;
+    while let Some(rel) = s[search_from..].find("<a ") {
+        let start = search_from + rel;
         let Some(tag_end_rel) = s[start..].find('>') else {
             break;
         };
@@ -274,12 +279,50 @@ fn normalize_gitlab_html(input: &str) -> String {
             format!("[{link_text}]({href})")
         };
         s.replace_range(start..close_start + "</a>".len(), &replacement);
+        search_from = start + replacement.len();
     }
     s
 }
 
+/// Normalize GitLab HTML tags only outside fenced code blocks so quoted HTML/Rust code stays verbatim.
+fn normalize_gitlab_html_preserving_fences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prose_buf = String::new();
+    let mut active_fence: Option<&'static str> = None;
+
+    for raw_line in input.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+        let trimmed = raw_line.trim();
+        if let Some(marker) = active_fence {
+            out.push_str(raw_line);
+            out.push('\n');
+            if trimmed.starts_with(marker) {
+                active_fence = None;
+            }
+        } else if let Some(marker) = trimmed
+            .starts_with("```")
+            .then_some("```")
+            .or_else(|| trimmed.starts_with("~~~").then_some("~~~"))
+        {
+            if !prose_buf.is_empty() {
+                out.push_str(&normalize_gitlab_html(&prose_buf));
+                prose_buf.clear();
+            }
+            active_fence = Some(marker);
+            out.push_str(raw_line);
+            out.push('\n');
+        } else {
+            prose_buf.push_str(raw_line);
+            prose_buf.push('\n');
+        }
+    }
+    if !prose_buf.is_empty() {
+        out.push_str(&normalize_gitlab_html(&prose_buf));
+    }
+    out
+}
+
 fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
-    let normalized = normalize_gitlab_html(input);
+    let normalized = normalize_gitlab_html_preserving_fences(input);
     let lines: Vec<&str> = normalized.lines().collect();
     let mut blocks = Vec::new();
     let mut i = 0usize;
@@ -447,6 +490,29 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
             }
         }
 
+        // Bold + Italic: ***...*** (must be checked before ** so ***text*** is not split as ** + *text)
+        if i + 2 < len && bytes[i] == b'*' && bytes[i + 1] == b'*' && bytes[i + 2] == b'*' {
+            if let Some(end_rel) = input[i + 3..].find("***") {
+                if end_rel > 0 {
+                    let inner = &input[i + 3..i + 3 + end_rel];
+                    let start = plain.len();
+                    plain.push_str(inner);
+                    let end = plain.len();
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(rgb(0xf4f7fb).into()),
+                            font_weight: Some(FontWeight::BOLD),
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    ));
+                    i += end_rel + 6;
+                    continue;
+                }
+            }
+        }
+
         // Bold: **...** or __...__
         if i + 1 < len && ((bytes[i] == b'*' && bytes[i + 1] == b'*') || (bytes[i] == b'_' && bytes[i + 1] == b'_')) {
             let delim = &input[i..i + 2];
@@ -547,29 +613,6 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
                         ));
                     }
                     i = after_open + close_paren + 1;
-                    continue;
-                }
-            }
-        }
-
-        // Bold + Italic: ***...***
-        if i + 2 < len && bytes[i] == b'*' && bytes[i + 1] == b'*' && bytes[i + 2] == b'*' {
-            if let Some(end_rel) = input[i + 3..].find("***") {
-                if end_rel > 0 {
-                    let inner = &input[i + 3..i + 3 + end_rel];
-                    let start = plain.len();
-                    plain.push_str(inner);
-                    let end = plain.len();
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            color: Some(rgb(0xf4f7fb).into()),
-                            font_weight: Some(FontWeight::BOLD),
-                            font_style: Some(FontStyle::Italic),
-                            ..Default::default()
-                        },
-                    ));
-                    i += end_rel + 6;
                     continue;
                 }
             }
@@ -1461,5 +1504,22 @@ let x = 1;\r\n\
         // Inverted range yields empty string; forward range extracts across segments
         assert_eq!(extract_selected_text(&segs, (1, 4), (0, 6)), "");
         assert_eq!(extract_selected_text(&segs, (0, 6), (1, 4)), "line\nBeta");
+    }
+
+    #[test]
+    fn html_normalizer_preserves_fenced_code_avoids_loops_and_parses_bold_italic() {
+        let md = "```html\n<a href=\"https://x\"><b>keep</b></a>\n```\n\n<a href=\"<a \">nested</a></a>\n";
+        let blocks = parse_markdown_blocks(md);
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::CodeBlock { lang, code }
+                if lang == "html" && code == "<a href=\"https://x\"><b>keep</b></a>"
+        )));
+
+        let (plain, highlights) = parse_inline_markdown("See ***bold italic*** text");
+        assert_eq!(plain, "See bold italic text");
+        assert_eq!(highlights.len(), 1);
+        assert_eq!(highlights[0].1.font_weight, Some(FontWeight::BOLD));
+        assert_eq!(highlights[0].1.font_style, Some(FontStyle::Italic));
     }
 }

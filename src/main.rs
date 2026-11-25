@@ -5609,6 +5609,14 @@ impl App {
         let Some(range) = editor.find_matches.get(cur_idx).cloned() else {
             return;
         };
+        if range.start > range.end
+            || range.end > editor.text.len()
+            || !editor.text.is_char_boundary(range.start)
+            || !editor.text.is_char_boundary(range.end)
+        {
+            editor.recompute_matches(0);
+            return;
+        }
         let replacement = editor.replace_query.clone();
         editor.push_undo(range.start);
         editor.text.replace_range(range.clone(), &replacement);
@@ -5637,11 +5645,15 @@ impl App {
             self.error = false;
             return;
         }
-        editor.push_undo(self.cursor.min(editor.text.len()));
+        let safe_cur = editor.text.floor_char_boundary(self.cursor.min(editor.text.len()));
+        editor.push_undo(safe_cur);
         let replacement = editor.replace_query.clone();
         let mut new_text = String::with_capacity(editor.text.len());
         let mut last = 0usize;
         for r in &editor.find_matches {
+            if r.start < last || r.end > editor.text.len() {
+                continue;
+            }
             new_text.push_str(&editor.text[last..r.start]);
             new_text.push_str(&replacement);
             last = r.end;
@@ -5651,6 +5663,13 @@ impl App {
         editor.dirty = editor.text != editor.original;
         editor.refresh_highlights();
         editor.recompute_matches(0);
+        if self.editing == Some(Field::FileEditor) {
+            let clamped_cur = editor
+                .text
+                .floor_char_boundary(self.cursor.min(editor.text.len()));
+            self.cursor = clamped_cur;
+            self.selection_anchor = clamped_cur;
+        }
         self.editor_reveal_cursor.set(true);
         let msg = format!(
             "Replaced {count} occurrence{}",
@@ -7658,7 +7677,9 @@ impl FileEditState {
                 if matched {
                     let s = hay_chars[i].1;
                     let e = hay_chars[i + nlen - 1].2;
-                    self.find_matches.push(s..e);
+                    if self.find_matches.last().is_none_or(|prev| s >= prev.end) {
+                        self.find_matches.push(s..e);
+                    }
                     i += nlen;
                 } else {
                     i += 1;
