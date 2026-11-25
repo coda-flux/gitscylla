@@ -3117,7 +3117,11 @@ pub fn parse_coauthors(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in body.lines() {
         let trimmed = line.trim();
-        if trimmed.len() > 15 && trimmed[..15].eq_ignore_ascii_case("co-authored-by:") {
+        if trimmed
+            .as_bytes()
+            .get(..15)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"co-authored-by:"))
+        {
             let rest = trimmed[15..].trim();
             let name = rest
                 .split('<')

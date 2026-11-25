@@ -1529,3 +1529,10 @@
             "Alice"
         );
     }
+
+    #[test]
+    fn parse_coauthors_handles_multibyte_utf8_across_prefix_boundary() {
+        let body = "🚀🎉🔥✨🌟💡 release notes\n日本語のコミットメッセージです\nCo-authored-by: Ada Lovelace <ada@example.com>\n";
+        let authors = parse_coauthors(body);
+        assert_eq!(authors, vec!["Ada Lovelace"]);
+    }
