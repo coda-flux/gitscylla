@@ -2352,10 +2352,14 @@ impl App {
     }
 
     pub(crate) fn save_commit_archive(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self.selected.filter(|_| self.real()) else {
+        let Some(revision) = self
+            .selected
+            .filter(|_| self.real())
+            .and_then(|index| self.repo.commits.get(index))
+            .map(|c| c.id.clone())
+        else {
             return;
         };
-        let revision = self.repo.commits[index].id.clone();
         let root = self.repo.root.clone();
         let name = format!(
             "{}-{}.zip",
@@ -2370,18 +2374,7 @@ impl App {
                     cx.background_executor()
                         .spawn(async move {
                             let dest = path.to_string_lossy().into_owned();
-                            git::run(
-                                &root,
-                                &[
-                                    "archive",
-                                    "--format=zip",
-                                    "--output",
-                                    &dest,
-                                    "--end-of-options",
-                                    &revision,
-                                    "--",
-                                ],
-                            )?;
+                            git::export_commit_archive(&root, &revision, &dest)?;
                             Ok(format!("Archive saved to {}", path.display()))
                         })
                         .await
@@ -2399,10 +2392,14 @@ impl App {
     }
 
     pub(crate) fn save_commit_patch(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self.selected.filter(|_| self.real()) else {
+        let Some(revision) = self
+            .selected
+            .filter(|_| self.real())
+            .and_then(|index| self.repo.commits.get(index))
+            .map(|c| c.id.clone())
+        else {
             return;
         };
-        let revision = self.repo.commits[index].id.clone();
         let root = self.repo.root.clone();
         let name = format!("{}.patch", &revision[..revision.len().min(7)]);
         let picker = cx.prompt_for_new_path(std::path::Path::new(&root), Some(&name));
