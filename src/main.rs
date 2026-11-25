@@ -2329,13 +2329,33 @@ impl App {
             } else {
                 self.repo = git::Repo::default();
                 self.session.active.clear();
+                self.cancel_amend();
                 self.selected = None;
+                self.compare_commit = None;
                 self.selected_stash = None;
                 self.file.clear();
                 self.diff.clear();
                 self.comparison_data = None;
+                self.file_editor = None;
+                self.merge = None;
                 self.file_history_state = None;
                 self.blame_lines = None;
+                self.commit_files.clear();
+                self.all_commit_files = None;
+                self.show_all_commit_files = false;
+                self.commit_file_statuses.clear();
+                self.commit_file_stats.clear();
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+                self.toolbar_prompt = None;
+                self.pending_intent_after_add_remote = None;
+                self.solo_branch = None;
+                self.hidden_branches.clear();
+                self.gitlab_mrs.clear();
+                self.gitlab_pipelines_by_sha.clear();
+                self.gitlab_issues.clear();
+                self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
+                self.gitlab_repo_checked_root.clear();
                 self.tab = "Launchpad".into();
                 self.refresh_repo_summaries();
             }
@@ -2397,6 +2417,7 @@ impl App {
     }
 
     pub(crate) fn go_to_commit_sha(&mut self, sha: &str) {
+        let short: String = sha.chars().take(7).collect();
         if let Some(idx) = self
             .repo
             .commits
@@ -2405,10 +2426,10 @@ impl App {
         {
             self.select_commit(idx);
             self.scroll_history_to_commit(idx);
-            self.notice = format!("Jumped to commit {}", &sha[..sha.len().min(7)]);
+            self.notice = format!("Jumped to commit {short}");
             self.error = false;
         } else {
-            self.notice = format!("Commit {} is not in the loaded graph", &sha[..sha.len().min(7)]);
+            self.notice = format!("Commit {short} is not in the loaded graph");
             self.error = true;
         }
     }
