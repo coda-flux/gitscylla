@@ -1209,9 +1209,9 @@ impl Review {
         let key = &event.keystroke;
         match key.key.as_str() {
             "escape" => window.remove_window(),
-            "w" if key.modifiers.platform => window.remove_window(),
-            "c" if key.modifiers.platform || key.modifiers.control => self.copy(cx),
-            "a" if key.modifiers.platform || key.modifiers.control => {
+            "w" | "W" if key.modifiers.platform || key.modifiers.control => window.remove_window(),
+            "c" | "C" if key.modifiers.platform || key.modifiers.control => self.copy(cx),
+            "a" | "A" if key.modifiers.platform || key.modifiers.control => {
                 self.select_all();
                 cx.notify();
             }
