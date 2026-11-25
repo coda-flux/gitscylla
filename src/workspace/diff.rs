@@ -106,17 +106,23 @@ impl App {
 
     pub(super) fn jump_commit_search(&mut self, forward: bool) {
         let query = self.commit_search.trim().to_lowercase();
+        let solo_ids = self.solo_branch.as_ref().map(|(_, ids)| ids);
         let matches: Vec<usize> = self
             .repo
             .commits
             .iter()
             .enumerate()
             .filter(|(_, commit)| {
-                query.is_empty()
-                    || commit.subject.to_lowercase().contains(&query)
-                    || commit.author.to_lowercase().contains(&query)
-                    || commit.refs.to_lowercase().contains(&query)
-                    || commit.id.to_lowercase().starts_with(&query)
+                solo_ids.is_none_or(|ids| ids.contains(&commit.id))
+                    && !self
+                        .hidden_branches
+                        .values()
+                        .any(|ids| ids.contains(&commit.id))
+                    && (query.is_empty()
+                        || commit.subject.to_lowercase().contains(&query)
+                        || commit.author.to_lowercase().contains(&query)
+                        || commit.refs.to_lowercase().contains(&query)
+                        || commit.id.to_lowercase().starts_with(&query))
             })
             .map(|(i, _)| i)
             .collect();

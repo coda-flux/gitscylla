@@ -5151,14 +5151,41 @@ impl App {
         args.extend(["--", &self.file]);
         git::run(&self.repo.root, &args)
     }
-    pub(crate) fn scroll_history_to_commit(&self, commit_idx: usize) {
-        let prefix = if self.commit_search.trim().is_empty() {
-            1 + self.repo.stashes.len().min(5)
+    pub(crate) fn visible_graph_row_for_commit(&self, commit_idx: usize) -> Option<usize> {
+        let query = self.commit_search.trim().to_lowercase();
+        let solo_ids = self.solo_branch.as_ref().map(|(_, ids)| ids);
+        let mut row = if query.is_empty() {
+            1 + if self.hide_stashes_in_graph {
+                0
+            } else {
+                self.repo.stashes.len().min(5)
+            }
         } else {
             0
         };
-        self.history_scroll
-            .scroll_to_item(prefix + commit_idx, gpui::ScrollStrategy::Center);
+        for (index, c) in self.repo.commits.iter().enumerate() {
+            let visible = solo_ids.is_none_or(|ids| ids.contains(&c.id))
+                && !self.hidden_branches.values().any(|ids| ids.contains(&c.id))
+                && (query.is_empty()
+                    || c.subject.to_lowercase().contains(&query)
+                    || c.author.to_lowercase().contains(&query)
+                    || c.refs.to_lowercase().contains(&query)
+                    || c.id.to_lowercase().starts_with(&query));
+            if index == commit_idx {
+                return visible.then_some(row);
+            }
+            if visible {
+                row += 1;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn scroll_history_to_commit(&self, commit_idx: usize) {
+        if let Some(row) = self.visible_graph_row_for_commit(commit_idx) {
+            self.history_scroll
+                .scroll_to_item(row, gpui::ScrollStrategy::Center);
+        }
     }
 
     pub(crate) fn load_gitlab_keychain_status(&mut self) {
