@@ -413,24 +413,37 @@ pub fn strip_ansi_codes(input: &str) -> String {
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                while let Some(c) = chars.next() {
-                    if ('@'..='~').contains(&c) {
-                        break;
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
                     }
                 }
-            } else if chars.peek() == Some(&']') {
-                chars.next();
-                while let Some(c) = chars.next() {
-                    if c == '\x07' {
-                        break;
-                    }
-                    if c == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
                     }
                 }
+                Some('(' | ')' | '*' | '+') => {
+                    // 3-byte charset designator (e.g. ESC ( B)
+                    chars.next();
+                    chars.next();
+                }
+                Some(_) => {
+                    // 2-byte ESC sequence (e.g. ESC =, ESC >, ESC M)
+                    chars.next();
+                }
+                None => {}
             }
         } else if ch != '\r' {
             out.push(ch);
@@ -1828,5 +1841,11 @@ mod tests {
         .unwrap();
         assert!(issue.is_open());
         assert!(issue.is_assigned_to("BOB"));
+
+        // ANSI stripper should also clean 2-byte and 3-byte ESC sequences without stray chars
+        assert_eq!(
+            strip_ansi_codes("\x1b(B\x1b=\x1b[32mPASS\x1b[0m\x1b]0;title\x07"),
+            "PASS"
+        );
     }
 }
