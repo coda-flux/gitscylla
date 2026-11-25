@@ -938,12 +938,20 @@ impl App {
                     },
                 ))
             })
-            .child(ctx_item("ctx-patch", "Create patch from commit".into(), cx, move |app, _, cx| {
-                app.save_commit_patch(cx);
-            }))
-            .child(ctx_item("ctx-zip", "Export snapshot as zip".into(), cx, move |app, _, cx| {
-                app.save_commit_archive(cx);
-            }))
+            .child({
+                let patch_idx = menu.commit_index;
+                ctx_item("ctx-patch", "Create patch from commit".into(), cx, move |app, _, cx| {
+                    app.select_commit(patch_idx);
+                    app.save_commit_patch(cx);
+                })
+            })
+            .child({
+                let zip_idx = menu.commit_index;
+                ctx_item("ctx-zip", "Export snapshot as zip".into(), cx, move |app, _, cx| {
+                    app.select_commit(zip_idx);
+                    app.save_commit_archive(cx);
+                })
+            })
             .child(sep())
             .child(ctx_item(
                 "ctx-cmp-wd",
