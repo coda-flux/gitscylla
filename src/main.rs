@@ -4131,6 +4131,7 @@ impl App {
                 | "Add remote"
                 | "Edit remote URL"
                 | "Add worktree"
+                | "Add submodule"
                 | "Add to .gitignore"
                 | "Save stash"
                 | "Clone repository"
@@ -6557,7 +6558,8 @@ impl App {
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
-                &stash_ref,
+                "--end-of-options",
+                &commit.id,
             ],
         )
         .unwrap_or_default();
@@ -6867,6 +6869,9 @@ impl App {
     }
 
     pub(crate) fn apply_ai_compose(&mut self) {
+        if !self.real() || self.task.is_some() {
+            return;
+        }
         let Some(state) = self.ai_compose.take() else {
             return;
         };
@@ -6899,6 +6904,7 @@ impl App {
                 self.start("Reload", self.repo.root.clone(), Vec::new(), true);
             }
             Err(err) => {
+                self.start("Reload", self.repo.root.clone(), Vec::new(), true);
                 self.notice = err;
                 self.error = true;
             }

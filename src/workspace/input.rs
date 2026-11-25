@@ -1420,6 +1420,7 @@ impl App {
                             | "Edit remote URL"
                             | "Clone repository"
                             | "Add worktree"
+                            | "Add submodule"
                             | "Create tag"
                             | "Create tag at commit"
                             | "Git Credentials"
@@ -1430,6 +1431,7 @@ impl App {
                             | "Edit remote URL"
                             | "Clone repository"
                             | "Add worktree"
+                            | "Add submodule"
                             | "Git Credentials"
                     );
                     if key.key == "tab" && has_extra {
