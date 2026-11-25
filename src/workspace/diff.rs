@@ -324,6 +324,7 @@ impl App {
                                 };
                                 app.file_view = false;
                                 app.file_inspection = None;
+                                app.blame_lines = None;
                                 app.scroll_to_diff_hunk(index, hunks[index]);
                             })
                             .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
