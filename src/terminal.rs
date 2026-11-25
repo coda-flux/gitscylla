@@ -304,8 +304,25 @@ impl TerminalScreen {
                     for &code in &nums {
                         match code {
                             1049 | 1047 | 47 => {
-                                if let Some((saved, r, c)) = self.alt_grid.take() {
+                                if let Some((mut saved, r, c)) = self.alt_grid.take() {
+                                    // Resync saved primary grid to current dimensions in case
+                                    // the terminal was resized while in the alternate screen.
+                                    for row in &mut saved {
+                                        row.resize(self.cols, Cell::default());
+                                    }
+                                    while saved.len() < self.rows {
+                                        saved.push(vec![Cell::default(); self.cols]);
+                                    }
+                                    while saved.len() > self.rows {
+                                        let removed = saved.remove(0);
+                                        self.scrollback.push(removed);
+                                        if self.scrollback.len() > self.scrollback_limit {
+                                            self.scrollback.remove(0);
+                                        }
+                                    }
                                     self.grid = saved;
+                                    self.scroll_top = 0;
+                                    self.scroll_bottom = self.rows - 1;
                                     self.cursor_row = r.min(self.rows - 1);
                                     self.cursor_col = c.min(self.cols - 1);
                                 }
@@ -322,8 +339,8 @@ impl TerminalScreen {
 
         match final_byte {
             b'A' => self.cursor_row = self.cursor_row.saturating_sub(n(0, 1)),
-            b'B' => self.cursor_row = (self.cursor_row + n(0, 1)).min(self.rows - 1),
-            b'C' => self.cursor_col = (self.cursor_col + n(0, 1)).min(self.cols - 1),
+            b'B' => self.cursor_row = self.cursor_row.saturating_add(n(0, 1)).min(self.rows - 1),
+            b'C' => self.cursor_col = self.cursor_col.saturating_add(n(0, 1)).min(self.cols - 1),
             b'D' => self.cursor_col = self.cursor_col.saturating_sub(n(0, 1)),
             b'G' => self.cursor_col = n(0, 1).saturating_sub(1).min(self.cols - 1),
             b'd' => self.cursor_row = n(0, 1).saturating_sub(1).min(self.rows - 1),
@@ -366,7 +383,7 @@ impl TerminalScreen {
                 _ => {}
             },
             b'P' => {
-                let count = n(0, 1);
+                let count = n(0, 1).min(self.cols);
                 let row = &mut self.grid[self.cursor_row];
                 for _ in 0..count {
                     if self.cursor_col < row.len() {
@@ -376,7 +393,7 @@ impl TerminalScreen {
                 }
             }
             b'@' => {
-                let count = n(0, 1);
+                let count = n(0, 1).min(self.cols);
                 let row = &mut self.grid[self.cursor_row];
                 for _ in 0..count {
                     if self.cursor_col < row.len() {
@@ -387,23 +404,28 @@ impl TerminalScreen {
             }
             b'X' => {
                 let count = n(0, 1);
-                let end = (self.cursor_col + count).min(self.cols);
-                self.grid[self.cursor_row][self.cursor_col..end].fill(Cell::default());
+                let start = self.cursor_col.min(self.cols);
+                let end = start.saturating_add(count).min(self.cols);
+                self.grid[self.cursor_row][start..end].fill(Cell::default());
             }
             b'L' => {
-                let count = n(0, 1).min(self.scroll_bottom + 1 - self.cursor_row);
-                for _ in 0..count {
-                    self.grid.remove(self.scroll_bottom);
-                    self.grid
-                        .insert(self.cursor_row, vec![Cell::default(); self.cols]);
+                if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+                    let count = n(0, 1).min(self.scroll_bottom + 1 - self.cursor_row);
+                    for _ in 0..count {
+                        self.grid.remove(self.scroll_bottom);
+                        self.grid
+                            .insert(self.cursor_row, vec![Cell::default(); self.cols]);
+                    }
                 }
             }
             b'M' => {
-                let count = n(0, 1).min(self.scroll_bottom + 1 - self.cursor_row);
-                for _ in 0..count {
-                    self.grid.remove(self.cursor_row);
-                    self.grid
-                        .insert(self.scroll_bottom, vec![Cell::default(); self.cols]);
+                if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+                    let count = n(0, 1).min(self.scroll_bottom + 1 - self.cursor_row);
+                    for _ in 0..count {
+                        self.grid.remove(self.cursor_row);
+                        self.grid
+                            .insert(self.scroll_bottom, vec![Cell::default(); self.cols]);
+                    }
                 }
             }
             b'r' => {
@@ -964,5 +986,28 @@ mod tests {
         assert_eq!(rows[1].spans[0].text, "mid2");
         assert_eq!(rows[2].spans[0].text, "mid3");
         assert_eq!(rows[3].spans[0].text, "FOOTER");
+    }
+
+    #[test]
+    fn terminal_survives_alt_screen_resize_and_out_of_region_insert_delete_lines() {
+        // Resize while inside alternate screen, then exit and write at new bottom-right corner
+        let mut scr = TerminalScreen::new(4, 20);
+        scr.feed(b"primary");
+        scr.feed(b"\x1b[?1049h");
+        scr.resize(10, 40);
+        scr.feed(b"\x1b[?1049l");
+        assert_eq!(scr.grid.len(), 10);
+        assert_eq!(scr.grid[0].len(), 40);
+        scr.feed(b"\x1b[10;35Hbottom");
+        let rows = scr.snapshot(false);
+        assert_eq!(rows.len(), 10);
+        assert!(rows[9].spans.iter().any(|s| s.text.contains("bottom")));
+
+        // CSI L / M when cursor is below scroll_bottom must not panic with underflow
+        scr.feed(b"\x1b[2;3r\x1b[8;1H\x1b[5L\x1b[5M");
+        // Huge CSI counts and CSI X at EOL must not overflow or hang
+        scr.feed(b"\x1b[1;40H@\x1b[999999999X\x1b[999999999P\x1b[999999999@\x1b[999999999B\x1b[999999999C");
+        assert_eq!(scr.cursor_row, 9);
+        assert_eq!(scr.cursor_col, 39);
     }
 }

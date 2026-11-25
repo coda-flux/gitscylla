@@ -2541,7 +2541,10 @@ impl App {
         let line_actionable = hunk_stageable;
         let (old, new) = &data.rows[index];
         if layout == DiffLayout::Hunks && old.is_none() && new.is_none() {
-            let hunk = data.hunks.partition_point(|start| *start <= index) - 1;
+            let hunk = data
+                .hunks
+                .partition_point(|start| *start <= index)
+                .saturating_sub(1);
             let action = if reverse {
                 "Unstage Hunk"
             } else {
