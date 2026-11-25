@@ -561,10 +561,136 @@
         stage_lines(root, &diff, &[b_idx, y_idx]).unwrap();
         assert_eq!(run(root, &["show", ":demo.txt"]).unwrap(), "top\na\ny\nc\nbottom\n");
 
-        // 4. Unstage that staged replacement (-b and +y) -> restores 'b' cleanly without a hole
+        // 4. Unstage that staged replacement passing ONLY '+y' -> restores 'b' cleanly without a hole
         let staged = run(root, &["diff", "--cached", "--", "demo.txt"]).unwrap();
-        let sb_idx = staged.lines().position(|l| l == "-b").unwrap();
         let sy_idx = staged.lines().position(|l| l == "+y").unwrap();
-        unstage_lines(root, &staged, &[sb_idx, sy_idx]).unwrap();
+        unstage_line(root, &staged, sy_idx).unwrap();
         assert_eq!(run(root, &["show", ":demo.txt"]).unwrap(), "top\na\nb\nc\nbottom\n");
+    }
+
+    #[test]
+    fn discard_and_unstage_handle_pure_additions_deletions_and_uneven_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.invalid"]).unwrap();
+        let path = dir.path().join("block.txt");
+        std::fs::write(&path, "top\na\nb\nc\nd\ne\nbottom\n").unwrap();
+        run(root, &["add", "block.txt"]).unwrap();
+        run(root, &["commit", "-m", "base"]).unwrap();
+
+        // Pure additions: discarding one added line keeps the other added line
+        std::fs::write(&path, "top\nadd1\nadd2\na\nb\nc\nd\ne\nbottom\n").unwrap();
+        let diff = run(root, &["diff", "--", "block.txt"]).unwrap();
+        let add1 = diff.lines().position(|l| l == "+add1").unwrap();
+        discard_line(root, &diff, add1).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "top\nadd2\na\nb\nc\nd\ne\nbottom\n"
+        );
+
+        // Pure deletions: discarding one deleted line restores only that line
+        std::fs::write(&path, "top\nc\nd\ne\nbottom\n").unwrap();
+        let diff = run(root, &["diff", "--", "block.txt"]).unwrap();
+        let del_a = diff.lines().position(|l| l == "-a").unwrap();
+        discard_line(root, &diff, del_a).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "top\na\nc\nd\ne\nbottom\n"
+        );
+
+        // Uneven 5-to-3 replacement: discarding all 3 '+' lines restores all 5 original lines
+        std::fs::write(&path, "top\nx\ny\nz\nbottom\n").unwrap();
+        let diff = run(root, &["diff", "--", "block.txt"]).unwrap();
+        let plus_idxs: Vec<usize> = diff
+            .lines()
+            .enumerate()
+            .filter_map(|(i, l)| (l.starts_with('+') && !l.starts_with("+++")).then_some(i))
+            .collect();
+        assert_eq!(plus_idxs.len(), 3);
+        discard_lines(root, &diff, &plus_idxs).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "top\na\nb\nc\nd\ne\nbottom\n"
+        );
+
+        // Staged uneven 5-to-3 replacement: unstaging all 3 '+' lines restores all 5 original lines in index
+        std::fs::write(&path, "top\nx\ny\nz\nbottom\n").unwrap();
+        run(root, &["add", "block.txt"]).unwrap();
+        let staged = run(root, &["diff", "--cached", "--", "block.txt"]).unwrap();
+        let staged_plus: Vec<usize> = staged
+            .lines()
+            .enumerate()
+            .filter_map(|(i, l)| (l.starts_with('+') && !l.starts_with("+++")).then_some(i))
+            .collect();
+        unstage_lines(root, &staged, &staged_plus).unwrap();
+        assert_eq!(
+            run(root, &["show", ":block.txt"]).unwrap(),
+            "top\na\nb\nc\nd\ne\nbottom\n"
+        );
+
+        // Unstaging via the '-' side of a 1-to-1 replacement restores original without duplicating
+        std::fs::write(&path, "top\na\nB_NEW\nc\nd\ne\nbottom\n").unwrap();
+        run(root, &["add", "block.txt"]).unwrap();
+        let staged = run(root, &["diff", "--cached", "--", "block.txt"]).unwrap();
+        let del_b = staged.lines().position(|l| l == "-b").unwrap();
+        unstage_line(root, &staged, del_b).unwrap();
+        assert_eq!(
+            run(root, &["show", ":block.txt"]).unwrap(),
+            "top\na\nb\nc\nd\ne\nbottom\n"
+        );
+    }
+
+    #[test]
+    fn conflict_editor_resolves_hunks_preserves_crlf_and_guards_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.invalid"]).unwrap();
+        run(root, &["config", "core.autocrlf", "false"]).unwrap();
+
+        let path = dir.path().join("conflict.txt");
+        std::fs::write(&path, "top\r\nold\r\nbottom\r\n").unwrap();
+        run(root, &["add", "conflict.txt"]).unwrap();
+        run(root, &["commit", "-m", "base"]).unwrap();
+
+        run(root, &["switch", "-c", "feature"]).unwrap();
+        std::fs::write(&path, "top\r\ntheirs_line\r\nbottom\r\n").unwrap();
+        run(root, &["add", "conflict.txt"]).unwrap();
+        run(root, &["commit", "-m", "feature"]).unwrap();
+
+        run(root, &["switch", "main"]).unwrap();
+        std::fs::write(&path, "top\r\nours_line\r\nbottom\r\n").unwrap();
+        run(root, &["add", "conflict.txt"]).unwrap();
+        run(root, &["commit", "-m", "main"]).unwrap();
+
+        assert!(run(root, &["merge", "feature"]).is_err());
+
+        let mut edit = ConflictEdit::open(root, "conflict.txt".into()).unwrap();
+        assert_eq!(edit.eol, "\r\n");
+        assert_eq!(edit.total_hunks(), 1);
+        assert_eq!(edit.resolved_hunks(), 0);
+        assert!(edit.save(root).is_err(), "unresolved markers must be rejected");
+
+        edit.toggle_hunk_side(0, false);
+        assert_eq!(edit.resolved_hunks(), 1);
+        assert_eq!(edit.text, "top\nours_line\nbottom\n");
+
+        edit.toggle_hunk_side(0, true);
+        assert_eq!(edit.text, "top\nours_line\ntheirs_line\nbottom\n");
+
+        edit.toggle_hunk_side(0, false);
+        assert_eq!(edit.text, "top\ntheirs_line\nbottom\n");
+
+        edit.reset_choices();
+        assert_eq!(edit.resolved_hunks(), 0);
+
+        edit.accept_all(HunkChoice::BothTheirsFirst);
+        assert_eq!(edit.resolved_hunks(), 1);
+        edit.save(root).unwrap();
+
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(saved, b"top\r\ntheirs_line\r\nours_line\r\nbottom\r\n");
     }

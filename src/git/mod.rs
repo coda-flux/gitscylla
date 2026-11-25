@@ -4137,7 +4137,8 @@ pub fn stage_line(root: &str, diff: &str, selected: usize) -> Result<(), String>
 
 /// Remove one changed line from the index while keeping every other staged change.
 pub fn unstage_line(root: &str, diff: &str, selected: usize) -> Result<(), String> {
-    apply_lines_patch(root, diff, &[selected], true, true)
+    let expanded = expand_discard_targets(diff, &[selected]);
+    apply_lines_patch(root, diff, &expanded, true, true)
 }
 
 /// Expand discard targets so discarding modified lines/sections restores their paired
@@ -4246,7 +4247,8 @@ pub fn stage_lines(root: &str, diff: &str, selected: &[usize]) -> Result<(), Str
 
 /// Remove one or more selected changed lines from the index.
 pub fn unstage_lines(root: &str, diff: &str, selected: &[usize]) -> Result<(), String> {
-    apply_lines_patch(root, diff, selected, true, true)
+    let expanded = expand_discard_targets(diff, selected);
+    apply_lines_patch(root, diff, &expanded, true, true)
 }
 
 /// Discard one or more selected changed lines from the working tree.
