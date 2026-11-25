@@ -674,17 +674,28 @@ fn python_string_prefix_len(bytes: &[u8], i: usize) -> Option<usize> {
     None
 }
 
+fn advance_utf8_char(bytes: &[u8], idx: usize) -> usize {
+    if idx >= bytes.len() {
+        return bytes.len();
+    }
+    let mut next = idx + 1;
+    while next < bytes.len() && (bytes[next] & 0xC0) == 0x80 {
+        next += 1;
+    }
+    next
+}
+
 fn find_triple_quote(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
     let mut i = start;
     while i + 2 < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            i = advance_utf8_char(bytes, i + 1);
             continue;
         }
         if bytes[i] == quote && bytes[i + 1] == quote && bytes[i + 2] == quote {
             return Some(i + 3);
         }
-        i += 1;
+        i = advance_utf8_char(bytes, i);
     }
     None
 }
@@ -887,13 +898,13 @@ fn scan_string(bytes: &[u8], start: usize, quote: u8) -> usize {
     let mut i = start + 1;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            i = advance_utf8_char(bytes, i + 1);
             continue;
         }
         if bytes[i] == quote {
             return i + 1;
         }
-        i += 1;
+        i = advance_utf8_char(bytes, i);
     }
     bytes.len()
 }
@@ -1286,5 +1297,22 @@ mod tests {
             Some((8..12, 0x334455)),
         );
         let _plain = styled_line_with_state_and_bg("", "main.rs", true, &mut state2, None);
+    }
+
+    #[test]
+    fn highlights_escaped_multibyte_utf8_in_strings_and_triple_quotes() {
+        let line = "let s = \"café \\é 🚀\"; let n = 42;";
+        let spans = highlight_line(line, "a.rs");
+        for (r, _) in &spans {
+            assert!(line.is_char_boundary(r.start) && line.is_char_boundary(r.end));
+        }
+        assert!(spans.iter().any(|(r, c)| &line[r.clone()] == "42" && *c == NUMBER));
+
+        let py = "x = \"\"\"hello \\é world\"\"\" + 7";
+        let py_spans = highlight_line(py, "a.py");
+        for (r, _) in &py_spans {
+            assert!(py.is_char_boundary(r.start) && py.is_char_boundary(r.end));
+        }
+        assert!(py_spans.iter().any(|(r, c)| &py[r.clone()] == "7" && *c == NUMBER));
     }
 }
