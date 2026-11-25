@@ -4179,7 +4179,12 @@ impl App {
                 return;
             }
         };
-        let branch = source.trim_start_matches("refs/heads/");
+        let branch = source.strip_prefix("refs/heads/").unwrap_or(&source);
+        if branch.is_empty() || branch.starts_with('-') {
+            self.notice = "Invalid remote branch name.".into();
+            self.error = true;
+            return;
+        }
         let tracking = format!("refs/remotes/{remote_ref}");
         match git::branch_upstream(&self.repo.root, branch) {
             Some((upstream_remote, upstream_branch))
@@ -4225,7 +4230,16 @@ impl App {
             return;
         }
         let branch = branch.trim().to_string();
-        if branch.is_empty() || branch == "HEAD" {
+        if branch.is_empty() || branch == "HEAD" || branch == "Detached HEAD" {
+            self.notice = match intent {
+                UpstreamPromptIntent::Pull(_) => "Switch to a local branch before pulling.",
+                UpstreamPromptIntent::SetUpstreamOnly => {
+                    "Switch to a local branch before setting an upstream."
+                }
+                _ => "Switch to a local branch before pushing.",
+            }
+            .into();
+            self.error = true;
             return;
         }
         let remotes = self.remote_names();
@@ -4351,7 +4365,9 @@ impl App {
             return;
         }
         let branch = branch.trim().to_string();
-        if branch.is_empty() || branch == "HEAD" {
+        if branch.is_empty() || branch == "HEAD" || branch == "Detached HEAD" {
+            self.notice = "Switch to a local branch before pushing.".into();
+            self.error = true;
             return;
         }
         if let Some((remote, remote_branch)) = git::branch_upstream(&self.repo.root, &branch) {
@@ -4405,7 +4421,10 @@ impl App {
         self.file_history_state = None;
         self.blame_lines = None;
         if self.real() {
-            let c = &self.repo.commits[i];
+            let Some(c) = self.repo.commits.get(i) else {
+                self.selected = None;
+                return;
+            };
             self.diff = git::run(
                 &self.repo.root,
                 &["show", "--format=fuller", "--stat", &c.id],
