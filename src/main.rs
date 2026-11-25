@@ -2626,12 +2626,12 @@ impl App {
     }
 
     fn execute_interactive_rebase(&mut self) {
-        let Some(state) = self.interactive_rebase.take() else {
-            return;
-        };
         if !self.real() || self.task.is_some() {
             return;
         }
+        let Some(state) = self.interactive_rebase.take() else {
+            return;
+        };
         if state.root != self.repo.root {
             self.notice = "The active repository changed. Reopen the rebase editor.".into();
             self.error = true;
