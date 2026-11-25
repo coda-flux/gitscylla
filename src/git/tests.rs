@@ -1073,3 +1073,131 @@
         assert_eq!(head_sha(root).as_deref(), Some(first_sha.as_str()));
         assert_eq!(std::fs::read_to_string(dir.path().join("f.txt")).unwrap(), "v1\n");
     }
+
+    #[test]
+    fn file_history_blame_and_commit_metadata_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Alice"]).unwrap();
+        run(root, &["config", "user.email", "alice@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("lib.rs"), "fn a() {}\n").unwrap();
+        run(root, &["add", "lib.rs"]).unwrap();
+        run(root, &["commit", "-m", "add a"]).unwrap();
+
+        std::fs::write(dir.path().join("lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        run(root, &["add", "lib.rs"]).unwrap();
+        run(root, &["commit", "-m", "add b"]).unwrap();
+        let tip = head_sha(root).unwrap();
+
+        let entries = file_history_entries(root, "HEAD", "lib.rs").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].subject, "add b");
+        assert_eq!(entries[1].subject, "add a");
+
+        let blame = file_blame_lines(root, "HEAD", "lib.rs").unwrap();
+        assert_eq!(blame.len(), 2);
+        assert_eq!(blame[0].summary, "add a");
+        assert_eq!(blame[1].summary, "add b");
+
+        let statuses = commit_file_statuses(root, &tip).unwrap();
+        assert_eq!(statuses.get("lib.rs").copied(), Some('M'));
+
+        let numstat = commit_file_numstat(root, &tip).unwrap();
+        assert_eq!(numstat.get("lib.rs"), Some(&(1, 0)));
+
+        let bytes = show_file_bytes(root, &tip, "lib.rs").unwrap();
+        assert_eq!(bytes, b"fn a() {}\nfn b() {}\n");
+        assert_eq!(object_size(root, &tip, "lib.rs"), Some(20));
+
+        let patch = String::from_utf8(commit_patch(root, &tip).unwrap()).unwrap();
+        assert!(patch.contains("+fn b() {}"));
+    }
+
+    #[test]
+    fn wip_patch_and_list_local_config_reflect_repo_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+        run(root, &["config", "gitscylla.customkey", "customval"]).unwrap();
+
+        std::fs::write(dir.path().join("note.txt"), "hello\n").unwrap();
+        run(root, &["add", "note.txt"]).unwrap();
+        run(root, &["commit", "-m", "init"]).unwrap();
+
+        std::fs::write(dir.path().join("note.txt"), "hello\nworld\n").unwrap();
+        let patch = String::from_utf8(wip_patch(root).unwrap()).unwrap();
+        assert!(patch.contains("+world"));
+
+        let cfg = list_local_config(root).unwrap();
+        assert!(cfg
+            .iter()
+            .any(|(k, v)| k == "gitscylla.customkey" && v == "customval"));
+    }
+
+    #[test]
+    fn guard_undo_redo_and_guard_history_target_detect_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        run(root, &["add", "a.txt"]).unwrap();
+        run(root, &["commit", "-m", "c1"]).unwrap();
+        let c1 = head_sha(root).unwrap();
+
+        assert!(guard_undo_redo(root, &c1, "main").is_ok());
+        assert!(guard_undo_redo(root, &c1, "other").is_err());
+        assert!(guard_history_target(root, &(Some("main".into()), Some(c1.clone()))).is_ok());
+
+        std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+        run(root, &["add", "a.txt"]).unwrap();
+        run(root, &["commit", "-m", "c2"]).unwrap();
+
+        assert!(guard_undo_redo(root, &c1, "main").is_err());
+        assert!(guard_history_target(root, &(Some("main".into()), Some(c1))).is_err());
+    }
+
+    #[test]
+    fn worktrees_list_and_stash_inspection_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("app.txt"), "v1\n").unwrap();
+        run(root, &["add", "app.txt"]).unwrap();
+        run(root, &["commit", "-m", "init"]).unwrap();
+
+        // Stash a modification and inspect it
+        std::fs::write(dir.path().join("app.txt"), "v2-stashed\n").unwrap();
+        run(root, &["stash", "push", "-m", "my-stash"]).unwrap();
+
+        let st_commit = stash_commit(root, "stash@{0}").unwrap();
+        assert!(st_commit.subject.contains("my-stash"));
+        let (paths, statuses) = stash_paths_and_statuses(root, "stash@{0}").unwrap();
+        assert_eq!(paths, vec!["app.txt".to_string()]);
+        assert_eq!(statuses.get("app.txt").copied(), Some('M'));
+        let st_diff = stash_file_diff(root, "stash@{0}", "app.txt", 3, false).unwrap();
+        assert!(st_diff.contains("+v2-stashed"));
+
+        // Add a linked worktree and verify load() discovers it
+        let wt_dir = tempfile::tempdir().unwrap();
+        let wt_path = wt_dir.path().join("linked-wt");
+        run(
+            root,
+            &["worktree", "add", "-b", "wt-branch", wt_path.to_str().unwrap()],
+        )
+        .unwrap();
+        let repo = load(root).unwrap();
+        assert!(repo
+            .worktrees
+            .iter()
+            .any(|wt| wt.branch.as_deref() == Some("wt-branch")));
+    }

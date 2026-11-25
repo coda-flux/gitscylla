@@ -3935,6 +3935,34 @@ mod comparison_tests {
             FileTreeRow::File { name, path, depth: 0, .. } if name == "root_empty/" && path == "root_empty/"
         ));
     }
+
+    #[test]
+    fn file_tree_reverse_sort_and_empty_paths() {
+        let paths = ["", "/", "a.rs", "z.rs", "alpha/one.rs", "zeta/two.rs"];
+        let rows = flatten_file_tree(&paths, "wip-s", &std::collections::HashSet::new(), true);
+        // Reversed: zeta folder before alpha folder, then z.rs before a.rs
+        assert!(matches!(&rows[0], FileTreeRow::Folder { label, .. } if label == "zeta"));
+        assert!(matches!(&rows[2], FileTreeRow::Folder { label, .. } if label == "alpha"));
+        assert!(matches!(&rows[4], FileTreeRow::File { name, .. } if name == "z.rs"));
+        assert!(matches!(&rows[5], FileTreeRow::File { name, .. } if name == "a.rs"));
+    }
+
+    #[test]
+    fn ref_pills_handles_detached_head_multiple_tags_and_remotes() {
+        let (empty, has_head) = parse_ref_pills("");
+        assert!(empty.is_empty());
+        assert!(!has_head);
+
+        let (pills, has_head) = parse_ref_pills("HEAD, origin/release, tag: v1.0, tag: v1.1");
+        assert!(!has_head);
+        assert!(pills.iter().any(|p| p.kind == RefPillKind::Branch && p.name == "origin/release" && p.has_remote && !p.has_local));
+        let tags: Vec<&str> = pills
+            .iter()
+            .filter(|p| p.kind == RefPillKind::Tag)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(tags, vec!["v1.0", "v1.1"]);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -7803,4 +7803,52 @@ mod app_tests {
         assert_eq!(App::line_bounds_at(s, 27), (25, 36));
         assert_eq!(&s[25..36], "second line");
     }
+
+    #[test]
+    fn branch_ref_and_file_editor_undo_redo_roundtrip() {
+        assert_eq!(App::branch_ref("main", false), "refs/heads/main");
+        assert_eq!(App::branch_ref("origin/main", true), "refs/remotes/origin/main");
+        assert_eq!(App::branch_ref("origin/feat/ui", true), "refs/remotes/origin/feat/ui");
+
+        let mut ed = FileEditState {
+            path: "demo.txt".into(),
+            original: "hello".into(),
+            text: "hello".into(),
+            eol: "\n",
+            dirty: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            preferred_col: None,
+            highlights: Vec::new(),
+            find_open: false,
+            replace_open: false,
+            find_query: String::new(),
+            replace_query: String::new(),
+            find_case_sensitive: false,
+            find_matches: Vec::new(),
+            find_current: None,
+        };
+        assert_eq!(ed.text, ed.original);
+        ed.push_undo(5);
+        ed.text = "hello world".into();
+        assert_ne!(ed.text, ed.original);
+        ed.push_undo(11);
+        ed.text = "hello world!".into();
+        assert_eq!(ed.undo_stack.len(), 2);
+
+        // Pop undo back to "hello world", then back to "hello"
+        let (prev, cur) = ed.undo_stack.pop().unwrap();
+        ed.redo_stack.push((ed.text.clone(), 12));
+        ed.text = prev;
+        assert_eq!(ed.text, "hello world");
+        assert_eq!(cur, 11);
+
+        let (orig, cur0) = ed.undo_stack.pop().unwrap();
+        ed.redo_stack.push((ed.text.clone(), cur));
+        ed.text = orig;
+        assert_eq!(ed.text, "hello");
+        assert_eq!(cur0, 5);
+        assert_eq!(ed.text, ed.original);
+        assert_eq!(ed.redo_stack.len(), 2);
+    }
 }

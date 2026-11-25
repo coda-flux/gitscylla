@@ -1726,4 +1726,29 @@ mod tests {
             .get("https://gitlab.example.com", "team/app", Duration::from_secs(60))
             .is_none());
     }
+
+    #[test]
+    fn parses_ssh_urls_with_custom_ports_and_pipeline_statuses() {
+        assert_eq!(
+            parse_remote_host_and_path("ssh://git@gitlab.example.com:2222/group/sub/repo.git"),
+            Some(("gitlab.example.com".into(), "group/sub/repo".into()))
+        );
+        assert_eq!(
+            parse_remote_host_and_path("https://gitlab.example.com:8443/org/app.git"),
+            Some(("gitlab.example.com".into(), "org/app".into()))
+        );
+
+        let raw = r#"[
+            {"id":1,"status":"success","ref":"main","sha":"aaa","web_url":"","created_at":""},
+            {"id":2,"status":"failed","ref":"main","sha":"bbb","web_url":"","created_at":""},
+            {"id":3,"status":"running","ref":"feat","sha":"ccc","web_url":"","created_at":""},
+            {"id":4,"status":"manual","ref":"feat","sha":"ddd","web_url":"","created_at":""}
+        ]"#;
+        let pipes: Vec<GitLabPipeline> = serde_json::from_str(raw).unwrap();
+        assert_eq!(pipes.len(), 4);
+        assert_eq!(pipes[0].status, "success");
+        assert_eq!(pipes[1].status, "failed");
+        assert_eq!(pipes[2].status, "running");
+        assert_eq!(pipes[3].status, "manual");
+    }
 }

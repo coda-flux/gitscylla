@@ -929,4 +929,40 @@ mod tests {
         }
         assert_eq!(scr.scrollback.len(), 500);
     }
+
+    #[test]
+    fn terminal_handles_erase_in_line_modes_and_cursor_movement() {
+        let mut scr = TerminalScreen::new(4, 20);
+        scr.feed(b"abcdefghij");
+        // Move cursor left 5 (to col 5) and erase to EOL (\x1b[0K)
+        scr.feed(b"\x1b[5D\x1b[0K");
+        assert_eq!(scr.snapshot(false)[0].spans[0].text, "abcde");
+
+        // Move to col 3 (1-based \x1b[3G) and erase to BOL (\x1b[1K)
+        scr.feed(b"\x1b[3G\x1b[1K");
+        assert_eq!(scr.snapshot(false)[0].spans[0].text, "   de");
+
+        // Erase entire line (\x1b[2K)
+        scr.feed(b"\x1b[2K");
+        assert!(scr.snapshot(false)[0].spans.is_empty());
+
+        // Cursor movement clamps within grid bounds
+        scr.feed(b"\x1b[99A\x1b[99D");
+        assert_eq!((scr.cursor_row, scr.cursor_col), (0, 0));
+        scr.feed(b"\x1b[99B\x1b[99C");
+        assert_eq!((scr.cursor_row, scr.cursor_col), (3, 19));
+    }
+
+    #[test]
+    fn terminal_handles_scroll_region_without_corrupting_margins() {
+        let mut scr = TerminalScreen::new(4, 20);
+        scr.feed(b"HEADER\r\nmid1\r\nmid2\r\nFOOTER");
+        // Restrict scroll region to rows 2..=3 (1-based), move to row 3 col 1, feed newline + mid3
+        scr.feed(b"\x1b[2;3r\x1b[3;1H\r\nmid3");
+        let rows = scr.snapshot(false);
+        assert_eq!(rows[0].spans[0].text, "HEADER");
+        assert_eq!(rows[1].spans[0].text, "mid2");
+        assert_eq!(rows[2].spans[0].text, "mid3");
+        assert_eq!(rows[3].spans[0].text, "FOOTER");
+    }
 }
