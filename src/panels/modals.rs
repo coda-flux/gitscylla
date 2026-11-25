@@ -238,9 +238,7 @@ impl App {
             PaletteEntry::Tag(tag) => {
                 let tag_label = format!("tag: {tag}");
                 if let Some(idx) = self.repo.commits.iter().position(|c| {
-                    c.refs
-                        .split(',')
-                        .any(|r| r.trim() == tag_label || r.trim() == tag)
+                    c.refs.split(',').any(|r| r.trim() == tag_label)
                 }) {
                     self.tab = "Graph".into();
                     self.settings = false;
