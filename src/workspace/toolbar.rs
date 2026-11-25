@@ -486,16 +486,21 @@ impl App {
                         false,
                         |app| app.push_current_branch(),
                     ))
-                    .child(icon_btn("Branch", "Branch", "icons/branch.svg", true, false, |app| {
+                    .child(icon_btn("Branch", "Branch", "icons/branch.svg", self.real(), false, |app| {
                         app.dialog("Create branch", "")
                     }))
                     .child(icon_btn(
                         "Stash",
                         "Stash",
                         "icons/stash.svg",
-                        self.real() && self.repo.change_count() > 0,
+                        self.real() && self.repo.change_count() > 0 && !self.repo.has_conflicts(),
                         false,
                         |app| {
+                            if app.repo.has_conflicts() {
+                                app.notice = "Resolve conflicted files before stashing changes.".into();
+                                app.error = true;
+                                return;
+                            }
                             app.action("Save stash", &["stash", "push", "--include-untracked"]);
                         },
                     ))
@@ -503,9 +508,16 @@ impl App {
                         "Pop",
                         "Pop",
                         "icons/pop.svg",
-                        !self.repo.stashes.is_empty(),
+                        self.real() && !self.repo.stashes.is_empty() && !self.repo.has_conflicts(),
                         false,
-                        |app| app.action("Pop stash", &["stash", "pop", "stash@{0}"]),
+                        |app| {
+                            if app.repo.has_conflicts() {
+                                app.notice = "Resolve conflicted files before popping a stash.".into();
+                                app.error = true;
+                                return;
+                            }
+                            app.action("Pop stash", &["stash", "pop", "stash@{0}"]);
+                        },
                     ))
                     .child(div().w(px(1.)).h(px(26.)).mx_1().bg(rgb(0x454d5e)))
                     .child(icon_btn(
