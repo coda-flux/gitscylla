@@ -836,4 +836,29 @@ mod tests {
         }
         assert!(found, "PTY output should contain pty-live-ok");
     }
+
+    #[test]
+    fn terminal_handles_scrollback_resize_and_clear_screen() {
+        let mut scr = TerminalScreen::new(4, 20);
+        scr.feed(b"row1\r\nrow2\r\nrow3\r\nrow4\r\nrow5\r\nrow6");
+        assert_eq!(scr.scrollback.len(), 2, "scrollback should retain scrolled-off rows");
+        let sb0: String = scr.scrollback[0].iter().take(4).map(|c| c.ch).collect();
+        assert_eq!(sb0, "row1");
+        let rows = scr.snapshot(false);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].spans[0].text, "row3");
+        assert_eq!(rows[3].spans[0].text, "row6");
+
+        scr.resize(6, 30);
+        assert_eq!(scr.rows, 6);
+        assert_eq!(scr.cols, 30);
+        scr.feed(b"\x1b[2J\x1b[Hcleared");
+        let after = scr.snapshot(false);
+        assert_eq!(after.len(), 6);
+        assert_eq!(after[0].spans[0].text, "cleared");
+
+        scr.clear_all();
+        assert!(scr.scrollback.is_empty());
+        assert!(scr.snapshot(false).iter().all(|r| r.spans.is_empty()));
+    }
 }

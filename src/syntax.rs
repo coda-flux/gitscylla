@@ -1190,4 +1190,36 @@ mod tests {
         }
         assert!(with_matches.iter().any(|(r, s)| *r == (19..23) && s.background_color.is_some()));
     }
+
+    #[test]
+    fn highlights_additional_languages_and_reports_language_labels() {
+        assert_eq!(language_label("app.rs"), "Rust");
+        assert_eq!(language_label("script.py"), "Python");
+        assert_eq!(language_label("index.tsx"), "JS / TS");
+        assert_eq!(language_label("main.go"), "C / C++ / Java / Go");
+        assert_eq!(language_label("config.toml"), "TOML / YAML");
+        assert_eq!(language_label("deploy.sh"), "Shell");
+        assert_eq!(language_label("page.html"), "HTML / CSS / XML");
+        assert_eq!(language_label("README.md"), "Markdown");
+        assert_eq!(language_label("query.sql"), "SQL");
+        assert_eq!(language_label("notes.txt"), "Plain Text");
+
+        let js = highlight_line("export const total = 42; // sum", "app.ts");
+        assert!(js.iter().any(|(r, c)| &"export const total = 42; // sum"[r.clone()] == "const" && *c == KEYWORD));
+        assert!(js.iter().any(|(r, c)| &"export const total = 42; // sum"[r.clone()] == "42" && *c == NUMBER));
+
+        let sh = highlight_line("if [ -f foo ]; then echo \"ok\"; fi # done", "run.sh");
+        assert!(sh.iter().any(|(_, c)| *c == KEYWORD));
+        assert!(sh.iter().any(|(_, c)| *c == STRING));
+        assert!(sh.iter().any(|(_, c)| *c == COMMENT));
+
+        let sql = highlight_line("SELECT id FROM users WHERE active = 1 -- filter", "q.sql");
+        assert!(sql.iter().any(|(_, c)| *c == KEYWORD));
+        assert!(sql.iter().any(|(_, c)| *c == COMMENT));
+
+        let toml = highlight_line("timeout = 60 # seconds", "Cargo.toml");
+        assert!(toml.iter().any(|(_, c)| *c == KEY));
+        assert!(toml.iter().any(|(_, c)| *c == NUMBER));
+        assert!(toml.iter().any(|(_, c)| *c == COMMENT));
+    }
 }

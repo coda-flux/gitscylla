@@ -101,7 +101,7 @@ impl App {
         }
     }
 
-    pub(super) fn word_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+    pub(crate) fn word_bounds_at(s: &str, idx: usize) -> (usize, usize) {
         if s.is_empty() {
             return (0, 0);
         }
@@ -129,7 +129,7 @@ impl App {
         (start, end)
     }
 
-    pub(super) fn line_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+    pub(crate) fn line_bounds_at(s: &str, idx: usize) -> (usize, usize) {
         let idx = s.floor_char_boundary(idx.min(s.len()));
         let start = s[..idx].rfind('\n').map_or(0, |i| i + 1);
         let end = s[idx..].find('\n').map_or(s.len(), |i| idx + i);

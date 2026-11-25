@@ -713,3 +713,124 @@
         unstage_line(root, &staged, two_idx).unwrap();
         assert_eq!(run(root, &["show", ":brand_new.txt"]).unwrap(), "one\nthree\n");
     }
+
+    #[test]
+    fn multi_hunk_discard_and_stage_lines_apply_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.invalid"]).unwrap();
+        let path = dir.path().join("multi.txt");
+        let base: String = (1..=20).map(|i| format!("line{i}\n")).collect();
+        std::fs::write(&path, &base).unwrap();
+        run(root, &["add", "multi.txt"]).unwrap();
+        run(root, &["commit", "-m", "base"]).unwrap();
+
+        let edited = base
+            .replace("line2\n", "TWO\n")
+            .replace("line19\n", "NINETEEN\n");
+        std::fs::write(&path, &edited).unwrap();
+        let diff = run(root, &["diff", "--", "multi.txt"]).unwrap();
+        let idx1 = diff.lines().position(|l| l == "+TWO").unwrap();
+        let idx2 = diff.lines().position(|l| l == "+NINETEEN").unwrap();
+
+        // Discard modified lines across two separate hunks at once -> restores both originals
+        discard_lines(root, &diff, &[idx1, idx2]).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), base);
+    }
+
+    #[test]
+    fn conflict_editor_rejects_external_edits_and_supports_neither_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.invalid"]).unwrap();
+
+        let path = dir.path().join("c.txt");
+        std::fs::write(&path, "head\nbase\ntail\n").unwrap();
+        run(root, &["add", "c.txt"]).unwrap();
+        run(root, &["commit", "-m", "base"]).unwrap();
+
+        run(root, &["switch", "-c", "side"]).unwrap();
+        std::fs::write(&path, "head\nside\ntail\n").unwrap();
+        run(root, &["add", "c.txt"]).unwrap();
+        run(root, &["commit", "-m", "side"]).unwrap();
+
+        run(root, &["switch", "main"]).unwrap();
+        std::fs::write(&path, "head\nmain\ntail\n").unwrap();
+        run(root, &["add", "c.txt"]).unwrap();
+        run(root, &["commit", "-m", "main"]).unwrap();
+        assert!(run(root, &["merge", "side"]).is_err());
+
+        let mut edit = ConflictEdit::open(root, "c.txt".into()).unwrap();
+        assert!(edit.has_conflict_markers());
+        edit.set_hunk_choice(0, HunkChoice::Neither);
+        assert!(!edit.has_conflict_markers());
+        assert_eq!(edit.text, "head\ntail\n");
+
+        // External modification on disk must be rejected before overwriting
+        let backup = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{backup}\nextra\n")).unwrap();
+        assert!(edit.save(root).is_err());
+
+        // Restoring original disk content allows save to succeed cleanly
+        std::fs::write(&path, backup).unwrap();
+        edit.save(root).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "head\ntail\n");
+    }
+
+    #[test]
+    fn detects_missing_hooks_for_lefthook_overcommit_non_executable_and_bad_hookspath() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+
+        // Lefthook
+        std::fs::write(dir.path().join("lefthook.yml"), "pre-commit:\n").unwrap();
+        let w = detect_missing_git_hooks(root).expect("should warn for lefthook");
+        assert_eq!(w.tool, "Lefthook");
+        assert_eq!(w.install_hint, "lefthook install");
+        std::fs::remove_file(dir.path().join("lefthook.yml")).unwrap();
+
+        // Overcommit
+        std::fs::write(dir.path().join(".overcommit.yml"), "PreCommit:\n").unwrap();
+        let w = detect_missing_git_hooks(root).expect("should warn for overcommit");
+        assert_eq!(w.tool, "Overcommit");
+        std::fs::remove_file(dir.path().join(".overcommit.yml")).unwrap();
+
+        // package.json Husky
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"devDependencies":{"husky":"^9.0.0"}}"#,
+        )
+        .unwrap();
+        let w = detect_missing_git_hooks(root).expect("should warn for package.json husky");
+        assert_eq!(w.tool, "Husky");
+        std::fs::remove_file(dir.path().join("package.json")).unwrap();
+
+        // core.hooksPath pointing to missing dir
+        run(root, &["config", "core.hooksPath", "missing-hooks-dir"]).unwrap();
+        let w = detect_missing_git_hooks(root).expect("should warn for missing hooksPath");
+        assert_eq!(w.tool, "core.hooksPath");
+
+        // core.hooksPath pointing to dir with non-executable hook
+        std::fs::create_dir_all(dir.path().join("missing-hooks-dir")).unwrap();
+        std::fs::write(
+            dir.path().join("missing-hooks-dir/pre-commit"),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.path().join("missing-hooks-dir/pre-commit"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            let w = detect_missing_git_hooks(root).expect("should warn for non-executable hook");
+            assert!(w.install_hint.contains("chmod +x"));
+        }
+    }

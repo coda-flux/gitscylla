@@ -2075,4 +2075,31 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn ai_config_max_tokens_and_prompt_size_clamp_and_deserialize_legacy() {
+        let legacy: AiConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(legacy.effective_max_tokens(), 4096);
+        assert_eq!(legacy.effective_max_prompt_chars(), 100_000);
+
+        let mut cfg = AiConfig::default();
+        cfg.max_tokens = 0;
+        assert_eq!(cfg.effective_max_tokens(), 4096);
+        cfg.max_tokens = 50;
+        assert_eq!(cfg.effective_max_tokens(), 256);
+        cfg.max_tokens = 999_999;
+        assert_eq!(cfg.effective_max_tokens(), 131_072);
+
+        cfg.max_prompt_chars = 0;
+        assert_eq!(cfg.effective_max_prompt_chars(), 0);
+        cfg.max_prompt_chars = 100;
+        assert_eq!(cfg.effective_max_prompt_chars(), 4_000);
+        cfg.max_prompt_chars = 50_000_000;
+        assert_eq!(cfg.effective_max_prompt_chars(), 10_000_000);
+
+        // Multi-byte UTF-8 boundary safe truncation
+        let utf8_diff = "é".repeat(50); // 100 bytes
+        let truncated = truncate_diff(&utf8_diff, 15);
+        assert!(truncated.contains("[diff truncated at 14 bytes"));
+    }
 }

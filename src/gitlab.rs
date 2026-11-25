@@ -1680,4 +1680,50 @@ mod tests {
         let decoded: GitLabConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
     }
+
+    #[test]
+    fn parses_git_remote_v_lines_and_handles_draft_mr_and_cache_expiry() {
+        let lines = vec![
+            "origin\tgit@gitlab.example.com:team/app.git (fetch)".to_string(),
+            "origin\tgit@gitlab.example.com:team/app.git (push)".to_string(),
+            "upstream https://gitlab.example.com/org/app.git (fetch)".to_string(),
+        ];
+        let parsed = parse_git_remote_v_lines(&lines);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "origin");
+        assert_eq!(parsed[0].1, "git@gitlab.example.com:team/app.git");
+        assert_eq!(parsed[1].0, "upstream");
+
+        let draft_mr: GitLabMergeRequest = serde_json::from_str(
+            r#"{"iid":1,"title":"Test","state":"opened","draft":false,"work_in_progress":true,"source_branch":"a","target_branch":"main","web_url":""}"#,
+        )
+        .unwrap();
+        assert!(draft_mr.is_draft());
+
+        let mut cache = GitLabProjectCache::default();
+        let proj = GitLabProject {
+            id: 7,
+            name: "app".into(),
+            path_with_namespace: "team/app".into(),
+            web_url: String::new(),
+            ssh_url_to_repo: String::new(),
+            http_url_to_repo: String::new(),
+            default_branch: Some("main".into()),
+            visibility: String::new(),
+            description: None,
+            open_issues_count: None,
+            last_activity_at: String::new(),
+        };
+        cache.insert("https://gitlab.example.com", "team/app", proj);
+        assert!(cache
+            .get("https://gitlab.example.com", "team/app", Duration::from_secs(60))
+            .is_some());
+        assert!(cache
+            .get("https://gitlab.example.com", "team/app", Duration::ZERO)
+            .is_none());
+        cache.clear();
+        assert!(cache
+            .get("https://gitlab.example.com", "team/app", Duration::from_secs(60))
+            .is_none());
+    }
 }

@@ -7667,4 +7667,140 @@ mod app_tests {
             None
         );
     }
+
+    #[test]
+    fn file_editor_find_matches_case_sensitivity_unicode_and_undo_cap() {
+        let mut ed = FileEditState {
+            path: "demo.rs".into(),
+            original: "Alpha beta\nALPHA café\nalpha\n".into(),
+            text: "Alpha beta\nALPHA café\nalpha\n".into(),
+            eol: "\n",
+            dirty: false,
+            undo_stack: Vec::new(),
+            redo_stack: vec![("future".into(), 0)],
+            preferred_col: None,
+            highlights: Vec::new(),
+            find_open: true,
+            replace_open: false,
+            find_query: "alpha".into(),
+            replace_query: String::new(),
+            find_case_sensitive: false,
+            find_matches: Vec::new(),
+            find_current: None,
+        };
+        ed.recompute_matches(0);
+        assert_eq!(ed.find_matches.len(), 3);
+        assert_eq!(ed.find_current, Some(0));
+
+        // Nearest match from middle of file selects the second occurrence
+        ed.recompute_matches(6);
+        assert_eq!(ed.find_current, Some(1));
+
+        // Case-sensitive matches only exact lowercase "alpha"
+        ed.find_case_sensitive = true;
+        ed.recompute_matches(0);
+        assert_eq!(ed.find_matches.len(), 1);
+        assert_eq!(&ed.text[ed.find_matches[0].clone()], "alpha");
+
+        // Unicode case-insensitive match
+        ed.find_case_sensitive = false;
+        ed.find_query = "CAFÉ".into();
+        ed.recompute_matches(0);
+        assert_eq!(ed.find_matches.len(), 1);
+        assert_eq!(&ed.text[ed.find_matches[0].clone()], "café");
+
+        // Empty query clears matches
+        ed.find_query.clear();
+        ed.recompute_matches(0);
+        assert!(ed.find_matches.is_empty());
+        assert_eq!(ed.find_current, None);
+
+        // Undo stack clears redo, deduplicates consecutive identical states, and caps at 200
+        for i in 0..210usize {
+            ed.text = format!("v{i}");
+            ed.push_undo(i);
+            ed.push_undo(i); // duplicate should not push twice
+        }
+        assert!(ed.redo_stack.is_empty());
+        assert_eq!(ed.undo_stack.len(), 200);
+        assert_eq!(ed.undo_stack.last().unwrap().0, "v209");
+    }
+
+    #[test]
+    fn zoom_and_ui_metrics_clamp_round_and_deserialize_legacy() {
+        set_render_zoom(0.1);
+        assert!((current_render_zoom() - 0.5).abs() < 0.001);
+        assert_eq!(f32::from(tpx(10.0)), 7.0); // 7px floor
+
+        set_render_zoom(3.5);
+        assert!((current_render_zoom() - 2.0).abs() < 0.001);
+        assert_eq!(f32::from(tpx(12.0)), 24.0);
+
+        set_render_zoom(1.0);
+        assert_eq!(f32::from(tpx(12.0)), 12.0);
+
+        set_render_review_font(5.0);
+        assert_eq!(current_render_review_font(), 9.5);
+        set_render_review_font(40.0);
+        assert_eq!(current_render_review_font(), 20.0);
+        set_render_review_font(13.0);
+
+        let all_keys = [
+            UiMetricKey::UiFont,
+            UiMetricKey::CommitSubjectFont,
+            UiMetricKey::CommitMetaFont,
+            UiMetricKey::DiffFont,
+            UiMetricKey::ToolbarFont,
+            UiMetricKey::CommitInputFont,
+            UiMetricKey::GraphRowH,
+            UiMetricKey::GraphNodeSize,
+            UiMetricKey::GraphLaneStep,
+            UiMetricKey::GraphHeaderH,
+            UiMetricKey::TabBarH,
+            UiMetricKey::ToolbarH,
+            UiMetricKey::StatusBarH,
+            UiMetricKey::SidebarRowH,
+            UiMetricKey::FileRowH,
+            UiMetricKey::SectionHeaderH,
+            UiMetricKey::PanelPad,
+            UiMetricKey::DiffLineH,
+            UiMetricKey::GitLabListFont,
+            UiMetricKey::GitLabListMetaFont,
+            UiMetricKey::GitLabListMaxH,
+            UiMetricKey::PipelineBadgeFont,
+            UiMetricKey::GitLabModalFont,
+            UiMetricKey::GitLabLogFont,
+            UiMetricKey::EditorFont,
+            UiMetricKey::EditorGutterPad,
+            UiMetricKey::MergeCodeFont,
+            UiMetricKey::MergeOutputH,
+            UiMetricKey::ReviewFont,
+            UiMetricKey::TerminalFont,
+        ];
+        let mut metrics = UiMetrics::default();
+        for key in all_keys {
+            let (min, max) = key.range();
+            assert!(!key.label().is_empty());
+            key.set(&mut metrics, min - 50.0);
+            assert_eq!(key.get(&metrics), min);
+            key.set(&mut metrics, max + 50.0);
+            assert_eq!(key.get(&metrics), max);
+            let mid = ((min + max) * 0.5 * 2.0).round() / 2.0;
+            key.set(&mut metrics, mid + 0.12);
+            assert_eq!(key.get(&metrics), mid);
+        }
+
+        let legacy: UiMetrics = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy, UiMetrics::default());
+    }
+
+    #[test]
+    fn editor_word_and_line_bounds_handle_punctuation_and_multiline() {
+        let s = "fn hello_world(x: usize)\nsecond line\n";
+        assert_eq!(App::word_bounds_at(s, 5), (3, 14));
+        assert_eq!(&s[3..14], "hello_world");
+        assert_eq!(App::line_bounds_at(s, 5), (0, 24));
+        assert_eq!(App::line_bounds_at(s, 27), (25, 36));
+        assert_eq!(&s[25..36], "second line");
+    }
 }
