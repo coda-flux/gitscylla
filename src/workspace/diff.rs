@@ -196,7 +196,8 @@ impl App {
         let layout = self.session.diff_layout;
         let _revision = self
             .selected
-            .map(|index| self.repo.commits[index].id.as_str())
+            .and_then(|index| self.repo.commits.get(index))
+            .map(|commit| commit.id.as_str())
             .unwrap_or("HEAD");
         let edit_path = std::path::Path::new(&self.repo.root).join(&self.file);
         let toolbar = row()
@@ -236,16 +237,41 @@ impl App {
                         } else {
                             app.session.preferences.external_diff_tool.as_str()
                         };
-                        let mut args = vec!["--literal-pathspecs", "difftool", "--no-prompt"];
+                        let mut args: Vec<String> = vec![
+                            "--literal-pathspecs".into(),
+                            "difftool".into(),
+                            "--no-prompt".into(),
+                        ];
                         if let Some(tool) = crate::git_difftool_name(chosen) {
-                            args.extend(["--tool", tool]);
+                            args.push("--tool".into());
+                            args.push(tool.into());
                         }
-                        if app.staged_diff {
-                            args.push("--cached");
+                        if let Some(rev) = app
+                            .active_file_revision()
+                            .filter(|_| app.selected_stash.is_none())
+                            .map(str::to_string)
+                        {
+                            let parent_spec = format!("{rev}^");
+                            let base = if git::run(
+                                &app.repo.root,
+                                &["rev-parse", "--verify", "--end-of-options", &parent_spec],
+                            )
+                            .is_ok()
+                            {
+                                parent_spec
+                            } else {
+                                "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into()
+                            };
+                            args.push("--end-of-options".into());
+                            args.push(base);
+                            args.push(rev);
+                        } else if app.staged_diff {
+                            args.push("--cached".into());
                         }
-                        let path = app.file.clone();
-                        args.extend(["--", &path]);
-                        app.action("External diff", &args);
+                        args.push("--".into());
+                        args.push(app.file.clone());
+                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        app.action("External diff", &arg_refs);
                     }
                 }),
                 false,
@@ -1886,20 +1912,24 @@ impl App {
                             ))
                         },
                     )
-                    .when_some(self.selected, |header, index| {
-                        let rev = self.repo.commits[index].id.clone();
-                        let file_path = self.file.clone();
-                        header.child(outlined(
-                            simple("restore-file-ver", "Restore Version", cx, move |app| {
-                                app.dialog("Restore file version", &file_path);
-                                if let Some(d) = &mut app.dialog {
-                                    d.extra = rev.clone();
-                                }
-                            })
-                            .text_size(crate::tpx(11.)),
-                            false,
-                        ))
-                    })
+                    .when_some(
+                        self.active_file_revision()
+                            .filter(|_| self.selected_stash.is_none())
+                            .map(str::to_string),
+                        |header, rev| {
+                            let file_path = self.file.clone();
+                            header.child(outlined(
+                                simple("restore-file-ver", "Restore Version", cx, move |app| {
+                                    app.dialog("Restore file version", &file_path);
+                                    if let Some(d) = &mut app.dialog {
+                                        d.extra = rev.clone();
+                                    }
+                                })
+                                .text_size(crate::tpx(11.)),
+                                false,
+                            ))
+                        },
+                    )
             })
             .child(label(
                 if self.binary_file.is_some() {
