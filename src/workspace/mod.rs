@@ -3769,6 +3769,77 @@ pub(super) fn build_diff_minimap_lines(
         .collect()
 }
 
+pub(super) const MINIMAP_LINE_H: f32 = 1.0;
+pub(super) const MINIMAP_ROW_PITCH: f32 = 2.0; // 1px line + 1px gap
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct MinimapLayout {
+    pub(super) total_rows: usize,
+    pub(super) visible_rows: f32,
+    pub(super) content_h: f32,
+    pub(super) scroll_y: f32,
+    pub(super) lens_top: f32,
+    pub(super) lens_h: f32,
+    pub(super) lens_travel: f32,
+    pub(super) max_editor_top: f32,
+}
+
+impl MinimapLayout {
+    pub(super) fn compute(
+        total_rows: usize,
+        visible_rows: f32,
+        cur_top_row: f32,
+        viewport_h: f32,
+    ) -> Self {
+        let viewport_h = viewport_h.max(1.0);
+        let visible_rows = visible_rows.max(1.0);
+        let total_f = total_rows as f32;
+        let content_h = total_f * MINIMAP_ROW_PITCH;
+        let max_editor_top = (total_f - visible_rows).max(0.0);
+        let max_mm_scroll = (content_h - viewport_h).max(0.0);
+        let clamped_top = cur_top_row.clamp(0.0, max_editor_top);
+        let progress = if max_editor_top > 0.0 {
+            (clamped_top / max_editor_top).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let scroll_y = progress * max_mm_scroll;
+        let lens_h = (visible_rows.min(total_f.max(1.0)) * MINIMAP_ROW_PITCH).clamp(4.0, viewport_h);
+        let lens_top = (clamped_top * MINIMAP_ROW_PITCH - scroll_y)
+            .clamp(0.0, (viewport_h - lens_h).max(0.0));
+        let lens_travel = if max_mm_scroll > 0.0 {
+            (viewport_h - lens_h).max(0.0)
+        } else {
+            (max_editor_top * MINIMAP_ROW_PITCH).max(0.0)
+        };
+        Self {
+            total_rows,
+            visible_rows,
+            content_h,
+            scroll_y,
+            lens_top,
+            lens_h,
+            lens_travel,
+            max_editor_top,
+        }
+    }
+
+    /// Map a click Y offset (relative to minimap top) to the underlying file row index.
+    pub(super) fn row_for_rel_y(&self, rel_y: f32) -> f32 {
+        let max_y = self.content_h.max(0.0);
+        ((rel_y + self.scroll_y).clamp(0.0, max_y)) / MINIMAP_ROW_PITCH
+    }
+
+    /// Map a dragged lens top (relative to minimap top) to the desired editor top row.
+    pub(super) fn editor_top_for_lens_y(&self, desired_lens_top: f32) -> f32 {
+        if self.max_editor_top <= 0.0 || self.lens_travel <= 0.0 {
+            return 0.0;
+        }
+        let frac = (desired_lens_top / self.lens_travel).clamp(0.0, 1.0);
+        frac * self.max_editor_top
+    }
+}
+
 pub(super) fn paint_minimap_bars(
     window: &mut gpui::Window,
     x0: f32,
@@ -3776,7 +3847,7 @@ pub(super) fn paint_minimap_bars(
     w: f32,
     h: f32,
     lines: &[MinimapLine],
-    effective_rows: f32,
+    layout: &MinimapLayout,
 ) {
     if lines.is_empty() || h <= 1.0 || w <= 4.0 {
         return;
@@ -3785,78 +3856,45 @@ pub(super) fn paint_minimap_bars(
     let pad_r = 4.0;
     let inner_x = x0 + pad_l;
     let inner_w = (w - pad_l - pad_r).max(4.0);
-    // Use 1px vertical resolution so individual lines remain distinct up to full viewport height.
-    let max_buckets = h.ceil().max(1.0) as usize;
-    let total = lines.len();
     let cols_scale = 110.0_f32;
 
-    let paint_line_spans =
-        |window: &mut gpui::Window, line: &MinimapLine, y: f32, bar_h: f32| {
-            if line.kind == 4 {
-                window.paint_quad(gpui::fill(
-                    gpui::Bounds::new(
-                        gpui::point(px(inner_x), px(y)),
-                        gpui::size(px(inner_w), px(0.75)),
-                    ),
-                    gpui::rgba(0x4b556866),
-                ));
-                return;
-            }
-            for span in &line.spans {
-                let bx = inner_x + ((span.start as f32 / cols_scale) * inner_w);
-                if bx >= inner_x + inner_w {
-                    continue;
-                }
-                let raw_w = (span.len as f32 / cols_scale) * inner_w;
-                let bw = raw_w
-                    .max(0.85)
-                    .min((inner_x + inner_w - bx).max(0.5));
-                let rgba_val = (span.color << 8) | 0xcc;
-                window.paint_quad(gpui::fill(
-                    gpui::Bounds::new(
-                        gpui::point(px(bx), px(y)),
-                        gpui::size(px(bw), px(bar_h)),
-                    ),
-                    gpui::rgba(rgba_val),
-                ));
-            }
-        };
+    let first_idx = (layout.scroll_y / MINIMAP_ROW_PITCH).floor().max(0.0) as usize;
+    let last_idx = (((layout.scroll_y + h) / MINIMAP_ROW_PITCH).ceil().max(0.0) as usize)
+        .min(lines.len());
 
-    if total <= max_buckets {
-        let row_step = h / effective_rows.max(1.0);
-        // Leave a crisp inter-line gap whenever space allows so individual lines stand out.
-        let bar_h = if row_step >= 2.2 {
-            (row_step * 0.62).clamp(1.0, 2.0)
-        } else if row_step >= 1.3 {
-            (row_step - 0.45).max(0.85)
-        } else {
-            row_step.max(0.75)
-        };
-        for (idx, line) in lines.iter().enumerate() {
-            let y = top + (idx as f32) * row_step;
-            if y >= top + h {
-                break;
-            }
-            paint_line_spans(window, line, y, bar_h);
+    for idx in first_idx..last_idx {
+        let y = top + (idx as f32) * MINIMAP_ROW_PITCH - layout.scroll_y;
+        if y + MINIMAP_LINE_H < top || y >= top + h {
+            continue;
         }
-    } else {
-        let bucket_h = (h / max_buckets as f32).clamp(0.75, 1.1);
-        for b in 0..max_buckets {
-            let start = (b * total) / max_buckets;
-            let end = (((b + 1) * total) / max_buckets).max(start + 1).min(total);
-            // Pick the most informative line in this bucket (prefer changed lines, then widest line).
-            let best = lines[start..end]
-                .iter()
-                .filter(|l| l.kind != 4 && !l.spans.is_empty())
-                .max_by_key(|l| {
-                    let is_changed = usize::from(l.kind > 0 && l.kind < 4);
-                    let width: usize = l.spans.iter().map(|s| s.len as usize).sum();
-                    (is_changed, width)
-                });
-            if let Some(line) = best {
-                let y = top + (b as f32 / max_buckets as f32) * h;
-                paint_line_spans(window, line, y, bucket_h);
+        let line = &lines[idx];
+        if line.kind == 4 {
+            window.paint_quad(gpui::fill(
+                gpui::Bounds::new(
+                    gpui::point(px(inner_x), px(y)),
+                    gpui::size(px(inner_w), px(MINIMAP_LINE_H)),
+                ),
+                gpui::rgba(0x4b556866),
+            ));
+            continue;
+        }
+        for span in &line.spans {
+            let bx = inner_x + ((span.start as f32 / cols_scale) * inner_w);
+            if bx >= inner_x + inner_w {
+                continue;
             }
+            let raw_w = (span.len as f32 / cols_scale) * inner_w;
+            let bw = raw_w
+                .max(0.85)
+                .min((inner_x + inner_w - bx).max(0.5));
+            let rgba_val = (span.color << 8) | 0xcc;
+            window.paint_quad(gpui::fill(
+                gpui::Bounds::new(
+                    gpui::point(px(bx), px(y)),
+                    gpui::size(px(bw), px(MINIMAP_LINE_H)),
+                ),
+                gpui::rgba(rgba_val),
+            ));
         }
     }
 }
@@ -4332,6 +4370,28 @@ diff --git a/a.rs b/a.rs
         assert_eq!(mm[1].kind, 3); // modified (both old & new changed)
         assert_eq!(mm[2].kind, 1); // added
         assert!(!mm[2].spans.is_empty());
+
+        // Short file: fixed 2px pitch (1px line + 1px gap), no minimap scroll
+        let short = MinimapLayout::compute(25, 40.0, 0.0, 600.0);
+        assert_eq!(short.content_h, 50.0);
+        assert_eq!(short.scroll_y, 0.0);
+        assert_eq!(short.lens_top, 0.0);
+
+        // Large file: gradual proportional minimap scroll from 0 to (content_h - viewport_h)
+        let top_l = MinimapLayout::compute(1000, 40.0, 0.0, 600.0);
+        assert_eq!(top_l.content_h, 2000.0);
+        assert_eq!(top_l.scroll_y, 0.0);
+        assert_eq!(top_l.lens_top, 0.0);
+        assert_eq!(top_l.lens_h, 80.0);
+
+        let mid_l = MinimapLayout::compute(1000, 40.0, 480.0, 600.0);
+        assert!((mid_l.scroll_y - 700.0).abs() < 0.01);
+        assert!((mid_l.lens_top - 260.0).abs() < 0.01);
+
+        let bot_l = MinimapLayout::compute(1000, 40.0, 960.0, 600.0);
+        assert!((bot_l.scroll_y - 1400.0).abs() < 0.01);
+        assert!((bot_l.lens_top - 520.0).abs() < 0.01);
+        assert!((bot_l.editor_top_for_lens_y(bot_l.lens_top) - 960.0).abs() < 0.01);
     }
 }
 
