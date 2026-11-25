@@ -997,7 +997,7 @@ pub fn remote_branch_target(root: &str, tracking_name: &str) -> Result<(String, 
 
 pub fn is_valid_branch_name(name: &str) -> bool {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.starts_with('-') {
         return false;
     }
     run(".", &["check-ref-format", "--branch", trimmed]).is_ok_and(|name| name.trim_end() == trimmed)
@@ -1304,8 +1304,14 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
         "cherry-pick" => {
             guard_history_obstructions(root, revision, true, "Cherry-pick", false)?;
             let mut args = vec!["-c", "submodule.recurse=false", "cherry-pick"];
-            let flags = &options[..options.len() - 1];
-            args.extend_from_slice(flags.strip_suffix(&["--"]).unwrap_or(flags));
+            let mut flags = &options[..options.len() - 1];
+            while let Some(rest) = flags
+                .strip_suffix(&["--"])
+                .or_else(|| flags.strip_suffix(&["--end-of-options"]))
+            {
+                flags = rest;
+            }
+            args.extend_from_slice(flags);
             args.extend(["--", revision]);
             run(root, &args)
         }
@@ -1319,8 +1325,14 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
         "revert" => {
             guard_history_obstructions(root, revision, true, "Revert", false)?;
             let mut args = vec!["-c", "submodule.recurse=false", "revert"];
-            let flags = &options[..options.len() - 1];
-            args.extend_from_slice(flags.strip_suffix(&["--"]).unwrap_or(flags));
+            let mut flags = &options[..options.len() - 1];
+            while let Some(rest) = flags
+                .strip_suffix(&["--"])
+                .or_else(|| flags.strip_suffix(&["--end-of-options"]))
+            {
+                flags = rest;
+            }
+            args.extend_from_slice(flags);
             args.extend(["--", revision]);
             run(root, &args)
         }
@@ -3112,16 +3124,22 @@ pub fn commit_paths(root: &str, revision: &str, all: bool) -> Result<Vec<String>
             "--full-tree",
             "--name-only",
             "-z",
+            "--end-of-options",
             revision,
         ]
     } else {
         vec![
             "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
             "--format=",
             "--diff-merges=first-parent",
             "--name-only",
             "-z",
+            "--end-of-options",
             revision,
+            "--",
         ]
     };
     let (stdout, _) = git_bytes(root, &args)?;
@@ -3335,6 +3353,7 @@ pub fn commit_patch(root: &str, revision: &str) -> Result<Vec<u8>, String> {
             "--no-textconv",
             "--no-color",
             "--diff-merges=first-parent",
+            "--end-of-options",
             revision,
             "--",
         ],

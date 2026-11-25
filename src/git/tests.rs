@@ -1428,3 +1428,39 @@
         assert_eq!(parsed[2].summary, "Initial commit");
         assert_eq!(parsed[2].timestamp, 1_700_000_000);
     }
+
+    #[test]
+    fn history_action_cherry_pick_and_revert_accept_end_of_options_and_commit_paths_disambiguates_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Tester"]).unwrap();
+        run(root, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("main"), "same name as branch\n").unwrap();
+        run(root, &["add", "main"]).unwrap();
+        run(root, &["commit", "-m", "initial"]).unwrap();
+
+        // commit_paths must disambiguate a branch name that matches a working-tree filename.
+        let paths = commit_paths(root, "main", false).unwrap();
+        assert_eq!(paths, vec!["main".to_string()]);
+        let all_paths = commit_paths(root, "main", true).unwrap();
+        assert_eq!(all_paths, vec!["main".to_string()]);
+
+        std::fs::write(dir.path().join("feature.txt"), "hello\n").unwrap();
+        run(root, &["add", "feature.txt"]).unwrap();
+        run(root, &["commit", "-m", "add feature"]).unwrap();
+        let feature_sha = head_sha(root).unwrap();
+
+        // UI passes `--end-of-options` before the SHA; revert and cherry-pick must both succeed.
+        run_history_action(root, &["revert", "--no-edit", "--end-of-options", &feature_sha])
+            .expect("revert with --end-of-options should succeed");
+        assert!(!dir.path().join("feature.txt").exists());
+
+        run_history_action(root, &["cherry-pick", "--end-of-options", &feature_sha])
+            .expect("cherry-pick with --end-of-options should succeed");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("feature.txt")).unwrap(),
+            "hello\n"
+        );
+    }
