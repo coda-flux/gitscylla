@@ -3924,7 +3924,7 @@ impl App {
                             self.selected_stash = None;
                         }
                         let preserve_diff = was_wip_diff
-                            && matches!(
+                            && (matches!(
                                 label.as_str(),
                                 "Stage file"
                                     | "Unstage file"
@@ -3938,7 +3938,7 @@ impl App {
                                     | "Stage Hunk"
                                     | "Unstage Hunk"
                                     | "Discard Hunk"
-                            );
+                            ) || (label == "Refresh" && self.file_editor.is_some()));
                         let keep_current_diff = preserve_diff
                             && self.repo.files.iter().any(|f| {
                                 f.path == self.file
