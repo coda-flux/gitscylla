@@ -769,8 +769,8 @@ pub fn branch_upstream(root: &str, branch: &str) -> Option<(String, String)> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s != ".")?;
     let (merges, _) = git_bytes(root, &["config", "--null", "--get-all", &format!("branch.{branch}.merge")]).ok()?;
-    let merge = std::str::from_utf8(merges.split(|byte| *byte == 0).next()?).ok()?;
-    let remote_branch = merge.strip_prefix("refs/heads/")?.to_string();
+    let merge = std::str::from_utf8(merges.split(|byte| *byte == 0).next()?).ok()?.trim();
+    let remote_branch = merge.strip_prefix("refs/heads/").unwrap_or(merge).to_string();
     if remote_branch.is_empty() {
         None
     } else {
@@ -2915,7 +2915,7 @@ pub fn stash_paths_and_statuses(
     stash_ref: &str,
 ) -> Result<(Vec<String>, std::collections::HashMap<String, char>), String> {
     let (stdout, _) = git_bytes(root, &[
-        "stash", "show", "--no-color", "--no-ext-diff", "--no-textconv", "--include-untracked", "--name-status", "-z", stash_ref,
+        "stash", "show", "--no-color", "--no-ext-diff", "--no-textconv", "--include-untracked", "--name-status", "-z", "--end-of-options", stash_ref,
     ])?;
     let statuses = parse_name_status(&stdout);
     let mut paths: Vec<_> = statuses.keys().cloned().collect();
@@ -2939,13 +2939,13 @@ pub fn stash_file_diff(
     let base = format!("{stash_ref}^1");
     let mut args = vec!["--literal-pathspecs", "diff"];
     args.extend_from_slice(&options);
-    args.extend([&base, stash_ref, "--", path]);
+    args.extend(["--end-of-options", &base, stash_ref, "--", path]);
     let (mut diff, _) = git_output(root, &args)?;
     let untracked = format!("{stash_ref}^3");
-    if git_bytes(root, &["rev-parse", "--verify", "--quiet", &untracked]).is_ok() {
+    if git_bytes(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &untracked]).is_ok() {
         let mut args = vec!["--literal-pathspecs", "diff-tree", "--root", "--no-commit-id", "-r", "-p"];
         args.extend_from_slice(&options);
-        args.extend([&untracked, "--", path]);
+        args.extend(["--end-of-options", &untracked, "--", path]);
         diff.push_str(&git_output(root, &args)?.0);
     }
     Ok(diff)
@@ -3043,7 +3043,17 @@ pub fn commit_file_numstat(
     revision: &str,
 ) -> Result<std::collections::HashMap<String, (usize, usize)>, String> {
     let (stdout, _) = git_bytes(root, &[
-        "show", "--format=", "--diff-merges=first-parent", "--numstat", "-z", revision, "--",
+        "show",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--format=",
+        "--diff-merges=first-parent",
+        "--numstat",
+        "-z",
+        "--end-of-options",
+        revision,
+        "--",
     ])?;
     Ok(parse_numstat(&stdout))
 }
@@ -3053,7 +3063,21 @@ pub fn diff_file_numstat(
     base: &str,
     head: &str,
 ) -> Result<std::collections::HashMap<String, (usize, usize)>, String> {
-    let (stdout, _) = git_bytes(root, &["diff", "--numstat", "-z", base, head, "--"])?;
+    let (stdout, _) = git_bytes(
+        root,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-z",
+            "--end-of-options",
+            base,
+            head,
+            "--",
+        ],
+    )?;
     Ok(parse_numstat(&stdout))
 }
 

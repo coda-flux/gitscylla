@@ -1383,3 +1383,17 @@
         let log_unborn = run(root2, &["log", "--format=%s"]).unwrap();
         assert_eq!(log_unborn.lines().collect::<Vec<_>>(), vec!["Second y", "First x"]);
     }
+
+    #[test]
+    fn branch_upstream_accepts_short_merge_ref_without_refs_heads_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "branch.main.remote", "origin"]).unwrap();
+        run(root, &["config", "branch.main.merge", "main"]).unwrap();
+
+        assert_eq!(
+            branch_upstream(root, "main"),
+            Some(("origin".into(), "main".into()))
+        );
+    }
