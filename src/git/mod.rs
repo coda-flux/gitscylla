@@ -4693,5 +4693,29 @@ fn apply_patch(root: &str, patch: &str, cached: bool, reverse: bool) -> Result<(
 }
 
 
+/// Format an untracked (newly added) working-tree file as a standard unified diff
+/// so Split, Inline, and Hunks views display every line as an addition against `/dev/null`.
+pub fn format_untracked_file_diff(path: &str, text: &str) -> String {
+    let mut out = format!(
+        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+    );
+    if text.is_empty() {
+        return out;
+    }
+    let has_trailing_newline = text.ends_with('\n');
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let lines: Vec<&str> = body.split('\n').collect();
+    out.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+    for line in lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !has_trailing_newline {
+        out.push_str("\\ No newline at end of file\n");
+    }
+    out
+}
+
 #[cfg(test)]
 mod line_tests;

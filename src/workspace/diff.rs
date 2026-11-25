@@ -357,7 +357,7 @@ impl App {
                     app.whitespace_diff = app
                         .session
                         .ignore_whitespace
-                        .then(|| app.load_file_diff(true));
+                        .then(|| app.load_whitespace_diff());
                     app.save();
                 })
                 .on_hover(cx.listener(|app, hovered: &bool, _, cx| {

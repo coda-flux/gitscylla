@@ -1777,7 +1777,7 @@ impl Render for App {
         }
         if self.session.ignore_whitespace && !self.file.is_empty() && self.whitespace_diff.is_none()
         {
-            self.whitespace_diff = Some(self.load_file_diff(true));
+            self.whitespace_diff = Some(self.load_whitespace_diff());
         }
         let graph_key_id = self
             .repo
@@ -4011,6 +4011,36 @@ diff --git a/f.txt b/f.txt
         assert!(max_lanes >= 3);
         assert_eq!(rows[0].lane, 0);
         assert_eq!(rows[4].lane, 0);
+    }
+
+    #[test]
+    fn untracked_added_file_diff_shows_additions_only_on_new_side() {
+        let diff = git::format_untracked_file_diff("src/new.rs", "fn hi() {}\nlet x = 1;\n");
+        assert!(diff.contains("--- /dev/null"));
+        assert!(diff.contains("+++ b/src/new.rs"));
+        assert!(diff.contains("@@ -0,0 +1,2 @@"));
+
+        // Split view: left (original) must be empty, right (new) must show added lines
+        let (split_rows, split_hunks) = comparison_rows(&diff, DiffLayout::Split);
+        assert_eq!(split_rows.len(), 2);
+        assert_eq!(split_hunks, vec![0]);
+        assert!(split_rows[0].0.is_none());
+        assert_eq!(split_rows[0].1, Some((1, "fn hi() {}".into(), true)));
+        assert!(split_rows[1].0.is_none());
+        assert_eq!(split_rows[1].1, Some((2, "let x = 1;".into(), true)));
+
+        // Inline view: every line is an addition with no old-side line
+        let (inline_rows, _) = comparison_rows(&diff, DiffLayout::Inline);
+        assert_eq!(inline_rows.len(), 2);
+        assert!(inline_rows.iter().all(|(old, new)| old.is_none() && new.as_ref().is_some_and(|c| c.2)));
+
+        // Hunks view: hunk header + 2 added lines
+        let (hunk_rows, hunk_starts) = comparison_rows(&diff, DiffLayout::Hunks);
+        assert_eq!(hunk_starts, vec![0]);
+        assert_eq!(hunk_rows.len(), 3);
+        assert_eq!(hunk_rows[0], (None, None));
+        assert_eq!(hunk_rows[1], (None, Some((1, "fn hi() {}".into(), true))));
+        assert_eq!(hunk_rows[2], (None, Some((2, "let x = 1;".into(), true))));
     }
 }
 

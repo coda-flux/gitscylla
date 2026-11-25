@@ -4989,17 +4989,7 @@ impl App {
                     return;
                 }
                 Ok(_) => {
-                    let meta_len = std::fs::metadata(&full_path).ok().map(|m| m.len()).unwrap_or(0);
-                    if meta_len > 5 * 1024 * 1024 {
-                        diff = Err(format!(
-                            "File is too large to display ({}).",
-                            git::format_byte_size(meta_len)
-                        ));
-                    } else {
-                        diff = std::fs::read(&full_path)
-                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                            .map_err(|error| error.to_string());
-                    }
+                    diff = self.load_untracked_file_diff();
                 }
                 Err(error) => {
                     diff = Err(error);
@@ -5032,13 +5022,47 @@ impl App {
         self.whitespace_diff = self
             .session
             .ignore_whitespace
-            .then(|| self.load_file_diff(true));
+            .then(|| self.load_whitespace_diff());
         if unchanged {
             self.show_selected_file();
         }
     }
+    fn load_untracked_file_diff(&self) -> Result<String, String> {
+        let full_path = std::path::Path::new(&self.repo.root).join(&self.file);
+        let meta_len = std::fs::metadata(&full_path).ok().map(|m| m.len()).unwrap_or(0);
+        if meta_len > 5 * 1024 * 1024 {
+            return Err(format!(
+                "File is too large to display ({}).",
+                git::format_byte_size(meta_len)
+            ));
+        }
+        std::fs::read(&full_path)
+            .map(|bytes| {
+                let text = String::from_utf8_lossy(&bytes);
+                git::format_untracked_file_diff(&self.file, &text)
+            })
+            .map_err(|error| error.to_string())
+    }
+    pub(crate) fn load_whitespace_diff(&self) -> Result<String, String> {
+        let res = self.load_file_diff(true);
+        if self.active_file_revision().is_none()
+            && !self.staged_diff
+            && res.as_ref().is_ok_and(String::is_empty)
+            && !self.diff.is_empty()
+        {
+            return self.load_untracked_file_diff();
+        }
+        res
+    }
     fn current_action_diff(&self) -> Result<String, String> {
-        let current = self.load_file_diff(false)?;
+        let mut current = self.load_file_diff(false)?;
+        if self.active_file_revision().is_none()
+            && !self.staged_diff
+            && current.is_empty()
+            && !self.diff.is_empty()
+        {
+            current = self.load_untracked_file_diff()?;
+        }
         if current != self.diff {
             return Err("The diff changed. Reopen the file and try again.".into());
         }

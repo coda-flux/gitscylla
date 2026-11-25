@@ -1262,3 +1262,32 @@
         assert_eq!(summary.branch, "main");
         assert!(summary.wip_count >= 1);
     }
+
+    #[test]
+    fn untracked_file_diff_supports_staging_and_no_trailing_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("init.txt"), "base\n").unwrap();
+        run(root, &["add", "init.txt"]).unwrap();
+        run(root, &["commit", "-m", "init"]).unwrap();
+
+        // Untracked file without trailing newline
+        let content = "alpha\nbeta";
+        std::fs::write(dir.path().join("added.txt"), content).unwrap();
+        let diff = format_untracked_file_diff("added.txt", content);
+        assert!(diff.contains("\\ No newline at end of file"));
+
+        // Applying hunk 0 to the index stages the newly added file cleanly
+        apply_hunk(root, &diff, 0, false).unwrap();
+        let staged = run(root, &["show", ":added.txt"]).unwrap();
+        assert_eq!(staged, "alpha\nbeta");
+
+        // Empty untracked file produces valid headers with no hunk
+        let empty = format_untracked_file_diff("empty.txt", "");
+        assert!(empty.contains("--- /dev/null"));
+        assert!(!empty.contains("@@"));
+    }
