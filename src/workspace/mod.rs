@@ -1522,10 +1522,8 @@ impl App {
                 } else if let Some(t) = dialog.extra.strip_prefix("refs/tags/") {
                     format!("Starting from tag {t}")
                 } else {
-                    format!(
-                        "Starting from commit {}",
-                        &dialog.extra[..dialog.extra.len().min(7)]
-                    )
+                    let short: String = dialog.extra.chars().take(7).collect();
+                    format!("Starting from commit {short}")
                 };
                 col.child(label(target_label, MUTED).text_size(crate::tpx(12.)))
             })
@@ -1776,19 +1774,19 @@ impl App {
                             ),
                             "Drop commit" => format!(
                                 "Drop commit {} from the current branch history? This rewrites commits after it.",
-                                &dialog.value[..dialog.value.len().min(7)]
+                                dialog.value.chars().take(7).collect::<String>()
                             ),
                             "Reset Soft" => format!(
                                 "Reset current branch to {} (soft)? All changes stay staged.",
-                                &dialog.value[..dialog.value.len().min(7)]
+                                dialog.value.chars().take(7).collect::<String>()
                             ),
                             "Reset Mixed" => format!(
                                 "Reset current branch to {} (mixed)? Changes remain in your working directory.",
-                                &dialog.value[..dialog.value.len().min(7)]
+                                dialog.value.chars().take(7).collect::<String>()
                             ),
                             "Reset Hard" => format!(
                                 "Hard reset current branch to {}? All uncommitted changes will be permanently discarded.",
-                                &dialog.value[..dialog.value.len().min(7)]
+                                dialog.value.chars().take(7).collect::<String>()
                             ),
                             "Discard file changes" if dialog.extra == "untracked" => format!(
                                 "Permanently delete {}?",
@@ -1813,7 +1811,7 @@ impl App {
                             "Restore file version" => format!(
                                 "Replace the staged and working copies of {} with the version from commit {}?",
                                 dialog.value,
-                                &dialog.extra[..dialog.extra.len().min(7)]
+                                dialog.extra.chars().take(7).collect::<String>()
                             ),
                             _ => dialog.value.clone(),
                         })),
