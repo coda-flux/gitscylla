@@ -950,12 +950,14 @@ fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String
     let mut child = Command::new("curl")
         .args([
             "-sS",
+            "-g",
             "--max-time",
             &DEFAULT_TIMEOUT_SECS.to_string(),
             "--write-out",
             "\n%{http_code}",
             "-K",
             "-",
+            "--",
             url,
         ])
         .stdin(Stdio::piped())
