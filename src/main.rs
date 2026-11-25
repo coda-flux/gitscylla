@@ -5748,13 +5748,20 @@ impl App {
         let replacement = editor.replace_query.clone();
         let mut new_text = String::with_capacity(editor.text.len());
         let mut last = 0usize;
+        let mut replaced = 0usize;
         for r in &editor.find_matches {
-            if r.start < last || r.end > editor.text.len() {
+            if r.start < last
+                || r.start > r.end
+                || r.end > editor.text.len()
+                || !editor.text.is_char_boundary(r.start)
+                || !editor.text.is_char_boundary(r.end)
+            {
                 continue;
             }
             new_text.push_str(&editor.text[last..r.start]);
             new_text.push_str(&replacement);
             last = r.end;
+            replaced += 1;
         }
         new_text.push_str(&editor.text[last..]);
         editor.text = new_text;
@@ -5770,8 +5777,8 @@ impl App {
         }
         self.editor_reveal_cursor.set(true);
         let msg = format!(
-            "Replaced {count} occurrence{}",
-            if count == 1 { "" } else { "s" }
+            "Replaced {replaced} occurrence{}",
+            if replaced == 1 { "" } else { "s" }
         );
         self.notice = msg.clone();
         self.error = false;
