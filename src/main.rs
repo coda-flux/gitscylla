@@ -1179,6 +1179,8 @@ struct Dialog {
 }
 #[derive(Clone, Debug)]
 pub(crate) struct AiComposeState {
+    pub(crate) repo_root: String,
+    pub(crate) expected_head: Option<String>,
     pub(crate) title: String,
     pub(crate) subtitle: String,
     pub(crate) commits: Vec<ai::ComposedCommit>,
@@ -6531,11 +6533,20 @@ impl App {
             self.error = true;
             return;
         }
-        let mut diff = git::run(
-            &self.repo.root,
-            &["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color"],
-        )
-        .unwrap_or_default();
+        let expected_head = git::head_sha(&self.repo.root);
+        let mut diff = if expected_head.is_some() {
+            git::run(
+                &self.repo.root,
+                &["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color"],
+            )
+            .unwrap_or_default()
+        } else {
+            git::run(
+                &self.repo.root,
+                &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"],
+            )
+            .unwrap_or_default()
+        };
         // Append untracked file diffs so AI can include newly added files in its plan.
         for f in &self.repo.files {
             if f.work == '?' && !f.path.ends_with('/') {
@@ -6566,6 +6577,7 @@ impl App {
             cfg.effective_max_prompt_chars(),
         );
         let valid_files = files.clone();
+        let compose_root = self.repo.root.clone();
         self.spawn_ai_with_status(
             "Composing commits with AI…",
             move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
@@ -6587,6 +6599,8 @@ impl App {
                             None,
                         );
                         app.ai_compose = Some(AiComposeState {
+                            repo_root: compose_root,
+                            expected_head,
                             title: "Compose Commits with AI".into(),
                             subtitle: format!(
                                 "AI grouped your uncommitted changes into {count} logical commit(s). Review and apply below."
@@ -6631,10 +6645,13 @@ impl App {
         };
         let sha = commit.id.clone();
         let short: String = sha.chars().take(7).collect();
-        let has_parent = !commit.parents.is_empty();
+        let single_parent = commit.parents.len() == 1;
+        let is_merge = commit.parents.len() > 1;
         let is_head = index == 0;
         let working_tree_clean = self.repo.files.is_empty();
-        let can_apply = is_head && has_parent && working_tree_clean;
+        let can_apply = is_head && single_parent && working_tree_clean;
+        let expected_head = git::head_sha(&self.repo.root);
+        let compose_root = self.repo.root.clone();
         let original_message = if commit.body.trim().is_empty() {
             commit.subject.clone()
         } else {
@@ -6700,6 +6717,10 @@ impl App {
                             format!(
                                 "AI proposed splitting HEAD ({short}) into {count} commit(s). Commit or stash working-tree changes to apply automatically."
                             )
+                        } else if is_merge {
+                            format!(
+                                "AI proposed splitting merge commit {short} into {count} commit(s). Merge commits cannot be recomposed automatically."
+                            )
                         } else {
                             format!(
                                 "AI proposed splitting root commit {short} into {count} commit(s)."
@@ -6710,6 +6731,8 @@ impl App {
                             None,
                         );
                         app.ai_compose = Some(AiComposeState {
+                            repo_root: compose_root,
+                            expected_head,
                             title: format!("Recompose Commit · {short}"),
                             subtitle,
                             commits: plan,
@@ -6741,6 +6764,16 @@ impl App {
             return;
         };
         if !state.can_apply {
+            return;
+        }
+        if state.repo_root != self.repo.root {
+            self.notice = "Repository changed since this AI commit plan was generated.".into();
+            self.error = true;
+            return;
+        }
+        if git::head_sha(&self.repo.root) != state.expected_head {
+            self.notice = "HEAD changed since this AI commit plan was generated. Re-run Compose/Recompose.".into();
+            self.error = true;
             return;
         }
         let groups: Vec<(String, String, Vec<String>)> = state

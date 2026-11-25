@@ -1692,6 +1692,7 @@ impl App {
                             |app| {
                                 app.session.preferences.syntax_highlighting =
                                     !app.session.preferences.syntax_highlighting;
+                                app.comparison_data = None;
                                 app.save();
                             },
                         )),
@@ -1737,6 +1738,7 @@ impl App {
                                 outlined(
                                     simple(("pref-tab-sz", idx), format!("{sz} spaces"), cx, move |app| {
                                         app.session.preferences.tab_size = sz;
+                                        app.comparison_data = None;
                                         app.save();
                                     }),
                                     prefs.tab_size == sz,

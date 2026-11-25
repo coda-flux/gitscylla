@@ -23,7 +23,7 @@
         ];
         let mut non_utf8_changes = 0;
         let mut non_utf8_conflicts = 0;
-        let unmerged = b"100644 deadbeef 1\thidden_conflict.txt\0100644 deadbeef 2\thidden_conflict.txt\0100644 deadbeef 3\tomitted_conflict.txt\0100644 deadbeef 1\t\xff\0100644 deadbeef 2\t\xff\0";
+        let unmerged = b"100644 deadbeef 1\thidden_conflict.txt\x00100644 deadbeef 2\thidden_conflict.txt\x00100644 deadbeef 3\tomitted_conflict.txt\x00100644 deadbeef 1\t\xff\x00100644 deadbeef 2\t\xff\0";
         merge_unmerged_index_entries(unmerged, &mut files, &mut non_utf8_changes, &mut non_utf8_conflicts);
         assert_eq!((non_utf8_changes, non_utf8_conflicts), (1, 1));
         assert_eq!(
@@ -1340,4 +1340,46 @@
         let log2 = run(root, &["log", "--format=%s", "-n", "3"]).unwrap();
         let subjects2: Vec<&str> = log2.lines().collect();
         assert_eq!(subjects2, vec!["Split b2", "Split a2", "Add b"]);
+
+        // 3. Recompose must reject merge commits instead of dropping the second parent
+        run(root, &["checkout", "-b", "side"]).unwrap();
+        std::fs::write(dir.path().join("side.txt"), "s\n").unwrap();
+        run(root, &["add", "side.txt"]).unwrap();
+        run(root, &["commit", "-m", "side"]).unwrap();
+        run(root, &["switch", "main"]).unwrap();
+        std::fs::write(dir.path().join("main2.txt"), "m\n").unwrap();
+        run(root, &["add", "main2.txt"]).unwrap();
+        run(root, &["commit", "-m", "main2"]).unwrap();
+        run(root, &["merge", "--no-ff", "-m", "merge side", "side"]).unwrap();
+        let merge_head = head_sha(root).unwrap();
+        let err = apply_composed_commits(
+            root,
+            &[("Bad split".into(), String::new(), vec!["side.txt".into()])],
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("merge commit"));
+        assert_eq!(head_sha(root).as_deref(), Some(merge_head.as_str()));
+
+        // 4. Compose works cleanly on an unborn branch with pre-staged files
+        let dir2 = tempfile::tempdir().unwrap();
+        let root2 = dir2.path().to_str().unwrap();
+        run(root2, &["init", "-b", "main"]).unwrap();
+        run(root2, &["config", "user.name", "Test"]).unwrap();
+        run(root2, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(dir2.path().join("x.txt"), "x\n").unwrap();
+        std::fs::write(dir2.path().join("y.txt"), "y\n").unwrap();
+        run(root2, &["add", "x.txt", "y.txt"]).unwrap();
+        let n = apply_composed_commits(
+            root2,
+            &[
+                ("First x".into(), String::new(), vec!["x.txt".into()]),
+                ("Second y".into(), String::new(), vec!["y.txt".into()]),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(n, 2);
+        let log_unborn = run(root2, &["log", "--format=%s"]).unwrap();
+        assert_eq!(log_unborn.lines().collect::<Vec<_>>(), vec!["Second y", "First x"]);
     }

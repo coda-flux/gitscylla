@@ -4718,8 +4718,9 @@ pub fn format_untracked_file_diff(path: &str, text: &str) -> String {
 }
 
 /// Apply a sequence of AI-composed commits by staging each group's exact files and committing.
-/// When `recompose_head` is true, first verifies the working tree is clean and resets `HEAD`
-/// back to `HEAD~1` (mixed) so the old commit's changes are split across the new commits.
+/// When `recompose_head` is true, first verifies the working tree is clean, HEAD is a single-parent
+/// (non-merge) commit, and resets `HEAD` back to `HEAD~1` (mixed) so the old commit's changes are
+/// split across the new commits. If no commits succeed after resetting, restores the original HEAD.
 pub fn apply_composed_commits(
     root: &str,
     commits: &[(String, String, Vec<String>)],
@@ -4729,6 +4730,7 @@ pub fn apply_composed_commits(
         return Err("No commits to apply.".into());
     }
     guard_history_operation(root)?;
+    let orig_head = head_sha(root);
     if recompose_head {
         let status = run(root, &["status", "--porcelain"])?;
         if !status.trim().is_empty() {
@@ -4736,12 +4738,22 @@ pub fn apply_composed_commits(
                 "Clean or stash your uncommitted changes before recomposing HEAD.".into(),
             );
         }
-        run(root, &["rev-parse", "--verify", "HEAD~1"])
-            .map_err(|_| "Cannot recompose the initial root commit.".to_string())?;
+        let parents_line = run(root, &["rev-list", "--parents", "-n", "1", "HEAD"])
+            .map_err(|_| "Cannot inspect HEAD parents before recomposing.".to_string())?;
+        let parent_count = parents_line.split_whitespace().count().saturating_sub(1);
+        if parent_count == 0 {
+            return Err("Cannot recompose the initial root commit.".into());
+        }
+        if parent_count > 1 {
+            return Err("Cannot automatically recompose a merge commit.".into());
+        }
         run(root, &["reset", "--mixed", "HEAD~1"])?;
-    } else {
+    } else if orig_head.is_some() {
         // Clear any pre-staged index entries so only each group's files enter its commit.
-        let _ = run(root, &["reset", "HEAD", "--"]);
+        run(root, &["reset", "HEAD", "--"])?;
+    } else {
+        // Unborn branch (no HEAD yet): clear index entries without requiring HEAD.
+        run(root, &["read-tree", "--empty"])?;
     }
     let mut created = 0usize;
     for (summary, body, files) in commits {
@@ -4751,7 +4763,14 @@ pub fn apply_composed_commits(
         }
         let mut add_args = vec!["--literal-pathspecs", "add", "-A", "--"];
         add_args.extend(files.iter().map(String::as_str));
-        run(root, &add_args)?;
+        if let Err(err) = run(root, &add_args) {
+            if recompose_head && created == 0 {
+                if let Some(ref sha) = orig_head {
+                    let _ = run(root, &["reset", "--hard", sha]);
+                }
+            }
+            return Err(err);
+        }
 
         let staged = run(root, &["diff", "--cached", "--name-only"])?;
         if staged.trim().is_empty() {
@@ -4762,10 +4781,22 @@ pub fn apply_composed_commits(
         if !body_trimmed.is_empty() {
             commit_args.extend(["-m", body_trimmed]);
         }
-        run(root, &commit_args)?;
+        if let Err(err) = run(root, &commit_args) {
+            if recompose_head && created == 0 {
+                if let Some(ref sha) = orig_head {
+                    let _ = run(root, &["reset", "--hard", sha]);
+                }
+            }
+            return Err(err);
+        }
         created += 1;
     }
     if created == 0 {
+        if recompose_head {
+            if let Some(ref sha) = orig_head {
+                let _ = run(root, &["reset", "--hard", sha]);
+            }
+        }
         return Err("No changes were staged for the selected commit groups.".into());
     }
     Ok(created)
