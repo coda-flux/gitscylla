@@ -1712,6 +1712,9 @@ impl App {
                         if let Some(editor) = self.file_editor.as_mut() {
                             if let Some((next_text, next_cur)) = editor.redo_stack.pop() {
                                 editor.undo_stack.push((editor.text.clone(), self.cursor));
+                                if editor.undo_stack.len() > 200 {
+                                    editor.undo_stack.remove(0);
+                                }
                                 editor.text = next_text;
                                 editor.dirty = editor.text != editor.original;
                                 editor.preferred_col = None;
@@ -1754,10 +1757,14 @@ impl App {
                         if field == Field::FileEditor {
                             if let Some(editor) = self.file_editor.as_mut() {
                                 editor.undo_stack.push((before_snapshot, cursor));
+                                if editor.undo_stack.len() > 200 {
+                                    editor.undo_stack.remove(0);
+                                }
                                 editor.redo_stack.clear();
                                 editor.dirty = editor.text != editor.original;
                                 editor.preferred_col = None;
                                 editor.refresh_highlights();
+                                editor.recompute_matches(self.cursor);
                             }
                         }
                     }
@@ -1795,7 +1802,7 @@ impl App {
                 };
                 if command {
                     match key.key.as_str() {
-                        "a" => {
+                        "a" | "A" => {
                             self.selection_anchor = 0;
                             self.cursor = value.len();
                         }
@@ -1854,21 +1861,21 @@ impl App {
                             }
                             insertion = Some(String::new());
                         }
-                        "c" | "x" if !selection.is_empty() => {
+                        "c" | "C" | "x" | "X" if !selection.is_empty() => {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 value[selection.clone()].to_owned(),
                             ));
-                            if key.key == "x" {
+                            if matches!(key.key.as_str(), "x" | "X") {
                                 insertion = Some(String::new());
                             }
                         }
-                        "v" => {
+                        "v" | "V" => {
                             insertion =
                                 cx.read_from_clipboard()
                                     .and_then(|clip| clip.text())
                                     .map(|text| {
                                         if multiline {
-                                            text
+                                            text.replace("\r\n", "\n").replace('\r', "\n")
                                         } else {
                                             text.replace(['\r', '\n'], " ")
                                         }
