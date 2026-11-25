@@ -34,6 +34,11 @@ impl App {
             Field::Extra => self.dialog.as_ref().map(|d| d.extra.as_str()),
             Field::Merge => self.merge.as_ref().map(|edit| edit.text.as_str()),
             Field::FileEditor => self.file_editor.as_ref().map(|edit| edit.text.as_str()),
+            Field::EditorFind => self.file_editor.as_ref().map(|edit| edit.find_query.as_str()),
+            Field::EditorReplace => self
+                .file_editor
+                .as_ref()
+                .map(|edit| edit.replace_query.as_str()),
             Field::BranchSearch => Some(self.branch_search.as_str()),
             Field::CommitSearch => Some(self.commit_search.as_str()),
             Field::DiffSearch => Some(self.diff_search.as_str()),
@@ -243,7 +248,9 @@ impl App {
                                     }
                                     if off != old_off {
                                         handle.set_offset(off);
-                                        window.refresh();
+                                        window.on_next_frame(|window, _| {
+                                            window.refresh();
+                                        });
                                     }
                                 }
                             }
@@ -342,6 +349,97 @@ impl App {
         )
     }
 
+    pub(super) fn scroll_editor_to_cursor(&self) {
+        let Some(editor) = self.file_editor.as_ref() else {
+            return;
+        };
+        let raw_len = editor.text.len();
+        let target_idx = if self.editing == Some(Field::FileEditor) {
+            editor.text.floor_char_boundary(self.cursor.min(raw_len))
+        } else if let Some(cm) = editor
+            .find_current
+            .and_then(|i| editor.find_matches.get(i))
+        {
+            editor.text.floor_char_boundary(cm.start.min(raw_len))
+        } else {
+            editor.text.floor_char_boundary(self.cursor.min(raw_len))
+        };
+        let layout_opt = self
+            .active_text_layout
+            .borrow()
+            .as_ref()
+            .filter(|(f, _)| *f == Field::FileEditor)
+            .map(|(_, l)| l.clone());
+        let Some(layout) = layout_opt else {
+            return;
+        };
+        let bounds = layout.bounds();
+        if bounds.size.height <= px(0.) && raw_len > 0 {
+            return;
+        }
+        let line_h = layout.line_height().max(px(14.));
+        let target_line_idx = editor.text[..target_idx]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let caret_pos = if raw_len == 0 {
+            bounds.origin
+        } else {
+            layout.position_for_index(target_idx).unwrap_or_else(|| {
+                gpui::point(
+                    bounds.origin.x,
+                    bounds.origin.y + line_h * (target_line_idx as f32),
+                )
+            })
+        };
+        let caret_top = caret_pos.y + px(1.);
+        let caret_bottom = caret_top + (line_h - px(2.)).max(px(12.));
+        let caret_left = caret_pos.x;
+        let caret_right = caret_left + px(2.);
+
+        let vp_v = self.editor_vscroll.bounds();
+        if vp_v.size.height > px(0.) {
+            let old_off = self.editor_vscroll.offset();
+            let max_y = self
+                .editor_vscroll
+                .max_offset()
+                .height
+                .max((bounds.size.height + px(48.) - vp_v.size.height).max(px(0.)));
+            let mut off = old_off;
+            let pad = (line_h * 2.0).max(px(32.));
+            if caret_bottom > vp_v.bottom() - pad {
+                off.y -= caret_bottom - (vp_v.bottom() - pad);
+            } else if caret_top < vp_v.top() + pad {
+                off.y += (vp_v.top() + pad) - caret_top;
+            }
+            off.y = off.y.clamp(-max_y, px(0.));
+            if (off.y - old_off.y).abs() > px(0.5) {
+                self.editor_vscroll.set_offset(off);
+            }
+        }
+
+        let vp_h = self.editor_hscroll.bounds();
+        if vp_h.size.width > px(0.) {
+            let old_off = self.editor_hscroll.offset();
+            let max_x = self
+                .editor_hscroll
+                .max_offset()
+                .width
+                .max((bounds.size.width + px(48.) - vp_h.size.width).max(px(0.)));
+            let mut off = old_off;
+            let pad = px(48.);
+            if caret_right > vp_h.right() - pad {
+                off.x -= caret_right - (vp_h.right() - pad);
+            } else if caret_left < vp_h.left() + pad {
+                off.x += (vp_h.left() + pad) - caret_left;
+            }
+            off.x = off.x.clamp(-max_x, px(0.));
+            if (off.x - old_off.x).abs() > px(0.5) {
+                self.editor_hscroll.set_offset(off);
+            }
+        }
+    }
+
     pub(crate) fn code_editor_input(
         &self,
         field: Field,
@@ -349,8 +447,11 @@ impl App {
         placeholder: &'static str,
         raw_value: &str,
         cached_highlights: Option<&[(std::ops::Range<usize>, u32)]>,
+        find_matches: &[std::ops::Range<usize>],
+        current_match: Option<std::ops::Range<usize>>,
         vscroll: Option<ScrollHandle>,
         hscroll: Option<ScrollHandle>,
+        reveal_flag: std::rc::Rc<std::cell::Cell<bool>>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let active = self.editing == Some(field);
@@ -381,7 +482,12 @@ impl App {
             &computed_highlights
         };
 
-        let merged = syntax::merge_syntax_and_selection(syntax_spans, sel_range);
+        let merged = syntax::merge_editor_highlights(
+            syntax_spans,
+            find_matches,
+            current_match.clone(),
+            sel_range,
+        );
         let mut styled = gpui::StyledText::new(display_text);
         if !merged.is_empty() {
             styled = styled.with_highlights(merged);
@@ -391,10 +497,22 @@ impl App {
             *self.active_text_layout.borrow_mut() = Some((field, text_layout.clone()));
         }
 
+        let target_idx = if active {
+            raw_cursor
+        } else if let Some(ref cm) = current_match {
+            raw_value.floor_char_boundary(cm.start.min(raw_len))
+        } else {
+            raw_cursor
+        };
+        let target_line_idx = raw_value[..target_idx]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let should_paint_overlay = active || reveal_flag.get();
         let caret_layout = text_layout.clone();
-        let reveal_flag = self.reveal_cursor.clone();
         let raw_snapshot = raw_value.to_string();
         let click_layout = text_layout.clone();
+        let click_reveal = reveal_flag.clone();
 
         div()
             .id(("code-editor-surface", field as usize))
@@ -407,7 +525,7 @@ impl App {
             .whitespace_nowrap()
             .text_color(rgb(if is_placeholder { MUTED } else { TEXT }))
             .child(styled)
-            .when(active, |d| {
+            .when(should_paint_overlay, |d| {
                 d.child(
                     gpui::canvas(
                         |_, _, _| {},
@@ -421,61 +539,89 @@ impl App {
                                 bounds.origin
                             } else {
                                 caret_layout
-                                    .position_for_index(raw_cursor)
-                                    .unwrap_or(bounds.origin)
+                                    .position_for_index(target_idx)
+                                    .unwrap_or_else(|| {
+                                        gpui::point(
+                                            bounds.origin.x,
+                                            bounds.origin.y + line_h * (target_line_idx as f32),
+                                        )
+                                    })
                             };
-                            // Subtle active-line highlight band
-                            let line_band = gpui::Bounds::new(
-                                gpui::point(bounds.origin.x - px(8.), caret_pos.y),
-                                gpui::size((bounds.size.width + px(16.)).max(px(2000.)), line_h),
-                            );
-                            window.paint_quad(gpui::fill(line_band, gpui::rgba(0x28324448)));
+                            if active {
+                                // Subtle active-line highlight band
+                                let line_band = gpui::Bounds::new(
+                                    gpui::point(bounds.origin.x - px(8.), caret_pos.y),
+                                    gpui::size(
+                                        (bounds.size.width + px(16.)).max(px(2000.)),
+                                        line_h,
+                                    ),
+                                );
+                                window.paint_quad(gpui::fill(line_band, gpui::rgba(0x28324448)));
+                            }
 
                             let caret = gpui::Bounds::new(
                                 gpui::point(caret_pos.x, caret_pos.y + px(1.)),
                                 gpui::size(px(1.8), (line_h - px(2.)).max(px(12.))),
                             );
-                            if reveal_flag.replace(false) {
+                            if reveal_flag.get() {
                                 let mut scrolled = false;
+                                let mut measured = false;
                                 if let Some(ref vh) = vscroll {
                                     let vp = vh.bounds();
-                                    let old_off = vh.offset();
-                                    let max = vh.max_offset();
-                                    let mut off = old_off;
-                                    let pad = px(28.);
-                                    if caret.bottom() > vp.bottom() - pad {
-                                        off.y -= caret.bottom() - (vp.bottom() - pad);
-                                    } else if caret.top() < vp.top() + pad {
-                                        off.y += (vp.top() + pad) - caret.top();
-                                    }
-                                    off.y = off.y.clamp(-max.height, px(0.));
-                                    if off != old_off {
-                                        vh.set_offset(off);
-                                        scrolled = true;
+                                    if vp.size.height > px(0.) {
+                                        measured = true;
+                                        let old_off = vh.offset();
+                                        let max_y = vh
+                                            .max_offset()
+                                            .height
+                                            .max((bounds.size.height + px(48.) - vp.size.height).max(px(0.)));
+                                        let mut off = old_off;
+                                        let pad = (line_h * 2.0).max(px(32.));
+                                        if caret.bottom() > vp.bottom() - pad {
+                                            off.y -= caret.bottom() - (vp.bottom() - pad);
+                                        } else if caret.top() < vp.top() + pad {
+                                            off.y += (vp.top() + pad) - caret.top();
+                                        }
+                                        off.y = off.y.clamp(-max_y, px(0.));
+                                        if (off.y - old_off.y).abs() > px(0.5) {
+                                            vh.set_offset(off);
+                                            scrolled = true;
+                                        }
                                     }
                                 }
                                 if let Some(ref hh) = hscroll {
                                     let vp = hh.bounds();
-                                    let old_off = hh.offset();
-                                    let max = hh.max_offset();
-                                    let mut off = old_off;
-                                    let pad = px(32.);
-                                    if caret.right() > vp.right() - pad {
-                                        off.x -= caret.right() - (vp.right() - pad);
-                                    } else if caret.left() < vp.left() + pad {
-                                        off.x += (vp.left() + pad) - caret.left();
+                                    if vp.size.width > px(0.) {
+                                        measured = true;
+                                        let old_off = hh.offset();
+                                        let max_x = hh
+                                            .max_offset()
+                                            .width
+                                            .max((bounds.size.width + px(48.) - vp.size.width).max(px(0.)));
+                                        let mut off = old_off;
+                                        let pad = px(48.);
+                                        if caret.right() > vp.right() - pad {
+                                            off.x -= caret.right() - (vp.right() - pad);
+                                        } else if caret.left() < vp.left() + pad {
+                                            off.x += (vp.left() + pad) - caret.left();
+                                        }
+                                        off.x = off.x.clamp(-max_x, px(0.));
+                                        if (off.x - old_off.x).abs() > px(0.5) {
+                                            hh.set_offset(off);
+                                            scrolled = true;
+                                        }
                                     }
-                                    off.x = off.x.clamp(-max.width, px(0.));
-                                    if off != old_off {
-                                        hh.set_offset(off);
-                                        scrolled = true;
-                                    }
+                                }
+                                if measured || (vscroll.is_none() && hscroll.is_none()) {
+                                    reveal_flag.set(false);
                                 }
                                 if scrolled {
-                                    window.refresh();
+                                    window.on_next_frame(|window, _| {
+                                        window.refresh();
+                                    });
                                 }
                             }
-                            if !selected {
+                            if active && !selected {
                                 window.paint_quad(gpui::fill(caret, rgb(0x88b4ff)));
                             }
                         },
@@ -518,7 +664,7 @@ impl App {
                         app.selection_anchor = idx;
                         app.dragging_text = Some((field, click_layout.clone(), false));
                     }
-                    app.reveal_cursor.set(true);
+                    click_reveal.set(true);
                     if !app.modal_focus.is_focused(window) {
                         app.focus.focus(window);
                     }
@@ -653,6 +799,14 @@ impl App {
         }
 
         // 3. In-app search bars (diff search / commit search).
+        if self
+            .file_editor
+            .as_ref()
+            .is_some_and(|ed| ed.find_open)
+        {
+            self.close_editor_find();
+            return true;
+        }
         if self.diff_search_open {
             self.diff_search_open = false;
             self.diff_search.clear();
@@ -962,6 +1116,15 @@ impl App {
                 "\\" if self.editing.is_none() => {
                     self.sidebar_collapsed = !self.sidebar_collapsed;
                 }
+                "f" | "F" if key.modifiers.alt && self.file_editor.is_some() => {
+                    self.open_editor_find(true);
+                }
+                "h" | "H" if self.file_editor.is_some() => {
+                    self.open_editor_find(true);
+                }
+                "g" | "G" if self.file_editor.is_some() => {
+                    self.jump_editor_match(!key.modifiers.shift);
+                }
                 "f" | "F" if key.modifiers.alt => {
                     self.sidebar_collapsed = false;
                     self.editing = Some(Field::Filter);
@@ -972,7 +1135,9 @@ impl App {
                     self.open_grep();
                 }
                 "f" | "F" => {
-                    if !self.file.is_empty() {
+                    if self.file_editor.is_some() {
+                        self.open_editor_find(false);
+                    } else if !self.file.is_empty() {
                         self.diff_search_open = true;
                         self.editing = Some(Field::DiffSearch);
                         self.cursor = self.diff_search.len();
@@ -1297,6 +1462,11 @@ impl App {
                 Field::Extra => self.dialog.as_mut().map(|dialog| &mut dialog.extra),
                 Field::Merge => self.merge.as_mut().map(|edit| &mut edit.text),
                 Field::FileEditor => self.file_editor.as_mut().map(|edit| &mut edit.text),
+                Field::EditorFind => self.file_editor.as_mut().map(|edit| &mut edit.find_query),
+                Field::EditorReplace => self
+                    .file_editor
+                    .as_mut()
+                    .map(|edit| &mut edit.replace_query),
                 Field::BranchSearch => Some(&mut self.branch_search),
                 Field::CommitSearch => Some(&mut self.commit_search),
                 Field::DiffSearch => Some(&mut self.diff_search),
@@ -1376,6 +1546,26 @@ impl App {
                     s.len()
                 };
                 if !command && key.key == "tab" {
+                    if field == Field::EditorFind && !key.modifiers.shift {
+                        if let Some(editor) = self.file_editor.as_mut() {
+                            editor.replace_open = true;
+                            let rlen = editor.replace_query.len();
+                            self.editing = Some(Field::EditorReplace);
+                            self.selection_anchor = 0;
+                            self.cursor = rlen;
+                        }
+                        cx.notify();
+                        return;
+                    } else if field == Field::EditorReplace && key.modifiers.shift {
+                        if let Some(editor) = self.file_editor.as_ref() {
+                            let flen = editor.find_query.len();
+                            self.editing = Some(Field::EditorFind);
+                            self.selection_anchor = 0;
+                            self.cursor = flen;
+                        }
+                        cx.notify();
+                        return;
+                    }
                     if field == Field::Summary && !key.modifiers.shift {
                         self.editing = Some(Field::Description);
                         self.cursor = self.description.len();
@@ -1391,6 +1581,16 @@ impl App {
                         cx.notify();
                         return;
                     }
+                }
+                if !command && key.key == "enter" && field == Field::EditorFind {
+                    self.jump_editor_match(!key.modifiers.shift);
+                    cx.notify();
+                    return;
+                }
+                if !command && key.key == "enter" && field == Field::EditorReplace {
+                    self.replace_current_editor_match();
+                    cx.notify();
+                    return;
                 }
                 if !command && key.key == "enter" && field == Field::AiTimeout {
                     let parsed = self
@@ -1432,6 +1632,7 @@ impl App {
                                     self.cursor = next_cur.min(editor.text.len());
                                     self.selection_anchor = self.cursor;
                                     self.reveal_cursor.set(true);
+                                    self.editor_reveal_cursor.set(true);
                                 }
                             } else if let Some((prev_text, prev_cur)) = editor.undo_stack.pop() {
                                 editor.redo_stack.push((editor.text.clone(), self.cursor));
@@ -1442,6 +1643,7 @@ impl App {
                                 self.cursor = prev_cur.min(editor.text.len());
                                 self.selection_anchor = self.cursor;
                                 self.reveal_cursor.set(true);
+                                self.editor_reveal_cursor.set(true);
                             }
                         }
                         cx.notify();
@@ -1458,6 +1660,7 @@ impl App {
                                 self.cursor = next_cur.min(editor.text.len());
                                 self.selection_anchor = self.cursor;
                                 self.reveal_cursor.set(true);
+                                self.editor_reveal_cursor.set(true);
                             }
                         }
                         cx.notify();
@@ -1485,6 +1688,7 @@ impl App {
                         };
                         self.selection_anchor = self.cursor;
                         self.reveal_cursor.set(true);
+                        self.editor_reveal_cursor.set(true);
                         if field == Field::FileEditor {
                             if let Some(editor) = self.file_editor.as_mut() {
                                 editor.undo_stack.push((before_snapshot, cursor));
@@ -1499,6 +1703,9 @@ impl App {
                     return;
                 }
                 self.reveal_cursor.set(true);
+                if field == Field::FileEditor {
+                    self.editor_reveal_cursor.set(true);
+                }
                 let mut insertion = None;
                 let mut updated_pref_col: Option<usize> = None;
                 let move_vertical = |text: &str, cur: usize, delta_lines: isize, pref_col: Option<usize>| -> (usize, usize) {
@@ -1788,6 +1995,7 @@ impl App {
                     }
                 }
                 let mut file_editor_undo_snap: Option<String> = None;
+                let did_edit = insertion.is_some();
                 if let Some(text) = insertion {
                     if field == Field::FileEditor {
                         file_editor_undo_snap = Some(value.clone());
@@ -1806,6 +2014,12 @@ impl App {
                         }
                     }
                 }
+                if field == Field::EditorFind && did_edit {
+                    if let Some(editor) = self.file_editor.as_mut() {
+                        editor.recompute_matches(0);
+                    }
+                    self.editor_reveal_cursor.set(true);
+                }
                 if field == Field::FileEditor {
                     if let Some(editor) = self.file_editor.as_mut() {
                         editor.preferred_col = updated_pref_col;
@@ -1823,8 +2037,13 @@ impl App {
                             }
                             editor.dirty = editor.text != editor.original;
                             editor.refresh_highlights();
+                            if editor.find_open {
+                                editor.recompute_matches(self.cursor);
+                            }
                         }
                     }
+                    self.editor_reveal_cursor.set(true);
+                    self.scroll_editor_to_cursor();
                 }
             }
         }

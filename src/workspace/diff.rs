@@ -1569,7 +1569,14 @@ impl App {
                         .is_file();
                 header
                     .when(is_editing_file, |hdr| {
-                        hdr.child(
+                        hdr.child(outlined(
+                            simple("editor-find-btn", "Find / Replace", cx, |app| {
+                                app.open_editor_find(true);
+                            })
+                            .text_size(px(11.5)),
+                            false,
+                        ))
+                        .child(
                             simple("editor-save-btn", "Save (Cmd+S)", cx, |app| {
                                 app.save_file_editor();
                             })
@@ -1727,12 +1734,156 @@ impl App {
                 .map(|n| format!("{n:>gutter_digits$}"))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let current_match_range = editor
+                .find_current
+                .and_then(|idx| editor.find_matches.get(idx).cloned());
+            let match_status = if editor.find_query.is_empty() {
+                String::new()
+            } else if editor.find_matches.is_empty() {
+                "No matches".to_string()
+            } else {
+                format!(
+                    "{} / {}",
+                    editor.find_current.map_or(1, |i| i + 1),
+                    editor.find_matches.len()
+                )
+            };
+            let find_bar = editor.find_open.then(|| {
+                let case_on = editor.find_case_sensitive;
+                let replace_open = editor.replace_open;
+                let has_matches = !editor.find_matches.is_empty();
+                column()
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(rgb(0x1f242e))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .px_3()
+                    .py_1p5()
+                    .gap_1p5()
+                    .child(
+                        row()
+                            .w_full()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                simple(
+                                    "editor-toggle-replace",
+                                    if replace_open { "▾" } else { "▸" },
+                                    cx,
+                                    |app| {
+                                        if let Some(ed) = app.file_editor.as_mut() {
+                                            ed.replace_open = !ed.replace_open;
+                                        }
+                                    },
+                                )
+                                .px_1()
+                                .text_color(rgb(MUTED)),
+                            )
+                            .child(label("Find", MUTED).w(px(52.)).text_size(px(11.5)))
+                            .child(
+                                div()
+                                    .w(px(240.))
+                                    .child(self.input(
+                                        Field::EditorFind,
+                                        "Find in file…",
+                                        &editor.find_query,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("editor-find-case")
+                                    .px_1p5()
+                                    .py(px(2.))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgb(if case_on { TEAL } else { 0x3b4252 }))
+                                    .bg(rgb(if case_on { 0x1a3840 } else { 0x181c24 }))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(if case_on { TEAL } else { MUTED }))
+                                    .cursor_pointer()
+                                    .child("Aa")
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|app, _, _, cx| {
+                                            if let Some(ed) = app.file_editor.as_mut() {
+                                                ed.find_case_sensitive = !ed.find_case_sensitive;
+                                                ed.recompute_matches(0);
+                                            }
+                                            app.editor_reveal_cursor.set(true);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
+                            .child(outlined(
+                                simple("editor-find-prev", "↑", cx, |app| {
+                                    app.jump_editor_match(false);
+                                })
+                                .text_size(px(11.)),
+                                false,
+                            ))
+                            .child(outlined(
+                                simple("editor-find-next", "↓", cx, |app| {
+                                    app.jump_editor_match(true);
+                                })
+                                .text_size(px(11.)),
+                                false,
+                            ))
+                            .when(!match_status.is_empty(), |r| {
+                                r.child(
+                                    label(
+                                        match_status.clone(),
+                                        if has_matches { TEXT } else { 0xe87b7b },
+                                    )
+                                    .text_size(px(11.)),
+                                )
+                            })
+                            .child(spacer())
+                            .child(simple("editor-find-close", "✕", cx, |app| {
+                                app.close_editor_find();
+                            })),
+                    )
+                    .when(replace_open, |col| {
+                        col.child(
+                            row()
+                                .w_full()
+                                .gap_1p5()
+                                .items_center()
+                                .child(div().w(px(20.)).flex_shrink_0())
+                                .child(label("Replace", MUTED).w(px(52.)).text_size(px(11.5)))
+                                .child(
+                                    div().w(px(240.)).child(self.input(
+                                        Field::EditorReplace,
+                                        "Replace with…",
+                                        &editor.replace_query,
+                                        cx,
+                                    )),
+                                )
+                                .child(outlined(
+                                    simple("editor-replace-one", "Replace", cx, |app| {
+                                        app.replace_current_editor_match();
+                                    })
+                                    .text_size(px(11.)),
+                                    false,
+                                ))
+                                .child(outlined(
+                                    simple("editor-replace-all", "Replace All", cx, |app| {
+                                        app.replace_all_editor_matches();
+                                    })
+                                    .text_size(px(11.)),
+                                    false,
+                                )),
+                        )
+                    })
+            });
             return row().flex_1().min_w_0().h_full().child(
                 column()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .child(header_bar)
+                    .when_some(find_bar, |col, bar| col.child(bar))
                     .child(
                         div()
                             .id("in-app-file-editor-scroll")
@@ -1802,8 +1953,11 @@ impl App {
                                                 "File contents…",
                                                 &editor.text,
                                                 Some(&editor.highlights),
+                                                &editor.find_matches,
+                                                current_match_range,
                                                 Some(self.editor_vscroll.clone()),
                                                 Some(self.editor_hscroll.clone()),
+                                                self.editor_reveal_cursor.clone(),
                                                 cx,
                                             )),
                                     ),
@@ -1834,7 +1988,7 @@ impl App {
                             .child(label(eol_label, MUTED))
                             .child(spacer())
                             .child(label(
-                                "↑↓←→ · PgUp/PgDn · Cmd+↑↓ · Tab/Shift+Tab · Cmd+Z · Cmd+S",
+                                "Cmd+F Find · Cmd+H Replace · Cmd+G Next · Cmd+Z Undo · Cmd+S Save",
                                 MUTED,
                             )),
                     ),

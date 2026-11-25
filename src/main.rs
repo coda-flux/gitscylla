@@ -1119,6 +1119,7 @@ struct App {
     diff_scroll: ScrollHandle,
     editor_vscroll: ScrollHandle,
     editor_hscroll: ScrollHandle,
+    editor_reveal_cursor: std::rc::Rc<std::cell::Cell<bool>>,
     whitespace_diff: Option<Result<String, String>>,
     merge: Option<git::ConflictEdit>,
     file_editor: Option<FileEditState>,
@@ -1414,6 +1415,7 @@ impl App {
             diff_scroll: ScrollHandle::new(),
             editor_vscroll: ScrollHandle::new(),
             editor_hscroll: ScrollHandle::new(),
+            editor_reveal_cursor: std::rc::Rc::new(std::cell::Cell::new(false)),
             whitespace_diff: None,
             merge: None,
             file_editor: None,
@@ -5268,13 +5270,20 @@ impl App {
                     redo_stack: Vec::new(),
                     preferred_col: None,
                     highlights,
+                    find_open: false,
+                    replace_open: false,
+                    find_query: String::new(),
+                    replace_query: String::new(),
+                    find_case_sensitive: false,
+                    find_matches: Vec::new(),
+                    find_current: None,
                 });
                 self.editor_vscroll.set_offset(gpui::point(px(0.), px(0.)));
                 self.editor_hscroll.set_offset(gpui::point(px(0.), px(0.)));
                 self.editing = Some(Field::FileEditor);
                 self.cursor = 0;
                 self.selection_anchor = 0;
-                self.reveal_cursor.set(true);
+                self.editor_reveal_cursor.set(true);
             }
             Err(err) => {
                 self.notice = err.clone();
@@ -5328,7 +5337,10 @@ impl App {
 
     pub(crate) fn close_file_editor(&mut self) {
         if let Some(editor) = self.file_editor.take() {
-            if self.editing == Some(Field::FileEditor) {
+            if matches!(
+                self.editing,
+                Some(Field::FileEditor | Field::EditorFind | Field::EditorReplace)
+            ) {
                 self.editing = None;
             }
             let path = editor.path;
@@ -5336,6 +5348,148 @@ impl App {
                 self.select_file(path, self.staged_diff);
             }
         }
+    }
+
+    pub(crate) fn open_editor_find(&mut self, show_replace: bool) {
+        let prefill = if self.editing == Some(Field::FileEditor) {
+            self.file_editor.as_ref().and_then(|ed| {
+                let c = ed.text.floor_char_boundary(self.cursor.min(ed.text.len()));
+                let a = ed
+                    .text
+                    .floor_char_boundary(self.selection_anchor.min(ed.text.len()));
+                if c != a {
+                    let s = &ed.text[c.min(a)..c.max(a)];
+                    if !s.contains('\n') && s.len() <= 120 {
+                        return Some(s.to_string());
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        };
+        let near = self.cursor;
+        if let Some(editor) = self.file_editor.as_mut() {
+            editor.find_open = true;
+            if show_replace {
+                editor.replace_open = true;
+            }
+            if let Some(q) = prefill {
+                editor.find_query = q;
+            }
+            editor.recompute_matches(near);
+            let qlen = editor.find_query.len();
+            self.editing = Some(Field::EditorFind);
+            self.selection_anchor = 0;
+            self.cursor = qlen;
+            self.editor_reveal_cursor.set(true);
+        }
+    }
+
+    pub(crate) fn close_editor_find(&mut self) {
+        if let Some(editor) = self.file_editor.as_mut() {
+            editor.find_open = false;
+            editor.replace_open = false;
+            editor.find_matches.clear();
+            editor.find_current = None;
+            let cur = self.cursor.min(editor.text.len());
+            self.editing = Some(Field::FileEditor);
+            self.cursor = editor.text.floor_char_boundary(cur);
+            self.selection_anchor = self.cursor;
+            self.editor_reveal_cursor.set(true);
+        }
+    }
+
+    pub(crate) fn jump_editor_match(&mut self, forward: bool) {
+        let Some(editor) = self.file_editor.as_mut() else {
+            return;
+        };
+        if editor.find_matches.is_empty() {
+            editor.recompute_matches(0);
+        }
+        let n = editor.find_matches.len();
+        if n == 0 {
+            return;
+        }
+        let next_idx = match editor.find_current {
+            Some(cur) => {
+                if forward {
+                    (cur + 1) % n
+                } else {
+                    (cur + n - 1) % n
+                }
+            }
+            None => 0,
+        };
+        editor.find_current = Some(next_idx);
+        let range = editor.find_matches[next_idx].clone();
+        if self.editing == Some(Field::FileEditor) {
+            self.selection_anchor = range.start;
+            self.cursor = range.end;
+        }
+        self.editor_reveal_cursor.set(true);
+    }
+
+    pub(crate) fn replace_current_editor_match(&mut self) {
+        let Some(editor) = self.file_editor.as_mut() else {
+            return;
+        };
+        let Some(cur_idx) = editor.find_current else {
+            return;
+        };
+        let Some(range) = editor.find_matches.get(cur_idx).cloned() else {
+            return;
+        };
+        let replacement = editor.replace_query.clone();
+        editor.push_undo(range.start);
+        editor.text.replace_range(range.clone(), &replacement);
+        editor.dirty = editor.text != editor.original;
+        editor.refresh_highlights();
+        let after = range.start + replacement.len();
+        editor.recompute_matches(after);
+        if self.editing == Some(Field::FileEditor) {
+            self.cursor = after;
+            self.selection_anchor = after;
+        }
+        self.editor_reveal_cursor.set(true);
+    }
+
+    pub(crate) fn replace_all_editor_matches(&mut self) {
+        let Some(editor) = self.file_editor.as_mut() else {
+            return;
+        };
+        if editor.find_query.is_empty() {
+            return;
+        }
+        editor.recompute_matches(0);
+        let count = editor.find_matches.len();
+        if count == 0 {
+            self.notice = "No matches to replace".into();
+            self.error = false;
+            return;
+        }
+        editor.push_undo(self.cursor.min(editor.text.len()));
+        let replacement = editor.replace_query.clone();
+        let mut new_text = String::with_capacity(editor.text.len());
+        let mut last = 0usize;
+        for r in &editor.find_matches {
+            new_text.push_str(&editor.text[last..r.start]);
+            new_text.push_str(&replacement);
+            last = r.end;
+        }
+        new_text.push_str(&editor.text[last..]);
+        editor.text = new_text;
+        editor.dirty = editor.text != editor.original;
+        editor.refresh_highlights();
+        editor.recompute_matches(0);
+        self.editor_reveal_cursor.set(true);
+        let msg = format!(
+            "Replaced {count} occurrence{}",
+            if count == 1 { "" } else { "s" }
+        );
+        self.notice = msg.clone();
+        self.error = false;
+        self.show_toast(ToastVariant::Success, "Replace All", msg, 2500);
     }
 
     pub(crate) fn has_associated_gitlab_repo(&self) -> bool {
@@ -6812,6 +6966,13 @@ pub(crate) struct FileEditState {
     pub(crate) redo_stack: Vec<(String, usize)>,
     pub(crate) preferred_col: Option<usize>,
     pub(crate) highlights: Vec<(std::ops::Range<usize>, u32)>,
+    pub(crate) find_open: bool,
+    pub(crate) replace_open: bool,
+    pub(crate) find_query: String,
+    pub(crate) replace_query: String,
+    pub(crate) find_case_sensitive: bool,
+    pub(crate) find_matches: Vec<std::ops::Range<usize>>,
+    pub(crate) find_current: Option<usize>,
 }
 
 impl FileEditState {
@@ -6833,6 +6994,69 @@ impl FileEditState {
         }
         self.redo_stack.clear();
     }
+
+    pub(crate) fn recompute_matches(&mut self, near_cursor: usize) {
+        self.find_matches.clear();
+        if self.find_query.is_empty() {
+            self.find_current = None;
+            return;
+        }
+        if self.find_case_sensitive {
+            let mut start = 0usize;
+            while let Some(rel) = self.text[start..].find(&self.find_query) {
+                let s = start + rel;
+                let e = s + self.find_query.len();
+                self.find_matches.push(s..e);
+                start = e.max(s + 1);
+                if start >= self.text.len() {
+                    break;
+                }
+            }
+        } else {
+            let needle: Vec<char> = self.find_query.chars().flat_map(char::to_lowercase).collect();
+            if needle.is_empty() {
+                self.find_current = None;
+                return;
+            }
+            // Map each lowercased char back to its original byte range in self.text
+            let mut hay_chars: Vec<(char, usize, usize)> = Vec::with_capacity(self.text.len());
+            for (byte_idx, ch) in self.text.char_indices() {
+                let byte_end = byte_idx + ch.len_utf8();
+                for lc in ch.to_lowercase() {
+                    hay_chars.push((lc, byte_idx, byte_end));
+                }
+            }
+            let nlen = needle.len();
+            let mut i = 0usize;
+            while i + nlen <= hay_chars.len() {
+                let mut matched = true;
+                for j in 0..nlen {
+                    if hay_chars[i + j].0 != needle[j] {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    let s = hay_chars[i].1;
+                    let e = hay_chars[i + nlen - 1].2;
+                    self.find_matches.push(s..e);
+                    i += nlen;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if self.find_matches.is_empty() {
+            self.find_current = None;
+        } else {
+            let idx = self
+                .find_matches
+                .iter()
+                .position(|r| r.start >= near_cursor)
+                .unwrap_or(0);
+            self.find_current = Some(idx);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6846,6 +7070,8 @@ pub(crate) enum Field {
     Email,
     Merge,
     FileEditor,
+    EditorFind,
+    EditorReplace,
     BranchSearch,
     CommitSearch,
     DiffSearch,

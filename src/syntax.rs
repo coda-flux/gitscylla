@@ -156,6 +156,107 @@ pub fn merge_syntax_and_selection(
     out
 }
 
+pub fn merge_editor_highlights(
+    syntax: &[(Range<usize>, u32)],
+    matches: &[Range<usize>],
+    current_match: Option<Range<usize>>,
+    selection: Option<Range<usize>>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if matches.is_empty() && current_match.is_none() {
+        return merge_syntax_and_selection(syntax, selection);
+    }
+    let mut points: Vec<usize> = Vec::with_capacity((syntax.len() + matches.len() + 2) * 2);
+    for (r, _) in syntax {
+        if r.start < r.end {
+            points.push(r.start);
+            points.push(r.end);
+        }
+    }
+    for r in matches {
+        if r.start < r.end {
+            points.push(r.start);
+            points.push(r.end);
+        }
+    }
+    if let Some(ref r) = current_match {
+        if r.start < r.end {
+            points.push(r.start);
+            points.push(r.end);
+        }
+    }
+    if let Some(ref r) = selection {
+        if r.start < r.end {
+            points.push(r.start);
+            points.push(r.end);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+    if points.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut syn_idx = 0usize;
+    let mut mat_idx = 0usize;
+    for win in points.windows(2) {
+        let s = win[0];
+        let e = win[1];
+        if s >= e {
+            continue;
+        }
+        while syn_idx < syntax.len() && syntax[syn_idx].0.end <= s {
+            syn_idx += 1;
+        }
+        while mat_idx < matches.len() && matches[mat_idx].end <= s {
+            mat_idx += 1;
+        }
+        let syn_color = syntax
+            .get(syn_idx)
+            .filter(|(r, _)| r.start <= s && r.end >= e)
+            .map(|(_, c)| *c);
+        let in_match = matches
+            .get(mat_idx)
+            .is_some_and(|r| r.start <= s && r.end >= e);
+        let in_current = current_match
+            .as_ref()
+            .is_some_and(|r| r.start <= s && r.end >= e);
+        let in_sel = selection
+            .as_ref()
+            .is_some_and(|r| r.start <= s && r.end >= e);
+
+        let style = if in_sel {
+            Some(HighlightStyle {
+                color: Some(rgb(0xffffff).into()),
+                background_color: Some(rgb(0x3b6396).into()),
+                ..Default::default()
+            })
+        } else if in_current {
+            Some(HighlightStyle {
+                color: Some(rgb(0xffffff).into()),
+                background_color: Some(rgb(0x8a641c).into()),
+                ..Default::default()
+            })
+        } else if in_match {
+            Some(HighlightStyle {
+                color: syn_color.map(|c| rgb(c).into()),
+                background_color: Some(rgb(0x4a3b1a).into()),
+                ..Default::default()
+            })
+        } else {
+            syn_color.map(|c| HighlightStyle {
+                color: Some(rgb(c).into()),
+                ..Default::default()
+            })
+        };
+
+        if let Some(st) = style {
+            out.push((s..e, st));
+        }
+    }
+    out
+}
+
 pub fn expand_tabs(text: &str, tab_size: usize) -> String {
     let width = tab_size.clamp(1, 16);
     if !text.contains('\t') {
@@ -1082,5 +1183,11 @@ mod tests {
             assert!(pair[0].0.end <= pair[1].0.start, "ranges must stay sorted and non-overlapping");
         }
         assert!(merged.iter().any(|(r, s)| *r == (5..20) && s.background_color.is_some()));
+
+        let with_matches = merge_editor_highlights(&spans, &[16..18, 19..23], Some(19..23), None);
+        for pair in with_matches.windows(2) {
+            assert!(pair[0].0.end <= pair[1].0.start);
+        }
+        assert!(with_matches.iter().any(|(r, s)| *r == (19..23) && s.background_color.is_some()));
     }
 }
