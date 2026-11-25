@@ -770,6 +770,7 @@ impl App {
     pub(super) fn handle_escape(&mut self) -> bool {
         // 1. Floating context menus, popovers, and toolbar dropdowns.
         let had_menu = self.commit_menu.take().is_some()
+            | self.ai_compose.take().is_some()
             | self.file_menu.take().is_some()
             | self.ref_menu.take().is_some()
             | self.tab_menu.take().is_some()

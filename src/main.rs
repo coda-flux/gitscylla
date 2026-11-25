@@ -1177,6 +1177,16 @@ struct Dialog {
     save_credentials: bool,
     show_password: bool,
 }
+#[derive(Clone, Debug)]
+pub(crate) struct AiComposeState {
+    pub(crate) title: String,
+    pub(crate) subtitle: String,
+    pub(crate) commits: Vec<ai::ComposedCommit>,
+    pub(crate) can_apply: bool,
+    pub(crate) recompose_head: bool,
+    pub(crate) ungrouped_files: Vec<String>,
+}
+
 struct App {
     repo: git::Repo,
     session: Session,
@@ -1227,7 +1237,8 @@ struct App {
     history_scroll: gpui::UniformListScrollHandle,
     file_view_scroll: gpui::UniformListScrollHandle,
     blame_scroll: gpui::UniformListScrollHandle,
-    file_minimap_bounds: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    pub(crate) file_minimap_bounds: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    pub(crate) ai_compose: Option<AiComposeState>,
     diff_scroll: ScrollHandle,
     editor_vscroll: ScrollHandle,
     editor_hscroll: ScrollHandle,
@@ -1528,6 +1539,7 @@ impl App {
             file_view_scroll: gpui::UniformListScrollHandle::new(),
             blame_scroll: gpui::UniformListScrollHandle::new(),
             file_minimap_bounds: std::rc::Rc::new(std::cell::Cell::new((0.0, 1.0))),
+            ai_compose: None,
             diff_scroll: ScrollHandle::new(),
             editor_vscroll: ScrollHandle::new(),
             editor_hscroll: ScrollHandle::new(),
@@ -6402,6 +6414,355 @@ impl App {
             },
             cx,
         );
+    }
+
+    pub(crate) fn explain_stash_ai(&mut self, cx: &mut Context<Self>) {
+        if !self.real() {
+            return;
+        }
+        if !self.session.preferences.ai.enabled {
+            self.settings = true;
+            self.prefs_section = "AI";
+            self.notice = "Enable AI in Preferences → AI to explain stashes".into();
+            self.error = false;
+            return;
+        }
+        if self.ai_busy {
+            return;
+        }
+        let Some((stash_ref, commit)) = self.selected_stash.clone() else {
+            return;
+        };
+        let label_name = if commit.subject.trim().is_empty() {
+            stash_ref.clone()
+        } else {
+            commit.subject.clone()
+        };
+        let diff = git::run(
+            &self.repo.root,
+            &[
+                "stash",
+                "show",
+                "-p",
+                "--include-untracked",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                &stash_ref,
+            ],
+        )
+        .unwrap_or_default();
+        if diff.trim().is_empty() {
+            self.notice = "This stash has no diff to explain".into();
+            self.error = true;
+            return;
+        }
+        let cfg = self.session.preferences.ai.clone();
+        let root = self.repo.root.clone();
+        let instructions =
+            ai::combine_instructions(&cfg.global_instructions, &cfg.explain_instructions);
+        let prompt = ai::build_explain_stash_prompt(
+            &diff,
+            &label_name,
+            &instructions,
+            cfg.effective_max_prompt_chars(),
+        );
+        let sref_title = stash_ref.clone();
+        self.spawn_ai_with_status(
+            &format!("Explaining stash {stash_ref}…"),
+            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            move |app, res, cx| match res {
+                Ok(raw) => {
+                    let (summary, body) = ai::parse_tagged_response(&raw);
+                    let formatted = if body.is_empty() {
+                        summary
+                    } else if summary.is_empty() {
+                        body
+                    } else {
+                        format!("{summary}\n\n{body}")
+                    };
+                    app.finish_ai_generation(&format!("Explained stash {sref_title}"), None);
+                    let title = format!("Stash explanation · {sref_title}");
+                    review::with_workspace_fallback(
+                        review::show(&title, &formatted, cx),
+                        &formatted,
+                        |text| app.dialog("Details", text),
+                    );
+                }
+                Err(err) => {
+                    app.finish_ai_generation(
+                        &format!("Could not explain stash {sref_title}"),
+                        Some(err),
+                    );
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn compose_commits_ai(&mut self, cx: &mut Context<Self>) {
+        if !self.real() {
+            return;
+        }
+        if !self.session.preferences.ai.enabled {
+            self.settings = true;
+            self.prefs_section = "AI";
+            self.notice = "Enable AI in Preferences → AI to compose commits".into();
+            self.error = false;
+            return;
+        }
+        if self.ai_busy {
+            return;
+        }
+        if self.repo.has_conflicts() {
+            self.notice = "Resolve merge conflicts before composing commits with AI".into();
+            self.error = true;
+            return;
+        }
+        let files: Vec<String> = self
+            .repo
+            .files
+            .iter()
+            .filter(|f| !f.path.ends_with('/'))
+            .map(|f| f.path.clone())
+            .collect();
+        if files.is_empty() {
+            self.notice = "No uncommitted file changes to compose".into();
+            self.error = true;
+            return;
+        }
+        let mut diff = git::run(
+            &self.repo.root,
+            &["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color"],
+        )
+        .unwrap_or_default();
+        // Append untracked file diffs so AI can include newly added files in its plan.
+        for f in &self.repo.files {
+            if f.work == '?' && !f.path.ends_with('/') {
+                let full_path = std::path::Path::new(&self.repo.root).join(&f.path);
+                if let Ok(head) = git::read_file_head(&full_path, 4096) {
+                    if !git::is_binary_bytes(&head) {
+                        if let Ok(bytes) = std::fs::read(&full_path) {
+                            let text = String::from_utf8_lossy(&bytes);
+                            if !diff.is_empty() && !diff.ends_with('\n') {
+                                diff.push('\n');
+                            }
+                            diff.push_str(&git::format_untracked_file_diff(&f.path, &text));
+                        }
+                    }
+                }
+            }
+        }
+        let cfg = self.session.preferences.ai.clone();
+        let root = self.repo.root.clone();
+        let branch = self.repo.branch.clone();
+        let instructions =
+            ai::combine_instructions(&cfg.global_instructions, &cfg.commit_instructions);
+        let prompt = ai::build_compose_commits_prompt(
+            &files,
+            &diff,
+            &branch,
+            &instructions,
+            cfg.effective_max_prompt_chars(),
+        );
+        let valid_files = files.clone();
+        self.spawn_ai_with_status(
+            "Composing commits with AI…",
+            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            move |app, res, _| match res {
+                Ok(raw) => match ai::parse_composed_commits_response(&raw, &valid_files) {
+                    Ok(plan) => {
+                        let used: std::collections::HashSet<&str> = plan
+                            .iter()
+                            .flat_map(|c| c.files.iter().map(String::as_str))
+                            .collect();
+                        let ungrouped_files: Vec<String> = valid_files
+                            .iter()
+                            .filter(|p| !used.contains(p.as_str()))
+                            .cloned()
+                            .collect();
+                        let count = plan.len();
+                        app.finish_ai_generation(
+                            &format!("Proposed {count} commit(s) — review before applying"),
+                            None,
+                        );
+                        app.ai_compose = Some(AiComposeState {
+                            title: "Compose Commits with AI".into(),
+                            subtitle: format!(
+                                "AI grouped your uncommitted changes into {count} logical commit(s). Review and apply below."
+                            ),
+                            commits: plan,
+                            can_apply: true,
+                            recompose_head: false,
+                            ungrouped_files,
+                        });
+                    }
+                    Err(err) => {
+                        app.finish_ai_generation("Could not parse AI commit plan", Some(err));
+                    }
+                },
+                Err(err) => {
+                    app.finish_ai_generation("Could not compose commits with AI", Some(err));
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn recompose_commit_ai(&mut self, cx: &mut Context<Self>) {
+        if !self.real() {
+            return;
+        }
+        if !self.session.preferences.ai.enabled {
+            self.settings = true;
+            self.prefs_section = "AI";
+            self.notice = "Enable AI in Preferences → AI to recompose commits".into();
+            self.error = false;
+            return;
+        }
+        if self.ai_busy {
+            return;
+        }
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(commit) = self.repo.commits.get(index) else {
+            return;
+        };
+        let sha = commit.id.clone();
+        let short: String = sha.chars().take(7).collect();
+        let has_parent = !commit.parents.is_empty();
+        let is_head = index == 0;
+        let working_tree_clean = self.repo.files.is_empty();
+        let can_apply = is_head && has_parent && working_tree_clean;
+        let original_message = if commit.body.trim().is_empty() {
+            commit.subject.clone()
+        } else {
+            format!("{}\n\n{}", commit.subject, commit.body.trim())
+        };
+        let files = git::commit_paths(&self.repo.root, &sha, false).unwrap_or_default();
+        if files.is_empty() {
+            self.notice = "This commit has no changed files to recompose".into();
+            self.error = true;
+            return;
+        }
+        let diff = git::run(
+            &self.repo.root,
+            &[
+                "show",
+                "--format=",
+                "--diff-merges=first-parent",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                &sha,
+            ],
+        )
+        .unwrap_or_default();
+        let cfg = self.session.preferences.ai.clone();
+        let root = self.repo.root.clone();
+        let instructions =
+            ai::combine_instructions(&cfg.global_instructions, &cfg.commit_instructions);
+        let prompt = ai::build_recompose_commit_prompt(
+            &short,
+            &original_message,
+            &files,
+            &diff,
+            &instructions,
+            cfg.effective_max_prompt_chars(),
+        );
+        let valid_files = files.clone();
+        self.spawn_ai_with_status(
+            &format!("Recomposing commit {short}…"),
+            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            move |app, res, _| match res {
+                Ok(raw) => match ai::parse_composed_commits_response(&raw, &valid_files) {
+                    Ok(plan) => {
+                        let used: std::collections::HashSet<&str> = plan
+                            .iter()
+                            .flat_map(|c| c.files.iter().map(String::as_str))
+                            .collect();
+                        let ungrouped_files: Vec<String> = valid_files
+                            .iter()
+                            .filter(|p| !used.contains(p.as_str()))
+                            .cloned()
+                            .collect();
+                        let count = plan.len();
+                        let subtitle = if can_apply {
+                            format!(
+                                "AI proposed splitting HEAD ({short}) into {count} commit(s). Applying resets HEAD~1 and creates these commits."
+                            )
+                        } else if !is_head {
+                            format!(
+                                "AI proposed splitting commit {short} into {count} commit(s). Automatic apply is only available for HEAD."
+                            )
+                        } else if !working_tree_clean {
+                            format!(
+                                "AI proposed splitting HEAD ({short}) into {count} commit(s). Commit or stash working-tree changes to apply automatically."
+                            )
+                        } else {
+                            format!(
+                                "AI proposed splitting root commit {short} into {count} commit(s)."
+                            )
+                        };
+                        app.finish_ai_generation(
+                            &format!("Proposed {count} recomposed commit(s) for {short}"),
+                            None,
+                        );
+                        app.ai_compose = Some(AiComposeState {
+                            title: format!("Recompose Commit · {short}"),
+                            subtitle,
+                            commits: plan,
+                            can_apply,
+                            recompose_head: can_apply,
+                            ungrouped_files,
+                        });
+                    }
+                    Err(err) => {
+                        app.finish_ai_generation(
+                            &format!("Could not parse recomposition plan for {short}"),
+                            Some(err),
+                        );
+                    }
+                },
+                Err(err) => {
+                    app.finish_ai_generation(
+                        &format!("Could not recompose commit {short}"),
+                        Some(err),
+                    );
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn apply_ai_compose(&mut self) {
+        let Some(state) = self.ai_compose.take() else {
+            return;
+        };
+        if !state.can_apply {
+            return;
+        }
+        let groups: Vec<(String, String, Vec<String>)> = state
+            .commits
+            .into_iter()
+            .map(|c| (c.summary, c.body, c.files))
+            .collect();
+        match git::apply_composed_commits(&self.repo.root, &groups, state.recompose_head) {
+            Ok(n) => {
+                self.notice = if state.recompose_head {
+                    format!("Recomposed HEAD into {n} commit(s)")
+                } else {
+                    format!("Created {n} composed commit(s)")
+                };
+                self.error = false;
+                self.start("Reload", self.repo.root.clone(), Vec::new(), true);
+            }
+            Err(err) => {
+                self.notice = err;
+                self.error = true;
+            }
+        }
     }
 
     pub(crate) fn review_commit_ai(&mut self, commit_index: usize, cx: &mut Context<Self>) {

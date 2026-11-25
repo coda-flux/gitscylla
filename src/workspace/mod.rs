@@ -2506,6 +2506,9 @@ impl Render for App {
                         ),
                 )
             })
+            .when_some(self.ai_compose.clone(), |root, state| {
+                root.child(self.ai_compose_modal(&state, cx))
+            })
             .when_some(self.commit_menu.clone(), |root, menu| {
                 let win_w = f32::from(window.viewport_size().width);
                 let win_h = f32::from(window.viewport_size().height);

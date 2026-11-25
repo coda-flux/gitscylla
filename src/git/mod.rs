@@ -4717,5 +4717,59 @@ pub fn format_untracked_file_diff(path: &str, text: &str) -> String {
     out
 }
 
+/// Apply a sequence of AI-composed commits by staging each group's exact files and committing.
+/// When `recompose_head` is true, first verifies the working tree is clean and resets `HEAD`
+/// back to `HEAD~1` (mixed) so the old commit's changes are split across the new commits.
+pub fn apply_composed_commits(
+    root: &str,
+    commits: &[(String, String, Vec<String>)],
+    recompose_head: bool,
+) -> Result<usize, String> {
+    if commits.is_empty() {
+        return Err("No commits to apply.".into());
+    }
+    guard_history_operation(root)?;
+    if recompose_head {
+        let status = run(root, &["status", "--porcelain"])?;
+        if !status.trim().is_empty() {
+            return Err(
+                "Clean or stash your uncommitted changes before recomposing HEAD.".into(),
+            );
+        }
+        run(root, &["rev-parse", "--verify", "HEAD~1"])
+            .map_err(|_| "Cannot recompose the initial root commit.".to_string())?;
+        run(root, &["reset", "--mixed", "HEAD~1"])?;
+    } else {
+        // Clear any pre-staged index entries so only each group's files enter its commit.
+        let _ = run(root, &["reset", "HEAD", "--"]);
+    }
+    let mut created = 0usize;
+    for (summary, body, files) in commits {
+        let summary = summary.trim();
+        if summary.is_empty() || files.is_empty() {
+            continue;
+        }
+        let mut add_args = vec!["--literal-pathspecs", "add", "-A", "--"];
+        add_args.extend(files.iter().map(String::as_str));
+        run(root, &add_args)?;
+
+        let staged = run(root, &["diff", "--cached", "--name-only"])?;
+        if staged.trim().is_empty() {
+            continue;
+        }
+        let mut commit_args = vec!["commit", "-m", summary];
+        let body_trimmed = body.trim();
+        if !body_trimmed.is_empty() {
+            commit_args.extend(["-m", body_trimmed]);
+        }
+        run(root, &commit_args)?;
+        created += 1;
+    }
+    if created == 0 {
+        return Err("No changes were staged for the selected commit groups.".into());
+    }
+    Ok(created)
+}
+
 #[cfg(test)]
 mod line_tests;

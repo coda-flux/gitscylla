@@ -2061,4 +2061,164 @@ impl App {
                     ),
             )
     }
+
+    pub(crate) fn ai_compose_modal(
+        &self,
+        state: &crate::AiComposeState,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let count = state.commits.len();
+        let apply_label = if state.recompose_head {
+            format!("Apply Recomposition ({count} commits)")
+        } else {
+            format!("Apply {count} Commit(s)")
+        };
+        gpui::div()
+            .id("ai-compose-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x090b10aa))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    app.ai_compose = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                column()
+                    .w(px(640.))
+                    .max_h(px(620.))
+                    .bg(rgb(0x1f242d))
+                    .border_1()
+                    .border_color(rgb(0x414a5c))
+                    .rounded_lg()
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        row()
+                            .px_5()
+                            .py_3()
+                            .bg(rgb(0x252b36))
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .items_center()
+                            .child(
+                                label(format!("✦ {}", state.title), 0xd6bcfa)
+                                    .text_size(crate::tpx(14.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
+                            )
+                            .child(spacer())
+                            .child(
+                                simple("ai-compose-close", "✕", cx, |app| {
+                                    app.ai_compose = None;
+                                })
+                                .text_color(rgb(MUTED)),
+                            ),
+                    )
+                    .child(
+                        column()
+                            .id("ai-compose-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_5()
+                            .py_4()
+                            .gap_3()
+                            .child(label(state.subtitle.clone(), MUTED).text_size(crate::tpx(12.)))
+                            .children(state.commits.iter().enumerate().map(|(idx, c)| {
+                                column()
+                                    .p_3()
+                                    .gap_1p5()
+                                    .rounded_md()
+                                    .bg(rgb(0x181c24))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        row()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                label(format!("#{}", idx + 1), TEAL)
+                                                    .px_1p5()
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x1d3538))
+                                                    .text_size(crate::tpx(11.)),
+                                            )
+                                            .child(
+                                                label(c.summary.clone(), TEXT)
+                                                    .text_size(crate::tpx(13.))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .flex_1(),
+                                            ),
+                                    )
+                                    .when(!c.body.trim().is_empty(), |col| {
+                                        col.child(
+                                            label(c.body.clone(), MUTED)
+                                                .text_size(crate::tpx(11.5)),
+                                        )
+                                    })
+                                    .child(
+                                        column().gap_0p5().pt_1().children(c.files.iter().map(
+                                            |f| {
+                                                label(format!("• {f}"), 0x9cd6ff)
+                                                    .font_family("Menlo")
+                                                    .text_size(crate::tpx(11.))
+                                            },
+                                        )),
+                                    )
+                            }))
+                            .when(!state.ungrouped_files.is_empty(), |col| {
+                                col.child(
+                                    label(
+                                        format!(
+                                            "Left unstaged ({}): {}",
+                                            state.ungrouped_files.len(),
+                                            state.ungrouped_files.join(", ")
+                                        ),
+                                        MUTED,
+                                    )
+                                    .text_size(crate::tpx(11.)),
+                                )
+                            }),
+                    )
+                    .child(
+                        row()
+                            .px_5()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(rgb(BORDER))
+                            .justify_end()
+                            .gap_2()
+                            .child(outlined(
+                                simple("ai-compose-cancel", "Close", cx, |app| {
+                                    app.ai_compose = None;
+                                })
+                                .px_3()
+                                .h(px(28.)),
+                                false,
+                            ))
+                            .when(state.can_apply, |r| {
+                                r.child(
+                                    simple("ai-compose-apply", apply_label, cx, |app| {
+                                        app.apply_ai_compose();
+                                    })
+                                    .px_3()
+                                    .h(px(28.))
+                                    .rounded_sm()
+                                    .bg(rgb(0x245238))
+                                    .border_1()
+                                    .border_color(rgb(GREEN))
+                                    .text_color(rgb(0xffffff)),
+                                )
+                            }),
+                    ),
+            )
+    }
 }

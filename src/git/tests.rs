@@ -1291,3 +1291,53 @@
         assert!(empty.contains("--- /dev/null"));
         assert!(!empty.contains("@@"));
     }
+
+    #[test]
+    fn apply_composed_commits_splits_working_tree_and_recomposes_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("a.txt"), "base\n").unwrap();
+        run(root, &["add", "a.txt"]).unwrap();
+        run(root, &["commit", "-m", "initial"]).unwrap();
+
+        // 1. Compose 2 commits from 2 uncommitted files (modified + untracked)
+        std::fs::write(dir.path().join("a.txt"), "updated\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "new file\n").unwrap();
+        let created = apply_composed_commits(
+            root,
+            &[
+                ("Update a".into(), "Body a".into(), vec!["a.txt".into()]),
+                ("Add b".into(), String::new(), vec!["b.txt".into()]),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(created, 2);
+        let log = run(root, &["log", "--format=%s", "-n", "3"]).unwrap();
+        let subjects: Vec<&str> = log.lines().collect();
+        assert_eq!(subjects, vec!["Add b", "Update a", "initial"]);
+
+        // 2. Make a combined HEAD commit touching 2 files, then recompose HEAD into 2 commits
+        std::fs::write(dir.path().join("a.txt"), "a2\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "b2\n").unwrap();
+        run(root, &["add", "a.txt", "b.txt"]).unwrap();
+        run(root, &["commit", "-m", "combined"]).unwrap();
+
+        let split = apply_composed_commits(
+            root,
+            &[
+                ("Split a2".into(), String::new(), vec!["a.txt".into()]),
+                ("Split b2".into(), String::new(), vec!["b.txt".into()]),
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(split, 2);
+        let log2 = run(root, &["log", "--format=%s", "-n", "3"]).unwrap();
+        let subjects2: Vec<&str> = log2.lines().collect();
+        assert_eq!(subjects2, vec!["Split b2", "Split a2", "Add b"]);
+    }

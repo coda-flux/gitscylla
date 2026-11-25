@@ -250,7 +250,19 @@ impl App {
                             let s_apply = sref.clone();
                             let s_pop = sref.clone();
                             let s_drop = sref.clone();
-                            hdr.child(simple("insp-stash-apply", "Apply", cx, move |app| {
+                            hdr.child(outlined(
+                                button(
+                                    "explain-stash-ai",
+                                    if self.ai_busy { "✦ …" } else { "✦ Explain stash" },
+                                    cx,
+                                    |app, _, cx| app.explain_stash_ai(cx),
+                                )
+                                .px_1p5()
+                                .text_size(crate::tpx(11.))
+                                .text_color(rgb(0xc4b5fd)),
+                                false,
+                            ))
+                            .child(simple("insp-stash-apply", "Apply", cx, move |app| {
                                 app.action("Apply stash", &["stash", "apply", &s_apply]);
                             }))
                             .child(simple("insp-stash-pop", "Pop", cx, move |app| {
@@ -291,6 +303,18 @@ impl App {
                                     if self.ai_busy { "✦ …" } else { "✦ Explain" },
                                     cx,
                                     |app, _, cx| app.explain_commit_ai(cx),
+                                )
+                                .px_1p5()
+                                .text_size(crate::tpx(11.))
+                                .text_color(rgb(0xc4b5fd)),
+                                false,
+                            ))
+                            .child(outlined(
+                                button(
+                                    "recompose-commit-ai",
+                                    if self.ai_busy { "✦ …" } else { "✦ Recompose" },
+                                    cx,
+                                    |app, _, cx| app.recompose_commit_ai(cx),
                                 )
                                 .px_1p5()
                                 .text_size(crate::tpx(11.))
@@ -2064,26 +2088,52 @@ impl App {
                         column()
                             .gap_1()
                             .child(
-                                simple(
-                                    "toggle-commit-opts",
-                                    "",
-                                    cx,
-                                    |app| app.commit_options_open = !app.commit_options_open,
-                                )
-                                .px_0()
-                                .gap_1()
-                                .text_size(crate::tpx(12.))
-                                .text_color(rgb(MUTED))
-                                .child(icons::icon(
-                                    if self.commit_options_open {
-                                        "icons/chevron-down.svg"
-                                    } else {
-                                        "icons/chevron-right.svg"
-                                    },
-                                    12.,
-                                    MUTED,
-                                ))
-                                .child(label("Commit options", MUTED)),
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        simple(
+                                            "toggle-commit-opts",
+                                            "",
+                                            cx,
+                                            |app| app.commit_options_open = !app.commit_options_open,
+                                        )
+                                        .px_0()
+                                        .gap_1()
+                                        .text_size(crate::tpx(12.))
+                                        .text_color(rgb(MUTED))
+                                        .child(icons::icon(
+                                            if self.commit_options_open {
+                                                "icons/chevron-down.svg"
+                                            } else {
+                                                "icons/chevron-right.svg"
+                                            },
+                                            12.,
+                                            MUTED,
+                                        ))
+                                        .child(label("Commit options", MUTED)),
+                                    )
+                                    .child(spacer())
+                                    .when(self.real() && !self.repo.files.is_empty(), |r| {
+                                        r.child(outlined(
+                                            button(
+                                                "compose-commits-ai",
+                                                if self.ai_busy {
+                                                    "✦ Composing…"
+                                                } else {
+                                                    "✦ Compose commits with AI"
+                                                },
+                                                cx,
+                                                |app, _, cx| app.compose_commits_ai(cx),
+                                            )
+                                            .h(px(24.))
+                                            .px_2()
+                                            .text_size(crate::tpx(11.5))
+                                            .text_color(rgb(0xc4b5fd)),
+                                            false,
+                                        ))
+                                    }),
                             )
                             .when(self.commit_options_open, |opts| {
                                 opts.child(
