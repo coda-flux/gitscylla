@@ -1050,3 +1050,26 @@
             Some("https://gitlab.example.com/team/app/-/tree/main")
         );
     }
+
+    #[test]
+    fn create_branch_from_earlier_commit_checks_out_target_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("f.txt"), "v1\n").unwrap();
+        run(root, &["add", "f.txt"]).unwrap();
+        run(root, &["commit", "-m", "first"]).unwrap();
+        let first_sha = head_sha(root).unwrap();
+
+        std::fs::write(dir.path().join("f.txt"), "v2\n").unwrap();
+        run(root, &["add", "f.txt"]).unwrap();
+        run(root, &["commit", "-m", "second"]).unwrap();
+
+        run(root, &["switch", "-c", "from-first", "--", &first_sha]).unwrap();
+        assert_eq!(current_branch(root).as_deref(), Some("from-first"));
+        assert_eq!(head_sha(root).as_deref(), Some(first_sha.as_str()));
+        assert_eq!(std::fs::read_to_string(dir.path().join("f.txt")).unwrap(), "v1\n");
+    }

@@ -17,6 +17,7 @@ impl App {
         let mut commands: Vec<&str> = match kind {
             "Branch actions" => vec![
                 "Checkout branch",
+                "Create branch here",
                 "Push",
                 "Set Upstream",
                 "Set upstream & push",
@@ -36,6 +37,7 @@ impl App {
             ],
             "Remote branch actions" => vec![
                 "Checkout remote branch",
+                "Create branch here",
                 "Compare against current branch",
                 "Merge remote branch",
                 "Rebase onto remote branch",
@@ -170,6 +172,12 @@ impl App {
                     app.ref_menu = None;
                     match name {
                         "Checkout branch" => app.action("Checkout", &["switch", "--", &val]),
+                        "Create branch here" => {
+                            app.dialog("Create branch at commit", "");
+                            if let Some(d) = &mut app.dialog {
+                                d.extra = Self::branch_ref(&val, kind == "Remote branch actions");
+                            }
+                        }
                         "Compare against current branch" => {
                             let reference = match kind {
                                 "Tag actions" => format!("refs/tags/{val}"),
@@ -767,6 +775,12 @@ impl App {
             .child(ctx_item("ctx-checkout", "Checkout this commit".into(), cx, move |app, _, _| {
                 app.dialog("Checkout commit", &id_co);
             }))
+            .child(ctx_item("ctx-branch", "Create branch from this commit".into(), cx, move |app, _, _| {
+                app.dialog("Create branch at commit", "");
+                if let Some(d) = &mut app.dialog {
+                    d.extra = id_br.clone();
+                }
+            }))
             .child(sep())
             .child(ctx_item(
                 "ctx-worktree",
@@ -780,12 +794,6 @@ impl App {
                 },
             ))
             .child(sep())
-            .child(ctx_item("ctx-branch", "Create branch here".into(), cx, move |app, _, _| {
-                app.dialog("Create branch at commit", "");
-                if let Some(d) = &mut app.dialog {
-                    d.extra = id_br.clone();
-                }
-            }))
             .child(ctx_item("ctx-cherry", "Cherry pick commit".into(), cx, move |app, _, _| {
                 app.dialog("Cherry-pick commit", &id_cp);
             }))

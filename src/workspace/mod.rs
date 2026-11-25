@@ -1393,16 +1393,19 @@ impl App {
                 })
             })
             .when(kind == "Create branch at commit", |col| {
-                col.child(
-                    label(
-                        format!(
-                            "Starting commit {}",
-                            &dialog.extra[..dialog.extra.len().min(7)]
-                        ),
-                        MUTED,
+                let target_label = if let Some(b) = dialog.extra.strip_prefix("refs/heads/") {
+                    format!("Starting from branch {b}")
+                } else if let Some(r) = dialog.extra.strip_prefix("refs/remotes/") {
+                    format!("Starting from remote branch {r}")
+                } else if let Some(t) = dialog.extra.strip_prefix("refs/tags/") {
+                    format!("Starting from tag {t}")
+                } else {
+                    format!(
+                        "Starting from commit {}",
+                        &dialog.extra[..dialog.extra.len().min(7)]
                     )
-                    .text_size(crate::tpx(12.)),
-                )
+                };
+                col.child(label(target_label, MUTED).text_size(crate::tpx(12.)))
             })
             .when(input, |col| {
                 col.child(
@@ -2499,7 +2502,7 @@ impl Render for App {
                 let win_w = f32::from(window.viewport_size().width);
                 let win_h = f32::from(window.viewport_size().height);
                 let left = menu.x.clamp(12., (win_w - 300.).max(12.));
-                let top = menu.y.clamp(92., (win_h - 460.).max(92.));
+                let top = menu.y.clamp(48., (win_h - 560.).max(48.));
                 root.child(
                     div()
                         .id("commit-menu-backdrop")
