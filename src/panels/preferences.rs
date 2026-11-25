@@ -1123,6 +1123,114 @@ impl App {
                         ),
                 )
                 .child(
+                    column()
+                        .gap_1p5()
+                        .child(label("Max Output Tokens", MUTED).text_size(crate::tpx(12.)))
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    self.input(
+                                        Field::AiMaxTokens,
+                                        "4096",
+                                        &self.prefs_ai_max_tokens_text,
+                                        cx,
+                                    )
+                                    .w(px(96.)),
+                                )
+                                .children([1024u32, 2048, 4096, 8192, 16384, 32768].into_iter().map(
+                                    |preset| {
+                                        let active =
+                                            prefs.ai.effective_max_tokens() == preset;
+                                        outlined(
+                                            simple(
+                                                ("ai-max-tokens-preset", preset as usize),
+                                                format!("{preset}"),
+                                                cx,
+                                                move |app| {
+                                                    app.session.preferences.ai.max_tokens = preset;
+                                                    app.prefs_ai_max_tokens_text =
+                                                        preset.to_string();
+                                                    app.save();
+                                                },
+                                            )
+                                            .text_size(crate::tpx(11.5))
+                                            .text_color(rgb(if active { TEXT } else { MUTED })),
+                                            active,
+                                        )
+                                    },
+                                )),
+                        )
+                        .child(
+                            label(
+                                "Maximum number of tokens the AI may generate per response (256–131072). Increase for longer code reviews or explanations.",
+                                MUTED,
+                            )
+                            .text_size(crate::tpx(11.)),
+                        ),
+                )
+                .child(
+                    column()
+                        .gap_1p5()
+                        .child(label("Max Prompt Diff Size (bytes)", MUTED).text_size(crate::tpx(12.)))
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    self.input(
+                                        Field::AiMaxPromptChars,
+                                        "100000",
+                                        &self.prefs_ai_max_prompt_text,
+                                        cx,
+                                    )
+                                    .w(px(108.)),
+                                )
+                                .children(
+                                    [
+                                        (24_000usize, "24 KB"),
+                                        (64_000, "64 KB"),
+                                        (128_000, "128 KB"),
+                                        (256_000, "256 KB"),
+                                        (512_000, "512 KB"),
+                                        (1_000_000, "1 MB"),
+                                        (0, "Unlimited"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(pi, (preset, lbl))| {
+                                        let active =
+                                            prefs.ai.effective_max_prompt_chars() == preset;
+                                        outlined(
+                                            simple(
+                                                ("ai-max-prompt-preset", pi),
+                                                lbl,
+                                                cx,
+                                                move |app| {
+                                                    app.session.preferences.ai.max_prompt_chars =
+                                                        preset;
+                                                    app.prefs_ai_max_prompt_text =
+                                                        preset.to_string();
+                                                    app.save();
+                                                },
+                                            )
+                                            .text_size(crate::tpx(11.5))
+                                            .text_color(rgb(if active { TEXT } else { MUTED })),
+                                            active,
+                                        )
+                                    }),
+                                ),
+                        )
+                        .child(
+                            label(
+                                "Maximum diff size sent to AI for reviews, commit messages, and explanations (4000–10000000 bytes, or 0 for Unlimited).",
+                                MUTED,
+                            )
+                            .text_size(crate::tpx(11.)),
+                        ),
+                )
+                .child(
                     row()
                         .gap_2()
                         .child(outlined(

@@ -63,6 +63,8 @@ impl App {
             Field::AiAgentCmd => Some(self.session.preferences.ai.agent_command.as_str()),
             Field::AiAgentArgs => Some(self.session.preferences.ai.agent_args.as_str()),
             Field::AiTimeout => Some(self.prefs_ai_timeout_text.as_str()),
+            Field::AiMaxTokens => Some(self.prefs_ai_max_tokens_text.as_str()),
+            Field::AiMaxPromptChars => Some(self.prefs_ai_max_prompt_text.as_str()),
             Field::AiGlobalInstructions => {
                 Some(self.session.preferences.ai.global_instructions.as_str())
             }
@@ -1491,6 +1493,8 @@ impl App {
                 Field::AiAgentCmd => Some(&mut self.session.preferences.ai.agent_command),
                 Field::AiAgentArgs => Some(&mut self.session.preferences.ai.agent_args),
                 Field::AiTimeout => Some(&mut self.prefs_ai_timeout_text),
+                Field::AiMaxTokens => Some(&mut self.prefs_ai_max_tokens_text),
+                Field::AiMaxPromptChars => Some(&mut self.prefs_ai_max_prompt_text),
                 Field::AiGlobalInstructions => {
                     Some(&mut self.session.preferences.ai.global_instructions)
                 }
@@ -1601,6 +1605,34 @@ impl App {
                         .clamp(1, 3600);
                     self.session.preferences.ai.timeout_secs = parsed;
                     self.prefs_ai_timeout_text = parsed.to_string();
+                    self.editing = None;
+                    self.save();
+                    cx.notify();
+                    return;
+                }
+                if !command && key.key == "enter" && field == Field::AiMaxTokens {
+                    let parsed = self
+                        .prefs_ai_max_tokens_text
+                        .trim()
+                        .parse::<u32>()
+                        .unwrap_or(4096)
+                        .clamp(256, 131_072);
+                    self.session.preferences.ai.max_tokens = parsed;
+                    self.prefs_ai_max_tokens_text = parsed.to_string();
+                    self.editing = None;
+                    self.save();
+                    cx.notify();
+                    return;
+                }
+                if !command && key.key == "enter" && field == Field::AiMaxPromptChars {
+                    let raw = self.prefs_ai_max_prompt_text.trim();
+                    let parsed = match raw.parse::<usize>() {
+                        Ok(0) => 0,
+                        Ok(n) => n.clamp(4_000, 10_000_000),
+                        Err(_) => 100_000,
+                    };
+                    self.session.preferences.ai.max_prompt_chars = parsed;
+                    self.prefs_ai_max_prompt_text = parsed.to_string();
                     self.editing = None;
                     self.save();
                     cx.notify();
@@ -2010,6 +2042,22 @@ impl App {
                     if field == Field::AiTimeout {
                         if let Ok(parsed) = self.prefs_ai_timeout_text.trim().parse::<u64>() {
                             self.session.preferences.ai.timeout_secs = parsed.clamp(1, 3600);
+                            self.save();
+                        }
+                    }
+                    if field == Field::AiMaxTokens {
+                        if let Ok(parsed) = self.prefs_ai_max_tokens_text.trim().parse::<u32>() {
+                            self.session.preferences.ai.max_tokens = parsed.clamp(256, 131_072);
+                            self.save();
+                        }
+                    }
+                    if field == Field::AiMaxPromptChars {
+                        if let Ok(parsed) = self.prefs_ai_max_prompt_text.trim().parse::<usize>() {
+                            self.session.preferences.ai.max_prompt_chars = if parsed == 0 {
+                                0
+                            } else {
+                                parsed.clamp(4_000, 10_000_000)
+                            };
                             self.save();
                         }
                     }

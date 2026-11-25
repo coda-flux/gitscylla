@@ -1258,6 +1258,8 @@ struct App {
     prefs_section: &'static str,
     prefs_initial_commits_text: String,
     prefs_ai_timeout_text: String,
+    prefs_ai_max_tokens_text: String,
+    prefs_ai_max_prompt_text: String,
     git_version: String,
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
@@ -1560,6 +1562,8 @@ impl App {
             prefs_section: "General",
             prefs_initial_commits_text: "2000".into(),
             prefs_ai_timeout_text: "60".into(),
+            prefs_ai_max_tokens_text: "4096".into(),
+            prefs_ai_max_prompt_text: "100000".into(),
             git_version: git::git_version(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -1712,6 +1716,18 @@ impl App {
             .preferences
             .ai
             .effective_timeout_secs()
+            .to_string();
+        app.prefs_ai_max_tokens_text = app
+            .session
+            .preferences
+            .ai
+            .effective_max_tokens()
+            .to_string();
+        app.prefs_ai_max_prompt_text = app
+            .session
+            .preferences
+            .ai
+            .effective_max_prompt_chars()
             .to_string();
         let is_git_dir = |p: &str| {
             !p.is_empty()
@@ -6179,7 +6195,8 @@ impl App {
         let cfg = self.session.preferences.ai.clone();
         let root = self.repo.root.clone();
         let instructions = ai::combine_instructions(&cfg.global_instructions, "");
-        let prompt = ai::build_stash_message_prompt(&diff, &instructions);
+        let prompt =
+            ai::build_stash_message_prompt(&diff, &instructions, cfg.effective_max_prompt_chars());
         self.spawn_ai_with_status(
             "Generating stash message…",
             move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
@@ -6254,6 +6271,7 @@ impl App {
             &prior_repo_messages,
             &prior_author_messages,
             &instructions,
+            cfg.effective_max_prompt_chars(),
         );
         self.spawn_ai_with_status(
             "Generating commit message…",
@@ -6322,7 +6340,12 @@ impl App {
         let root = self.repo.root.clone();
         let instructions =
             ai::combine_instructions(&cfg.global_instructions, &cfg.explain_instructions);
-        let prompt = ai::build_explain_commit_prompt(&diff, &message, &instructions);
+        let prompt = ai::build_explain_commit_prompt(
+            &diff,
+            &message,
+            &instructions,
+            cfg.effective_max_prompt_chars(),
+        );
         self.spawn_ai_with_status(
             &format!("Explaining commit {short}…"),
             move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
@@ -6493,7 +6516,13 @@ impl App {
                     None => context,
                 };
                 let instructions = ai::combine_instructions(&cfg.global_instructions, "");
-                let prompt = ai::build_review_prompt(subject, &context, &diff.patch, &instructions);
+                let prompt = ai::build_review_prompt(
+                    subject,
+                    &context,
+                    &diff.patch,
+                    &instructions,
+                    cfg.effective_max_prompt_chars(),
+                );
                 let review = ai::call_review_ai_with_status(&cfg, &prompt, &root, Some(status))?;
                 if review.trim().is_empty() {
                     return Err("The AI returned an empty review.".into());
@@ -7263,6 +7292,8 @@ pub(crate) enum Field {
     AiAgentCmd,
     AiAgentArgs,
     AiTimeout,
+    AiMaxTokens,
+    AiMaxPromptChars,
     AiGlobalInstructions,
     AiCommitInstructions,
     AiExplainInstructions,

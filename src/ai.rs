@@ -260,10 +260,22 @@ pub struct AiConfig {
     pub explain_instructions: String,
     #[serde(default = "default_ai_timeout_secs")]
     pub timeout_secs: u64,
+    #[serde(default = "default_ai_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_ai_max_prompt_chars")]
+    pub max_prompt_chars: usize,
 }
 
 fn default_ai_timeout_secs() -> u64 {
     60
+}
+
+fn default_ai_max_tokens() -> u32 {
+    4096
+}
+
+fn default_ai_max_prompt_chars() -> usize {
+    100_000
 }
 
 fn default_ai_endpoint() -> String {
@@ -289,6 +301,8 @@ impl Default for AiConfig {
             commit_instructions: String::new(),
             explain_instructions: String::new(),
             timeout_secs: default_ai_timeout_secs(),
+            max_tokens: default_ai_max_tokens(),
+            max_prompt_chars: default_ai_max_prompt_chars(),
         }
     }
 }
@@ -299,6 +313,23 @@ impl AiConfig {
             default_ai_timeout_secs()
         } else {
             self.timeout_secs.clamp(1, 3600)
+        }
+    }
+
+    pub fn effective_max_tokens(&self) -> u32 {
+        if self.max_tokens == 0 {
+            default_ai_max_tokens()
+        } else {
+            self.max_tokens.clamp(256, 131_072)
+        }
+    }
+
+    /// Maximum diff bytes included in AI prompts (`0` means unlimited / no truncation).
+    pub fn effective_max_prompt_chars(&self) -> usize {
+        if self.max_prompt_chars == 0 {
+            0
+        } else {
+            self.max_prompt_chars.clamp(4_000, 10_000_000)
         }
     }
 
@@ -747,11 +778,15 @@ pub fn fetch_available_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
 }
 
 fn truncate_diff(diff: &str, max_bytes: usize) -> String {
-    if diff.len() <= max_bytes {
+    if max_bytes == 0 || diff.len() <= max_bytes {
         return diff.to_string();
     }
     let cut = diff.floor_char_boundary(max_bytes);
-    format!("{}\n\n[diff truncated at {} bytes]", &diff[..cut], cut)
+    format!(
+        "{}\n\n[diff truncated at {} bytes — increase Max Prompt Diff Size in Preferences → AI]",
+        &diff[..cut],
+        cut
+    )
 }
 
 pub fn combine_instructions(global: &str, specific: &str) -> String {
@@ -769,8 +804,9 @@ pub fn build_commit_message_prompt(
     prior_repo_messages: &str,
     prior_author_messages: &str,
     instructions: &str,
+    max_diff_bytes: usize,
 ) -> String {
-    let diff = truncate_diff(diff, 24_000);
+    let diff = truncate_diff(diff, max_diff_bytes);
     COMMIT_MESSAGE_TEMPLATE
         .replace("${input.diff}", &diff)
         .replace("${input.branch}", branch)
@@ -779,16 +815,27 @@ pub fn build_commit_message_prompt(
         .replace("${instructions}", instructions)
 }
 
-pub fn build_explain_commit_prompt(diff: &str, message: &str, instructions: &str) -> String {
-    let diff = truncate_diff(diff, 24_000);
+pub fn build_explain_commit_prompt(
+    diff: &str,
+    message: &str,
+    instructions: &str,
+    max_diff_bytes: usize,
+) -> String {
+    let diff = truncate_diff(diff, max_diff_bytes);
     EXPLAIN_COMMIT_TEMPLATE
         .replace("${input.diff}", &diff)
         .replace("${input.message}", message)
         .replace("${instructions}", instructions)
 }
 
-pub fn build_review_prompt(subject: &str, context: &str, diff: &str, instructions: &str) -> String {
-    let diff = truncate_diff(diff, 24_000);
+pub fn build_review_prompt(
+    subject: &str,
+    context: &str,
+    diff: &str,
+    instructions: &str,
+    max_diff_bytes: usize,
+) -> String {
+    let diff = truncate_diff(diff, max_diff_bytes);
     format!(
         "Review {subject} for bugs, regressions, maintainability problems, and missing tests.
 Report concrete issues introduced by the shown changes, ordered by severity. For each finding,
@@ -810,8 +857,12 @@ Patch:
     )
 }
 
-pub fn build_stash_message_prompt(diff: &str, instructions: &str) -> String {
-    let diff = truncate_diff(diff, 24_000);
+pub fn build_stash_message_prompt(
+    diff: &str,
+    instructions: &str,
+    max_diff_bytes: usize,
+) -> String {
+    let diff = truncate_diff(diff, max_diff_bytes);
     STASH_MESSAGE_TEMPLATE
         .replace("${input.diff}", &diff)
         .replace("${instructions}", instructions)
@@ -1269,6 +1320,7 @@ fn call_openai_compatible_with_status(
         "messages": [
             { "role": "user", "content": prompt }
         ],
+        "max_tokens": cfg.effective_max_tokens(),
         "temperature": 0.2,
         "stream": true
     })
@@ -1330,7 +1382,7 @@ fn call_anthropic(
     let url = anthropic_messages_url(endpoint);
     let payload = serde_json::json!({
         "model": model,
-        "max_tokens": 1024,
+        "max_tokens": cfg.effective_max_tokens(),
         "temperature": 0.2,
         "stream": true,
         "messages": [
@@ -1391,7 +1443,10 @@ fn call_google(
         "contents": [
             { "parts": [{ "text": prompt }] }
         ],
-        "generationConfig": { "temperature": 0.2 }
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": cfg.effective_max_tokens()
+        }
     })
     .to_string();
     let headers = [("x-goog-api-key", key)];
@@ -1917,26 +1972,44 @@ mod tests {
 
     #[test]
     fn builds_commit_and_explain_prompts_with_inputs() {
-        let p1 = build_commit_message_prompt("+hello", "feat/ai", "Add foo", "Add bar", "Be concise");
+        let p1 = build_commit_message_prompt(
+            "+hello",
+            "feat/ai",
+            "Add foo",
+            "Add bar",
+            "Be concise",
+            100_000,
+        );
         assert!(p1.contains("+hello"));
         assert!(p1.contains("feat/ai"));
         assert!(p1.contains("Add foo"));
         assert!(p1.contains("Add bar"));
         assert!(p1.contains("Be concise"));
 
-        let p2 = build_explain_commit_prompt("-old\n+new", "Update greeting", "Focus on impact");
+        let p2 = build_explain_commit_prompt(
+            "-old\n+new",
+            "Update greeting",
+            "Focus on impact",
+            100_000,
+        );
         assert!(p2.contains("-old\n+new"));
         assert!(p2.contains("Update greeting"));
         assert!(p2.contains("Focus on impact"));
         assert!(p2.contains("```diff"));
 
-        let p_rev = build_review_prompt("this Git commit", "Commit: abc", "-a\n+b", "");
+        let p_rev = build_review_prompt("this Git commit", "Commit: abc", "-a\n+b", "", 100_000);
         assert!(p_rev.contains("Markdown"));
         assert!(p_rev.contains("```diff"));
 
-        let p3 = build_stash_message_prompt("+wip", "Keep short");
+        let p3 = build_stash_message_prompt("+wip", "Keep short", 100_000);
         assert!(p3.contains("+wip"));
         assert!(p3.contains("Keep short"));
+
+        let big = "+x\n".repeat(10_000);
+        let unlimited = build_review_prompt("big", "ctx", &big, "", 0);
+        assert!(!unlimited.contains("[diff truncated"));
+        let capped = build_review_prompt("big", "ctx", &big, "", 5_000);
+        assert!(capped.contains("[diff truncated at 5000 bytes"));
     }
 
     #[test]
