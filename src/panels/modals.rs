@@ -521,14 +521,18 @@ impl App {
                             .when(idx > 0, |r| {
                                 r.child(simple(("ireb-up", idx), "↑", cx, move |app| {
                                     if let Some(st) = &mut app.interactive_rebase {
-                                        st.steps.swap(idx, idx - 1);
+                                        if idx < st.steps.len() {
+                                            st.steps.swap(idx, idx - 1);
+                                        }
                                     }
                                 }))
                             })
                             .when(idx + 1 < count, |r| {
                                 r.child(simple(("ireb-dn", idx), "↓", cx, move |app| {
                                     if let Some(st) = &mut app.interactive_rebase {
-                                        st.steps.swap(idx, idx + 1);
+                                        if idx + 1 < st.steps.len() {
+                                            st.steps.swap(idx, idx + 1);
+                                        }
                                     }
                                 }))
                             })

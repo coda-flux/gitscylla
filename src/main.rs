@@ -2629,6 +2629,15 @@ impl App {
         if !self.real() || self.task.is_some() {
             return;
         }
+        if let Some(state) = &self.interactive_rebase {
+            if let Some(first_kept) = state.steps.iter().find(|s| s.action != "drop") {
+                if matches!(first_kept.action, "squash" | "fixup") {
+                    self.notice = "The first non-dropped commit cannot be squash or fixup.".into();
+                    self.error = true;
+                    return;
+                }
+            }
+        }
         let Some(state) = self.interactive_rebase.take() else {
             return;
         };
