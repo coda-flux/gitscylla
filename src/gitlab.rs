@@ -744,7 +744,10 @@ pub fn detect_matching_remote(
                 if let Some(bp) = base_path {
                     let prefix = format!("{bp}/");
                     if project_path.len() > prefix.len()
-                        && project_path[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                        && project_path
+                            .as_bytes()
+                            .get(..prefix.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
                     {
                         project_path = project_path[prefix.len()..].to_string();
                     }
