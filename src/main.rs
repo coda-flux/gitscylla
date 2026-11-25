@@ -3996,7 +3996,21 @@ impl App {
                             && !self.repo.submodules.is_empty()
                             && matches!(
                                 label.as_str(),
-                                "Pull" | "Pull (ff-only)" | "Pull (rebase)" | "Checkout" | "Checkout remote" | "Merge" | "Rebase"
+                                "Pull"
+                                    | "Pull (ff-only)"
+                                    | "Pull (rebase)"
+                                    | "Checkout"
+                                    | "Checkout branch"
+                                    | "Checkout remote"
+                                    | "Checkout remote branch"
+                                    | "Checkout commit"
+                                    | "Checkout tag"
+                                    | "Merge"
+                                    | "Merge branch"
+                                    | "Fast-forward"
+                                    | "Rebase"
+                                    | "Rebase branch"
+                                    | "Interactive rebase"
                             )
                         {
                             self.action(
@@ -4358,7 +4372,12 @@ impl App {
             UpstreamPromptIntent::SetUpstreamOnly => {
                 self.action(
                     "Set Upstream",
-                    &["branch", &format!("--set-upstream-to={remote}/{target_branch}"), "--", &local_branch],
+                    &[
+                        "branch",
+                        &format!("--set-upstream-to=refs/remotes/{remote}/{target_branch}"),
+                        "--",
+                        &local_branch,
+                    ],
                 );
             }
         }

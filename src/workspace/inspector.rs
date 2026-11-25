@@ -1978,7 +1978,12 @@ impl App {
                                 },
                                 cx,
                                 |app| {
-                                    if !app.real() || app.repo.change_count() == 0 {
+                                    if !app.real() || app.task.is_some() || app.repo.change_count() == 0 {
+                                        return;
+                                    }
+                                    if app.repo.has_conflicts() {
+                                        app.notice = "Resolve conflicted files before stashing changes.".into();
+                                        app.error = true;
                                         return;
                                     }
                                     let msg = app.stash_message.trim().to_string();

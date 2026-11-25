@@ -1096,21 +1096,27 @@ impl App {
                 "enter"
                     if self.editing == Some(Field::StashMessage)
                         && self.real()
-                        && !self.repo.files.is_empty() =>
+                        && self.task.is_none()
+                        && self.repo.change_count() > 0 =>
                 {
-                    let msg = self.stash_message.trim().to_string();
-                    let mut args: Vec<&str> = vec!["stash", "push"];
-                    if self.stash_include_untracked {
-                        args.push("-u");
+                    if self.repo.has_conflicts() {
+                        self.notice = "Resolve conflicted files before stashing changes.".into();
+                        self.error = true;
+                    } else {
+                        let msg = self.stash_message.trim().to_string();
+                        let mut args: Vec<&str> = vec!["stash", "push"];
+                        if self.stash_include_untracked {
+                            args.push("-u");
+                        }
+                        if !msg.is_empty() {
+                            args.push("-m");
+                            args.push(&msg);
+                        }
+                        self.action("Stash", &args);
+                        self.stash_message.clear();
+                        self.stash_tab_active = false;
+                        self.editing = None;
                     }
-                    if !msg.is_empty() {
-                        args.push("-m");
-                        args.push(&msg);
-                    }
-                    self.action("Stash", &args);
-                    self.stash_message.clear();
-                    self.stash_tab_active = false;
-                    self.editing = None;
                 }
                 "=" | "+" => {
                     self.adjust_zoom(10);
