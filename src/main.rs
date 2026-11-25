@@ -4561,7 +4561,8 @@ impl App {
             return Some(commit.id.as_str());
         }
         self.selected
-            .map(|index| self.repo.commits[index].id.as_str())
+            .and_then(|index| self.repo.commits.get(index))
+            .map(|commit| commit.id.as_str())
     }
 
     pub(crate) fn open_file_history(&mut self) {
@@ -4576,7 +4577,8 @@ impl App {
         }
         let rev = self
             .selected
-            .map(|index| self.repo.commits[index].id.as_str())
+            .and_then(|index| self.repo.commits.get(index))
+            .map(|commit| commit.id.as_str())
             .unwrap_or("HEAD");
         match git::file_history_entries(&self.repo.root, rev, &self.file) {
             Ok(entries) if !entries.is_empty() => {
@@ -7568,7 +7570,22 @@ impl App {
                 }
             }
             "Clone repository" => {
-                let dest = d.extra.clone();
+                let source = v.to_string();
+                if source.is_empty() {
+                    self.notice = "Enter a repository URL to clone.".into();
+                    self.error = true;
+                    return;
+                }
+                let raw_dest = d.extra.trim();
+                let dest = if let Some(rest) = raw_dest.strip_prefix("~/") {
+                    if let Ok(home) = std::env::var("HOME") {
+                        format!("{home}/{rest}")
+                    } else {
+                        raw_dest.to_string()
+                    }
+                } else {
+                    raw_dest.to_string()
+                };
                 let Some(parent) = std::path::Path::new(&dest).parent()
                     .filter(|parent| parent.is_absolute() && parent.is_dir())
                     .and_then(std::path::Path::to_str)
@@ -7578,7 +7595,6 @@ impl App {
                     self.error = true;
                     return;
                 };
-                let source = v.to_string();
                 let shallow = d.shallow_clone;
                 let sparse = d.sparse_checkout;
                 let mut cmd_desc = String::from("git clone");
