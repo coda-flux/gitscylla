@@ -7286,23 +7286,34 @@ impl App {
                 }
             }
             "Create tag" => {
-                let msg = d.extra.trim();
-                if msg.is_empty() {
-                    self.action("Create tag", &["tag", "--", v]);
+                if v.is_empty() || v.starts_with('-') {
+                    self.notice = "Enter a valid tag name that does not start with '-'.".into();
+                    self.error = true;
                 } else {
-                    self.action("Create annotated tag", &["tag", "-a", "-m", msg, "--", v]);
+                    let msg = d.extra.trim();
+                    if msg.is_empty() {
+                        self.action("Create tag", &["tag", "--", v]);
+                    } else {
+                        self.action("Create annotated tag", &["tag", "-a", "-m", msg, "--", v]);
+                    }
                 }
             }
             "Create tag at commit" => {
-                let id = self
-                    .selected
-                    .map(|i| self.repo.commits[i].id.clone())
-                    .unwrap_or_else(|| "HEAD".into());
-                let msg = d.extra.trim();
-                if msg.is_empty() {
-                    self.action("Create tag", &["tag", "--", v, &id]);
+                if v.is_empty() || v.starts_with('-') {
+                    self.notice = "Enter a valid tag name that does not start with '-'.".into();
+                    self.error = true;
                 } else {
-                    self.action("Create annotated tag", &["tag", "-a", "-m", msg, "--", v, &id]);
+                    let id = self
+                        .selected
+                        .and_then(|i| self.repo.commits.get(i))
+                        .map(|c| c.id.clone())
+                        .unwrap_or_else(|| "HEAD".into());
+                    let msg = d.extra.trim();
+                    if msg.is_empty() {
+                        self.action("Create tag", &["tag", "--", v, &id]);
+                    } else {
+                        self.action("Create annotated tag", &["tag", "-a", "-m", msg, "--", v, &id]);
+                    }
                 }
             }
             "Remove remote" if !v.is_empty() => {
@@ -7364,7 +7375,7 @@ impl App {
                     self.action("Stash branch", &["stash", "branch", v, &d.extra]);
                 }
             }
-            "Cherry-pick commit" => {
+            "Cherry-pick commit" if !v.is_empty() && !v.starts_with('-') => {
                 let is_merge = self
                     .repo
                     .commits
@@ -7377,10 +7388,10 @@ impl App {
                 }
                 if d.no_commit {
                     args.push("--no-commit");
-                    args.push(v);
+                    args.extend(["--end-of-options", v]);
                     self.action("Cherry-pick (no commit)", &args);
                 } else {
-                    args.push(v);
+                    args.extend(["--end-of-options", v]);
                     self.action("Cherry-pick", &args);
                 }
             }
@@ -7405,7 +7416,7 @@ impl App {
                     );
                 }
             }
-            "Revert commit" => {
+            "Revert commit" if !v.is_empty() && !v.starts_with('-') => {
                 let is_merge = self
                     .repo
                     .commits
@@ -7418,24 +7429,30 @@ impl App {
                 }
                 if d.no_commit {
                     args.push("--no-commit");
-                    args.push(v);
+                    args.extend(["--end-of-options", v]);
                     self.action("Revert (no commit)", &args);
                 } else {
                     args.push("--no-edit");
-                    args.push(v);
+                    args.extend(["--end-of-options", v]);
                     self.action("Revert", &args);
                 }
             }
-            "Drop commit" if !v.is_empty() => {
+            "Drop commit" if !v.is_empty() && !v.starts_with('-') => {
                 let parent = format!("{v}^");
                 self.action(
                     "Drop commit",
                     &["-c", "core.editor=true", "rebase", "--no-update-refs", "--no-autostash", "--no-rebase-merges", "--reapply-cherry-picks", "--empty=keep", "--onto", &parent, "--", v],
                 );
             }
-            "Reset Soft" if !v.is_empty() => self.action("Reset Soft", &["reset", "--soft", v]),
-            "Reset Mixed" if !v.is_empty() => self.action("Reset Mixed", &["reset", "--mixed", v]),
-            "Reset Hard" if !v.is_empty() => self.action("Reset Hard", &["reset", "--hard", "--no-recurse-submodules", v]),
+            "Reset Soft" if !v.is_empty() && !v.starts_with('-') => {
+                self.action("Reset Soft", &["reset", "--soft", "--end-of-options", v])
+            }
+            "Reset Mixed" if !v.is_empty() && !v.starts_with('-') => {
+                self.action("Reset Mixed", &["reset", "--mixed", "--end-of-options", v])
+            }
+            "Reset Hard" if !v.is_empty() && !v.starts_with('-') => {
+                self.action("Reset Hard", &["reset", "--hard", "--no-recurse-submodules", "--end-of-options", v])
+            }
             "Initialize existing folder" => {
                 let target_dir = d.extra.clone();
                 if !target_dir.is_empty() {
