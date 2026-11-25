@@ -1859,8 +1859,13 @@ impl Render for App {
                     });
                 }
             }
-            let minimap_lines =
-                build_diff_minimap_lines(&rows, self.session.preferences.tab_size);
+            let minimap_lines = build_diff_minimap_lines(
+                &rows,
+                &row_states,
+                &self.file,
+                self.session.preferences.tab_size,
+                self.session.preferences.syntax_highlighting,
+            );
             self.comparison_data = Some(std::rc::Rc::new(ComparisonData {
                 rows,
                 row_states,
@@ -3624,90 +3629,136 @@ fn diff_change_indices(diff: &str) -> std::collections::HashMap<(bool, usize), u
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MinimapSpan {
+    pub(super) start: u8,
+    pub(super) len: u8,
+    pub(super) color: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MinimapLine {
-    pub(super) indent: u8,
-    pub(super) length: u8,
+    pub(super) spans: Vec<MinimapSpan>,
     /// 0 = context/normal, 1 = added, 2 = deleted, 3 = modified (both), 4 = hunk header
     pub(super) kind: u8,
 }
 
-pub(super) fn minimap_line_metrics(text: &str, tab_size: usize) -> (u8, u8) {
-    let tab = tab_size.clamp(1, 8);
-    let mut col = 0usize;
-    let mut first_non_ws: Option<usize> = None;
-    let mut last_non_ws = 0usize;
-    for ch in text.chars() {
-        let next_col = if ch == '\t' {
-            col + (tab - (col % tab))
-        } else {
-            col + 1
-        };
-        if !ch.is_whitespace() {
-            if first_non_ws.is_none() {
-                first_non_ws = Some(col);
-            }
-            last_non_ws = next_col;
+pub(super) fn minimap_syntax_spans(
+    text: &str,
+    path: &str,
+    tab_size: usize,
+    syntax_on: bool,
+    state: &mut syntax::HighlightState,
+) -> Vec<MinimapSpan> {
+    const MAX_COLS: usize = 120;
+    const DEFAULT_TOKEN_COLOR: u32 = 0x9aa5b8;
+
+    let expanded = syntax::expand_tabs(text, tab_size.clamp(1, 8));
+    if expanded.trim().is_empty() {
+        if syntax_on {
+            let _ = syntax::highlight_line_with_state(&expanded, path, state);
         }
-        col = next_col;
-        if col >= 160 {
+        return Vec::new();
+    }
+    let hl = if syntax_on {
+        syntax::highlight_line_with_state(&expanded, path, state)
+    } else {
+        Vec::new()
+    };
+
+    let mut out: Vec<MinimapSpan> = Vec::new();
+    let mut hl_idx = 0usize;
+    let mut col = 0usize;
+    for (byte_idx, ch) in expanded.char_indices() {
+        if col >= MAX_COLS {
             break;
         }
-    }
-    match first_non_ws {
-        Some(start) => {
-            let indent = start.min(80) as u8;
-            let len = last_non_ws.saturating_sub(start).clamp(1, 120) as u8;
-            (indent, len)
+        while hl_idx < hl.len() && hl[hl_idx].0.end <= byte_idx {
+            hl_idx += 1;
         }
-        None => (0, 0),
+        if !ch.is_whitespace() {
+            let color = if hl_idx < hl.len()
+                && byte_idx >= hl[hl_idx].0.start
+                && byte_idx < hl[hl_idx].0.end
+            {
+                hl[hl_idx].1
+            } else {
+                DEFAULT_TOKEN_COLOR
+            };
+            let col_u8 = col as u8;
+            if let Some(last) = out.last_mut() {
+                let last_end = last.start.saturating_add(last.len);
+                // Merge contiguous or single-space-separated spans of the same syntax color
+                if last.color == color && col_u8 <= last_end.saturating_add(1) {
+                    last.len = col_u8.saturating_sub(last.start).saturating_add(1);
+                    col += 1;
+                    continue;
+                }
+            }
+            out.push(MinimapSpan {
+                start: col_u8,
+                len: 1,
+                color,
+            });
+        }
+        col += 1;
     }
+    out
 }
 
-pub(super) fn build_diff_minimap_lines(rows: &[ComparisonRow], tab_size: usize) -> Vec<MinimapLine> {
+pub(super) fn build_diff_minimap_lines(
+    rows: &[ComparisonRow],
+    row_states: &[(syntax::HighlightState, syntax::HighlightState)],
+    path: &str,
+    tab_size: usize,
+    syntax_on: bool,
+) -> Vec<MinimapLine> {
     rows.iter()
-        .map(|(old, new)| match (old, new) {
-            (None, None) => MinimapLine {
-                indent: 0,
-                length: 120,
-                kind: 4,
-            },
-            (Some((_, o_text, o_ch)), Some((_, n_text, n_ch))) => {
-                let (indent, length) = minimap_line_metrics(n_text.as_ref(), tab_size);
-                let kind = match (*o_ch, *n_ch) {
-                    (true, true) => 3,
-                    (true, false) => 2,
-                    (false, true) => 1,
-                    (false, false) => 0,
-                };
-                if length == 0 && *o_ch {
-                    let (oi, ol) = minimap_line_metrics(o_text.as_ref(), tab_size);
-                    MinimapLine {
-                        indent: oi,
-                        length: ol,
-                        kind,
+        .enumerate()
+        .map(|(idx, (old, new))| {
+            let (mut old_st, mut new_st) = row_states
+                .get(idx)
+                .copied()
+                .unwrap_or((syntax::HighlightState::Normal, syntax::HighlightState::Normal));
+            match (old, new) {
+                (None, None) => MinimapLine {
+                    spans: Vec::new(),
+                    kind: 4,
+                },
+                (Some((_, o_text, o_ch)), Some((_, n_text, n_ch))) => {
+                    let kind = match (*o_ch, *n_ch) {
+                        (true, true) => 3,
+                        (true, false) => 2,
+                        (false, true) => 1,
+                        (false, false) => 0,
+                    };
+                    let mut spans =
+                        minimap_syntax_spans(n_text.as_ref(), path, tab_size, syntax_on, &mut new_st);
+                    if spans.is_empty() && *o_ch {
+                        spans = minimap_syntax_spans(
+                            o_text.as_ref(),
+                            path,
+                            tab_size,
+                            syntax_on,
+                            &mut old_st,
+                        );
                     }
-                } else {
+                    MinimapLine { spans, kind }
+                }
+                (Some((_, o_text, o_ch)), None) => {
+                    let spans =
+                        minimap_syntax_spans(o_text.as_ref(), path, tab_size, syntax_on, &mut old_st);
                     MinimapLine {
-                        indent,
-                        length,
-                        kind,
+                        spans,
+                        kind: if *o_ch { 2 } else { 0 },
                     }
                 }
-            }
-            (Some((_, o_text, o_ch)), None) => {
-                let (indent, length) = minimap_line_metrics(o_text.as_ref(), tab_size);
-                MinimapLine {
-                    indent,
-                    length,
-                    kind: if *o_ch { 2 } else { 0 },
-                }
-            }
-            (None, Some((_, n_text, n_ch))) => {
-                let (indent, length) = minimap_line_metrics(n_text.as_ref(), tab_size);
-                MinimapLine {
-                    indent,
-                    length,
-                    kind: if *n_ch { 1 } else { 0 },
+                (None, Some((_, n_text, n_ch))) => {
+                    let spans =
+                        minimap_syntax_spans(n_text.as_ref(), path, tab_size, syntax_on, &mut new_st);
+                    MinimapLine {
+                        spans,
+                        kind: if *n_ch { 1 } else { 0 },
+                    }
                 }
             }
         })
@@ -3733,14 +3784,8 @@ pub(super) fn paint_minimap_bars(
     let max_buckets = (h / 2.0).floor().max(1.0) as usize;
     let total = lines.len();
 
-    if total <= max_buckets {
-        let row_step = h / effective_rows.max(1.0);
-        let bar_h = (row_step - 0.5).clamp(1.2, 2.2);
-        for (idx, line) in lines.iter().enumerate() {
-            let y = top + (idx as f32) * row_step;
-            if y >= top + h {
-                break;
-            }
+    let paint_line_spans =
+        |window: &mut gpui::Window, line: &MinimapLine, y: f32, bar_h: f32| {
             if line.kind == 4 {
                 window.paint_quad(gpui::fill(
                     gpui::Bounds::new(
@@ -3749,65 +3794,51 @@ pub(super) fn paint_minimap_bars(
                     ),
                     gpui::rgba(0x4b556855),
                 ));
-                continue;
+                return;
             }
-            if line.length == 0 {
-                continue;
+            for span in &line.spans {
+                let bx = inner_x + ((span.start as f32 / 100.0) * inner_w).min(inner_w - 1.5);
+                let bw = ((span.len as f32 / 100.0) * inner_w)
+                    .clamp(1.5, (inner_x + inner_w - bx).max(1.5));
+                let rgba_val = (span.color << 8) | 0xb8;
+                window.paint_quad(gpui::fill(
+                    gpui::Bounds::new(
+                        gpui::point(px(bx), px(y)),
+                        gpui::size(px(bw), px(bar_h)),
+                    ),
+                    gpui::rgba(rgba_val),
+                ));
             }
-            let bx = inner_x + ((line.indent as f32 / 100.0) * inner_w).min(inner_w - 2.0);
-            let bw = ((line.length as f32 / 100.0) * inner_w)
-                .clamp(2.0, (inner_x + inner_w - bx).max(2.0));
-            let color = match line.kind {
-                1 => gpui::rgba(0x52d699cc),
-                2 => gpui::rgba(0xf07182cc),
-                3 => gpui::rgba(0xe5c07bcc),
-                _ => gpui::rgba(0x9aa5b866),
-            };
-            window.paint_quad(gpui::fill(
-                gpui::Bounds::new(gpui::point(px(bx), px(y)), gpui::size(px(bw), px(bar_h))),
-                color,
-            ));
+        };
+
+    if total <= max_buckets {
+        let row_step = h / effective_rows.max(1.0);
+        let bar_h = (row_step - 0.5).clamp(1.2, 2.2);
+        for (idx, line) in lines.iter().enumerate() {
+            let y = top + (idx as f32) * row_step;
+            if y >= top + h {
+                break;
+            }
+            paint_line_spans(window, line, y, bar_h);
         }
     } else {
         let bucket_h = (h / max_buckets as f32).clamp(1.2, 2.2);
         for b in 0..max_buckets {
             let start = (b * total) / max_buckets;
             let end = (((b + 1) * total) / max_buckets).max(start + 1).min(total);
-            let mut min_indent = u8::MAX;
-            let mut max_len = 0u8;
-            let mut best_kind = 0u8;
-            for line in &lines[start..end] {
-                if line.kind == 4 {
-                    continue;
-                }
-                if line.length > 0 {
-                    min_indent = min_indent.min(line.indent);
-                    max_len = max_len.max(line.length);
-                }
-                if line.kind > best_kind {
-                    best_kind = line.kind;
-                }
+            // Pick the most informative line in this bucket (prefer changed lines, then widest line).
+            let best = lines[start..end]
+                .iter()
+                .filter(|l| l.kind != 4 && !l.spans.is_empty())
+                .max_by_key(|l| {
+                    let is_changed = usize::from(l.kind > 0 && l.kind < 4);
+                    let width: usize = l.spans.iter().map(|s| s.len as usize).sum();
+                    (is_changed, width)
+                });
+            if let Some(line) = best {
+                let y = top + (b as f32 / max_buckets as f32) * h;
+                paint_line_spans(window, line, y, bucket_h);
             }
-            if max_len == 0 {
-                continue;
-            }
-            let y = top + (b as f32 / max_buckets as f32) * h;
-            let bx = inner_x + ((min_indent as f32 / 100.0) * inner_w).min(inner_w - 2.0);
-            let bw = ((max_len as f32 / 100.0) * inner_w)
-                .clamp(2.0, (inner_x + inner_w - bx).max(2.0));
-            let color = match best_kind {
-                1 => gpui::rgba(0x52d699cc),
-                2 => gpui::rgba(0xf07182cc),
-                3 => gpui::rgba(0xe5c07bcc),
-                _ => gpui::rgba(0x9aa5b858),
-            };
-            window.paint_quad(gpui::fill(
-                gpui::Bounds::new(
-                    gpui::point(px(bx), px(y)),
-                    gpui::size(px(bw), px(bucket_h)),
-                ),
-                color,
-            ));
         }
     }
 }
@@ -4237,29 +4268,45 @@ diff --git a/f.txt b/f.txt
     }
 
     #[test]
-    fn minimap_line_metrics_and_diff_minimap_classify_rows() {
-        assert_eq!(minimap_line_metrics("", 4), (0, 0));
-        assert_eq!(minimap_line_metrics("   \t  ", 4), (0, 0));
-        assert_eq!(minimap_line_metrics("\tlet x = 1;   ", 4), (4, 10));
-        assert_eq!(minimap_line_metrics("  fn hi()", 4), (2, 7));
+    fn minimap_syntax_spans_and_diff_minimap_classify_rows() {
+        let mut st = syntax::HighlightState::Normal;
+        assert!(minimap_syntax_spans("", "a.rs", 4, true, &mut st).is_empty());
+        assert!(minimap_syntax_spans("   \t  ", "a.rs", 4, true, &mut st).is_empty());
+
+        let spans = minimap_syntax_spans(
+            "\tfn greet() { let s = \"hi\"; 42 } // ok",
+            "a.rs",
+            4,
+            true,
+            &mut st,
+        );
+        assert!(spans.len() >= 4, "should emit multiple syntax-colored spans");
+        assert_eq!(spans[0].start, 4); // tab expanded to 4 cols
+        let distinct_colors: std::collections::HashSet<u32> =
+            spans.iter().map(|s| s.color).collect();
+        assert!(
+            distinct_colors.len() >= 3,
+            "minimap should preserve distinct syntax highlight colors"
+        );
 
         let diff = "\
 diff --git a/a.rs b/a.rs
 --- a/a.rs
 +++ b/a.rs
 @@ -1,3 +1,3 @@
- keep
--old_val
-+new_val
-+extra
+ fn keep() {}
+-let old_val = 1;
++let new_val = 2;
++// added comment
 ";
         let (rows, _) = comparison_rows(diff, DiffLayout::Split);
-        let mm = build_diff_minimap_lines(&rows, 4);
+        let row_states = compute_comparison_states(&rows, "a.rs");
+        let mm = build_diff_minimap_lines(&rows, &row_states, "a.rs", 4, true);
         assert_eq!(mm.len(), 3);
         assert_eq!(mm[0].kind, 0); // context
         assert_eq!(mm[1].kind, 3); // modified (both old & new changed)
         assert_eq!(mm[2].kind, 1); // added
-        assert!(mm[2].length > 0);
+        assert!(!mm[2].spans.is_empty());
     }
 }
 

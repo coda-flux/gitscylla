@@ -636,16 +636,19 @@ impl App {
                     .text_size(crate::tpx(code_font));
                     if self.session.preferences.show_minimap && total_lines > 0 {
                         let tab_sz = self.session.preferences.tab_size;
+                        let mut mm_state = syntax::HighlightState::Normal;
                         let mm_lines = std::rc::Rc::new(
                             lines
                                 .iter()
-                                .map(|bl| {
-                                    let (indent, length) = minimap_line_metrics(&bl.text, tab_sz);
-                                    MinimapLine {
-                                        indent,
-                                        length,
-                                        kind: 0,
-                                    }
+                                .map(|bl| MinimapLine {
+                                    spans: minimap_syntax_spans(
+                                        &bl.text,
+                                        &self.file,
+                                        tab_sz,
+                                        syntax_on,
+                                        &mut mm_state,
+                                    ),
+                                    kind: 0,
                                 })
                                 .collect::<Vec<_>>(),
                         );
@@ -879,15 +882,18 @@ impl App {
                 .text_size(crate::tpx(code_font));
                 if self.session.preferences.show_minimap && total_lines > 0 {
                     let tab_sz = self.session.preferences.tab_size;
+                    let mut mm_state = syntax::HighlightState::Normal;
                     let mm_lines = std::rc::Rc::new(
                         text.lines()
-                            .map(|line| {
-                                let (indent, length) = minimap_line_metrics(line, tab_sz);
-                                MinimapLine {
-                                    indent,
-                                    length,
-                                    kind: 0,
-                                }
+                            .map(|line| MinimapLine {
+                                spans: minimap_syntax_spans(
+                                    line,
+                                    &self.file,
+                                    tab_sz,
+                                    syntax,
+                                    &mut mm_state,
+                                ),
+                                kind: 0,
                             })
                             .collect::<Vec<_>>(),
                     );
