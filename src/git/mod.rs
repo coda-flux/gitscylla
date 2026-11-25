@@ -4123,9 +4123,103 @@ pub fn unstage_line(root: &str, diff: &str, selected: usize) -> Result<(), Strin
     apply_lines_patch(root, diff, &[selected], true, true)
 }
 
+/// Expand discard targets so discarding modified lines/sections restores their paired
+/// original `-` lines (and removes paired `+` lines) instead of leaving holes.
+fn expand_discard_targets(diff: &str, selected: &[usize]) -> Vec<usize> {
+    let lines: Vec<&str> = diff.split_terminator('\n').collect();
+    let mut out: std::collections::BTreeSet<usize> = selected
+        .iter()
+        .copied()
+        .filter(|&i| {
+            i < lines.len() && matches!(lines[i].as_bytes().first(), Some(b'+') | Some(b'-'))
+        })
+        .collect();
+    if out.is_empty() {
+        return Vec::new();
+    }
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        if !lines[i].starts_with("@@ ") {
+            i += 1;
+            continue;
+        }
+        let hunk_end = (i + 1..lines.len())
+            .find(|&k| lines[k].starts_with("@@ ") || lines[k].starts_with("diff --git "))
+            .unwrap_or(lines.len());
+        let mut j = i + 1;
+        while j < hunk_end {
+            if lines[j].starts_with('-') {
+                let m_start = j;
+                while j < hunk_end && lines[j].starts_with('-') {
+                    j += 1;
+                }
+                let m_end = j;
+                let p_start = j;
+                while j < hunk_end && lines[j].starts_with('+') {
+                    j += 1;
+                }
+                let p_end = j;
+                let m_len = m_end - m_start;
+                let p_len = p_end - p_start;
+                if m_len > 0 && p_len > 0 {
+                    let sel_m: Vec<usize> = (0..m_len)
+                        .filter(|&k| out.contains(&(m_start + k)))
+                        .collect();
+                    let sel_p: Vec<usize> = (0..p_len)
+                        .filter(|&k| out.contains(&(p_start + k)))
+                        .collect();
+                    if !sel_p.is_empty() && sel_m.is_empty() {
+                        if sel_p.len() == p_len {
+                            for k in 0..m_len {
+                                out.insert(m_start + k);
+                            }
+                        } else {
+                            for &k in &sel_p {
+                                if k < m_len {
+                                    out.insert(m_start + k);
+                                }
+                            }
+                        }
+                    } else if !sel_m.is_empty() && sel_p.is_empty() {
+                        if sel_m.len() == m_len {
+                            for k in 0..p_len {
+                                out.insert(p_start + k);
+                            }
+                        } else {
+                            for &k in &sel_m {
+                                if k < p_len {
+                                    out.insert(p_start + k);
+                                }
+                            }
+                        }
+                    } else if !sel_m.is_empty() && !sel_p.is_empty() {
+                        if sel_p.len() == p_len && sel_m.len() < m_len {
+                            for k in 0..m_len {
+                                out.insert(m_start + k);
+                            }
+                        }
+                        if sel_m.len() == m_len && sel_p.len() < p_len {
+                            for k in 0..p_len {
+                                out.insert(p_start + k);
+                            }
+                        }
+                    }
+                }
+            } else {
+                j += 1;
+            }
+        }
+        i = hunk_end;
+    }
+
+    out.into_iter().collect()
+}
+
 /// Discard one changed line from the working tree while keeping every other unstaged change.
 pub fn discard_line(root: &str, diff: &str, selected: usize) -> Result<(), String> {
-    apply_lines_patch(root, diff, &[selected], false, true)
+    let expanded = expand_discard_targets(diff, &[selected]);
+    apply_lines_patch(root, diff, &expanded, false, true)
 }
 
 /// Apply one or more selected changed lines to the index.
@@ -4140,7 +4234,8 @@ pub fn unstage_lines(root: &str, diff: &str, selected: &[usize]) -> Result<(), S
 
 /// Discard one or more selected changed lines from the working tree.
 pub fn discard_lines(root: &str, diff: &str, selected: &[usize]) -> Result<(), String> {
-    apply_lines_patch(root, diff, selected, false, true)
+    let expanded = expand_discard_targets(diff, selected);
+    apply_lines_patch(root, diff, &expanded, false, true)
 }
 
 fn apply_lines_patch(
@@ -4216,7 +4311,73 @@ fn apply_lines_patch(
             .map_err(|_| "Invalid hunk start")?;
         let mut body = String::new();
         let (mut before, mut after) = (0, 0);
-        for (i, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+        let mut i = start + 1;
+        while i < end {
+            if reverse && lines[i].starts_with('-') {
+                let m_start = i;
+                while i < end && lines[i].starts_with('-') {
+                    i += 1;
+                }
+                let m_end = i;
+                let p_start = i;
+                while i < end && lines[i].starts_with('+') {
+                    i += 1;
+                }
+                let p_end = i;
+                let m_len = m_end - m_start;
+                let p_len = p_end - p_start;
+                let all_p_selected = (0..p_len).all(|k| valid.contains(&(p_start + k)));
+                if p_len == 0 || all_p_selected {
+                    for k in 0..m_len {
+                        if valid.contains(&(m_start + k)) {
+                            body.push_str(lines[m_start + k]);
+                            body.push('\n');
+                            before += 1;
+                        }
+                    }
+                    for k in 0..p_len {
+                        body.push_str(lines[p_start + k]);
+                        body.push('\n');
+                        after += 1;
+                    }
+                } else {
+                    // Partial discard within a replacement block: place each restored `-` line
+                    // right at its paired `+` line so `git apply --reverse` restores it in place.
+                    for k in 0..p_len {
+                        let p_idx = p_start + k;
+                        if valid.contains(&p_idx) {
+                            if k < m_len && valid.contains(&(m_start + k)) {
+                                body.push_str(lines[m_start + k]);
+                                body.push('\n');
+                                before += 1;
+                            }
+                            body.push_str(lines[p_idx]);
+                            body.push('\n');
+                            after += 1;
+                        } else {
+                            if k < m_len && valid.contains(&(m_start + k)) {
+                                body.push_str(lines[m_start + k]);
+                                body.push('\n');
+                                before += 1;
+                            }
+                            body.push(' ');
+                            body.push_str(&lines[p_idx][1..]);
+                            body.push('\n');
+                            before += 1;
+                            after += 1;
+                        }
+                    }
+                    for k in p_len..m_len {
+                        if valid.contains(&(m_start + k)) {
+                            body.push_str(lines[m_start + k]);
+                            body.push('\n');
+                            before += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            let line = lines[i];
             match (reverse, line.as_bytes().first()) {
                 (_, Some(b' ')) => {
                     body.push_str(line);
@@ -4251,9 +4412,13 @@ fn apply_lines_patch(
                     body.push_str(line);
                     before += 1;
                 }
-                _ => continue,
+                _ => {
+                    i += 1;
+                    continue;
+                }
             }
             body.push('\n');
+            i += 1;
         }
         let (source_count, target_count) = if reverse { (after, before) } else { (before, after) };
         let target = base + offset + isize::from(source_count == 0) - isize::from(target_count == 0);

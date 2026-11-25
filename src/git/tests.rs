@@ -515,3 +515,41 @@
         run(root, &["config", "core.hooksPath", ".husky"]).unwrap();
         assert_eq!(detect_missing_git_hooks(root), None);
     }
+
+    #[test]
+    fn discarding_modified_lines_and_sections_restores_original_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.invalid"]).unwrap();
+        let path = dir.path().join("demo.txt");
+        std::fs::write(&path, "top\na\nb\nc\nbottom\n").unwrap();
+        run(root, &["add", "demo.txt"]).unwrap();
+        run(root, &["commit", "-m", "init"]).unwrap();
+
+        // 1. Discard only the middle modified line (+y) -> restores 'b' in place between x and z
+        std::fs::write(&path, "top\nx\ny\nz\nbottom\n").unwrap();
+        let diff = run(root, &["diff", "--", "demo.txt"]).unwrap();
+        let y_idx = diff.lines().position(|l| l == "+y").unwrap();
+        discard_line(root, &diff, y_idx).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "top\nx\nb\nz\nbottom\n"
+        );
+
+        // 2. Replace 3 lines with 5 lines, then discard all 5 '+' lines -> restores original 3 lines
+        std::fs::write(&path, "top\nv\nw\nx\ny\nz\nbottom\n").unwrap();
+        let diff = run(root, &["diff", "--", "demo.txt"]).unwrap();
+        let plus_idxs: Vec<usize> = diff
+            .lines()
+            .enumerate()
+            .filter_map(|(i, l)| (l.starts_with('+') && !l.starts_with("+++")).then_some(i))
+            .collect();
+        assert_eq!(plus_idxs.len(), 5);
+        discard_lines(root, &diff, &plus_idxs).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "top\na\nb\nc\nbottom\n"
+        );
+    }
