@@ -552,4 +552,19 @@
             std::fs::read_to_string(&path).unwrap(),
             "top\na\nb\nc\nbottom\n"
         );
+
+        // 3. Stage only the middle modified line (-b and +y) -> stages 'y' in place between a and c
+        std::fs::write(&path, "top\nx\ny\nz\nbottom\n").unwrap();
+        let diff = run(root, &["diff", "--", "demo.txt"]).unwrap();
+        let b_idx = diff.lines().position(|l| l == "-b").unwrap();
+        let y_idx = diff.lines().position(|l| l == "+y").unwrap();
+        stage_lines(root, &diff, &[b_idx, y_idx]).unwrap();
+        assert_eq!(run(root, &["show", ":demo.txt"]).unwrap(), "top\na\ny\nc\nbottom\n");
+
+        // 4. Unstage that staged replacement (-b and +y) -> restores 'b' cleanly without a hole
+        let staged = run(root, &["diff", "--cached", "--", "demo.txt"]).unwrap();
+        let sb_idx = staged.lines().position(|l| l == "-b").unwrap();
+        let sy_idx = staged.lines().position(|l| l == "+y").unwrap();
+        unstage_lines(root, &staged, &[sb_idx, sy_idx]).unwrap();
+        assert_eq!(run(root, &["show", ":demo.txt"]).unwrap(), "top\na\nb\nc\nbottom\n");
     }

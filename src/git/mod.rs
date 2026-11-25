@@ -361,6 +361,7 @@ pub struct ConflictEdit {
     original: String,
     stages: Vec<u8>,
     pub text: String,
+    pub eol: &'static str,
     pub segments: Vec<ConflictSegment>,
     pub trailing_newline: bool,
     pub ours_label: String,
@@ -406,8 +407,14 @@ impl ConflictEdit {
     pub fn open(root: &str, path: String) -> Result<Self, String> {
         let stages = Self::stages(root, &path)?;
         let (original, _) = Self::read(root, &path)?;
-        let trailing_newline = original.ends_with('\n');
-        let segments = parse_conflict_segments(&original);
+        let eol = if original.contains("\r\n") { "\r\n" } else { "\n" };
+        let normalized = if eol == "\r\n" {
+            original.replace("\r\n", "\n")
+        } else {
+            original.clone()
+        };
+        let trailing_newline = normalized.ends_with('\n');
+        let segments = parse_conflict_segments(&normalized);
         let (ours_label, theirs_label) = segments
             .iter()
             .find_map(|s| match s {
@@ -418,9 +425,10 @@ impl ConflictEdit {
         Ok(Self {
             root: root.into(),
             path,
-            text: original.clone(),
+            text: normalized,
             original,
             stages,
+            eol,
             segments,
             trailing_newline,
             ours_label,
@@ -502,7 +510,11 @@ impl ConflictEdit {
                 h.choice = HunkChoice::Unresolved;
             }
         }
-        self.text = self.original.clone();
+        self.text = if self.eol == "\r\n" {
+            self.original.replace("\r\n", "\n")
+        } else {
+            self.original.clone()
+        };
     }
 
     pub fn save(&self, root: &str) -> Result<(), String> {
@@ -543,7 +555,12 @@ impl ConflictEdit {
             return Err("The file changed. Reopen the merge editor before saving.".into());
         }
         let mut replacement = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
-        replacement.write_all(self.text.as_bytes()).map_err(|e| e.to_string())?;
+        let out_text = if self.eol == "\r\n" {
+            self.text.replace('\n', "\r\n")
+        } else {
+            self.text.clone()
+        };
+        replacement.write_all(out_text.as_bytes()).map_err(|e| e.to_string())?;
         replacement.as_file().set_permissions(permissions).map_err(|e| e.to_string())?;
         let source = std::ffi::CString::new(replacement.path().as_os_str().as_bytes()).map_err(|e| e.to_string())?;
         let name = std::ffi::CString::new(full.file_name().ok_or("Invalid conflict path")?.as_bytes()).map_err(|e| e.to_string())?;
@@ -4313,7 +4330,7 @@ fn apply_lines_patch(
         let (mut before, mut after) = (0, 0);
         let mut i = start + 1;
         while i < end {
-            if reverse && lines[i].starts_with('-') {
+            if lines[i].starts_with('-') {
                 let m_start = i;
                 while i < end && lines[i].starts_with('-') {
                     i += 1;
@@ -4326,52 +4343,113 @@ fn apply_lines_patch(
                 let p_end = i;
                 let m_len = m_end - m_start;
                 let p_len = p_end - p_start;
-                let all_p_selected = (0..p_len).all(|k| valid.contains(&(p_start + k)));
-                if p_len == 0 || all_p_selected {
-                    for k in 0..m_len {
-                        if valid.contains(&(m_start + k)) {
-                            body.push_str(lines[m_start + k]);
-                            body.push('\n');
-                            before += 1;
+                if reverse {
+                    let all_p_selected = (0..p_len).all(|k| valid.contains(&(p_start + k)));
+                    if p_len == 0 || all_p_selected {
+                        for k in 0..m_len {
+                            if valid.contains(&(m_start + k)) {
+                                body.push_str(lines[m_start + k]);
+                                body.push('\n');
+                                before += 1;
+                            }
                         }
-                    }
-                    for k in 0..p_len {
-                        body.push_str(lines[p_start + k]);
-                        body.push('\n');
-                        after += 1;
+                        for k in 0..p_len {
+                            body.push_str(lines[p_start + k]);
+                            body.push('\n');
+                            after += 1;
+                        }
+                    } else {
+                        // Partial reverse within a replacement block: place each restored `-` line
+                        // right at its paired `+` line so `git apply --reverse` restores it in place.
+                        for k in 0..p_len {
+                            let p_idx = p_start + k;
+                            if valid.contains(&p_idx) {
+                                if k < m_len && valid.contains(&(m_start + k)) {
+                                    body.push_str(lines[m_start + k]);
+                                    body.push('\n');
+                                    before += 1;
+                                }
+                                body.push_str(lines[p_idx]);
+                                body.push('\n');
+                                after += 1;
+                            } else {
+                                if k < m_len && valid.contains(&(m_start + k)) {
+                                    body.push_str(lines[m_start + k]);
+                                    body.push('\n');
+                                    before += 1;
+                                }
+                                body.push(' ');
+                                body.push_str(&lines[p_idx][1..]);
+                                body.push('\n');
+                                before += 1;
+                                after += 1;
+                            }
+                        }
+                        for k in p_len..m_len {
+                            if valid.contains(&(m_start + k)) {
+                                body.push_str(lines[m_start + k]);
+                                body.push('\n');
+                                before += 1;
+                            }
+                        }
                     }
                 } else {
-                    // Partial discard within a replacement block: place each restored `-` line
-                    // right at its paired `+` line so `git apply --reverse` restores it in place.
-                    for k in 0..p_len {
-                        let p_idx = p_start + k;
-                        if valid.contains(&p_idx) {
-                            if k < m_len && valid.contains(&(m_start + k)) {
-                                body.push_str(lines[m_start + k]);
-                                body.push('\n');
-                                before += 1;
-                            }
-                            body.push_str(lines[p_idx]);
-                            body.push('\n');
-                            after += 1;
-                        } else {
-                            if k < m_len && valid.contains(&(m_start + k)) {
-                                body.push_str(lines[m_start + k]);
-                                body.push('\n');
-                                before += 1;
-                            }
-                            body.push(' ');
-                            body.push_str(&lines[p_idx][1..]);
-                            body.push('\n');
+                    let has_sel_m = (0..m_len).any(|k| valid.contains(&(m_start + k)));
+                    let all_m_selected = (0..m_len).all(|k| valid.contains(&(m_start + k)));
+                    if p_len == 0 || !has_sel_m || all_m_selected {
+                        for k in 0..m_len {
+                            let m_idx = m_start + k;
                             before += 1;
-                            after += 1;
+                            if valid.contains(&m_idx) {
+                                body.push_str(lines[m_idx]);
+                            } else {
+                                body.push(' ');
+                                body.push_str(&lines[m_idx][1..]);
+                                after += 1;
+                            }
+                            body.push('\n');
                         }
-                    }
-                    for k in p_len..m_len {
-                        if valid.contains(&(m_start + k)) {
-                            body.push_str(lines[m_start + k]);
-                            body.push('\n');
+                        for k in 0..p_len {
+                            let p_idx = p_start + k;
+                            if valid.contains(&p_idx) {
+                                body.push_str(lines[p_idx]);
+                                body.push('\n');
+                                after += 1;
+                            }
+                        }
+                    } else {
+                        // Partial forward stage within a replacement block: place each staged `+`
+                        // line right after its paired `-` line so replacements stay in place.
+                        for k in 0..m_len {
+                            let m_idx = m_start + k;
                             before += 1;
+                            if valid.contains(&m_idx) {
+                                body.push_str(lines[m_idx]);
+                                body.push('\n');
+                                if k < p_len && valid.contains(&(p_start + k)) {
+                                    body.push_str(lines[p_start + k]);
+                                    body.push('\n');
+                                    after += 1;
+                                }
+                            } else {
+                                body.push(' ');
+                                body.push_str(&lines[m_idx][1..]);
+                                body.push('\n');
+                                after += 1;
+                                if k < p_len && valid.contains(&(p_start + k)) {
+                                    body.push_str(lines[p_start + k]);
+                                    body.push('\n');
+                                    after += 1;
+                                }
+                            }
+                        }
+                        for k in m_len..p_len {
+                            let p_idx = p_start + k;
+                            if valid.contains(&p_idx) {
+                                body.push_str(lines[p_idx]);
+                                body.push('\n');
+                                after += 1;
+                            }
                         }
                     }
                 }
