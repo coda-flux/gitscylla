@@ -765,23 +765,32 @@ impl App {
                 ))
                 .child(sep())
             })
-            .when(menu.commit_index == 0 && self.real(), |col| {
-                col.child(ctx_item(
-                    "ctx-edit-msg",
-                    "Edit commit message".into(),
-                    cx,
-                    |app, _, _| {
-                        app.working_tree();
-                        if app.draft_before_amend.is_none() {
-                            app.toggle_amend();
-                        }
-                        app.editing = Some(Field::Summary);
-                        app.cursor = app.summary.len();
-                        app.selection_anchor = app.cursor;
-                    },
-                ))
-                .child(sep())
-            })
+            .when(
+                self.real()
+                    && commit.refs.split(',').any(|r| {
+                        let t = r.trim();
+                        t == "HEAD" || t.starts_with("HEAD -> ")
+                    }),
+                |col| {
+                    col.child(ctx_item(
+                        "ctx-edit-msg",
+                        "Edit commit message".into(),
+                        cx,
+                        |app, _, _| {
+                            app.working_tree();
+                            if app.draft_before_amend.is_none() {
+                                app.toggle_amend();
+                            }
+                            if app.draft_before_amend.is_some() {
+                                app.editing = Some(Field::Summary);
+                                app.cursor = app.summary.len();
+                                app.selection_anchor = app.cursor;
+                            }
+                        },
+                    ))
+                    .child(sep())
+                },
+            )
             .child(ctx_item("ctx-checkout", "Checkout this commit".into(), cx, move |app, _, _| {
                 app.dialog("Checkout commit", &id_co);
             }))
