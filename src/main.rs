@@ -4387,6 +4387,11 @@ impl App {
         if !self.real() {
             return;
         }
+        if !self.repo.has_head {
+            self.notice = "Make a commit before pushing.".into();
+            self.error = true;
+            return;
+        }
         let branch = branch.trim().to_string();
         if branch.is_empty() || branch == "HEAD" || branch == "Detached HEAD" {
             self.notice = "Switch to a local branch before pushing.".into();
@@ -7082,10 +7087,23 @@ impl App {
             self.cancel_amend();
             return;
         }
+        if self.repo.pending_operation.is_some() {
+            self.notice = "Finish or abort the Git operation in progress first.".into();
+            self.error = true;
+            return;
+        }
         let branch = git::current_branch(&self.repo.root);
         match git::run(
             &self.repo.root,
-            &["show", "-s", "--format=%H%x00%s%x00%b", "HEAD"],
+            &[
+                "show",
+                "-s",
+                "--no-notes",
+                "--no-show-signature",
+                "--format=%H%x00%s%x00%b",
+                "HEAD",
+                "--",
+            ],
         ) {
             Ok(message) => {
                 let mut parts = message.splitn(3, '\0');
