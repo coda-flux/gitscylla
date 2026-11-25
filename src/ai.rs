@@ -1665,6 +1665,7 @@ fn wait_child_with_timeout(
             }
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err(format!("Coding agent `{binary}` failed: {e}"));
             }
         }
@@ -1767,16 +1768,24 @@ fn call_coding_agent(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch `{binary}`: {e}"))?;
-    if pass_prompt_via_stdin {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(prompt.as_bytes())
-                .map_err(|e| format!("Failed to send prompt to `{binary}`: {e}"))?;
-        }
-    }
+    let in_handle = if pass_prompt_via_stdin {
+        let mut stdin_pipe = child.stdin.take();
+        let prompt_bytes = prompt.as_bytes().to_vec();
+        Some(std::thread::spawn(move || {
+            if let Some(ref mut w) = stdin_pipe {
+                let _ = w.write_all(&prompt_bytes);
+            }
+        }))
+    } else {
+        None
+    };
     report_status(status, "Thinking…");
-    let (exit_status, stdout, stderr) =
-        wait_child_with_timeout(child, cfg.effective_timeout_secs(), &binary, status)?;
+    let wait_result =
+        wait_child_with_timeout(child, cfg.effective_timeout_secs(), &binary, status);
+    if let Some(handle) = in_handle {
+        let _ = handle.join();
+    }
+    let (exit_status, stdout, stderr) = wait_result?;
     if !exit_status.success() {
         return Err(if !stderr.is_empty() {
             format!("`{binary}` failed: {stderr}")
