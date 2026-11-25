@@ -924,6 +924,19 @@ pub(crate) fn edit_local_config_atomically<'a>(
         for edit in edits {
             let mut args = vec![OsStr::new("config"), OsStr::new("--file"), replacement.as_os_str()];
             let [option, key, value] = edit;
+            if option == "--unset-all" {
+                args.extend([OsStr::new("--unset-all"), OsStr::new("--"), OsStr::new(key)]);
+                let out = git_in_directory(root).args(&args).output().map_err(|e| e.to_string())?;
+                // Exit code 5 means the key does not exist, which is already the desired state.
+                if !out.status.success() && out.status.code() != Some(5) {
+                    return Err(git_failure(
+                        out.status,
+                        &String::from_utf8_lossy(&out.stdout),
+                        &String::from_utf8_lossy(&out.stderr),
+                    ));
+                }
+                continue;
+            }
             if !option.is_empty() {
                 args.push(OsStr::new(option));
             }

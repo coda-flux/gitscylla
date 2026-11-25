@@ -1506,3 +1506,26 @@
             .collect();
         assert_eq!(remaining, vec!["beta"]);
     }
+
+    #[test]
+    fn atomic_config_edit_supports_unsetting_existing_and_absent_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "--local", "user.signingkey", "KEY123"]).unwrap();
+
+        edit_local_config_atomically(root, || {
+            Ok(vec![
+                ["--unset-all", "user.signingkey", ""],
+                ["--unset-all", "user.nonexistent", ""],
+                ["", "user.name", "Alice"],
+            ])
+        })
+        .expect("atomic config edit should unset existing and ignore absent keys");
+
+        assert!(run(root, &["config", "--local", "--get", "user.signingkey"]).is_err());
+        assert_eq!(
+            run(root, &["config", "--local", "--get", "user.name"]).unwrap().trim(),
+            "Alice"
+        );
+    }

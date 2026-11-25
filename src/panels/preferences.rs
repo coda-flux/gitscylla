@@ -553,10 +553,20 @@ impl App {
                                 app.error = true;
                                 return;
                             }
+                            let name = app.identity_name.trim().to_string();
+                            let email = app.identity_email.trim().to_string();
                             match git::edit_local_config_atomically(&app.repo.root, || {
                                 Ok(vec![
-                                    ["", "user.name", &app.identity_name],
-                                    ["", "user.email", &app.identity_email],
+                                    if name.is_empty() {
+                                        ["--unset-all", "user.name", ""]
+                                    } else {
+                                        ["", "user.name", name.as_str()]
+                                    },
+                                    if email.is_empty() {
+                                        ["--unset-all", "user.email", ""]
+                                    } else {
+                                        ["", "user.email", email.as_str()]
+                                    },
                                 ])
                             }) {
                                 Ok(_) => {
@@ -1642,7 +1652,9 @@ impl App {
                                     ["", "gpg.format", app.gpg_format.as_str()],
                                 ];
                                 let key = app.gpg_signing_key.trim();
-                                if !key.is_empty() {
+                                if key.is_empty() {
+                                    edits.push(["--unset-all", "user.signingkey", ""]);
+                                } else {
                                     edits.push(["", "user.signingkey", key]);
                                 }
                                 Ok(edits)
