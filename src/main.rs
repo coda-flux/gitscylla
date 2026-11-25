@@ -1905,8 +1905,10 @@ impl App {
         } else {
             format!("git {}", args.join(" "))
         };
-        let pull_target = args.first().is_some_and(|arg| arg == "pull")
-            .then(|| (Some(self.repo.branch.clone()), git::head_sha(&path)));
+        let pull_target = args.first().is_some_and(|arg| arg == "pull").then(|| {
+            let branch = (self.repo.branch != "Detached HEAD").then(|| self.repo.branch.clone());
+            (branch, git::head_sha(&path))
+        });
         let undo_entry = match undo_direction {
             -1 => self.undo_stack.last(),
             1 => self.redo_stack.last(),
@@ -4123,7 +4125,8 @@ impl App {
         let history_target = matches!(
             kind,
             "Reset Hard" | "Reset Mixed" | "Reset Soft" | "Drop commit" | "Discard all changes"
-                | "Merge branch" | "Rebase onto branch" | "Cherry-pick commit" | "Skip commit" | "Abort operation"
+                | "Merge branch" | "Rebase onto branch" | "Cherry-pick commit" | "Revert commit"
+                | "Skip commit" | "Abort operation"
         )
             .then(|| (git::current_branch(&self.repo.root).unwrap_or_else(|| "Detached HEAD".into()), git::head_sha(&self.repo.root)));
         let pending_operation = if matches!(kind, "Skip commit" | "Abort operation") {
@@ -5166,7 +5169,9 @@ impl App {
         if ignore_whitespace {
             args.push("--ignore-space-change");
         }
-        args.extend(revision);
+        if let Some(rev) = revision {
+            args.extend(["--end-of-options", rev]);
+        }
         args.extend(["--", &self.file]);
         git::run(&self.repo.root, &args)
     }
