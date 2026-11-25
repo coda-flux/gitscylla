@@ -3687,9 +3687,10 @@ pub(super) fn minimap_syntax_spans(
             let col_u8 = col as u8;
             if let Some(last) = out.last_mut() {
                 let last_end = last.start.saturating_add(last.len);
-                // Merge contiguous or single-space-separated spans of the same syntax color
-                if last.color == color && col_u8 <= last_end.saturating_add(1) {
-                    last.len = col_u8.saturating_sub(last.start).saturating_add(1);
+                // Only merge strictly contiguous non-whitespace characters of the same color
+                // so spaces and token boundaries stay clearly visible in the minimap.
+                if last.color == color && col_u8 == last_end {
+                    last.len = last.len.saturating_add(1);
                     col += 1;
                     continue;
                 }
@@ -3781,8 +3782,10 @@ pub(super) fn paint_minimap_bars(
     let pad_r = 4.0;
     let inner_x = x0 + pad_l;
     let inner_w = (w - pad_l - pad_r).max(4.0);
-    let max_buckets = (h / 2.0).floor().max(1.0) as usize;
+    // Use 1px vertical resolution so individual lines remain distinct up to full viewport height.
+    let max_buckets = h.ceil().max(1.0) as usize;
     let total = lines.len();
+    let cols_scale = 110.0_f32;
 
     let paint_line_spans =
         |window: &mut gpui::Window, line: &MinimapLine, y: f32, bar_h: f32| {
@@ -3790,17 +3793,22 @@ pub(super) fn paint_minimap_bars(
                 window.paint_quad(gpui::fill(
                     gpui::Bounds::new(
                         gpui::point(px(inner_x), px(y)),
-                        gpui::size(px(inner_w), px(1.0)),
+                        gpui::size(px(inner_w), px(0.75)),
                     ),
-                    gpui::rgba(0x4b556855),
+                    gpui::rgba(0x4b556866),
                 ));
                 return;
             }
             for span in &line.spans {
-                let bx = inner_x + ((span.start as f32 / 100.0) * inner_w).min(inner_w - 1.5);
-                let bw = ((span.len as f32 / 100.0) * inner_w)
-                    .clamp(1.5, (inner_x + inner_w - bx).max(1.5));
-                let rgba_val = (span.color << 8) | 0xb8;
+                let bx = inner_x + ((span.start as f32 / cols_scale) * inner_w);
+                if bx >= inner_x + inner_w {
+                    continue;
+                }
+                let raw_w = (span.len as f32 / cols_scale) * inner_w;
+                let bw = raw_w
+                    .max(0.85)
+                    .min((inner_x + inner_w - bx).max(0.5));
+                let rgba_val = (span.color << 8) | 0xcc;
                 window.paint_quad(gpui::fill(
                     gpui::Bounds::new(
                         gpui::point(px(bx), px(y)),
@@ -3813,7 +3821,14 @@ pub(super) fn paint_minimap_bars(
 
     if total <= max_buckets {
         let row_step = h / effective_rows.max(1.0);
-        let bar_h = (row_step - 0.5).clamp(1.2, 2.2);
+        // Leave a crisp inter-line gap whenever space allows so individual lines stand out.
+        let bar_h = if row_step >= 2.2 {
+            (row_step * 0.62).clamp(1.0, 2.0)
+        } else if row_step >= 1.3 {
+            (row_step - 0.45).max(0.85)
+        } else {
+            row_step.max(0.75)
+        };
         for (idx, line) in lines.iter().enumerate() {
             let y = top + (idx as f32) * row_step;
             if y >= top + h {
@@ -3822,7 +3837,7 @@ pub(super) fn paint_minimap_bars(
             paint_line_spans(window, line, y, bar_h);
         }
     } else {
-        let bucket_h = (h / max_buckets as f32).clamp(1.2, 2.2);
+        let bucket_h = (h / max_buckets as f32).clamp(0.75, 1.1);
         for b in 0..max_buckets {
             let start = (b * total) / max_buckets;
             let end = (((b + 1) * total) / max_buckets).max(start + 1).min(total);
@@ -4288,6 +4303,13 @@ diff --git a/f.txt b/f.txt
             distinct_colors.len() >= 3,
             "minimap should preserve distinct syntax highlight colors"
         );
+
+        // Single spaces between same-color words must stay separate (visible whitespace)
+        let spaced = minimap_syntax_spans("foo bar baz", "notes.txt", 4, false, &mut st);
+        assert_eq!(spaced.len(), 3);
+        assert_eq!((spaced[0].start, spaced[0].len), (0, 3));
+        assert_eq!((spaced[1].start, spaced[1].len), (4, 3));
+        assert_eq!((spaced[2].start, spaced[2].len), (8, 3));
 
         let diff = "\
 diff --git a/a.rs b/a.rs

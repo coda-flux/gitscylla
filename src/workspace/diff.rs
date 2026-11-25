@@ -1336,7 +1336,7 @@ impl App {
             let spans = std::rc::Rc::new(data.ruler_spans.clone());
             let minimap_lines = std::rc::Rc::new(data.minimap_lines.clone());
             let show_minimap = self.session.preferences.show_minimap;
-            let ruler_w = if show_minimap { 68. } else { 16. };
+            let ruler_w = if show_minimap { 84. } else { 16. };
             let list_for_ruler = self.comparison_list.clone();
             let overview_ruler = div()
                 .id("diff-overview-ruler")
@@ -3133,7 +3133,7 @@ impl App {
         div()
             .id(id)
             .relative()
-            .w(px(72.))
+            .w(px(88.))
             .h_full()
             .flex_none()
             .bg(rgb(0x161a22))
