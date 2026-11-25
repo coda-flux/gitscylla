@@ -1662,8 +1662,11 @@ impl App {
                                     editor.dirty = editor.text != editor.original;
                                     editor.preferred_col = None;
                                     editor.refresh_highlights();
-                                    self.cursor = next_cur.min(editor.text.len());
+                                    self.cursor = editor
+                                        .text
+                                        .floor_char_boundary(next_cur.min(editor.text.len()));
                                     self.selection_anchor = self.cursor;
+                                    editor.recompute_matches(self.cursor);
                                     self.reveal_cursor.set(true);
                                     self.editor_reveal_cursor.set(true);
                                 }
@@ -1673,8 +1676,11 @@ impl App {
                                 editor.dirty = editor.text != editor.original;
                                 editor.preferred_col = None;
                                 editor.refresh_highlights();
-                                self.cursor = prev_cur.min(editor.text.len());
+                                self.cursor = editor
+                                    .text
+                                    .floor_char_boundary(prev_cur.min(editor.text.len()));
                                 self.selection_anchor = self.cursor;
+                                editor.recompute_matches(self.cursor);
                                 self.reveal_cursor.set(true);
                                 self.editor_reveal_cursor.set(true);
                             }
@@ -1690,8 +1696,11 @@ impl App {
                                 editor.dirty = editor.text != editor.original;
                                 editor.preferred_col = None;
                                 editor.refresh_highlights();
-                                self.cursor = next_cur.min(editor.text.len());
+                                self.cursor = editor
+                                    .text
+                                    .floor_char_boundary(next_cur.min(editor.text.len()));
                                 self.selection_anchor = self.cursor;
+                                editor.recompute_matches(self.cursor);
                                 self.reveal_cursor.set(true);
                                 self.editor_reveal_cursor.set(true);
                             }
