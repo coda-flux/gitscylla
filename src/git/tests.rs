@@ -1483,3 +1483,26 @@
         let bytes = std::fs::read(&zip_path).unwrap();
         assert!(bytes.starts_with(b"PK\x03\x04"), "expected ZIP magic header");
     }
+
+    #[test]
+    fn unset_fixed_value_removes_single_entry_from_multivalued_local_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "--local", "--add", "custom.multi", "alpha"]).unwrap();
+        run(root, &["config", "--local", "--add", "custom.multi", "beta"]).unwrap();
+
+        run(
+            root,
+            &["config", "--local", "--unset", "--fixed-value", "--", "custom.multi", "alpha"],
+        )
+        .expect("unsetting one value from a multi-valued key should succeed");
+
+        let entries = list_local_config(root).unwrap();
+        let remaining: Vec<&str> = entries
+            .iter()
+            .filter(|(k, _)| k == "custom.multi")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["beta"]);
+    }

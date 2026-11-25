@@ -646,7 +646,10 @@ impl App {
                         "main"
                     } else if app.repo.branches.iter().any(|b| b == "master") {
                         "master"
-                    } else if !app.repo.branch.is_empty() && app.repo.branch != "HEAD" {
+                    } else if !app.repo.branch.is_empty()
+                        && app.repo.branch != "HEAD"
+                        && app.repo.branch != "Detached HEAD"
+                    {
                         app.repo.branch.as_str()
                     } else {
                         "main"
@@ -664,7 +667,10 @@ impl App {
                         return;
                     }
                     app.gitflow_open = false;
-                    if !app.repo.branches.iter().any(|b| b == "develop") {
+                    if !app.repo.has_head {
+                        app.notice = "Git Flow configuration saved. Make an initial commit before creating develop.".into();
+                        app.error = false;
+                    } else if !app.repo.branches.iter().any(|b| b == "develop") {
                         app.action("Init Git Flow", &["branch", "develop"]);
                     } else {
                         app.notice = "Git Flow configuration saved".into();
@@ -752,6 +758,11 @@ impl App {
                     simple(("lfs-cmd", idx), label_text, cx, move |app| {
                         app.lfs_open = false;
                         if label_text == "LFS Push" {
+                            if app.remote_names().is_empty() {
+                                app.notice = "Add a remote before pushing Git LFS objects.".into();
+                                app.error = true;
+                                return;
+                            }
                             let remote = app.primary_remote();
                             if !remote.is_empty() && !remote.starts_with('-') {
                                 app.action(label_text, &["lfs", "push", "--all", "--", &remote]);
@@ -876,6 +887,7 @@ impl App {
                     .text_size(crate::tpx(12.))
                     .children(entries.iter().enumerate().map(|(idx, (k, v))| {
                         let key_unset = k.clone();
+                        let val_unset = v.clone();
                         row()
                             .h(px(26.))
                             .px_2()
@@ -891,7 +903,15 @@ impl App {
                                     }
                                     match git::run(
                                         &app.repo.root,
-                                        &["config", "--local", "--unset", "--", &key_unset],
+                                        &[
+                                            "config",
+                                            "--local",
+                                            "--unset",
+                                            "--fixed-value",
+                                            "--",
+                                            &key_unset,
+                                            &val_unset,
+                                        ],
                                     ) {
                                         Ok(_) => {
                                             app.open_git_config();
