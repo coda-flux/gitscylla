@@ -1715,6 +1715,22 @@ impl App {
                 .child(
                     row()
                         .gap_4()
+                        .child(label("Show Minimap", TEXT).w(px(220.)))
+                        .child(checkbox(
+                            "pref-minimap",
+                            prefs.show_minimap,
+                            "Show code overview minimap in Diff, File, and Blame views",
+                            cx,
+                            |app| {
+                                app.session.preferences.show_minimap =
+                                    !app.session.preferences.show_minimap;
+                                app.save();
+                            },
+                        )),
+                )
+                .child(
+                    row()
+                        .gap_4()
                         .child(label("Tab Size", TEXT).w(px(220.)))
                         .child(row().gap_2().children(
                             [2usize, 4, 8].into_iter().enumerate().map(|(idx, sz)| {

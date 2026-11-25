@@ -414,6 +414,36 @@ impl App {
                     }
                 })),
                 self.session.preferences.word_wrap,
+            ))
+            .child(outlined(
+                simple("minimap-toggle", "Map", cx, |app| {
+                    app.session.preferences.show_minimap = !app.session.preferences.show_minimap;
+                    app.save();
+                })
+                .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
+                    if *hovered {
+                        app.hovered_tab = Some((HoveredTab::Toolbar("minimap"), 760.));
+                    } else if matches!(
+                        app.hovered_tab,
+                        Some((HoveredTab::Toolbar("minimap"), _))
+                    ) {
+                        app.hovered_tab = None;
+                    }
+                    cx.notify();
+                }))
+                .on_mouse_move(cx.listener(|app, ev: &gpui::MouseMoveEvent, _, cx| {
+                    if matches!(
+                        app.hovered_tab,
+                        Some((HoveredTab::Toolbar("minimap"), _))
+                    ) {
+                        app.hovered_tab = Some((
+                            HoveredTab::Toolbar("minimap"),
+                            (f32::from(ev.position.x) - 100.).max(8.),
+                        ));
+                        cx.notify();
+                    }
+                })),
+                self.session.preferences.show_minimap,
             ));
         let code_zoom = self.zoom_scale();
         let code_font = self.session.preferences.ui_metrics.diff_font * code_zoom;
@@ -447,7 +477,7 @@ impl App {
                     let ts_span = (max_ts - min_ts).max(1) as f64;
                     let blame_row_h = (20.0 * code_zoom).round().max(13.0);
                     let num_w = line_num_col_width(total_lines, code_zoom);
-                    gpui::uniform_list(
+                    let blame_list = gpui::uniform_list(
                         "blame-list",
                         total_lines,
                         cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
@@ -603,8 +633,39 @@ impl App {
                     .h_full()
                     .min_h_0()
                     .font_family("Menlo")
-                    .text_size(crate::tpx(code_font))
-                    .into_any_element()
+                    .text_size(crate::tpx(code_font));
+                    if self.session.preferences.show_minimap && total_lines > 0 {
+                        let tab_sz = self.session.preferences.tab_size;
+                        let mm_lines = std::rc::Rc::new(
+                            lines
+                                .iter()
+                                .map(|bl| {
+                                    let (indent, length) = minimap_line_metrics(&bl.text, tab_sz);
+                                    MinimapLine {
+                                        indent,
+                                        length,
+                                        kind: 0,
+                                    }
+                                })
+                                .collect::<Vec<_>>(),
+                        );
+                        let minimap = self.file_code_minimap(
+                            "blame-minimap",
+                            mm_lines,
+                            self.blame_scroll.clone(),
+                            blame_row_h,
+                            cx,
+                        );
+                        row()
+                            .flex_1()
+                            .h_full()
+                            .min_h_0()
+                            .child(blame_list)
+                            .child(minimap)
+                            .into_any_element()
+                    } else {
+                        blame_list.into_any_element()
+                    }
                 }
                 Ok(lines) => {
                     let mut hl_state = syntax::HighlightState::Normal;
@@ -748,7 +809,7 @@ impl App {
                 let total_lines = lines.len();
                 let file_num_w = line_num_col_width(total_lines, code_font_scale);
                 let show_file_nums = show_nums && self.file_view && self.file_inspection.is_none();
-                gpui::uniform_list(
+                let file_list = gpui::uniform_list(
                     "file-view-list",
                     total_lines,
                     cx.processor(move |app, range: std::ops::Range<usize>, _, _| {
@@ -815,8 +876,38 @@ impl App {
                 .h_full()
                 .min_h_0()
                 .font_family("Menlo")
-                .text_size(crate::tpx(code_font))
-                .into_any_element()
+                .text_size(crate::tpx(code_font));
+                if self.session.preferences.show_minimap && total_lines > 0 {
+                    let tab_sz = self.session.preferences.tab_size;
+                    let mm_lines = std::rc::Rc::new(
+                        text.lines()
+                            .map(|line| {
+                                let (indent, length) = minimap_line_metrics(line, tab_sz);
+                                MinimapLine {
+                                    indent,
+                                    length,
+                                    kind: 0,
+                                }
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    let minimap = self.file_code_minimap(
+                        "file-minimap",
+                        mm_lines,
+                        self.file_view_scroll.clone(),
+                        code_row_h,
+                        cx,
+                    );
+                    row()
+                        .flex_1()
+                        .h_full()
+                        .min_h_0()
+                        .child(file_list)
+                        .child(minimap)
+                        .into_any_element()
+                } else {
+                    file_list.into_any_element()
+                }
             } else {
                 content
                     .children(
@@ -1237,11 +1328,14 @@ impl App {
             let rb_measure = self.diff_ruler_bounds.clone();
             let rb_click = self.diff_ruler_bounds.clone();
             let spans = std::rc::Rc::new(data.ruler_spans.clone());
+            let minimap_lines = std::rc::Rc::new(data.minimap_lines.clone());
+            let show_minimap = self.session.preferences.show_minimap;
+            let ruler_w = if show_minimap { 68. } else { 16. };
             let list_for_ruler = self.comparison_list.clone();
             let overview_ruler = div()
                 .id("diff-overview-ruler")
                 .relative()
-                .w(px(16.))
+                .w(px(ruler_w))
                 .h_full()
                 .flex_none()
                 .bg(rgb(0x161a22))
@@ -1311,7 +1405,7 @@ impl App {
                             let cur_top_f = cur_off.item_ix as f32
                                 + (f32::from(cur_off.offset_in_item) / code_row_h).clamp(0.0, 1.0);
 
-                            // 1. Paint exact per-span change markers (never merged across unchanged lines).
+                            // 1. Paint subtle per-span diff background bands & left-edge ticks.
                             for &(start_row, end_row, has_del, has_add) in spans.iter() {
                                 let y0 = top + (start_row as f32 / effective_rows) * h;
                                 let raw_h = ((end_row - start_row) as f32 / effective_rows) * h;
@@ -1321,7 +1415,48 @@ impl App {
                                     (raw_h - 0.5).max(2.0)
                                 }
                                 .min((top + h - y0).max(1.0));
-                                if has_del && has_add {
+                                if show_minimap {
+                                    let band_col = if has_del && has_add {
+                                        gpui::rgba(0xe5c07b22)
+                                    } else if has_del {
+                                        gpui::rgba(0xd8566628)
+                                    } else {
+                                        gpui::rgba(0x39b57a28)
+                                    };
+                                    window.paint_quad(gpui::fill(
+                                        gpui::Bounds::new(
+                                            gpui::point(px(x0), px(y0)),
+                                            gpui::size(px(w), px(tick_h)),
+                                        ),
+                                        band_col,
+                                    ));
+                                    let edge_w = 3.0;
+                                    if has_del && has_add {
+                                        window.paint_quad(gpui::fill(
+                                            gpui::Bounds::new(
+                                                gpui::point(px(x0 + 1.0), px(y0)),
+                                                gpui::size(px(edge_w * 0.5), px(tick_h)),
+                                            ),
+                                            rgb(0xd85666),
+                                        ));
+                                        window.paint_quad(gpui::fill(
+                                            gpui::Bounds::new(
+                                                gpui::point(px(x0 + 1.0 + edge_w * 0.5), px(y0)),
+                                                gpui::size(px(edge_w * 0.5), px(tick_h)),
+                                            ),
+                                            rgb(0x39b57a),
+                                        ));
+                                    } else {
+                                        let col = if has_del { 0xd85666 } else { 0x39b57a };
+                                        window.paint_quad(gpui::fill(
+                                            gpui::Bounds::new(
+                                                gpui::point(px(x0 + 1.0), px(y0)),
+                                                gpui::size(px(edge_w), px(tick_h)),
+                                            ),
+                                            rgb(col),
+                                        ));
+                                    }
+                                } else if has_del && has_add {
                                     let half_w = inner_w * 0.5;
                                     window.paint_quad(gpui::fill(
                                         gpui::Bounds::new(
@@ -1347,6 +1482,19 @@ impl App {
                                         rgb(col),
                                     ));
                                 }
+                            }
+
+                            // 1b. Paint miniature code overview bars when minimap is enabled.
+                            if show_minimap {
+                                paint_minimap_bars(
+                                    window,
+                                    x0,
+                                    top,
+                                    w,
+                                    h,
+                                    &minimap_lines,
+                                    effective_rows,
+                                );
                             }
 
                             // 2. Paint high-contrast visible range lens at exact 1:1 row scale (top = cur_top_f, bottom = cur_top_f + lens_rows).
@@ -2961,6 +3109,115 @@ impl App {
             item_ix,
             offset_in_item,
         });
+    }
+
+    pub(super) fn file_code_minimap(
+        &self,
+        id: &'static str,
+        lines: std::rc::Rc<Vec<MinimapLine>>,
+        scroll: gpui::UniformListScrollHandle,
+        row_h: f32,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let total_lines = lines.len();
+        let mb_measure = self.file_minimap_bounds.clone();
+        let mb_click = self.file_minimap_bounds.clone();
+        let scroll_click = scroll.clone();
+        let scroll_paint = scroll;
+        div()
+            .id(id)
+            .relative()
+            .w(px(72.))
+            .h_full()
+            .flex_none()
+            .bg(rgb(0x161a22))
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .cursor_pointer()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |_, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    let (top_y, bottom_y) = mb_click.get();
+                    let h = (bottom_y - top_y).max(1.0);
+                    let visible_rows = (h / row_h.max(1.0)).max(1.0);
+                    let effective_rows = (total_lines as f32).max(visible_rows).max(1.0);
+                    let ratio = ((f32::from(ev.position.y) - top_y) / h).clamp(0.0, 1.0);
+                    let target = ((ratio * effective_rows).floor() as usize)
+                        .min(total_lines.saturating_sub(1));
+                    scroll_click.scroll_to_item(target, gpui::ScrollStrategy::Center);
+                    cx.notify();
+                }),
+            )
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        let top = f32::from(bounds.origin.y);
+                        let bot = top + f32::from(bounds.size.height);
+                        mb_measure.set((top, bot));
+                    },
+                    move |bounds, _, window, _| {
+                        let x0 = f32::from(bounds.origin.x);
+                        let top = f32::from(bounds.origin.y);
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height).max(1.0);
+                        let visible_rows_f = (h / row_h.max(1.0)).max(1.0);
+                        let effective_rows = (total_lines as f32).max(visible_rows_f).max(1.0);
+                        paint_minimap_bars(window, x0, top, w, h, &lines, effective_rows);
+
+                        let offset_y = -f32::from(scroll_paint.0.borrow().base_handle.offset().y);
+                        let cur_top_f = (offset_y / row_h.max(1.0)).max(0.0);
+                        let scale = h / effective_rows;
+                        let lens_rows = visible_rows_f.min(total_lines.max(1) as f32);
+                        let lens_top = (top + cur_top_f * scale).clamp(top, top + h);
+                        let lens_bot =
+                            (top + (cur_top_f + lens_rows) * scale).clamp(lens_top, top + h);
+                        let lens_h = (lens_bot - lens_top).max(4.0);
+                        if total_lines as f32 > visible_rows_f {
+                            if lens_top > top + 0.5 {
+                                window.paint_quad(gpui::fill(
+                                    gpui::Bounds::new(
+                                        gpui::point(px(x0), px(top)),
+                                        gpui::size(px(w), px(lens_top - top)),
+                                    ),
+                                    gpui::rgba(0x0a0d1270),
+                                ));
+                            }
+                            if lens_bot < top + h - 0.5 {
+                                window.paint_quad(gpui::fill(
+                                    gpui::Bounds::new(
+                                        gpui::point(px(x0), px(lens_bot)),
+                                        gpui::size(px(w), px(top + h - lens_bot)),
+                                    ),
+                                    gpui::rgba(0x0a0d1270),
+                                ));
+                            }
+                            window.paint_quad(gpui::fill(
+                                gpui::Bounds::new(
+                                    gpui::point(px(x0), px(lens_top)),
+                                    gpui::size(px(w), px(lens_h)),
+                                ),
+                                gpui::rgba(0x9cb3d91c),
+                            ));
+                            window.paint_quad(gpui::fill(
+                                gpui::Bounds::new(
+                                    gpui::point(px(x0), px(lens_top)),
+                                    gpui::size(px(w), px(1.0)),
+                                ),
+                                gpui::rgba(0x8a95a866),
+                            ));
+                            window.paint_quad(gpui::fill(
+                                gpui::Bounds::new(
+                                    gpui::point(px(x0), px((lens_bot - 1.0).max(lens_top))),
+                                    gpui::size(px(w), px(1.0)),
+                                ),
+                                gpui::rgba(0x8a95a866),
+                            ));
+                        }
+                    },
+                )
+                .size_full(),
+            )
     }
 
 }

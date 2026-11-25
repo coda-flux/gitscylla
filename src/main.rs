@@ -740,6 +740,8 @@ pub(crate) struct Preferences {
     #[serde(default)]
     pub(crate) word_wrap: bool,
     #[serde(default = "default_true")]
+    pub(crate) show_minimap: bool,
+    #[serde(default = "default_true")]
     pub(crate) show_line_numbers: bool,
     #[serde(default = "default_true")]
     pub(crate) syntax_highlighting: bool,
@@ -827,6 +829,7 @@ impl Default for Preferences {
             show_wip_summary: true,
             terminal_shell: default_shell(),
             word_wrap: false,
+            show_minimap: true,
             show_line_numbers: true,
             syntax_highlighting: true,
             tab_size: default_tab_size(),
@@ -1224,6 +1227,7 @@ struct App {
     history_scroll: gpui::UniformListScrollHandle,
     file_view_scroll: gpui::UniformListScrollHandle,
     blame_scroll: gpui::UniformListScrollHandle,
+    file_minimap_bounds: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     diff_scroll: ScrollHandle,
     editor_vscroll: ScrollHandle,
     editor_hscroll: ScrollHandle,
@@ -1523,6 +1527,7 @@ impl App {
             history_scroll: gpui::UniformListScrollHandle::new(),
             file_view_scroll: gpui::UniformListScrollHandle::new(),
             blame_scroll: gpui::UniformListScrollHandle::new(),
+            file_minimap_bounds: std::rc::Rc::new(std::cell::Cell::new((0.0, 1.0))),
             diff_scroll: ScrollHandle::new(),
             editor_vscroll: ScrollHandle::new(),
             editor_hscroll: ScrollHandle::new(),

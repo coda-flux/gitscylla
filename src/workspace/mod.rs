@@ -1859,6 +1859,8 @@ impl Render for App {
                     });
                 }
             }
+            let minimap_lines =
+                build_diff_minimap_lines(&rows, self.session.preferences.tab_size);
             self.comparison_data = Some(std::rc::Rc::new(ComparisonData {
                 rows,
                 row_states,
@@ -1868,6 +1870,7 @@ impl Render for App {
                 max_line_no,
                 max_line_chars,
                 ruler_spans,
+                minimap_lines,
             }));
         }
         let win_w = f32::from(window.viewport_size().width);
@@ -3620,6 +3623,195 @@ fn diff_change_indices(diff: &str) -> std::collections::HashMap<(bool, usize), u
     changes
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MinimapLine {
+    pub(super) indent: u8,
+    pub(super) length: u8,
+    /// 0 = context/normal, 1 = added, 2 = deleted, 3 = modified (both), 4 = hunk header
+    pub(super) kind: u8,
+}
+
+pub(super) fn minimap_line_metrics(text: &str, tab_size: usize) -> (u8, u8) {
+    let tab = tab_size.clamp(1, 8);
+    let mut col = 0usize;
+    let mut first_non_ws: Option<usize> = None;
+    let mut last_non_ws = 0usize;
+    for ch in text.chars() {
+        let next_col = if ch == '\t' {
+            col + (tab - (col % tab))
+        } else {
+            col + 1
+        };
+        if !ch.is_whitespace() {
+            if first_non_ws.is_none() {
+                first_non_ws = Some(col);
+            }
+            last_non_ws = next_col;
+        }
+        col = next_col;
+        if col >= 160 {
+            break;
+        }
+    }
+    match first_non_ws {
+        Some(start) => {
+            let indent = start.min(80) as u8;
+            let len = last_non_ws.saturating_sub(start).clamp(1, 120) as u8;
+            (indent, len)
+        }
+        None => (0, 0),
+    }
+}
+
+pub(super) fn build_diff_minimap_lines(rows: &[ComparisonRow], tab_size: usize) -> Vec<MinimapLine> {
+    rows.iter()
+        .map(|(old, new)| match (old, new) {
+            (None, None) => MinimapLine {
+                indent: 0,
+                length: 120,
+                kind: 4,
+            },
+            (Some((_, o_text, o_ch)), Some((_, n_text, n_ch))) => {
+                let (indent, length) = minimap_line_metrics(n_text.as_ref(), tab_size);
+                let kind = match (*o_ch, *n_ch) {
+                    (true, true) => 3,
+                    (true, false) => 2,
+                    (false, true) => 1,
+                    (false, false) => 0,
+                };
+                if length == 0 && *o_ch {
+                    let (oi, ol) = minimap_line_metrics(o_text.as_ref(), tab_size);
+                    MinimapLine {
+                        indent: oi,
+                        length: ol,
+                        kind,
+                    }
+                } else {
+                    MinimapLine {
+                        indent,
+                        length,
+                        kind,
+                    }
+                }
+            }
+            (Some((_, o_text, o_ch)), None) => {
+                let (indent, length) = minimap_line_metrics(o_text.as_ref(), tab_size);
+                MinimapLine {
+                    indent,
+                    length,
+                    kind: if *o_ch { 2 } else { 0 },
+                }
+            }
+            (None, Some((_, n_text, n_ch))) => {
+                let (indent, length) = minimap_line_metrics(n_text.as_ref(), tab_size);
+                MinimapLine {
+                    indent,
+                    length,
+                    kind: if *n_ch { 1 } else { 0 },
+                }
+            }
+        })
+        .collect()
+}
+
+pub(super) fn paint_minimap_bars(
+    window: &mut gpui::Window,
+    x0: f32,
+    top: f32,
+    w: f32,
+    h: f32,
+    lines: &[MinimapLine],
+    effective_rows: f32,
+) {
+    if lines.is_empty() || h <= 1.0 || w <= 4.0 {
+        return;
+    }
+    let pad_l = 6.0;
+    let pad_r = 4.0;
+    let inner_x = x0 + pad_l;
+    let inner_w = (w - pad_l - pad_r).max(4.0);
+    let max_buckets = (h / 2.0).floor().max(1.0) as usize;
+    let total = lines.len();
+
+    if total <= max_buckets {
+        let row_step = h / effective_rows.max(1.0);
+        let bar_h = (row_step - 0.5).clamp(1.2, 2.2);
+        for (idx, line) in lines.iter().enumerate() {
+            let y = top + (idx as f32) * row_step;
+            if y >= top + h {
+                break;
+            }
+            if line.kind == 4 {
+                window.paint_quad(gpui::fill(
+                    gpui::Bounds::new(
+                        gpui::point(px(inner_x), px(y)),
+                        gpui::size(px(inner_w), px(1.0)),
+                    ),
+                    gpui::rgba(0x4b556855),
+                ));
+                continue;
+            }
+            if line.length == 0 {
+                continue;
+            }
+            let bx = inner_x + ((line.indent as f32 / 100.0) * inner_w).min(inner_w - 2.0);
+            let bw = ((line.length as f32 / 100.0) * inner_w)
+                .clamp(2.0, (inner_x + inner_w - bx).max(2.0));
+            let color = match line.kind {
+                1 => gpui::rgba(0x52d699cc),
+                2 => gpui::rgba(0xf07182cc),
+                3 => gpui::rgba(0xe5c07bcc),
+                _ => gpui::rgba(0x9aa5b866),
+            };
+            window.paint_quad(gpui::fill(
+                gpui::Bounds::new(gpui::point(px(bx), px(y)), gpui::size(px(bw), px(bar_h))),
+                color,
+            ));
+        }
+    } else {
+        let bucket_h = (h / max_buckets as f32).clamp(1.2, 2.2);
+        for b in 0..max_buckets {
+            let start = (b * total) / max_buckets;
+            let end = (((b + 1) * total) / max_buckets).max(start + 1).min(total);
+            let mut min_indent = u8::MAX;
+            let mut max_len = 0u8;
+            let mut best_kind = 0u8;
+            for line in &lines[start..end] {
+                if line.kind == 4 {
+                    continue;
+                }
+                if line.length > 0 {
+                    min_indent = min_indent.min(line.indent);
+                    max_len = max_len.max(line.length);
+                }
+                if line.kind > best_kind {
+                    best_kind = line.kind;
+                }
+            }
+            if max_len == 0 {
+                continue;
+            }
+            let y = top + (b as f32 / max_buckets as f32) * h;
+            let bx = inner_x + ((min_indent as f32 / 100.0) * inner_w).min(inner_w - 2.0);
+            let bw = ((max_len as f32 / 100.0) * inner_w)
+                .clamp(2.0, (inner_x + inner_w - bx).max(2.0));
+            let color = match best_kind {
+                1 => gpui::rgba(0x52d699cc),
+                2 => gpui::rgba(0xf07182cc),
+                3 => gpui::rgba(0xe5c07bcc),
+                _ => gpui::rgba(0x9aa5b858),
+            };
+            window.paint_quad(gpui::fill(
+                gpui::Bounds::new(
+                    gpui::point(px(bx), px(y)),
+                    gpui::size(px(bw), px(bucket_h)),
+                ),
+                color,
+            ));
+        }
+    }
+}
+
 pub(super) struct ComparisonData {
     rows: Vec<ComparisonRow>,
     row_states: Vec<(syntax::HighlightState, syntax::HighlightState)>,
@@ -3629,6 +3821,7 @@ pub(super) struct ComparisonData {
     max_line_no: usize,
     max_line_chars: usize,
     ruler_spans: Vec<(usize, usize, bool, bool)>,
+    minimap_lines: Vec<MinimapLine>,
 }
 
 fn line_num_col_width(max_line: usize, zoom: f32) -> f32 {
@@ -4041,6 +4234,32 @@ diff --git a/f.txt b/f.txt
         assert_eq!(hunk_rows[0], (None, None));
         assert_eq!(hunk_rows[1], (None, Some((1, "fn hi() {}".into(), true))));
         assert_eq!(hunk_rows[2], (None, Some((2, "let x = 1;".into(), true))));
+    }
+
+    #[test]
+    fn minimap_line_metrics_and_diff_minimap_classify_rows() {
+        assert_eq!(minimap_line_metrics("", 4), (0, 0));
+        assert_eq!(minimap_line_metrics("   \t  ", 4), (0, 0));
+        assert_eq!(minimap_line_metrics("\tlet x = 1;   ", 4), (4, 10));
+        assert_eq!(minimap_line_metrics("  fn hi()", 4), (2, 7));
+
+        let diff = "\
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,3 +1,3 @@
+ keep
+-old_val
++new_val
++extra
+";
+        let (rows, _) = comparison_rows(diff, DiffLayout::Split);
+        let mm = build_diff_minimap_lines(&rows, 4);
+        assert_eq!(mm.len(), 3);
+        assert_eq!(mm[0].kind, 0); // context
+        assert_eq!(mm[1].kind, 3); // modified (both old & new changed)
+        assert_eq!(mm[2].kind, 1); // added
+        assert!(mm[2].length > 0);
     }
 }
 

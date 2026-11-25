@@ -1117,6 +1117,14 @@ impl App {
                         },
                         "Wrap long lines in Diff, File, and Blame views".into(),
                     ),
+                    "minimap" => (
+                        if self.session.preferences.show_minimap {
+                            "Minimap: On".into()
+                        } else {
+                            "Minimap: Off".into()
+                        },
+                        "Show code overview minimap in Diff, File, and Blame views".into(),
+                    ),
                     _ => ((*id).to_string(), String::new()),
                 };
                 column()
