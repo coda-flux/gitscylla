@@ -378,7 +378,8 @@ impl App {
                                 }),
                         )
                         .when(!commit.refs.is_empty(), |details| {
-                            let (pills, _) = parse_ref_pills(&commit.refs);
+                            let (pills, _) =
+                                parse_ref_pills_with_remotes(&commit.refs, &self.repo.remotes);
                             details.when(!pills.is_empty(), |d| {
                                 d.child(
                                     row()
@@ -390,26 +391,27 @@ impl App {
                                                 RefPillKind::Tag => (0x5c4820, 0xffe39e),
                                                 RefPillKind::Branch => (0x2b3b52, 0xd0e2ff),
                                             };
+                                            let display = pill.display_name().to_string();
                                             row()
                                                 .gap_1()
                                                 .px_1p5()
                                                 .py(px(1.))
                                                 .rounded_sm()
                                                 .bg(rgb(bg))
-                                                .child(icons::icon(
-                                                    if pill.kind == RefPillKind::Tag {
-                                                        "icons/tag.svg"
-                                                    } else {
-                                                        "icons/branch.svg"
-                                                    },
-                                                    10.,
-                                                    fg,
-                                                ))
+                                                .when(pill.kind == RefPillKind::Tag, |r| {
+                                                    r.child(icons::icon("icons/tag.svg", 10., fg))
+                                                })
                                                 .child(
-                                                    label(pill.name, fg)
+                                                    label(display, fg)
                                                         .text_size(crate::tpx(11.))
                                                         .whitespace_nowrap(),
                                                 )
+                                                .when(pill.has_local, |r| {
+                                                    r.child(icons::icon("icons/laptop.svg", 10., fg))
+                                                })
+                                                .when(pill.has_remote, |r| {
+                                                    r.child(icons::icon("icons/cloud.svg", 10., fg))
+                                                })
                                         })),
                                 )
                             })

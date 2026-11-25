@@ -2588,7 +2588,7 @@ impl Render for App {
                     self.hovered_ref_commit
                         .and_then(|(idx, hx, hy)| {
                             self.repo.commits.get(idx).map(|c| {
-                                let (mut pills, _) = parse_ref_pills(&c.refs);
+                                let (mut pills, _) = parse_ref_pills_with_remotes(&c.refs, &self.repo.remotes);
                                 if self.hide_tags_in_graph {
                                     pills.retain(|p| p.kind != RefPillKind::Tag);
                                 }
@@ -2629,6 +2629,7 @@ impl Render for App {
                             }))
                             .children(extra_pills.into_iter().enumerate().map(|(pi, pill)| {
                                 let kind = pill.kind;
+                                let display_name = pill.display_name().to_string();
                                 let name = pill.name;
                                 let (bg, hover_bg, hover_border, fg, prefix) = match kind {
                                     RefPillKind::Head => (0x245f6c, 0x2e7585, TEAL, 0xf4ffff, "✓ "),
@@ -2692,7 +2693,10 @@ impl Render for App {
                                     })
                                     .child(
                                         label(
-                                            format!("{prefix}{name}{}", track.as_deref().unwrap_or("")),
+                                            format!(
+                                                "{prefix}{display_name}{}",
+                                                track.as_deref().unwrap_or("")
+                                            ),
                                             fg,
                                         )
                                         .whitespace_nowrap(),
@@ -3409,7 +3413,43 @@ struct RefPill {
     has_remote: bool,
 }
 
+impl RefPill {
+    fn display_name(&self) -> &str {
+        if self.kind == RefPillKind::Branch && !self.has_local && self.has_remote {
+            self.name
+                .split_once('/')
+                .map(|(_, rest)| rest)
+                .unwrap_or(&self.name)
+        } else {
+            &self.name
+        }
+    }
+}
+
 fn parse_ref_pills(refs: &str) -> (Vec<RefPill>, bool) {
+    parse_ref_pills_with_remotes(refs, &[])
+}
+
+fn parse_ref_pills_with_remotes(refs: &str, remotes: &[String]) -> (Vec<RefPill>, bool) {
+    let remote_names: Vec<&str> = remotes
+        .iter()
+        .filter_map(|r| r.split_whitespace().next())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let is_remote_ref = |raw: &str| -> bool {
+        if raw.starts_with("refs/") {
+            return false;
+        }
+        let Some((prefix, _)) = raw.split_once('/') else {
+            return false;
+        };
+        if remote_names.is_empty() {
+            true
+        } else {
+            remote_names.contains(&prefix)
+        }
+    };
+
     let mut pills: Vec<RefPill> = Vec::new();
     let mut has_head = false;
     let mut remote_raws: Vec<String> = Vec::new();
@@ -3432,7 +3472,7 @@ fn parse_ref_pills(refs: &str) -> (Vec<RefPill>, bool) {
                 has_local: false,
                 has_remote: false,
             });
-        } else if raw.contains('/') && !raw.starts_with("refs/") {
+        } else if is_remote_ref(raw) {
             remote_raws.push(raw.to_string());
         } else {
             pills.push(RefPill {
@@ -4235,7 +4275,25 @@ mod comparison_tests {
 
         let (pills, has_head) = parse_ref_pills("HEAD, origin/release, tag: v1.0, tag: v1.1");
         assert!(!has_head);
-        assert!(pills.iter().any(|p| p.kind == RefPillKind::Branch && p.name == "origin/release" && p.has_remote && !p.has_local));
+        assert!(pills.iter().any(|p| p.kind == RefPillKind::Branch
+            && p.name == "origin/release"
+            && p.display_name() == "release"
+            && p.has_remote
+            && !p.has_local));
+
+        // Slashed local branch + matching remote combine into a single pill with both icons
+        let remotes = vec!["origin https://example.com/repo.git".to_string()];
+        let (slashed, _) = parse_ref_pills_with_remotes(
+            "feature/auth, origin/feature/auth, origin/bugfix/login",
+            &remotes,
+        );
+        assert_eq!(slashed.len(), 2);
+        assert_eq!(slashed[0].name, "feature/auth");
+        assert_eq!(slashed[0].display_name(), "feature/auth");
+        assert!(slashed[0].has_local && slashed[0].has_remote);
+        assert_eq!(slashed[1].name, "origin/bugfix/login");
+        assert_eq!(slashed[1].display_name(), "bugfix/login");
+        assert!(!slashed[1].has_local && slashed[1].has_remote);
         let tags: Vec<&str> = pills
             .iter()
             .filter(|p| p.kind == RefPillKind::Tag)

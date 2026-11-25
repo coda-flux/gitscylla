@@ -558,7 +558,8 @@ impl App {
                                 .flex_shrink_0()
                                 .overflow_hidden();
 
-                            let (mut ref_pills, is_head_commit) = parse_ref_pills(&commit.refs);
+                            let (mut ref_pills, is_head_commit) =
+                                parse_ref_pills_with_remotes(&commit.refs, &app.repo.remotes);
                             if app.hide_tags_in_graph {
                                 ref_pills.retain(|p| p.kind != RefPillKind::Tag);
                             }
@@ -884,6 +885,7 @@ impl App {
                                     cell.children(ref_pills.into_iter().take(1).enumerate().map(
                                         |(pill_idx, pill)| {
                                             let kind = pill.kind;
+                                            let display_name = pill.display_name().to_string();
                                             let name = pill.name;
                                             let (bg, hover_bg, hover_border, fg, prefix) = match kind {
                                                 RefPillKind::Head => (0x245f6c, 0x2e7585, TEAL, 0xf4ffff, "✓ "),
@@ -953,7 +955,7 @@ impl App {
                                                 .child(
                                                     label(
                                                         format!(
-                                                            "{prefix}{name}{}",
+                                                            "{prefix}{display_name}{}",
                                                             track.as_deref().unwrap_or("")
                                                         ),
                                                         fg,
