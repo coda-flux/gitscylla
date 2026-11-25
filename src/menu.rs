@@ -81,7 +81,7 @@ fn on_workspace_action<A: Action>(
 ) {
     cx.on_action(move |_: &A, cx| {
         let _ = window.update(cx, |app, window, cx| {
-            if window.is_window_active() && !app.modal_focus.is_focused(window) {
+            if window.is_window_active() && !app.modal_focus.is_focused(window) && !app.has_focused_popup() {
                 run(app);
                 cx.notify();
             }

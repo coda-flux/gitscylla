@@ -960,6 +960,127 @@ impl App {
             )
     }
 
+    pub(crate) fn has_modal_open(&self) -> bool {
+        self.palette_open
+            || self.shortcuts_open
+            || self.reflog_entries.is_some()
+            || self.interactive_rebase.is_some()
+            || self.stats_contributors.is_some()
+            || self.gitflow_open
+            || self.lfs_open
+            || self.bisect_open
+            || self.git_config_entries.is_some()
+            || self.grep_open
+            || self.gitlab_mr_viewer.is_some()
+            || self.gitlab_pipeline_viewer.is_some()
+            || self.gitlab_issue_viewer.is_some()
+            || self.actions_open
+            || self.merge.is_some()
+            || self.dialog.is_some()
+    }
+
+    /// True when any focused modal, popover, or context menu is open (intentionally excluding
+    /// the non-modal UI tuner so users can navigate the window while tuning metrics).
+    pub(crate) fn has_focused_popup(&self) -> bool {
+        self.has_modal_open()
+            || self.ai_compose.is_some()
+            || (self.repo_menu_open && !self.settings)
+            || (self.branch_menu_open && !self.settings)
+            || (self.pull_menu_open && !self.settings)
+            || self.commit_menu.is_some()
+            || self.file_menu.is_some()
+            || self.ref_menu.is_some()
+            || self.tab_menu.is_some()
+            || self.diff_line_menu.is_some()
+    }
+
+    pub(crate) fn is_editing_active_popup(&self) -> bool {
+        match self.editing {
+            Some(Field::PaletteQuery) => self.palette_open,
+            Some(Field::GitFlowName) => self.gitflow_open,
+            Some(Field::ConfigKey | Field::ConfigVal) => self.git_config_entries.is_some(),
+            Some(Field::GrepQuery) => self.grep_open,
+            Some(Field::Merge) => self.merge.is_some(),
+            Some(Field::Value | Field::Extra) => self.dialog.is_some(),
+            Some(Field::BranchSearch) => self.branch_menu_open && !self.settings,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn handle_popup_text_drag_move(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((field, layout, masked)) = self.dragging_text.clone() {
+            if event.pressed_button != Some(gpui::MouseButton::Left) {
+                self.dragging_text = None;
+                return;
+            }
+            if let Some(text) = self.field_text(field) {
+                let idx = Self::text_index_from_position(&layout, text, masked, event.position);
+                if self.cursor != idx {
+                    self.cursor = idx;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn popup_backdrop(
+        &self,
+        id: &'static str,
+        track_focus: bool,
+        on_dismiss: impl Fn(&mut Self) + Copy + 'static,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(id)
+            .when(track_focus, |d| d.track_focus(&self.modal_focus))
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    on_dismiss(app);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    on_dismiss(app);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, _, cx| {
+                app.handle_popup_text_drag_move(event, cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    app.dragging_text = None;
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_up(gpui::MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_up(gpui::MouseButton::Middle, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_scroll_wheel(|_, _, cx| {
+                cx.stop_propagation();
+            })
+    }
+
     fn modal(&self, cx: &Context<Self>) -> Option<Div> {
         let form = column()
             .w(px(440.))
@@ -1930,21 +2051,35 @@ impl Render for App {
         };
         let base_font = self.session.preferences.ui_metrics.ui_font * self.zoom_scale();
         let modal = self.modal(cx);
-        if modal.is_some() {
+        let focused_floating_id: Option<&'static str> = if modal.is_some() {
+            None
+        } else if self.diff_line_menu.is_some() {
+            Some("diff-line-ctx-backdrop")
+        } else if self.tab_menu.is_some() {
+            Some("tab-ctx-backdrop")
+        } else if self.ref_menu.is_some() {
+            Some("ref-ctx-backdrop")
+        } else if self.file_menu.is_some() {
+            Some("file-ctx-backdrop")
+        } else if self.commit_menu.is_some() {
+            Some("commit-menu-backdrop")
+        } else if self.ai_compose.is_some() {
+            Some("ai-compose-backdrop")
+        } else if self.pull_menu_open && !self.settings {
+            Some("pull-popover-backdrop")
+        } else if self.branch_menu_open && !self.settings {
+            Some("branch-popover-backdrop")
+        } else if self.repo_menu_open && !self.settings {
+            Some("repo-popover-backdrop")
+        } else {
+            None
+        };
+        if modal.is_some() || focused_floating_id.is_some() {
             if !self.modal_focus.is_focused(window) {
                 self.dragging_text = None;
                 self.modal_focus.focus(window);
             }
-            let editing_modal = match self.editing {
-                Some(Field::PaletteQuery) => self.palette_open,
-                Some(Field::GitFlowName) => self.gitflow_open,
-                Some(Field::ConfigKey | Field::ConfigVal) => self.git_config_entries.is_some(),
-                Some(Field::GrepQuery) => self.grep_open,
-                Some(Field::Merge) => self.merge.is_some(),
-                Some(Field::Value | Field::Extra) => self.dialog.is_some(),
-                _ => false,
-            };
-            if !editing_modal {
+            if !self.is_editing_active_popup() {
                 self.editing = None;
             }
         } else if self.modal_focus.is_focused(window) {
@@ -1959,7 +2094,7 @@ impl Render for App {
             .text_size(px(base_font))
             .track_focus(&self.focus)
             .on_action(cx.listener(|app, _: &crate::menu::Preferences, window, cx| {
-                if !app.modal_focus.is_focused(window) {
+                if !app.modal_focus.is_focused(window) && !app.has_focused_popup() {
                     app.open_preferences();
                     cx.notify();
                 }
@@ -2425,55 +2560,41 @@ impl Render for App {
             )
             .when(self.repo_menu_open && !self.settings, |root| {
                 root.child(
-                    div()
-                        .id("repo-popover-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|app, _, _, cx| {
-                                app.repo_menu_open = false;
-                                cx.notify();
-                            }),
+                    self.popup_backdrop(
+                        "repo-popover-backdrop",
+                        focused_floating_id == Some("repo-popover-backdrop"),
+                        |app| {
+                            app.repo_menu_open = false;
+                        },
+                        cx,
+                    )
+                    .child(
+                        consume_popup_card_clicks(
+                            div().absolute().left(px(12.)).top(px(92.)),
                         )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(12.))
-                                .top(px(92.))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(self.repo_popover(cx)),
-                        ),
+                        .child(self.repo_popover(cx)),
+                    ),
                 )
             })
             .when(self.branch_menu_open && !self.settings, |root| {
                 root.child(
-                    div()
-                        .id("branch-popover-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|app, _, _, cx| {
-                                app.branch_menu_open = false;
-                                if app.editing == Some(Field::BranchSearch) {
-                                    app.editing = None;
-                                }
-                                cx.notify();
-                            }),
+                    self.popup_backdrop(
+                        "branch-popover-backdrop",
+                        focused_floating_id == Some("branch-popover-backdrop"),
+                        |app| {
+                            app.branch_menu_open = false;
+                            if app.editing == Some(Field::BranchSearch) {
+                                app.editing = None;
+                            }
+                        },
+                        cx,
+                    )
+                    .child(
+                        consume_popup_card_clicks(
+                            div().absolute().left(px(136.)).top(px(92.)),
                         )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(136.))
-                                .top(px(92.))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(self.branch_popover(cx)),
-                        ),
+                        .child(self.branch_popover(cx)),
+                    ),
                 )
             })
             .when(self.pull_menu_open && !self.settings, |root| {
@@ -2483,31 +2604,28 @@ impl Render for App {
                 let left = btn_x.clamp(12., (win_w - 316.).max(12.));
                 let top = btn_bottom.clamp(48., (win_h - 240.).max(48.));
                 root.child(
-                    div()
-                        .id("pull-popover-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|app, _, _, cx| {
-                                app.pull_menu_open = false;
-                                cx.notify();
-                            }),
+                    self.popup_backdrop(
+                        "pull-popover-backdrop",
+                        focused_floating_id == Some("pull-popover-backdrop"),
+                        |app| {
+                            app.pull_menu_open = false;
+                        },
+                        cx,
+                    )
+                    .child(
+                        consume_popup_card_clicks(
+                            div().absolute().left(px(left)).top(px(top)),
                         )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(left))
-                                .top(px(top))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(self.pull_popover(cx)),
-                        ),
+                        .child(self.pull_popover(cx)),
+                    ),
                 )
             })
             .when_some(self.ai_compose.clone(), |root, state| {
-                root.child(self.ai_compose_modal(&state, cx))
+                root.child(self.ai_compose_modal(
+                    &state,
+                    focused_floating_id == Some("ai-compose-backdrop"),
+                    cx,
+                ))
             })
             .when_some(self.commit_menu.clone(), |root, menu| {
                 let win_w = f32::from(window.viewport_size().width);
@@ -2515,62 +2633,44 @@ impl Render for App {
                 let left = menu.x.clamp(12., (win_w - 300.).max(12.));
                 let top = menu.y.clamp(48., (win_h - 560.).max(48.));
                 root.child(
-                    div()
-                        .id("commit-menu-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|app, _, _, cx| {
-                                app.commit_menu = None;
-                                cx.notify();
-                            }),
+                    self.popup_backdrop(
+                        "commit-menu-backdrop",
+                        focused_floating_id == Some("commit-menu-backdrop"),
+                        |app| {
+                            app.commit_menu = None;
+                        },
+                        cx,
+                    )
+                    .child(
+                        consume_popup_card_clicks(
+                            div().absolute().left(px(left)).top(px(top)),
                         )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(left))
-                                .top(px(top))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(self.commit_context_menu(&menu, cx)),
-                        ),
+                        .child(self.commit_context_menu(&menu, cx)),
+                    ),
                 )
             })
             .when_some(self.file_menu.clone(), |root, menu| {
                 let left = menu.x.clamp(8., (win_w - 260.).max(8.));
                 let top = menu.y.clamp(48., 460.);
                 root.child(
-                    div()
-                        .id("file-ctx-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|app, _, _, cx| {
-                                app.file_menu = None;
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_down(
-                            gpui::MouseButton::Right,
-                            cx.listener(|app, _, _, cx| {
-                                app.file_menu = None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
+                    self.popup_backdrop(
+                        "file-ctx-backdrop",
+                        focused_floating_id == Some("file-ctx-backdrop"),
+                        |app| {
+                            app.file_menu = None;
+                        },
+                        cx,
+                    )
+                    .child(
+                        consume_popup_card_clicks(
                             div()
                                 .id("file-ctx-popup")
                                 .absolute()
                                 .left(px(left))
-                                .top(px(top))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(self.file_context_menu(&menu, cx)),
-                        ),
+                                .top(px(top)),
+                        )
+                        .child(self.file_context_menu(&menu, cx)),
+                    ),
                 )
             })
             .when_some(
@@ -2793,39 +2893,26 @@ impl Render for App {
                 let left = menu.x.clamp(8., (win_w - 246.).max(8.));
                 let top = menu.y.clamp(48., (win_h - 360.).max(48.));
                 root.child(
-                    div()
-                        .id("ref-ctx-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|app, _, _, cx| {
-                                app.ref_menu = None;
-                                app.hovered_ref_commit = None;
-                                app.hovered_ref_popover = false;
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_down(
-                            gpui::MouseButton::Right,
-                            cx.listener(|app, _, _, cx| {
-                                app.ref_menu = None;
-                                app.hovered_ref_commit = None;
-                                app.hovered_ref_popover = false;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
+                    self.popup_backdrop(
+                        "ref-ctx-backdrop",
+                        focused_floating_id == Some("ref-ctx-backdrop"),
+                        |app| {
+                            app.ref_menu = None;
+                            app.hovered_ref_commit = None;
+                            app.hovered_ref_popover = false;
+                        },
+                        cx,
+                    )
+                    .child(
+                        consume_popup_card_clicks(
                             div()
                                 .id("ref-ctx-popup")
                                 .absolute()
                                 .left(px(left))
-                                .top(px(top))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(self.ref_context_menu(&menu, cx)),
-                        ),
+                                .top(px(top)),
+                        )
+                        .child(self.ref_context_menu(&menu, cx)),
+                    ),
                 )
             })
             .when_some(
@@ -2966,35 +3053,24 @@ impl Render for App {
                 let left = menu.x.clamp(8., (win_w - 246.).max(8.));
                 let top = menu.y.clamp(36., 240.);
                 root.child(
-                    div()
-                        .id("tab-ctx-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|app, _, _, cx| {
-                                app.tab_menu = None;
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_down(
-                            gpui::MouseButton::Right,
-                            cx.listener(|app, _, _, cx| {
-                                app.tab_menu = None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
+                    self.popup_backdrop(
+                        "tab-ctx-backdrop",
+                        focused_floating_id == Some("tab-ctx-backdrop"),
+                        |app| {
+                            app.tab_menu = None;
+                        },
+                        cx,
+                    )
+                    .child(
+                        consume_popup_card_clicks(
                             div()
                                 .id("tab-ctx-popup")
                                 .absolute()
                                 .left(px(left))
-                                .top(px(top))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(self.tab_context_menu(&menu, cx)),
-                        ),
+                                .top(px(top)),
+                        )
+                        .child(self.tab_context_menu(&menu, cx)),
+                    ),
                 )
             })
             .when_some(self.diff_line_menu.clone(), |root, menu| {
@@ -3022,34 +3098,23 @@ impl Render for App {
                     "Discard this line"
                 };
                 root.child(
-                    div()
-                        .id("diff-line-ctx-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|app, _, _, cx| {
-                                app.diff_line_menu = None;
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_down(
-                            gpui::MouseButton::Right,
-                            cx.listener(|app, _, _, cx| {
-                                app.diff_line_menu = None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
+                    self.popup_backdrop(
+                        "diff-line-ctx-backdrop",
+                        focused_floating_id == Some("diff-line-ctx-backdrop"),
+                        |app| {
+                            app.diff_line_menu = None;
+                        },
+                        cx,
+                    )
+                    .child(
+                        consume_popup_card_clicks(
                             div()
                                 .id("diff-line-ctx-popup")
                                 .absolute()
                                 .left(px(left))
-                                .top(px(top))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
+                                .top(px(top)),
+                        )
+                        .child(
                                     column()
                                         .w(px(200.))
                                         .bg(rgb(0x22262e))
@@ -3304,15 +3369,29 @@ impl Render for App {
                     .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, window, cx| {
-                        app.handle_tuner_mouse_move(event, window, cx);
+                        if !app.handle_tuner_mouse_move(event, window, cx) {
+                            app.handle_popup_text_drag_move(event, cx);
+                        }
+                        cx.stop_propagation();
                     }))
                     .on_mouse_up(
                         gpui::MouseButton::Left,
                         cx.listener(|app, _, _, cx| {
+                            app.dragging_text = None;
                             app.handle_tuner_mouse_up(cx);
+                            cx.stop_propagation();
                         }),
                     )
+                    .on_mouse_up(gpui::MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(gpui::MouseButton::Middle, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_scroll_wheel(|_, _, cx| {
                         cx.stop_propagation();
                     });
@@ -3324,6 +3403,18 @@ impl Render for App {
                 root.child(gpui::deferred(backdrop))
             })
     }
+}
+
+fn consume_popup_card_clicks<E: InteractiveElement>(el: E) -> E {
+    el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+        cx.stop_propagation();
+    })
+    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
+        cx.stop_propagation();
+    })
+    .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| {
+        cx.stop_propagation();
+    })
 }
 
 fn identicon_avatar(seed: &str, size_px: f32, circular: bool) -> Div {

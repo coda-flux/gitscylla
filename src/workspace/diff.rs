@@ -2403,8 +2403,8 @@ impl App {
                                                                     return;
                                                                 }
                                                                 let stop = entity.update(cx, |app, cx| {
-                                                                    // Capture runs before the modal receives the wheel event.
-                                                                    if app.modal_focus.is_focused(window) {
+                                                                    // Capture runs before the modal/popup receives the wheel event.
+                                                                    if app.modal_focus.is_focused(window) || app.has_focused_popup() {
                                                                         return false;
                                                                     }
                                                                     let is_diff_list = !app.file_view

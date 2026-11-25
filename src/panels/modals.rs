@@ -2065,6 +2065,7 @@ impl App {
     pub(crate) fn ai_compose_modal(
         &self,
         state: &crate::AiComposeState,
+        track_focus: bool,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         let count = state.commits.len();
@@ -2075,6 +2076,8 @@ impl App {
         };
         gpui::div()
             .id("ai-compose-backdrop")
+            .when(track_focus, |d| d.track_focus(&self.modal_focus))
+            .occlude()
             .absolute()
             .inset_0()
             .bg(gpui::rgba(0x090b10aa))
@@ -2084,10 +2087,37 @@ impl App {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
+                    cx.stop_propagation();
                     app.ai_compose = None;
                     cx.notify();
                 }),
             )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.ai_compose = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_move(|_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_up(gpui::MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_up(gpui::MouseButton::Middle, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_scroll_wheel(|_, _, cx| {
+                cx.stop_propagation();
+            })
             .child(
                 column()
                     .w(px(640.))
@@ -2099,6 +2129,12 @@ impl App {
                     .shadow_lg()
                     .overflow_hidden()
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(gpui::MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(

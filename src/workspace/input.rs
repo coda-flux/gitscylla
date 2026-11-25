@@ -909,13 +909,22 @@ impl App {
 
     pub(super) fn keys(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
-        let in_modal = self.modal_focus.is_focused(window);
+        let in_modal = self.modal_focus.is_focused(window) || self.has_focused_popup();
         let palette_shortcut =
             palette_shortcut_applies(key, in_modal, self.palette_open, self.dialog.is_some());
         if in_modal {
             cx.stop_propagation();
-            if palette_shortcut || key.key == "escape" {
+            if palette_shortcut {
                 self.dismiss_modal();
+                cx.notify();
+                return;
+            }
+            if key.key == "escape" {
+                if self.has_modal_open() {
+                    self.dismiss_modal();
+                } else {
+                    self.handle_escape();
+                }
                 cx.notify();
                 return;
             }
@@ -941,6 +950,9 @@ impl App {
                 }
                 return;
             }
+            if !self.is_editing_active_popup() {
+                return;
+            }
         }
         if !in_modal && key.modifiers.control && !key.modifiers.platform && key.key == "`" {
             self.open_or_toggle_terminal();
@@ -948,7 +960,7 @@ impl App {
             cx.notify();
             return;
         }
-        if self.editing == Some(Field::Terminal) && self.terminal_open {
+        if !in_modal && self.editing == Some(Field::Terminal) && self.terminal_open {
             if let Some(pty) = self.terminals.get(self.active_terminal) {
                 if key.modifiers.platform && key.key == "v" {
                     if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
