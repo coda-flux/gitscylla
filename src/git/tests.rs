@@ -1464,3 +1464,22 @@
             "hello\n"
         );
     }
+
+    #[test]
+    fn export_commit_archive_writes_valid_zip_for_commit_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Tester"]).unwrap();
+        run(root, &["config", "user.email", "tester@example.com"]).unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "archive content\n").unwrap();
+        run(root, &["add", "hello.txt"]).unwrap();
+        run(root, &["commit", "-m", "initial"]).unwrap();
+        let sha = head_sha(root).unwrap();
+
+        let zip_path = dir.path().join("snapshot.zip");
+        export_commit_archive(root, &sha, zip_path.to_str().unwrap())
+            .expect("export_commit_archive should succeed");
+        let bytes = std::fs::read(&zip_path).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"), "expected ZIP magic header");
+    }

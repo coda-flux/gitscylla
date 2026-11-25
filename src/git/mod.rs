@@ -2816,8 +2816,12 @@ pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
     for marker in [
         "MERGE_HEAD",
         "REBASE_HEAD",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
         "CHERRY_PICK_HEAD",
         "REVERT_HEAD",
+        "BISECT_START",
         "BISECT_LOG",
     ] {
         if git_dir.join(marker).exists() {
@@ -3339,6 +3343,20 @@ pub fn file_history(root: &str, revision: &str, path: &str) -> Result<String, St
 #[allow(dead_code)]
 pub fn file_blame(root: &str, revision: &str, path: &str) -> Result<String, String> {
     git_output(root, &["blame", "--date=short", revision, "--", path]).map(|(stdout, _)| stdout)
+}
+
+pub fn export_commit_archive(root: &str, revision: &str, dest: &str) -> Result<String, String> {
+    run(
+        root,
+        &[
+            "archive",
+            "--format=zip",
+            "--output",
+            dest,
+            "--end-of-options",
+            revision,
+        ],
+    )
 }
 
 pub fn commit_patch(root: &str, revision: &str) -> Result<Vec<u8>, String> {
