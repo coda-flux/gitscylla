@@ -1397,3 +1397,34 @@
             Some(("origin".into(), "main".into()))
         );
     }
+
+    #[test]
+    fn blame_porcelain_preserves_original_metadata_when_commit_repeats_non_contiguously() {
+        let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let raw = format!(
+            "{sha_a} 1 1 1\n\
+             author Alice\n\
+             author-time 1700000000\n\
+             summary Initial commit\n\
+             \tline 1 from A\n\
+             {sha_b} 2 2 1\n\
+             author Bob\n\
+             author-time 1700086400\n\
+             summary Middle fix\n\
+             \tline 2 from B\n\
+             {sha_a} 3 3 1\n\
+             \tline 3 from A again\n"
+        );
+        let parsed = parse_blame_porcelain(&raw);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].author, "Alice");
+        assert_eq!(parsed[0].summary, "Initial commit");
+        assert_eq!(parsed[1].author, "Bob");
+        assert_eq!(parsed[1].summary, "Middle fix");
+        // Line 3 repeats sha_a without metadata headers; must restore Alice's metadata, not Bob's!
+        assert_eq!(parsed[2].sha, sha_a);
+        assert_eq!(parsed[2].author, "Alice");
+        assert_eq!(parsed[2].summary, "Initial commit");
+        assert_eq!(parsed[2].timestamp, 1_700_000_000);
+    }

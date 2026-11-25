@@ -1936,11 +1936,14 @@ fn parse_worktrees(root: &str) -> Vec<Worktree> {
     let mut worktrees = Vec::new();
     while let Some(entry) = entries.next() {
         let Some(path) = entry.strip_prefix(b"worktree ") else { continue };
-        let branch = entries.by_ref()
-            .take_while(|entry| !entry.is_empty())
-            .find_map(|entry| entry.strip_prefix(b"branch refs/heads/"))
-            .and_then(|name| std::str::from_utf8(name).ok())
-            .map(str::to_owned);
+        let mut branch = None;
+        for field in entries.by_ref().take_while(|field| !field.is_empty()) {
+            if branch.is_none() {
+                if let Some(name) = field.strip_prefix(b"branch refs/heads/") {
+                    branch = std::str::from_utf8(name).ok().map(str::to_owned);
+                }
+            }
+        }
         if let Ok(path) = std::str::from_utf8(path) {
             worktrees.push(Worktree { path: path.to_owned(), branch });
         }
@@ -3209,6 +3212,8 @@ pub fn file_history_entries(
 
 pub fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
     let mut out = Vec::new();
+    let mut commit_meta: std::collections::HashMap<String, (String, String, i64, String)> =
+        std::collections::HashMap::new();
     let mut sha = String::new();
     let mut author = String::new();
     let mut date = String::new();
@@ -3218,6 +3223,12 @@ pub fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
 
     for line in raw.lines() {
         if let Some(code) = line.strip_prefix('\t') {
+            if !sha.is_empty() {
+                commit_meta.insert(
+                    sha.clone(),
+                    (author.clone(), date.clone(), timestamp, summary.clone()),
+                );
+            }
             let short_sha = sha.chars().take(7).collect();
             out.push(BlameLine {
                 sha: sha.clone(),
@@ -3248,6 +3259,19 @@ pub fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
                 .next()
                 .and_then(|n| n.parse::<usize>().ok())
                 .unwrap_or(out.len() + 1);
+            // `git blame --porcelain` omits author/time/summary when a commit SHA repeats later
+            // in the file; restore cached metadata so lines don't inherit the previous commit's info.
+            if let Some((a, d, ts, s)) = commit_meta.get(&sha) {
+                author = a.clone();
+                date = d.clone();
+                timestamp = *ts;
+                summary = s.clone();
+            } else {
+                author.clear();
+                date.clear();
+                timestamp = 0;
+                summary.clear();
+            }
         }
     }
     out
