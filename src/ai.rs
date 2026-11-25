@@ -1166,11 +1166,11 @@ fn post_json_curl_streaming(
     cmd.args([
         "-sS",
         "-N",
+        "-g",
         "--max-time",
         &secs_str,
         "-X",
         "POST",
-        url,
         "-H",
         "Content-Type: application/json",
         "--data-binary",
@@ -1179,6 +1179,7 @@ fn post_json_curl_streaming(
     for (name, value) in headers {
         cmd.args(["-H", &format!("{name}: {value}")]);
     }
+    cmd.args(["--", url]);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1186,11 +1187,13 @@ fn post_json_curl_streaming(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to run curl for AI request: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(payload.as_bytes())
-            .map_err(|e| format!("Failed to send AI request payload: {e}"))?;
-    }
+    let mut stdin_pipe = child.stdin.take();
+    let payload_bytes = payload.as_bytes().to_vec();
+    let in_handle = std::thread::spawn(move || {
+        if let Some(ref mut w) = stdin_pipe {
+            let _ = w.write_all(&payload_bytes);
+        }
+    });
     report_status(status, "Thinking…");
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -1218,6 +1221,7 @@ fn post_json_curl_streaming(
     let exit_status = child
         .wait()
         .map_err(|e| format!("AI request failed: {e}"))?;
+    let _ = in_handle.join();
     let stdout = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
     if !exit_status.success() {
