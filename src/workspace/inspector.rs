@@ -134,8 +134,11 @@ impl App {
             .h_full()
             .flex_shrink_0()
             .bg(rgb(PANEL));
-        let inspected: Option<(Option<&str>, &git::Commit)> = if let Some(index) = self.selected {
-            Some((None, &self.repo.commits[index]))
+        let inspected: Option<(Option<&str>, &git::Commit)> = if let Some(commit) = self
+            .selected
+            .and_then(|index| self.repo.commits.get(index))
+        {
+            Some((None, commit))
         } else if let Some((stash_ref, commit)) = &self.selected_stash {
             Some((Some(stash_ref.as_str()), commit))
         } else {

@@ -1309,7 +1309,8 @@ impl App {
             };
             let value = if commit_actions {
                 self.selected
-                    .map(|index| self.repo.commits[index].id.clone())
+                    .and_then(|index| self.repo.commits.get(index))
+                    .map(|commit| commit.id.clone())
                     .unwrap_or_default()
             } else {
                 dialog.value.clone()

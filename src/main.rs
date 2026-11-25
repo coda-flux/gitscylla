@@ -3849,7 +3849,8 @@ impl App {
                     Ok((_, Some(repo))) => {
                         let selected = self
                             .selected
-                            .map(|index| self.repo.commits[index].id.as_str());
+                            .and_then(|index| self.repo.commits.get(index))
+                            .map(|commit| commit.id.as_str());
                         self.selected = selected
                             .and_then(|id| repo.commits.iter().position(|commit| commit.id == id));
                         if selected.is_some() && self.selected.is_none() {
@@ -4440,7 +4441,12 @@ impl App {
             self.commit_file_stats =
                 git::commit_file_numstat(&self.repo.root, &c.id).unwrap_or_default();
         } else {
-            self.diff = self.repo.commits[i].body.clone();
+            self.diff = self
+                .repo
+                .commits
+                .get(i)
+                .map(|commit| commit.body.clone())
+                .unwrap_or_default();
             self.commit_files = vec![];
             self.commit_file_statuses.clear();
             self.commit_file_stats.clear();
@@ -4451,11 +4457,16 @@ impl App {
             self.show_all_commit_files = false;
             return;
         }
-        let Some(index) = self.selected.filter(|_| self.real()) else {
+        let Some(commit_id) = self
+            .selected
+            .filter(|_| self.real())
+            .and_then(|index| self.repo.commits.get(index))
+            .map(|c| c.id.clone())
+        else {
             return;
         };
         if self.all_commit_files.is_none() {
-            match git::commit_paths(&self.repo.root, &self.repo.commits[index].id, true) {
+            match git::commit_paths(&self.repo.root, &commit_id, true) {
                 Ok(paths) => self.all_commit_files = Some(paths),
                 Err(error) => {
                     self.notice = error;
@@ -4471,7 +4482,7 @@ impl App {
         if !self.real() || i >= self.repo.commits.len() {
             return;
         }
-        let Some(first) = self.selected else {
+        let Some(first) = self.selected.filter(|&idx| idx < self.repo.commits.len()) else {
             self.select_commit(i);
             return;
         };
@@ -7248,6 +7259,11 @@ impl App {
                 }
             }
             "Push all tags" => {
+                if self.remote_names().is_empty() {
+                    self.notice = "Add a remote before pushing tags.".into();
+                    self.error = true;
+                    return;
+                }
                 let remote = self.primary_remote();
                 self.action("Push all tags", &["push", "--tags", "--", &remote]);
             }
@@ -7269,6 +7285,11 @@ impl App {
                 }
             }
             "Push tag" if !v.is_empty() => {
+                if self.remote_names().is_empty() {
+                    self.notice = "Add a remote before pushing tags.".into();
+                    self.error = true;
+                    return;
+                }
                 let remote = self.primary_remote();
                 let tag_ref = format!("refs/tags/{v}");
                 self.action("Push tag", &["push", "--", &remote, &tag_ref]);

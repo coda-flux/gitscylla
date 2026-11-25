@@ -327,12 +327,22 @@ impl App {
                             app.error = false;
                         }
                         "Push tag" => {
+                            if app.remote_names().is_empty() {
+                                app.notice = "Add a remote before pushing tags.".into();
+                                app.error = true;
+                                return;
+                            }
                             let remote = app.primary_remote();
                             let tag_ref = format!("refs/tags/{val}");
                             app.action("Push tag", &["push", "--", &remote, &tag_ref]);
                         }
                         "Delete tag" => app.dialog("Delete tag", &val),
                         "Delete tag from remote" => {
+                            if app.remote_names().is_empty() {
+                                app.notice = "Add a remote before deleting remote tags.".into();
+                                app.error = true;
+                                return;
+                            }
                             let remote = app.primary_remote();
                             app.dialog("Delete tag from remote", &val);
                             if let Some(dialog) = &mut app.dialog {
