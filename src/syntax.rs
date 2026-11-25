@@ -1267,4 +1267,24 @@ mod tests {
         let _ = &old[o.unwrap()];
         let _ = &new[n.unwrap()];
     }
+
+    #[test]
+    fn styled_line_with_state_and_bg_handles_inline_highlight_and_tabs() {
+        let mut state = HighlightState::default();
+        let expanded = expand_tabs("\tlet x = 42; // val", 4);
+        assert!(expanded.starts_with("    let x = 42;"));
+        let spans = highlight_line_with_state(&expanded, "main.rs", &mut state);
+        assert!(spans.iter().any(|(r, c)| &expanded[r.clone()] == "let" && *c == KEYWORD));
+        assert!(spans.iter().any(|(r, c)| &expanded[r.clone()] == "42" && *c == NUMBER));
+
+        let mut state2 = HighlightState::default();
+        let _styled = styled_line_with_state_and_bg(
+            expanded.clone(),
+            "main.rs",
+            true,
+            &mut state2,
+            Some((8..12, 0x334455)),
+        );
+        let _plain = styled_line_with_state_and_bg("", "main.rs", true, &mut state2, None);
+    }
 }

@@ -1751,4 +1751,82 @@ mod tests {
         assert_eq!(pipes[2].status, "running");
         assert_eq!(pipes[3].status, "manual");
     }
+
+    #[test]
+    fn pipeline_status_display_and_duration_formatting() {
+        assert_eq!(pipeline_status_display("success").1, "Passed");
+        assert_eq!(pipeline_status_display("failed").1, "Failed");
+        assert_eq!(pipeline_status_display("running").1, "Running");
+        assert_eq!(pipeline_status_display("waiting_for_resource").1, "Pending");
+        assert_eq!(pipeline_status_display("canceled").1, "Canceled");
+        assert_eq!(pipeline_status_display("skipped").1, "Skipped");
+        assert_eq!(pipeline_status_display("manual").1, "Manual");
+        assert_eq!(pipeline_status_display("created").1, "Created");
+        assert_eq!(pipeline_status_display("weird").1, "Unknown");
+
+        assert_eq!(format_duration_secs(None), "—");
+        assert_eq!(format_duration_secs(Some(-5.0)), "—");
+        assert_eq!(format_duration_secs(Some(f64::NAN)), "—");
+        assert_eq!(format_duration_secs(Some(42.4)), "42s");
+        assert_eq!(format_duration_secs(Some(125.0)), "2m 05s");
+        assert_eq!(format_duration_secs(Some(3665.0)), "1h 01m");
+    }
+
+    #[test]
+    fn gitlab_project_author_mr_and_issue_helper_methods() {
+        let proj = GitLabProject {
+            id: 1,
+            name: "app".into(),
+            path_with_namespace: "team/app".into(),
+            web_url: "https://gitlab.example.com/team/app".into(),
+            ssh_url_to_repo: "git@gitlab.example.com:team/app.git".into(),
+            http_url_to_repo: "https://gitlab.example.com/team/app.git".into(),
+            default_branch: Some("main".into()),
+            visibility: "private".into(),
+            description: None,
+            open_issues_count: Some(3),
+            last_activity_at: "2026-05-01T12:34:56Z".into(),
+        };
+        assert_eq!(proj.preferred_clone_url(), "git@gitlab.example.com:team/app.git");
+        assert_eq!(proj.last_activity_date(), "2026-05-01");
+
+        let http_only = GitLabProject {
+            ssh_url_to_repo: "   ".into(),
+            ..proj
+        };
+        assert_eq!(http_only.preferred_clone_url(), "https://gitlab.example.com/team/app.git");
+
+        assert_eq!(
+            GitLabAuthor {
+                username: "alice".into(),
+                name: "Alice".into()
+            }
+            .display_name(),
+            "Alice (@alice)"
+        );
+        assert_eq!(
+            GitLabAuthor {
+                username: "bob".into(),
+                name: String::new()
+            }
+            .display_name(),
+            "@bob"
+        );
+        assert_eq!(GitLabAuthor::default().display_name(), "Unknown");
+
+        let mr: GitLabMergeRequest = serde_json::from_str(
+            r#"{"iid":9,"title":"Fix","state":"opened","draft":true,"source_branch":"f","target_branch":"main","web_url":"","assignees":[{"username":"Alice","name":"Alice"}]}"#,
+        )
+        .unwrap();
+        assert!(mr.is_assigned_to("alice"));
+        assert!(!mr.is_assigned_to("bob"));
+        assert_eq!(mr.status_label(), "Draft");
+
+        let issue: GitLabIssue = serde_json::from_str(
+            r#"{"iid":4,"title":"Bug","state":"opened","web_url":"","assignees":[{"username":"bob","name":"Bob"}]}"#,
+        )
+        .unwrap();
+        assert!(issue.is_open());
+        assert!(issue.is_assigned_to("BOB"));
+    }
 }

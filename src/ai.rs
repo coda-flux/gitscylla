@@ -2125,4 +2125,73 @@ mod tests {
         assert_eq!(combine_instructions("", "Specific"), "Specific");
         assert_eq!(combine_instructions("Global", "Specific"), "Global\nSpecific");
     }
+
+    #[test]
+    fn parse_models_list_handles_openai_anthropic_google_and_errors() {
+        let openai = parse_models_list(
+            AiProvider::OpenAi,
+            r#"{"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"},{"id":"gpt-4o"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(openai, vec!["gpt-4o", "gpt-4o-mini"]);
+
+        let google = parse_models_list(
+            AiProvider::Google,
+            r#"{"models":[
+                {"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},
+                {"name":"models/embedding-001","supportedGenerationMethods":["embedContent"]}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(google, vec!["gemini-2.5-pro"]);
+
+        assert!(parse_models_list(AiProvider::OpenAi, r#"{"error":{"message":"bad key"}}"#)
+            .unwrap_err()
+            .contains("bad key"));
+        assert!(parse_models_list(AiProvider::Anthropic, r#"{"data":[]}"#).is_err());
+        assert!(parse_models_list(AiProvider::OpenAi, "not-json").is_err());
+    }
+
+    #[test]
+    fn parse_codex_models_cache_and_cli_models_output_filter_and_dedup() {
+        let cache = r#"{"models":[
+            {"slug":"o4-mini","visibility":"show"},
+            {"slug":"secret-internal","visibility":"hide"},
+            {"id":"gpt-5","visibility":"show"},
+            {"slug":"o4-mini","visibility":"show"}
+        ]}"#;
+        assert_eq!(parse_codex_models_cache(cache), vec!["o4-mini", "gpt-5"]);
+        assert!(parse_codex_models_cache("invalid").is_empty());
+
+        let cli_json = r#"["claude-sonnet-4","claude-opus-4","claude-sonnet-4"]"#;
+        assert_eq!(
+            parse_cli_models_output(cli_json),
+            vec!["claude-sonnet-4", "claude-opus-4"]
+        );
+        let cli_text = "Fetching models...\n- gemini-2.5-pro\n- gemini-2.5-flash\n";
+        let parsed = parse_cli_models_output(cli_text);
+        assert!(parsed.iter().any(|m| m.contains("gemini-2.5-pro")));
+        assert!(parsed.iter().any(|m| m.contains("gemini-2.5-flash")));
+    }
+
+    #[test]
+    fn ai_provider_defaults_and_config_provider_switching() {
+        let mut cfg = AiConfig::default();
+        cfg.select_provider(AiProvider::Anthropic);
+        assert_eq!(cfg.provider, AiProvider::Anthropic);
+        assert_eq!(cfg.endpoint, AiProvider::Anthropic.default_endpoint());
+        assert_eq!(cfg.model, AiProvider::Anthropic.default_model());
+        assert!(!AiProvider::Anthropic.is_agent());
+        assert!(AiProvider::ClaudeCode.is_agent());
+        assert!(!AiProvider::ClaudeCode.default_agent_command().is_empty());
+
+        assert!(anthropic_messages_url("https://api.anthropic.com/v1").ends_with("/v1/messages"));
+        assert!(google_generate_url("https://generativelanguage.googleapis.com", "gemini-2.5-pro")
+            .contains("gemini-2.5-pro:generateContent"));
+        assert!(models_list_url(AiProvider::OpenAi, "https://api.openai.com/v1")
+            .ends_with("/models"));
+
+        cfg.timeout_secs = 0;
+        assert!(cfg.effective_timeout_secs() >= 30);
+    }
 }

@@ -3963,6 +3963,55 @@ mod comparison_tests {
             .collect();
         assert_eq!(tags, vec!["v1.0", "v1.1"]);
     }
+
+    #[test]
+    fn diff_change_indices_and_line_num_col_width() {
+        let diff = "\
+diff --git a/f.txt b/f.txt
+--- a/f.txt
++++ b/f.txt
+@@ -1,3 +1,3 @@
+ keep
+-old
++new
+ tail
+";
+        let map = diff_change_indices(diff);
+        assert_eq!(map.get(&(false, 2)), Some(&5));
+        assert_eq!(map.get(&(true, 2)), Some(&6));
+        assert_eq!(map.get(&(false, 1)), None);
+
+        let w_small = line_num_col_width(9, 1.0);
+        let w_large = line_num_col_width(10_000, 1.0);
+        let w_zoomed = line_num_col_width(10_000, 1.5);
+        assert!(w_large > w_small);
+        assert!(w_zoomed > w_large);
+    }
+
+    #[test]
+    fn compute_graph_lanes_handles_empty_and_octopus_merge() {
+        let (empty_rows, empty_lanes) = compute_graph_lanes(&[]);
+        assert!(empty_rows.is_empty());
+        assert_eq!(empty_lanes, 1);
+
+        let mk = |id: &str, parents: &[&str]| git::Commit {
+            id: id.into(),
+            parents: parents.iter().map(|s| (*s).into()).collect(),
+            ..Default::default()
+        };
+        let commits = vec![
+            mk("M", &["P1", "P2", "P3"]),
+            mk("P1", &["ROOT"]),
+            mk("P2", &["ROOT"]),
+            mk("P3", &["ROOT"]),
+            mk("ROOT", &[]),
+        ];
+        let (rows, max_lanes) = compute_graph_lanes(&commits);
+        assert_eq!(rows.len(), 5);
+        assert!(max_lanes >= 3);
+        assert_eq!(rows[0].lane, 0);
+        assert_eq!(rows[4].lane, 0);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1201,3 +1201,64 @@
             .iter()
             .any(|wt| wt.branch.as_deref() == Some("wt-branch")));
     }
+
+    #[test]
+    fn diff_paths_and_statuses_and_numstat_cover_added_modified_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("keep.txt"), "a\n").unwrap();
+        std::fs::write(dir.path().join("gone.txt"), "bye\n").unwrap();
+        run(root, &["add", "."]).unwrap();
+        run(root, &["commit", "-m", "c1"]).unwrap();
+        let c1 = head_sha(root).unwrap();
+
+        std::fs::write(dir.path().join("keep.txt"), "a\nb\n").unwrap();
+        std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
+        std::fs::write(dir.path().join("added.txt"), "hi\nthere\n").unwrap();
+        run(root, &["add", "-A"]).unwrap();
+        run(root, &["commit", "-m", "c2"]).unwrap();
+        let c2 = head_sha(root).unwrap();
+
+        let (paths, statuses) = diff_paths_and_statuses(root, &c1, &c2).unwrap();
+        assert_eq!(paths.len(), 3);
+        assert_eq!(statuses.get("added.txt").copied(), Some('A'));
+        assert_eq!(statuses.get("keep.txt").copied(), Some('M'));
+        assert_eq!(statuses.get("gone.txt").copied(), Some('D'));
+
+        let numstat = diff_file_numstat(root, &c1, &c2).unwrap();
+        assert_eq!(numstat.get("added.txt"), Some(&(2, 0)));
+        assert_eq!(numstat.get("keep.txt"), Some(&(1, 0)));
+        assert_eq!(numstat.get("gone.txt"), Some(&(0, 1)));
+    }
+
+    #[test]
+    fn repo_summary_and_is_own_git_repo_root_and_empty_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        assert!(!is_own_git_repo_root(root));
+
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Test"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+        assert!(is_own_git_repo_root(root));
+
+        let sub = dir.path().join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(!is_own_git_repo_root(sub.to_str().unwrap()));
+
+        let empty = find_empty_untracked_dirs(root, &[]);
+        assert!(empty.iter().any(|d| d == "nested/"));
+        ensure_gitkeep_in_empty_dir(root, "nested/").unwrap();
+        assert!(sub.join(".gitkeep").exists());
+
+        std::fs::write(dir.path().join("a.txt"), "ok\n").unwrap();
+        run(root, &["add", "a.txt"]).unwrap();
+        run(root, &["commit", "-m", "first"]).unwrap();
+        let summary = repo_summary(root);
+        assert_eq!(summary.branch, "main");
+        assert!(summary.wip_count >= 1);
+    }
