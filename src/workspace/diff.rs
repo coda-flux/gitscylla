@@ -1708,8 +1708,23 @@ impl App {
             let line_count = editor.text.split('\n').count().max(1);
             let char_count = editor.text.chars().count();
             let eol_label = if editor.eol == "\r\n" { "CRLF" } else { "LF" };
+            let lang_label = syntax::language_label(&editor.path);
+            let cur = editor.text.floor_char_boundary(self.cursor.min(editor.text.len()));
+            let anc = editor
+                .text
+                .floor_char_boundary(self.selection_anchor.min(editor.text.len()));
+            let cur_line = editor.text[..cur].bytes().filter(|&b| b == b'\n').count() + 1;
+            let line_start = editor.text[..cur].rfind('\n').map_or(0, |i| i + 1);
+            let cur_col = editor.text[line_start..cur].chars().count() + 1;
+            let sel_chars = if self.editing == Some(Field::FileEditor) && cur != anc {
+                editor.text[cur.min(anc)..cur.max(anc)].chars().count()
+            } else {
+                0
+            };
+            let gutter_digits = line_count.to_string().len().max(4);
+            let gutter_w = ((gutter_digits as f32) * 8.0 + 22.0).max(52.0);
             let gutter_text: String = (1..=line_count)
-                .map(|n| format!("{n:>4}"))
+                .map(|n| format!("{n:>gutter_digits$}"))
                 .collect::<Vec<_>>()
                 .join("\n");
             return row().flex_1().min_w_0().h_full().child(
@@ -1726,6 +1741,33 @@ impl App {
                             .w_full()
                             .bg(rgb(BACKGROUND))
                             .overflow_y_scroll()
+                            .track_scroll(&self.editor_vscroll)
+                            .on_scroll_wheel(cx.listener(|app, ev: &gpui::ScrollWheelEvent, _, cx| {
+                                let (dx, dy) = match ev.delta {
+                                    gpui::ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+                                    gpui::ScrollDelta::Lines(l) => (l.x * 24., l.y * 24.),
+                                };
+                                // Pinned directional scrolling: lock each scroll gesture to a single axis
+                                let horizontal = ev.modifiers.shift || dx.abs() > dy.abs() * 1.15;
+                                if horizontal {
+                                    let delta_x = if ev.modifiers.shift && dx.abs() < 0.01 {
+                                        dy
+                                    } else {
+                                        dx
+                                    };
+                                    let mut off = app.editor_hscroll.offset();
+                                    let max = app.editor_hscroll.max_offset();
+                                    off.x = (off.x + px(delta_x)).clamp(-max.width, px(0.));
+                                    app.editor_hscroll.set_offset(off);
+                                } else {
+                                    let mut off = app.editor_vscroll.offset();
+                                    let max = app.editor_vscroll.max_offset();
+                                    off.y = (off.y + px(dy)).clamp(-max.height, px(0.));
+                                    app.editor_vscroll.set_offset(off);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
                             .child(
                                 row()
                                     .w_full()
@@ -1735,7 +1777,7 @@ impl App {
                                     .text_size(px(12. * self.zoom_scale()))
                                     .child(
                                         div()
-                                            .w(px(52.))
+                                            .w(px(gutter_w))
                                             .flex_shrink_0()
                                             .py_2()
                                             .px_2()
@@ -1743,17 +1785,25 @@ impl App {
                                             .border_r_1()
                                             .border_color(rgb(BORDER))
                                             .text_color(rgb(0x5b6475))
+                                            .whitespace_nowrap()
                                             .child(gutter_text),
                                     )
                                     .child(
                                         div()
+                                            .id("in-app-file-editor-hscroll")
                                             .flex_1()
                                             .min_w_0()
+                                            .overflow_x_scroll()
+                                            .track_scroll(&self.editor_hscroll)
                                             .p_2()
-                                            .child(self.input(
+                                            .child(self.code_editor_input(
                                                 Field::FileEditor,
+                                                &editor.path,
                                                 "File contents…",
                                                 &editor.text,
+                                                Some(&editor.highlights),
+                                                Some(self.editor_vscroll.clone()),
+                                                Some(self.editor_hscroll.clone()),
                                                 cx,
                                             )),
                                     ),
@@ -1771,10 +1821,22 @@ impl App {
                             .border_color(rgb(BORDER))
                             .text_size(px(11.))
                             .child(label("IN-APP EDITOR", TEAL).font_weight(gpui::FontWeight::SEMIBOLD))
+                            .child(label(lang_label, 0x89b4fa))
+                            .child(label(
+                                if sel_chars > 0 {
+                                    format!("Ln {cur_line}, Col {cur_col} ({sel_chars} selected)")
+                                } else {
+                                    format!("Ln {cur_line}, Col {cur_col}")
+                                },
+                                TEXT,
+                            ))
                             .child(label(format!("{line_count} lines · {char_count} chars"), MUTED))
                             .child(label(eol_label, MUTED))
                             .child(spacer())
-                            .child(label("Tab indents · Cmd+S to save · Esc to close", MUTED)),
+                            .child(label(
+                                "↑↓←→ · PgUp/PgDn · Cmd+↑↓ · Tab/Shift+Tab · Cmd+Z · Cmd+S",
+                                MUTED,
+                            )),
                     ),
             );
         }

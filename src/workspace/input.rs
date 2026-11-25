@@ -342,6 +342,191 @@ impl App {
         )
     }
 
+    pub(crate) fn code_editor_input(
+        &self,
+        field: Field,
+        path: &str,
+        placeholder: &'static str,
+        raw_value: &str,
+        cached_highlights: Option<&[(std::ops::Range<usize>, u32)]>,
+        vscroll: Option<ScrollHandle>,
+        hscroll: Option<ScrollHandle>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let active = self.editing == Some(field);
+        let raw_len = raw_value.len();
+        let raw_cursor = raw_value.floor_char_boundary(self.cursor.min(raw_len));
+        let raw_anchor = raw_value.floor_char_boundary(self.selection_anchor.min(raw_len));
+        let selected = active && raw_cursor != raw_anchor;
+        let sel_range = if selected {
+            Some(raw_cursor.min(raw_anchor)..raw_cursor.max(raw_anchor))
+        } else {
+            None
+        };
+        let is_placeholder = raw_value.is_empty() && !active;
+
+        let display_text = if is_placeholder {
+            placeholder.to_string()
+        } else {
+            raw_value.to_string()
+        };
+
+        let computed_highlights: Vec<(std::ops::Range<usize>, u32)>;
+        let syntax_spans: &[(std::ops::Range<usize>, u32)] = if is_placeholder {
+            &[]
+        } else if let Some(cached) = cached_highlights {
+            cached
+        } else {
+            computed_highlights = syntax::highlight_document(raw_value, path);
+            &computed_highlights
+        };
+
+        let merged = syntax::merge_syntax_and_selection(syntax_spans, sel_range);
+        let mut styled = gpui::StyledText::new(display_text);
+        if !merged.is_empty() {
+            styled = styled.with_highlights(merged);
+        }
+        let text_layout = styled.layout().clone();
+        if active {
+            *self.active_text_layout.borrow_mut() = Some((field, text_layout.clone()));
+        }
+
+        let caret_layout = text_layout.clone();
+        let reveal_flag = self.reveal_cursor.clone();
+        let raw_snapshot = raw_value.to_string();
+        let click_layout = text_layout.clone();
+
+        div()
+            .id(("code-editor-surface", field as usize))
+            .relative()
+            .min_w_full()
+            .min_h_full()
+            .pb_6()
+            .pr_8()
+            .cursor(CursorStyle::IBeam)
+            .whitespace_nowrap()
+            .text_color(rgb(if is_placeholder { MUTED } else { TEXT }))
+            .child(styled)
+            .when(active, |d| {
+                d.child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let line_h = if raw_len == 0 {
+                                px(17.)
+                            } else {
+                                caret_layout.line_height().max(px(14.))
+                            };
+                            let caret_pos = if raw_len == 0 {
+                                bounds.origin
+                            } else {
+                                caret_layout
+                                    .position_for_index(raw_cursor)
+                                    .unwrap_or(bounds.origin)
+                            };
+                            // Subtle active-line highlight band
+                            let line_band = gpui::Bounds::new(
+                                gpui::point(bounds.origin.x - px(8.), caret_pos.y),
+                                gpui::size((bounds.size.width + px(16.)).max(px(2000.)), line_h),
+                            );
+                            window.paint_quad(gpui::fill(line_band, gpui::rgba(0x28324448)));
+
+                            let caret = gpui::Bounds::new(
+                                gpui::point(caret_pos.x, caret_pos.y + px(1.)),
+                                gpui::size(px(1.8), (line_h - px(2.)).max(px(12.))),
+                            );
+                            if reveal_flag.replace(false) {
+                                let mut scrolled = false;
+                                if let Some(ref vh) = vscroll {
+                                    let vp = vh.bounds();
+                                    let old_off = vh.offset();
+                                    let max = vh.max_offset();
+                                    let mut off = old_off;
+                                    let pad = px(28.);
+                                    if caret.bottom() > vp.bottom() - pad {
+                                        off.y -= caret.bottom() - (vp.bottom() - pad);
+                                    } else if caret.top() < vp.top() + pad {
+                                        off.y += (vp.top() + pad) - caret.top();
+                                    }
+                                    off.y = off.y.clamp(-max.height, px(0.));
+                                    if off != old_off {
+                                        vh.set_offset(off);
+                                        scrolled = true;
+                                    }
+                                }
+                                if let Some(ref hh) = hscroll {
+                                    let vp = hh.bounds();
+                                    let old_off = hh.offset();
+                                    let max = hh.max_offset();
+                                    let mut off = old_off;
+                                    let pad = px(32.);
+                                    if caret.right() > vp.right() - pad {
+                                        off.x -= caret.right() - (vp.right() - pad);
+                                    } else if caret.left() < vp.left() + pad {
+                                        off.x += (vp.left() + pad) - caret.left();
+                                    }
+                                    off.x = off.x.clamp(-max.width, px(0.));
+                                    if off != old_off {
+                                        hh.set_offset(off);
+                                        scrolled = true;
+                                    }
+                                }
+                                if scrolled {
+                                    window.refresh();
+                                }
+                            }
+                            if !selected {
+                                window.paint_quad(gpui::fill(caret, rgb(0x88b4ff)));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |app, ev: &gpui::MouseDownEvent, window, cx| {
+                    let idx = Self::text_index_from_position(
+                        &click_layout,
+                        &raw_snapshot,
+                        false,
+                        ev.position,
+                    );
+                    let was_active = app.editing == Some(field);
+                    app.editing = Some(field);
+                    if field == Field::FileEditor {
+                        if let Some(ed) = app.file_editor.as_mut() {
+                            ed.preferred_col = None;
+                        }
+                    }
+                    if ev.click_count >= 3 {
+                        let (s, e) = Self::line_bounds_at(&raw_snapshot, idx);
+                        app.selection_anchor = s;
+                        app.cursor = e;
+                        app.dragging_text = None;
+                    } else if ev.click_count == 2 {
+                        let (s, e) = Self::word_bounds_at(&raw_snapshot, idx);
+                        app.selection_anchor = s;
+                        app.cursor = e;
+                        app.dragging_text = None;
+                    } else if ev.modifiers.shift && was_active {
+                        app.cursor = idx;
+                        app.dragging_text = Some((field, click_layout.clone(), false));
+                    } else {
+                        app.cursor = idx;
+                        app.selection_anchor = idx;
+                        app.dragging_text = Some((field, click_layout.clone(), false));
+                    }
+                    app.reveal_cursor.set(true);
+                    if !app.modal_focus.is_focused(window) {
+                        app.focus.focus(window);
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+
     pub(crate) fn input_field(
         &self,
         field: Field,
@@ -1096,6 +1281,11 @@ impl App {
                     }
                 }
             }
+            let initial_pref_col = if field == Field::FileEditor {
+                self.file_editor.as_ref().and_then(|e| e.preferred_col)
+            } else {
+                None
+            };
             let multiline = matches!(field, Field::Description | Field::Merge | Field::FileEditor);
             let value = match field {
                 Field::Filter => Some(&mut self.ref_filter),
@@ -1229,8 +1419,111 @@ impl App {
                     cx.notify();
                     return;
                 }
+                if command && field == Field::FileEditor {
+                    if matches!(key.key.as_str(), "z" | "Z") {
+                        if let Some(editor) = self.file_editor.as_mut() {
+                            if key.modifiers.shift {
+                                if let Some((next_text, next_cur)) = editor.redo_stack.pop() {
+                                    editor.undo_stack.push((editor.text.clone(), self.cursor));
+                                    editor.text = next_text;
+                                    editor.dirty = editor.text != editor.original;
+                                    editor.preferred_col = None;
+                                    editor.refresh_highlights();
+                                    self.cursor = next_cur.min(editor.text.len());
+                                    self.selection_anchor = self.cursor;
+                                    self.reveal_cursor.set(true);
+                                }
+                            } else if let Some((prev_text, prev_cur)) = editor.undo_stack.pop() {
+                                editor.redo_stack.push((editor.text.clone(), self.cursor));
+                                editor.text = prev_text;
+                                editor.dirty = editor.text != editor.original;
+                                editor.preferred_col = None;
+                                editor.refresh_highlights();
+                                self.cursor = prev_cur.min(editor.text.len());
+                                self.selection_anchor = self.cursor;
+                                self.reveal_cursor.set(true);
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    if matches!(key.key.as_str(), "y" | "Y") {
+                        if let Some(editor) = self.file_editor.as_mut() {
+                            if let Some((next_text, next_cur)) = editor.redo_stack.pop() {
+                                editor.undo_stack.push((editor.text.clone(), self.cursor));
+                                editor.text = next_text;
+                                editor.dirty = editor.text != editor.original;
+                                editor.preferred_col = None;
+                                editor.refresh_highlights();
+                                self.cursor = next_cur.min(editor.text.len());
+                                self.selection_anchor = self.cursor;
+                                self.reveal_cursor.set(true);
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
+                if !command && key.key == "tab" && key.modifiers.shift && matches!(field, Field::FileEditor | Field::Merge) {
+                    let line_start = value[..cursor].rfind('\n').map_or(0, |i| i + 1);
+                    let line_end = value[line_start..]
+                        .find('\n')
+                        .map_or(value.len(), |rel| line_start + rel);
+                    let line = &value[line_start..line_end];
+                    let remove_len = if line.starts_with('\t') {
+                        1
+                    } else {
+                        line.bytes().take(4).take_while(|&b| b == b' ').count()
+                    };
+                    if remove_len > 0 {
+                        let before_snapshot = value.clone();
+                        value.replace_range(line_start..(line_start + remove_len), "");
+                        self.cursor = if cursor >= line_start + remove_len {
+                            cursor - remove_len
+                        } else {
+                            line_start
+                        };
+                        self.selection_anchor = self.cursor;
+                        self.reveal_cursor.set(true);
+                        if field == Field::FileEditor {
+                            if let Some(editor) = self.file_editor.as_mut() {
+                                editor.undo_stack.push((before_snapshot, cursor));
+                                editor.redo_stack.clear();
+                                editor.dirty = editor.text != editor.original;
+                                editor.preferred_col = None;
+                                editor.refresh_highlights();
+                            }
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 self.reveal_cursor.set(true);
                 let mut insertion = None;
+                let mut updated_pref_col: Option<usize> = None;
+                let move_vertical = |text: &str, cur: usize, delta_lines: isize, pref_col: Option<usize>| -> (usize, usize) {
+                    let line_start = text[..cur].rfind('\n').map_or(0, |i| i + 1);
+                    let current_col = text[line_start..cur].chars().count();
+                    let target_col = pref_col.unwrap_or(current_col);
+                    let mut starts: Vec<(usize, usize)> = Vec::new();
+                    let mut off = 0usize;
+                    for chunk in text.split('\n') {
+                        starts.push((off, off + chunk.len()));
+                        off += chunk.len() + 1;
+                    }
+                    let cur_line_idx = starts
+                        .iter()
+                        .position(|&(s, e)| cur >= s && cur <= e)
+                        .unwrap_or(0);
+                    let target_line_idx = (cur_line_idx as isize + delta_lines)
+                        .clamp(0, starts.len().saturating_sub(1) as isize) as usize;
+                    let (ts, te) = starts[target_line_idx];
+                    let new_cur = text[ts..te]
+                        .char_indices()
+                        .nth(target_col)
+                        .map_or(te, |(rel, _)| ts + rel);
+                    (new_cur, target_col)
+                };
                 if command {
                     match key.key.as_str() {
                         "a" => {
@@ -1238,8 +1531,19 @@ impl App {
                             self.cursor = value.len();
                         }
                         "left" => {
-                            self.cursor =
-                                value[..cursor].rfind('\n').map_or(0, |index| index + 1);
+                            let line_start = value[..cursor].rfind('\n').map_or(0, |index| index + 1);
+                            let line_end = value[line_start..]
+                                .find('\n')
+                                .map_or(value.len(), |rel| line_start + rel);
+                            let first_non_ws = value[line_start..line_end]
+                                .char_indices()
+                                .find(|(_, ch)| !ch.is_whitespace())
+                                .map_or(line_start, |(rel, _)| line_start + rel);
+                            self.cursor = if cursor == first_non_ws || cursor < first_non_ws {
+                                line_start
+                            } else {
+                                first_non_ws
+                            };
                             if !key.modifiers.shift {
                                 self.selection_anchor = self.cursor;
                             }
@@ -1252,13 +1556,13 @@ impl App {
                                 self.selection_anchor = self.cursor;
                             }
                         }
-                        "up" => {
+                        "up" | "home" => {
                             self.cursor = 0;
                             if !key.modifiers.shift {
                                 self.selection_anchor = self.cursor;
                             }
                         }
-                        "down" => {
+                        "down" | "end" => {
                             self.cursor = value.len();
                             if !key.modifiers.shift {
                                 self.selection_anchor = self.cursor;
@@ -1307,7 +1611,22 @@ impl App {
                     match key.key.as_str() {
                         "left" | "right" | "home" | "end" => {
                             self.cursor = match key.key.as_str() {
-                                "home" => value[..cursor].rfind('\n').map_or(0, |index| index + 1),
+                                "home" => {
+                                    let line_start =
+                                        value[..cursor].rfind('\n').map_or(0, |index| index + 1);
+                                    let line_end = value[line_start..]
+                                        .find('\n')
+                                        .map_or(value.len(), |rel| line_start + rel);
+                                    let first_non_ws = value[line_start..line_end]
+                                        .char_indices()
+                                        .find(|(_, ch)| !ch.is_whitespace())
+                                        .map_or(line_start, |(rel, _)| line_start + rel);
+                                    if cursor == first_non_ws || cursor < first_non_ws {
+                                        line_start
+                                    } else {
+                                        first_non_ws
+                                    }
+                                }
                                 "end" => value[cursor..]
                                     .find('\n')
                                     .map_or(value.len(), |index| cursor + index),
@@ -1326,36 +1645,54 @@ impl App {
                                 self.selection_anchor = self.cursor;
                             }
                         }
+                        "pageup" | "pagedown" if multiline => {
+                            let delta = if key.key == "pageup" { -25 } else { 25 };
+                            let (new_cur, col) =
+                                move_vertical(value, cursor, delta, initial_pref_col);
+                            self.cursor = new_cur;
+                            updated_pref_col = Some(col);
+                            if !key.modifiers.shift {
+                                self.selection_anchor = self.cursor;
+                            }
+                        }
                         "up" if multiline => {
-                            let visual_next = self
-                                .active_text_layout
-                                .borrow()
-                                .as_ref()
-                                .filter(|(f, _)| *f == field)
-                                .and_then(|(_, layout)| {
-                                    let pos = layout.position_for_index(cursor)?;
-                                    let line_h = layout.line_height();
-                                    let target = gpui::point(pos.x, pos.y - line_h * 0.5);
-                                    Some(Self::text_index_from_position(
-                                        layout, value, false, target,
-                                    ))
-                                });
-                            if let Some(next_idx) = visual_next {
-                                self.cursor = next_idx;
+                            if key.modifiers.alt && matches!(field, Field::FileEditor | Field::Merge) {
+                                // Jump to previous paragraph boundary
+                                let mut pos = value[..cursor].rfind('\n').unwrap_or(0);
+                                while pos > 0 {
+                                    let prev_nl = value[..pos].rfind('\n');
+                                    let line_start = prev_nl.map_or(0, |i| i + 1);
+                                    if value[line_start..pos].trim().is_empty() && line_start < cursor {
+                                        pos = line_start;
+                                        break;
+                                    }
+                                    pos = prev_nl.unwrap_or(0);
+                                }
+                                self.cursor = pos;
+                            } else if matches!(field, Field::FileEditor | Field::Merge) {
+                                let (new_cur, col) =
+                                    move_vertical(value, cursor, -1, initial_pref_col);
+                                self.cursor = new_cur;
+                                updated_pref_col = Some(col);
                             } else {
-                                let line_start =
-                                    value[..cursor].rfind('\n').map_or(0, |index| index + 1);
-                                let col = value[line_start..cursor].chars().count();
-                                if line_start > 0 {
-                                    let prev_end = line_start - 1;
-                                    let prev_start =
-                                        value[..prev_end].rfind('\n').map_or(0, |index| index + 1);
-                                    self.cursor = value[prev_start..prev_end]
-                                        .char_indices()
-                                        .nth(col)
-                                        .map_or(prev_end, |(off, _)| prev_start + off);
+                                let visual_next = self
+                                    .active_text_layout
+                                    .borrow()
+                                    .as_ref()
+                                    .filter(|(f, _)| *f == field)
+                                    .and_then(|(_, layout)| {
+                                        let pos = layout.position_for_index(cursor)?;
+                                        let line_h = layout.line_height();
+                                        let target = gpui::point(pos.x, pos.y - line_h * 0.5);
+                                        Some(Self::text_index_from_position(
+                                            layout, value, false, target,
+                                        ))
+                                    });
+                                if let Some(next_idx) = visual_next {
+                                    self.cursor = next_idx;
                                 } else {
-                                    self.cursor = 0;
+                                    let (new_cur, _) = move_vertical(value, cursor, -1, None);
+                                    self.cursor = new_cur;
                                 }
                             }
                             if !key.modifiers.shift {
@@ -1363,36 +1700,45 @@ impl App {
                             }
                         }
                         "down" if multiline => {
-                            let visual_next = self
-                                .active_text_layout
-                                .borrow()
-                                .as_ref()
-                                .filter(|(f, _)| *f == field)
-                                .and_then(|(_, layout)| {
-                                    let pos = layout.position_for_index(cursor)?;
-                                    let line_h = layout.line_height();
-                                    let target = gpui::point(pos.x, pos.y + line_h * 1.5);
-                                    Some(Self::text_index_from_position(
-                                        layout, value, false, target,
-                                    ))
-                                });
-                            if let Some(next_idx) = visual_next {
-                                self.cursor = next_idx;
-                            } else {
-                                let line_start =
-                                    value[..cursor].rfind('\n').map_or(0, |index| index + 1);
-                                let col = value[line_start..cursor].chars().count();
-                                if let Some(rel_nl) = value[cursor..].find('\n') {
-                                    let next_start = cursor + rel_nl + 1;
-                                    let next_end = value[next_start..]
+                            if key.modifiers.alt && matches!(field, Field::FileEditor | Field::Merge) {
+                                // Jump to next paragraph boundary
+                                let mut pos = value[cursor..]
+                                    .find('\n')
+                                    .map_or(value.len(), |rel| cursor + rel + 1);
+                                while pos < value.len() {
+                                    let next_nl = value[pos..]
                                         .find('\n')
-                                        .map_or(value.len(), |rel| next_start + rel);
-                                    self.cursor = value[next_start..next_end]
-                                        .char_indices()
-                                        .nth(col)
-                                        .map_or(next_end, |(off, _)| next_start + off);
+                                        .map_or(value.len(), |rel| pos + rel);
+                                    if value[pos..next_nl].trim().is_empty() {
+                                        break;
+                                    }
+                                    pos = if next_nl < value.len() { next_nl + 1 } else { value.len() };
+                                }
+                                self.cursor = pos;
+                            } else if matches!(field, Field::FileEditor | Field::Merge) {
+                                let (new_cur, col) =
+                                    move_vertical(value, cursor, 1, initial_pref_col);
+                                self.cursor = new_cur;
+                                updated_pref_col = Some(col);
+                            } else {
+                                let visual_next = self
+                                    .active_text_layout
+                                    .borrow()
+                                    .as_ref()
+                                    .filter(|(f, _)| *f == field)
+                                    .and_then(|(_, layout)| {
+                                        let pos = layout.position_for_index(cursor)?;
+                                        let line_h = layout.line_height();
+                                        let target = gpui::point(pos.x, pos.y + line_h * 1.5);
+                                        Some(Self::text_index_from_position(
+                                            layout, value, false, target,
+                                        ))
+                                    });
+                                if let Some(next_idx) = visual_next {
+                                    self.cursor = next_idx;
                                 } else {
-                                    self.cursor = value.len();
+                                    let (new_cur, _) = move_vertical(value, cursor, 1, None);
+                                    self.cursor = new_cur;
                                 }
                             }
                             if !key.modifiers.shift {
@@ -1415,7 +1761,20 @@ impl App {
                             }
                             insertion = Some(String::new());
                         }
-                        "enter" if multiline => insertion = Some("\n".into()),
+                        "enter" if multiline => {
+                            if field == Field::FileEditor {
+                                let line_start = value[..selection.start]
+                                    .rfind('\n')
+                                    .map_or(0, |i| i + 1);
+                                let indent: String = value[line_start..selection.start]
+                                    .chars()
+                                    .take_while(|&c| c == ' ' || c == '\t')
+                                    .collect();
+                                insertion = Some(format!("\n{indent}"));
+                            } else {
+                                insertion = Some("\n".into());
+                            }
+                        }
                         "tab" if matches!(field, Field::FileEditor | Field::Merge) => {
                             insertion = Some("    ".into());
                         }
@@ -1428,15 +1787,15 @@ impl App {
                         }
                     }
                 }
+                let mut file_editor_undo_snap: Option<String> = None;
                 if let Some(text) = insertion {
+                    if field == Field::FileEditor {
+                        file_editor_undo_snap = Some(value.clone());
+                    }
                     self.cursor = selection.start + text.len();
                     self.selection_anchor = self.cursor;
                     value.replace_range(selection, &text);
-                    if field == Field::FileEditor {
-                        if let Some(editor) = self.file_editor.as_mut() {
-                            editor.dirty = editor.text != editor.original;
-                        }
-                    }
+                    updated_pref_col = None;
                     if field == Field::PaletteQuery {
                         self.palette_selected = 0;
                     }
@@ -1444,6 +1803,26 @@ impl App {
                         if let Ok(parsed) = self.prefs_ai_timeout_text.trim().parse::<u64>() {
                             self.session.preferences.ai.timeout_secs = parsed.clamp(1, 3600);
                             self.save();
+                        }
+                    }
+                }
+                if field == Field::FileEditor {
+                    if let Some(editor) = self.file_editor.as_mut() {
+                        editor.preferred_col = updated_pref_col;
+                        if let Some(snap) = file_editor_undo_snap {
+                            if editor
+                                .undo_stack
+                                .last()
+                                .is_none_or(|(t, _)| t != &snap)
+                            {
+                                editor.undo_stack.push((snap, cursor));
+                                if editor.undo_stack.len() > 200 {
+                                    editor.undo_stack.remove(0);
+                                }
+                                editor.redo_stack.clear();
+                            }
+                            editor.dirty = editor.text != editor.original;
+                            editor.refresh_highlights();
                         }
                     }
                 }

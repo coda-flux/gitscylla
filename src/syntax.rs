@@ -57,6 +57,105 @@ fn detect_lang(path: &str) -> Lang {
     }
 }
 
+pub fn language_label(path: &str) -> &'static str {
+    match detect_lang(path) {
+        Lang::Rust => "Rust",
+        Lang::Python => "Python",
+        Lang::JsTs => "JS / TS",
+        Lang::CLike => "C / C++ / Java / Go",
+        Lang::Json => "JSON",
+        Lang::TomlYaml => "TOML / YAML",
+        Lang::Shell => "Shell",
+        Lang::Markup => "HTML / CSS / XML",
+        Lang::Markdown => "Markdown",
+        Lang::Sql => "SQL",
+        Lang::Plain => "Plain Text",
+    }
+}
+
+pub fn highlight_document(text: &str, path: &str) -> Vec<(Range<usize>, u32)> {
+    let lang = detect_lang(path);
+    if lang == Lang::Plain || text.is_empty() {
+        return Vec::new();
+    }
+    let mut state = HighlightState::Normal;
+    let mut out: Vec<(Range<usize>, u32)> = Vec::new();
+    let mut offset = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let spans = highlight_line_with_state(line, path, &mut state);
+        for (r, color) in spans {
+            if r.start < r.end && r.end <= line.len() {
+                out.push(((offset + r.start)..(offset + r.end), color));
+            }
+        }
+        offset += chunk.len();
+    }
+    out
+}
+
+pub fn merge_syntax_and_selection(
+    syntax: &[(Range<usize>, u32)],
+    selection: Option<Range<usize>>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let sel_style = HighlightStyle {
+        color: Some(rgb(0xffffff).into()),
+        background_color: Some(rgb(0x3b6396).into()),
+        ..Default::default()
+    };
+    let Some(sel) = selection.filter(|r| r.start < r.end) else {
+        return syntax
+            .iter()
+            .filter(|(r, _)| r.start < r.end)
+            .map(|(r, c)| {
+                (
+                    r.clone(),
+                    HighlightStyle {
+                        color: Some(rgb(*c).into()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+    };
+
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(syntax.len() + 3);
+    let mut sel_emitted = false;
+    for (r, c) in syntax {
+        if r.start >= r.end {
+            continue;
+        }
+        let style = HighlightStyle {
+            color: Some(rgb(*c).into()),
+            ..Default::default()
+        };
+        if r.end <= sel.start {
+            out.push((r.clone(), style));
+        } else if r.start >= sel.end {
+            if !sel_emitted {
+                out.push((sel.clone(), sel_style));
+                sel_emitted = true;
+            }
+            out.push((r.clone(), style));
+        } else {
+            if r.start < sel.start {
+                out.push((r.start..sel.start, style));
+            }
+            if !sel_emitted {
+                out.push((sel.clone(), sel_style));
+                sel_emitted = true;
+            }
+            if r.end > sel.end {
+                out.push((sel.end..r.end, style));
+            }
+        }
+    }
+    if !sel_emitted {
+        out.push((sel, sel_style));
+    }
+    out
+}
+
 pub fn expand_tabs(text: &str, tab_size: usize) -> String {
     let width = tab_size.clamp(1, 16);
     if !text.contains('\t') {
@@ -967,5 +1066,21 @@ mod tests {
         let (old_r, new_r) = intraline_diff_ranges(old, new);
         assert_eq!(old_r.as_ref().map(|r| &old[r.clone()]), Some("<'_>"));
         assert_eq!(new_r, None);
+    }
+
+    #[test]
+    fn highlights_multiline_document_and_merges_selection_without_overlap() {
+        let doc = "/* start\nend */\nfn main() -> usize { 42 }\n";
+        let spans = highlight_document(doc, "main.rs");
+        assert!(spans.iter().any(|(r, c)| &doc[r.clone()] == "/* start" && *c == COMMENT));
+        assert!(spans.iter().any(|(r, c)| &doc[r.clone()] == "end */" && *c == COMMENT));
+        assert!(spans.iter().any(|(r, c)| &doc[r.clone()] == "fn" && *c == KEYWORD));
+        assert!(spans.iter().any(|(r, c)| &doc[r.clone()] == "42" && *c == NUMBER));
+
+        let merged = merge_syntax_and_selection(&spans, Some(5..20));
+        for pair in merged.windows(2) {
+            assert!(pair[0].0.end <= pair[1].0.start, "ranges must stay sorted and non-overlapping");
+        }
+        assert!(merged.iter().any(|(r, s)| *r == (5..20) && s.background_color.is_some()));
     }
 }

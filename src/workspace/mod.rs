@@ -898,10 +898,19 @@ impl App {
                             .flex_1()
                             .min_h_0()
                             .p_2()
-                            .overflow_y_scroll()
+                            .overflow_scroll()
                             .font_family("Menlo")
                             .text_size(px(11.5))
-                            .child(self.input(Field::Merge, "Resolved content", &edit.text, cx)),
+                            .child(self.code_editor_input(
+                                Field::Merge,
+                                &edit.path,
+                                "Resolved content",
+                                &edit.text,
+                                None,
+                                None,
+                                None,
+                                cx,
+                            )),
                     ),
             )
             .child(

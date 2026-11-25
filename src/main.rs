@@ -1117,6 +1117,8 @@ struct App {
     file_view_scroll: gpui::UniformListScrollHandle,
     blame_scroll: gpui::UniformListScrollHandle,
     diff_scroll: ScrollHandle,
+    editor_vscroll: ScrollHandle,
+    editor_hscroll: ScrollHandle,
     whitespace_diff: Option<Result<String, String>>,
     merge: Option<git::ConflictEdit>,
     file_editor: Option<FileEditState>,
@@ -1410,6 +1412,8 @@ impl App {
             file_view_scroll: gpui::UniformListScrollHandle::new(),
             blame_scroll: gpui::UniformListScrollHandle::new(),
             diff_scroll: ScrollHandle::new(),
+            editor_vscroll: ScrollHandle::new(),
+            editor_hscroll: ScrollHandle::new(),
             whitespace_diff: None,
             merge: None,
             file_editor: None,
@@ -5253,17 +5257,24 @@ impl App {
                 self.blame_lines = None;
                 self.file = path.clone();
                 self.binary_file = None;
-                let len = text.len();
+                let highlights = syntax::highlight_document(&text, &path);
                 self.file_editor = Some(FileEditState {
                     path,
                     original: text.clone(),
                     text,
                     eol,
                     dirty: false,
+                    undo_stack: Vec::new(),
+                    redo_stack: Vec::new(),
+                    preferred_col: None,
+                    highlights,
                 });
+                self.editor_vscroll.set_offset(gpui::point(px(0.), px(0.)));
+                self.editor_hscroll.set_offset(gpui::point(px(0.), px(0.)));
                 self.editing = Some(Field::FileEditor);
-                self.cursor = len;
-                self.selection_anchor = len;
+                self.cursor = 0;
+                self.selection_anchor = 0;
+                self.reveal_cursor.set(true);
             }
             Err(err) => {
                 self.notice = err.clone();
@@ -5302,10 +5313,14 @@ impl App {
 
     pub(crate) fn revert_file_editor(&mut self) {
         if let Some(editor) = self.file_editor.as_mut() {
+            editor.push_undo(self.cursor);
             editor.text = editor.original.clone();
             editor.dirty = false;
-            self.cursor = editor.text.len();
-            self.selection_anchor = self.cursor;
+            editor.preferred_col = None;
+            editor.refresh_highlights();
+            self.cursor = 0;
+            self.selection_anchor = 0;
+            self.reveal_cursor.set(true);
             self.notice = format!("Reverted unsaved edits in {}", editor.path);
             self.error = false;
         }
@@ -6793,6 +6808,31 @@ pub(crate) struct FileEditState {
     pub(crate) text: String,
     pub(crate) eol: &'static str,
     pub(crate) dirty: bool,
+    pub(crate) undo_stack: Vec<(String, usize)>,
+    pub(crate) redo_stack: Vec<(String, usize)>,
+    pub(crate) preferred_col: Option<usize>,
+    pub(crate) highlights: Vec<(std::ops::Range<usize>, u32)>,
+}
+
+impl FileEditState {
+    pub(crate) fn refresh_highlights(&mut self) {
+        self.highlights = syntax::highlight_document(&self.text, &self.path);
+    }
+
+    pub(crate) fn push_undo(&mut self, cursor: usize) {
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|(t, _)| t == &self.text)
+        {
+            return;
+        }
+        self.undo_stack.push((self.text.clone(), cursor));
+        if self.undo_stack.len() > 200 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
