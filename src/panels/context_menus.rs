@@ -466,6 +466,7 @@ impl App {
             .text_color(rgb(TEXT))
         }
         let p_diff = path.clone();
+        let p_edit = path.clone();
         let p_view = path.clone();
         let p_hist = path.clone();
         let p_blame = path.clone();
@@ -498,7 +499,12 @@ impl App {
                 },
             ))
             .when(!is_dir, |col| {
-                col.child(f_item("fctx-view", "Open File View".into(), cx, move |app, _, _| {
+                col.when(allow_wip_file_actions && self.real(), |col| {
+                    col.child(f_item("fctx-edit", "Edit File".into(), cx, move |app, _, _| {
+                        app.open_file_editor(p_edit.clone());
+                    }))
+                })
+                .child(f_item("fctx-view", "Open File View".into(), cx, move |app, _, _| {
                     app.select_file(p_view.clone(), staged);
                     app.show_selected_file();
                 }))

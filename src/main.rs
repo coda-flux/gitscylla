@@ -1119,6 +1119,7 @@ struct App {
     diff_scroll: ScrollHandle,
     whitespace_diff: Option<Result<String, String>>,
     merge: Option<git::ConflictEdit>,
+    file_editor: Option<FileEditState>,
     focus: FocusHandle,
     modal_focus: FocusHandle,
     editing: Option<Field>,
@@ -1411,6 +1412,7 @@ impl App {
             diff_scroll: ScrollHandle::new(),
             whitespace_diff: None,
             merge: None,
+            file_editor: None,
             focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
             editing: None,
@@ -5239,6 +5241,88 @@ impl App {
         .detach();
     }
 
+    pub(crate) fn open_file_editor(&mut self, path: String) {
+        if !self.real() || path.is_empty() {
+            return;
+        }
+        match git::read_working_tree_file(&self.repo.root, &path) {
+            Ok((text, eol)) => {
+                self.selected = None;
+                self.selected_stash = None;
+                self.file_history_state = None;
+                self.blame_lines = None;
+                self.file = path.clone();
+                self.binary_file = None;
+                let len = text.len();
+                self.file_editor = Some(FileEditState {
+                    path,
+                    original: text.clone(),
+                    text,
+                    eol,
+                    dirty: false,
+                });
+                self.editing = Some(Field::FileEditor);
+                self.cursor = len;
+                self.selection_anchor = len;
+            }
+            Err(err) => {
+                self.notice = err.clone();
+                self.error = true;
+                self.show_toast(ToastVariant::Error, "Cannot Edit File", err, 4000);
+            }
+        }
+    }
+
+    pub(crate) fn save_file_editor(&mut self) {
+        if !self.real() {
+            return;
+        }
+        let Some(editor) = self.file_editor.as_mut() else {
+            return;
+        };
+        let path = editor.path.clone();
+        let text = editor.text.clone();
+        let eol = editor.eol;
+        match git::save_working_tree_file(&self.repo.root, &path, &text, eol) {
+            Ok(()) => {
+                editor.original = text;
+                editor.dirty = false;
+                self.notice = format!("Saved {path}");
+                self.error = false;
+                self.show_toast(ToastVariant::Success, "File Saved", path, 2500);
+                self.action("Refresh", &[]);
+            }
+            Err(err) => {
+                self.notice = err.clone();
+                self.error = true;
+                self.show_toast(ToastVariant::Error, "Save Failed", err, 4500);
+            }
+        }
+    }
+
+    pub(crate) fn revert_file_editor(&mut self) {
+        if let Some(editor) = self.file_editor.as_mut() {
+            editor.text = editor.original.clone();
+            editor.dirty = false;
+            self.cursor = editor.text.len();
+            self.selection_anchor = self.cursor;
+            self.notice = format!("Reverted unsaved edits in {}", editor.path);
+            self.error = false;
+        }
+    }
+
+    pub(crate) fn close_file_editor(&mut self) {
+        if let Some(editor) = self.file_editor.take() {
+            if self.editing == Some(Field::FileEditor) {
+                self.editing = None;
+            }
+            let path = editor.path;
+            if self.file == path {
+                self.select_file(path, self.staged_diff);
+            }
+        }
+    }
+
     pub(crate) fn has_associated_gitlab_repo(&self) -> bool {
         matches!(
             self.gitlab_repo_state,
@@ -6702,6 +6786,15 @@ impl App {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct FileEditState {
+    pub(crate) path: String,
+    pub(crate) original: String,
+    pub(crate) text: String,
+    pub(crate) eol: &'static str,
+    pub(crate) dirty: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Field {
     Filter,
@@ -6712,6 +6805,7 @@ pub(crate) enum Field {
     Name,
     Email,
     Merge,
+    FileEditor,
     BranchSearch,
     CommitSearch,
     DiffSearch,

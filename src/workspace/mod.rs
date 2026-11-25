@@ -288,6 +288,657 @@ impl App {
         self.action("External merge", &args);
     }
 
+    pub(crate) fn save_merge_conflict(&mut self) {
+        if self.task.is_some() {
+            return;
+        }
+        let Some(edit) = &self.merge else {
+            return;
+        };
+        let path = edit.path.clone();
+        match edit.save(&self.repo.root) {
+            Ok(()) => {
+                self.merge = None;
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Conflict Resolved",
+                    format!("Saved and staged {path}"),
+                    3000,
+                );
+                self.action("Resolve conflict", &["add", "--", &path]);
+            }
+            Err(error) => {
+                self.notice = error.to_string();
+                self.error = true;
+                self.show_toast(ToastVariant::Error, "Cannot Save Resolution", error, 4500);
+            }
+        }
+    }
+
+    fn merge_conflict_modal(&self, edit: &git::ConflictEdit, cx: &Context<Self>) -> Div {
+        let total = edit.total_hunks();
+        let resolved = edit.resolved_hunks();
+        let all_resolved = total > 0 && resolved == total;
+        let path = edit.path.clone();
+        let ours_label = edit.ours_label.clone();
+        let theirs_label = edit.theirs_label.clone();
+        let output_lines = edit.text.lines().count();
+
+        let mut body = column().w_full().gap_1();
+        let mut line_no: usize = 1;
+        for (seg_idx, seg) in edit.segments.iter().enumerate() {
+            match seg {
+                git::ConflictSegment::Common(lines) => {
+                    let n = lines.len();
+                    let render_common_line = |ln: usize, text: &str| {
+                        row()
+                            .w_full()
+                            .bg(rgb(0x181b21))
+                            .border_b_1()
+                            .border_color(rgb(0x1f232b))
+                            .font_family("Menlo")
+                            .text_size(px(11.))
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py(px(1.))
+                                    .gap_2()
+                                    .border_r_1()
+                                    .border_color(rgb(BORDER))
+                                    .overflow_hidden()
+                                    .child(
+                                        label(format!("{ln:>4}"), 0x565f70)
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap(),
+                                    )
+                                    .child(
+                                        label(text.to_string(), 0x9aa3b2)
+                                            .whitespace_nowrap()
+                                            .overflow_hidden(),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py(px(1.))
+                                    .gap_2()
+                                    .overflow_hidden()
+                                    .child(
+                                        label(format!("{ln:>4}"), 0x565f70)
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap(),
+                                    )
+                                    .child(
+                                        label(text.to_string(), 0x9aa3b2)
+                                            .whitespace_nowrap()
+                                            .overflow_hidden(),
+                                    ),
+                            )
+                    };
+                    if n <= 10 {
+                        for (idx, text) in lines.iter().enumerate() {
+                            body = body.child(render_common_line(line_no + idx, text));
+                        }
+                    } else {
+                        for (idx, text) in lines.iter().take(4).enumerate() {
+                            body = body.child(render_common_line(line_no + idx, text));
+                        }
+                        let skipped = n - 8;
+                        body = body.child(
+                            row()
+                                .w_full()
+                                .h(px(22.))
+                                .justify_center()
+                                .items_center()
+                                .bg(rgb(0x1d2129))
+                                .border_y_1()
+                                .border_color(rgb(0x2b313d))
+                                .child(
+                                    label(format!("⋯ {skipped} unchanged lines ⋯"), MUTED)
+                                        .text_size(px(10.5)),
+                                ),
+                        );
+                        for (offset, text) in lines[n - 4..].iter().enumerate() {
+                            body = body.child(render_common_line(line_no + (n - 4) + offset, text));
+                        }
+                    }
+                    line_no += n;
+                }
+                git::ConflictSegment::Conflict(hunk) => {
+                    let hid = hunk.id;
+                    let choice = hunk.choice;
+                    let ours_on = choice.includes_ours();
+                    let theirs_on = choice.includes_theirs();
+                    let (badge_txt, badge_fg, badge_bg) = match choice {
+                        git::HunkChoice::Unresolved => ("Unresolved", 0xf59e0b, 0x3b2f17),
+                        git::HunkChoice::Ours => ("Ours", GREEN, 0x1a352a),
+                        git::HunkChoice::Theirs => ("Theirs", 0x7aa2f7, 0x1e2b45),
+                        git::HunkChoice::BothOursFirst => ("Both (Ours + Theirs)", TEAL, 0x18343a),
+                        git::HunkChoice::BothTheirsFirst => ("Both (Theirs + Ours)", TEAL, 0x18343a),
+                        git::HunkChoice::Neither => ("Neither (Removed)", 0xe87b7b, 0x3b2226),
+                    };
+
+                    let hunk_header = row()
+                        .w_full()
+                        .h(px(30.))
+                        .px_2p5()
+                        .gap_1p5()
+                        .items_center()
+                        .bg(rgb(0x232833))
+                        .border_b_1()
+                        .border_color(rgb(0x343c4a))
+                        .child(
+                            label(format!("Conflict #{}", hid + 1), TEXT)
+                                .text_size(px(11.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded_sm()
+                                .bg(rgb(badge_bg))
+                                .text_size(px(10.))
+                                .text_color(rgb(badge_fg))
+                                .child(badge_txt),
+                        )
+                        .child(spacer())
+                        .child(
+                            div()
+                                .id(("hunk-ours", seg_idx))
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(if ours_on { GREEN } else { 0x3e4756 }))
+                                .bg(rgb(if ours_on { 0x1d3b2e } else { 0x1d222b }))
+                                .text_size(px(10.5))
+                                .text_color(rgb(if ours_on { 0xc8f7dc } else { TEXT }))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x254838)))
+                                .child(if ours_on { "✓ Ours" } else { "Ours" })
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        if let Some(edit) = &mut app.merge {
+                                            edit.toggle_hunk_side(hid, false);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("hunk-theirs", seg_idx))
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(if theirs_on { 0x7aa2f7 } else { 0x3e4756 }))
+                                .bg(rgb(if theirs_on { 0x203050 } else { 0x1d222b }))
+                                .text_size(px(10.5))
+                                .text_color(rgb(if theirs_on { 0xdbe8ff } else { TEXT }))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x283c63)))
+                                .child(if theirs_on { "✓ Theirs" } else { "Theirs" })
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        if let Some(edit) = &mut app.merge {
+                                            edit.toggle_hunk_side(hid, true);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("hunk-both-ab", seg_idx))
+                                .px_1p5()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(if choice == git::HunkChoice::BothOursFirst {
+                                    TEAL
+                                } else {
+                                    0x3e4756
+                                }))
+                                .bg(rgb(if choice == git::HunkChoice::BothOursFirst {
+                                    0x1a3a42
+                                } else {
+                                    0x1d222b
+                                }))
+                                .text_size(px(10.5))
+                                .text_color(rgb(TEXT))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x263442)))
+                                .child("Both (A+B)")
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        if let Some(edit) = &mut app.merge {
+                                            edit.set_hunk_choice(
+                                                hid,
+                                                git::HunkChoice::BothOursFirst,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("hunk-both-ba", seg_idx))
+                                .px_1p5()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(if choice == git::HunkChoice::BothTheirsFirst {
+                                    TEAL
+                                } else {
+                                    0x3e4756
+                                }))
+                                .bg(rgb(if choice == git::HunkChoice::BothTheirsFirst {
+                                    0x1a3a42
+                                } else {
+                                    0x1d222b
+                                }))
+                                .text_size(px(10.5))
+                                .text_color(rgb(TEXT))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x263442)))
+                                .child("Both (B+A)")
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        if let Some(edit) = &mut app.merge {
+                                            edit.set_hunk_choice(
+                                                hid,
+                                                git::HunkChoice::BothTheirsFirst,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("hunk-neither", seg_idx))
+                                .px_1p5()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(if choice == git::HunkChoice::Neither {
+                                    0xe87b7b
+                                } else {
+                                    0x3e4756
+                                }))
+                                .bg(rgb(if choice == git::HunkChoice::Neither {
+                                    0x3b2226
+                                } else {
+                                    0x1d222b
+                                }))
+                                .text_size(px(10.5))
+                                .text_color(rgb(if choice == git::HunkChoice::Neither {
+                                    0xffd2d2
+                                } else {
+                                    MUTED
+                                }))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0x3a2428)))
+                                .child("Neither")
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(move |app, _, _, cx| {
+                                        if let Some(edit) = &mut app.merge {
+                                            edit.set_hunk_choice(hid, git::HunkChoice::Neither);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
+
+                    let ours_col = column()
+                        .flex_1()
+                        .min_w_0()
+                        .bg(rgb(if ours_on { 0x182b24 } else { 0x1b2028 }))
+                        .border_l_2()
+                        .border_color(rgb(if ours_on { GREEN } else { 0x3b4352 }))
+                        .border_r_1()
+                        .py_1()
+                        .px_2()
+                        .font_family("Menlo")
+                        .text_size(px(11.5))
+                        .when(hunk.ours.is_empty(), |col| {
+                            col.child(label("(no lines in Ours)", MUTED).text_size(px(10.5)))
+                        })
+                        .children(hunk.ours.iter().enumerate().map(|(i, line)| {
+                            row()
+                                .w_full()
+                                .gap_2()
+                                .overflow_hidden()
+                                .child(
+                                    label(format!("{:>3}", i + 1), 0x5c7a6e)
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap(),
+                                )
+                                .child(
+                                    label(line.clone(), if ours_on { 0xdcfce7 } else { TEXT })
+                                        .whitespace_nowrap()
+                                        .overflow_hidden(),
+                                )
+                        }));
+
+                    let theirs_col = column()
+                        .flex_1()
+                        .min_w_0()
+                        .bg(rgb(if theirs_on { 0x1b253a } else { 0x1b2028 }))
+                        .border_l_2()
+                        .border_color(rgb(if theirs_on { 0x7aa2f7 } else { 0x3b4352 }))
+                        .py_1()
+                        .px_2()
+                        .font_family("Menlo")
+                        .text_size(px(11.5))
+                        .when(hunk.theirs.is_empty(), |col| {
+                            col.child(label("(no lines in Theirs)", MUTED).text_size(px(10.5)))
+                        })
+                        .children(hunk.theirs.iter().enumerate().map(|(i, line)| {
+                            row()
+                                .w_full()
+                                .gap_2()
+                                .overflow_hidden()
+                                .child(
+                                    label(format!("{:>3}", i + 1), 0x627499)
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap(),
+                                )
+                                .child(
+                                    label(line.clone(), if theirs_on { 0xdbeafe } else { TEXT })
+                                        .whitespace_nowrap()
+                                        .overflow_hidden(),
+                                )
+                        }));
+
+                    let hunk_card = column()
+                        .w_full()
+                        .my_1()
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgb(if choice.is_resolved() {
+                            0x2e4a40
+                        } else {
+                            0x6e5320
+                        }))
+                        .child(hunk_header)
+                        .when_some(hunk.base.as_ref(), |card, base_lines| {
+                            card.child(
+                                column()
+                                    .w_full()
+                                    .bg(rgb(0x1f222a))
+                                    .border_b_1()
+                                    .border_color(rgb(0x2f3542))
+                                    .px_2p5()
+                                    .py_1()
+                                    .font_family("Menlo")
+                                    .text_size(px(10.5))
+                                    .child(label("Base (Common Ancestor):", MUTED).text_size(px(10.)))
+                                    .children(base_lines.iter().take(6).map(|l| {
+                                        label(l.clone(), 0x8d96a6).whitespace_nowrap()
+                                    })),
+                            )
+                        })
+                        .child(row().w_full().items_start().child(ours_col).child(theirs_col));
+
+                    body = body.child(hunk_card);
+                    line_no += hunk.ours.len().max(hunk.theirs.len()).max(1);
+                }
+            }
+        }
+
+        column()
+            .w(px(1080.))
+            .max_w_full()
+            .h(px(690.))
+            .max_h_full()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                row()
+                    .h(px(42.))
+                    .flex_shrink_0()
+                    .px_4()
+                    .gap_2()
+                    .items_center()
+                    .bg(rgb(HEADER))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(label("!", 0xf59e0b).font_weight(gpui::FontWeight::BOLD))
+                    .child(
+                        label(format!("3-Way Merge Editor · {path}"), TEXT)
+                            .text_size(px(13.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(rgb(if all_resolved { 0x1a352a } else { 0x3b2f17 }))
+                            .text_size(px(11.))
+                            .text_color(rgb(if all_resolved { GREEN } else { 0xf59e0b }))
+                            .child(if total == 0 {
+                                "Manual edit mode".to_string()
+                            } else if all_resolved {
+                                format!("All {total} conflicts resolved")
+                            } else {
+                                format!("{resolved} / {total} conflicts resolved")
+                            }),
+                    )
+                    .child(spacer())
+                    .child(outlined(
+                        simple("merge-all-ours", "All Ours", cx, |app| {
+                            if let Some(edit) = &mut app.merge {
+                                if edit.total_hunks() > 0 {
+                                    edit.accept_all(git::HunkChoice::Ours);
+                                } else {
+                                    let path = edit.path.clone();
+                                    if let Ok(bytes) =
+                                        git::show_file_bytes(&app.repo.root, ":2", &path)
+                                    {
+                                        if let Ok(val) = String::from_utf8(bytes) {
+                                            if !val.contains('\0') {
+                                                edit.text = val;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .text_size(px(11.)),
+                        false,
+                    ))
+                    .child(outlined(
+                        simple("merge-all-theirs", "All Theirs", cx, |app| {
+                            if let Some(edit) = &mut app.merge {
+                                if edit.total_hunks() > 0 {
+                                    edit.accept_all(git::HunkChoice::Theirs);
+                                } else {
+                                    let path = edit.path.clone();
+                                    if let Ok(bytes) =
+                                        git::show_file_bytes(&app.repo.root, ":3", &path)
+                                    {
+                                        if let Ok(val) = String::from_utf8(bytes) {
+                                            if !val.contains('\0') {
+                                                edit.text = val;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .text_size(px(11.)),
+                        false,
+                    ))
+                    .child(outlined(
+                        simple("merge-all-both", "All Both", cx, |app| {
+                            if let Some(edit) = &mut app.merge {
+                                if edit.total_hunks() > 0 {
+                                    edit.accept_all(git::HunkChoice::BothOursFirst);
+                                }
+                            }
+                        })
+                        .text_size(px(11.)),
+                        false,
+                    ))
+                    .child(outlined(
+                        simple("merge-reset", "Reset", cx, |app| {
+                            if let Some(edit) = &mut app.merge {
+                                edit.reset_choices();
+                            }
+                        })
+                        .text_size(px(11.)),
+                        false,
+                    ))
+                    .child(outlined(
+                        simple("ext-mergetool", "External Tool", cx, |app| {
+                            if let Some(path) = app.merge.as_ref().map(|edit| edit.path.clone()) {
+                                app.external_merge(&path);
+                                if app.task.is_some() {
+                                    app.merge = None;
+                                }
+                            }
+                        })
+                        .text_size(px(11.)),
+                        false,
+                    ))
+                    .child(simple("close-merge-x", "✕", cx, |app| app.merge = None)),
+            )
+            .child(
+                row()
+                    .h(px(26.))
+                    .flex_shrink_0()
+                    .bg(rgb(0x1b2029))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .text_size(px(11.))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .px_3()
+                            .gap_2()
+                            .items_center()
+                            .border_r_1()
+                            .border_color(rgb(BORDER))
+                            .child(label("OURS (A)", GREEN).font_weight(gpui::FontWeight::SEMIBOLD))
+                            .child(label(ours_label, MUTED).truncate()),
+                    )
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .px_3()
+                            .gap_2()
+                            .items_center()
+                            .child(label("THEIRS (B)", 0x7aa2f7).font_weight(gpui::FontWeight::SEMIBOLD))
+                            .child(label(theirs_label, MUTED).truncate()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("merge-hunks-scroll")
+                    .flex_1()
+                    .min_h(px(180.))
+                    .p_2()
+                    .bg(rgb(BACKGROUND))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .child(
+                column()
+                    .h(px(210.))
+                    .flex_shrink_0()
+                    .border_t_2()
+                    .border_color(rgb(0x364052))
+                    .bg(rgb(0x161920))
+                    .child(
+                        row()
+                            .h(px(28.))
+                            .flex_shrink_0()
+                            .px_3()
+                            .gap_2()
+                            .items_center()
+                            .bg(rgb(HEADER))
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .child(
+                                label("OUTPUT (Merged Result)", TEAL)
+                                    .text_size(px(11.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                label(format!("{output_lines} lines · click below to edit manually"), MUTED)
+                                    .text_size(px(10.5)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("merge-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .p_2()
+                            .overflow_y_scroll()
+                            .font_family("Menlo")
+                            .text_size(px(11.5))
+                            .child(self.input(Field::Merge, "Resolved content", &edit.text, cx)),
+                    ),
+            )
+            .child(
+                row()
+                    .h(px(44.))
+                    .flex_shrink_0()
+                    .px_4()
+                    .gap_2()
+                    .items_center()
+                    .bg(rgb(HEADER))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        label(
+                            "Select Ours/Theirs/Both per conflict or edit Output directly · Cmd+S to save",
+                            MUTED,
+                        )
+                        .text_size(px(11.)),
+                    )
+                    .child(spacer())
+                    .child(outlined(
+                        simple("cancel-merge", "Cancel", cx, |app| app.merge = None),
+                        false,
+                    ))
+                    .child(
+                        simple("save-merge", "Save & Mark Resolved", cx, |app| {
+                            app.save_merge_conflict();
+                        })
+                        .bg(rgb(0x1f6f4a))
+                        .text_color(rgb(0xffffff))
+                        .px_3()
+                        .py_1()
+                        .rounded_md(),
+                    ),
+            )
+    }
+
     fn modal(&self, cx: &Context<Self>) -> Option<Div> {
         let form = column()
             .w(px(440.))
@@ -397,81 +1048,7 @@ impl App {
             );
         }
         if let Some(edit) = &self.merge {
-            let (path, text) = (&edit.path, &edit.text);
-            let title = format!("Merge editor · {path}");
-            return Some(
-                form.w(px(840.))
-                    .child(label(title, TEXT))
-                    .child(
-                        row()
-                            .gap_2()
-                            .children([("Use ours", 2), ("Use theirs", 3)].into_iter().map(
-                                |(name, side)| {
-                                    simple(name, name, cx, move |app| {
-                                        if let Some(edit) = &mut app.merge {
-                                            let path = &edit.path;
-                                            match git::show_file_bytes(&app.repo.root, &format!(":{side}"), path)
-                                                .and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string())) {
-                                                Ok(value) if !value.contains('\0') => edit.text = value,
-                                                Ok(_) => { app.notice = "Binary conflict data".into(); app.error = true; }
-                                                Err(error) => {
-                                                    app.notice = error;
-                                                    app.error = true;
-                                                }
-                                            }
-                                        }
-                                    })
-                                },
-                            ))
-                            .child(outlined(
-                                simple("ext-mergetool", "Open in External Merge Tool", cx, |app| {
-                                    if let Some(path) = app.merge.as_ref().map(|edit| edit.path.clone()) {
-                                        app.external_merge(&path);
-                                        if app.task.is_some() {
-                                            app.merge = None;
-                                        }
-                                    }
-                                }),
-                                false,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("merge-scroll")
-                            .max_h(px(420.))
-                            .overflow_y_scroll()
-                            .child(self.input(Field::Merge, "Resolved content", text, cx)),
-                    )
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(simple(
-                                "save-merge",
-                                "Save and stage resolved file",
-                                cx,
-                                |app| {
-                                    if app.task.is_some() {
-                                        return;
-                                    }
-                                    let Some(edit) = &app.merge else {
-                                        return;
-                                    };
-                                    let path = edit.path.clone();
-                                    match edit.save(&app.repo.root) {
-                                        Ok(()) => {
-                                            app.merge = None;
-                                            app.action("Resolve conflict", &["add", "--", &path]);
-                                        }
-                                        Err(error) => {
-                                            app.notice = error.to_string();
-                                            app.error = true;
-                                        }
-                                    }
-                                },
-                            ))
-                            .child(simple("cancel-merge", "Cancel", cx, |app| app.merge = None)),
-                    ),
-            );
+            return Some(self.merge_conflict_modal(edit, cx));
         }
         let dialog = self.dialog.as_ref()?;
         let kind = dialog.kind.as_str();

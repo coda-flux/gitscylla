@@ -33,6 +33,7 @@ impl App {
             Field::Value => self.dialog.as_ref().map(|d| d.value.as_str()),
             Field::Extra => self.dialog.as_ref().map(|d| d.extra.as_str()),
             Field::Merge => self.merge.as_ref().map(|edit| edit.text.as_str()),
+            Field::FileEditor => self.file_editor.as_ref().map(|edit| edit.text.as_str()),
             Field::BranchSearch => Some(self.branch_search.as_str()),
             Field::CommitSearch => Some(self.commit_search.as_str()),
             Field::DiffSearch => Some(self.diff_search.as_str()),
@@ -502,7 +503,11 @@ impl App {
             return true;
         }
 
-        // 6. Blame overlay, then File History / Diff View -> back to Commit Graph.
+        // 6. In-app file editor, then Blame overlay, then File History / Diff View -> back to Commit Graph.
+        if self.file_editor.is_some() {
+            self.close_file_editor();
+            return true;
+        }
         if self.blame_lines.take().is_some() {
             return true;
         }
@@ -569,6 +574,14 @@ impl App {
             cx.stop_propagation();
             if palette_shortcut || key.key == "escape" {
                 self.dismiss_modal();
+                cx.notify();
+                return;
+            }
+            if (key.modifiers.platform || key.modifiers.control)
+                && matches!(key.key.as_str(), "s" | "S")
+                && self.merge.is_some()
+            {
+                self.save_merge_conflict();
                 cx.notify();
                 return;
             }
@@ -685,9 +698,13 @@ impl App {
                 "k" | "K" if self.editing.is_none() && self.dialog.is_none() => {
                     self.inspector_collapsed = !self.inspector_collapsed;
                 }
+                "s" | "S" if self.dialog.is_none() && self.file_editor.is_some() => {
+                    self.save_file_editor();
+                }
                 "w" | "W" if self.dialog.is_none() && !self.settings => {
                     if !self.file.is_empty() {
                         self.file.clear();
+                        self.file_editor = None;
                         self.file_history_state = None;
                         self.blame_lines = None;
                     } else if self.tab != "Launchpad" && self.real() {
@@ -1079,7 +1096,7 @@ impl App {
                     }
                 }
             }
-            let multiline = matches!(field, Field::Description | Field::Merge);
+            let multiline = matches!(field, Field::Description | Field::Merge | Field::FileEditor);
             let value = match field {
                 Field::Filter => Some(&mut self.ref_filter),
                 Field::Summary => Some(&mut self.summary),
@@ -1089,6 +1106,7 @@ impl App {
                 Field::Value => self.dialog.as_mut().map(|dialog| &mut dialog.value),
                 Field::Extra => self.dialog.as_mut().map(|dialog| &mut dialog.extra),
                 Field::Merge => self.merge.as_mut().map(|edit| &mut edit.text),
+                Field::FileEditor => self.file_editor.as_mut().map(|edit| &mut edit.text),
                 Field::BranchSearch => Some(&mut self.branch_search),
                 Field::CommitSearch => Some(&mut self.commit_search),
                 Field::DiffSearch => Some(&mut self.diff_search),
@@ -1398,6 +1416,9 @@ impl App {
                             insertion = Some(String::new());
                         }
                         "enter" if multiline => insertion = Some("\n".into()),
+                        "tab" if matches!(field, Field::FileEditor | Field::Merge) => {
+                            insertion = Some("    ".into());
+                        }
                         _ => {
                             insertion = key
                                 .key_char
@@ -1411,6 +1432,11 @@ impl App {
                     self.cursor = selection.start + text.len();
                     self.selection_anchor = self.cursor;
                     value.replace_range(selection, &text);
+                    if field == Field::FileEditor {
+                        if let Some(editor) = self.file_editor.as_mut() {
+                            editor.dirty = editor.text != editor.original;
+                        }
+                    }
                     if field == Field::PaletteQuery {
                         self.palette_selected = 0;
                     }

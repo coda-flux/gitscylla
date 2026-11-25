@@ -398,3 +398,70 @@
         assert!(run(p, &["switch", "nonexistent-branch"]).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn parses_and_renders_three_way_conflict_hunks() {
+        let sample = concat!(
+            "header\n",
+            "<<<<<<< HEAD\n",
+            "ours_a\n",
+            "||||||| base\n",
+            "base_a\n",
+            "=======\n",
+            "theirs_a\n",
+            ">>>>>>> feature\n",
+            "middle\n",
+            "<<<<<<< HEAD\n",
+            "ours_b\n",
+            "=======\n",
+            "theirs_b\n",
+            ">>>>>>> feature\n",
+            "footer\n",
+        );
+        let mut segs = parse_conflict_segments(sample);
+        assert_eq!(segs.len(), 5);
+        match &segs[1] {
+            ConflictSegment::Conflict(h) => {
+                assert_eq!(h.id, 0);
+                assert_eq!(h.ours_label, "HEAD");
+                assert_eq!(h.theirs_label, "feature");
+                assert_eq!(h.ours, vec!["ours_a"]);
+                assert_eq!(h.base, Some(vec!["base_a".to_string()]));
+                assert_eq!(h.theirs, vec!["theirs_a"]);
+                assert_eq!(h.choice, HunkChoice::Unresolved);
+            }
+            _ => panic!("expected first conflict hunk"),
+        }
+        if let ConflictSegment::Conflict(h) = &mut segs[1] {
+            h.choice = HunkChoice::BothOursFirst;
+        }
+        if let ConflictSegment::Conflict(h) = &mut segs[3] {
+            h.choice = HunkChoice::Theirs;
+        }
+        let rendered = render_conflict_segments(&segs, true);
+        assert_eq!(
+            rendered,
+            "header\nours_a\ntheirs_a\nmiddle\ntheirs_b\nfooter\n"
+        );
+    }
+
+    #[test]
+    fn working_tree_file_editor_preserves_eol_and_rejects_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+
+        let crlf_path = dir.path().join("notes.txt");
+        std::fs::write(&crlf_path, "line1\r\nline2\r\n").unwrap();
+        let (text, eol) = read_working_tree_file(root, "notes.txt").unwrap();
+        assert_eq!(text, "line1\nline2\n");
+        assert_eq!(eol, "\r\n");
+
+        save_working_tree_file(root, "notes.txt", "line1\nedited\n", eol).unwrap();
+        let raw = std::fs::read_to_string(&crlf_path).unwrap();
+        assert_eq!(raw, "line1\r\nedited\r\n");
+
+        std::fs::write(dir.path().join("bin.dat"), b"\x00\x01\x02").unwrap();
+        assert!(read_working_tree_file(root, "bin.dat").is_err());
+        assert!(read_working_tree_file(root, "../escape.txt").is_err());
+    }

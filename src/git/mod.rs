@@ -157,6 +157,194 @@ fn git_command() -> Command {
     cmd
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HunkChoice {
+    Unresolved,
+    Ours,
+    Theirs,
+    BothOursFirst,
+    BothTheirsFirst,
+    Neither,
+}
+
+impl HunkChoice {
+    pub fn includes_ours(self) -> bool {
+        matches!(self, Self::Ours | Self::BothOursFirst | Self::BothTheirsFirst)
+    }
+
+    pub fn includes_theirs(self) -> bool {
+        matches!(self, Self::Theirs | Self::BothOursFirst | Self::BothTheirsFirst)
+    }
+
+    pub fn is_resolved(self) -> bool {
+        !matches!(self, Self::Unresolved)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictHunk {
+    pub id: usize,
+    pub ours_label: String,
+    pub theirs_label: String,
+    pub ours: Vec<String>,
+    pub base: Option<Vec<String>>,
+    pub theirs: Vec<String>,
+    pub choice: HunkChoice,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictSegment {
+    Common(Vec<String>),
+    Conflict(ConflictHunk),
+}
+
+fn is_marker_line(line: &str, ch: u8) -> Option<String> {
+    let trimmed = line.trim_end_matches('\r');
+    let count = trimmed.bytes().take_while(|&b| b == ch).count();
+    if count < 7 {
+        return None;
+    }
+    let rest = &trimmed[count..];
+    if rest.is_empty() {
+        Some(String::new())
+    } else if ch != b'=' && rest.starts_with(' ') {
+        Some(rest[1..].trim().to_string())
+    } else {
+        None
+    }
+}
+
+pub fn parse_conflict_segments(text: &str) -> Vec<ConflictSegment> {
+    let mut segments: Vec<ConflictSegment> = Vec::new();
+    let mut common: Vec<String> = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    let mut next_id = 0usize;
+
+    while i < lines.len() {
+        if let Some(ours_label) = is_marker_line(lines[i], b'<') {
+            let start_i = i;
+            i += 1;
+            let mut ours: Vec<String> = Vec::new();
+            let mut base: Option<Vec<String>> = None;
+            let mut theirs: Vec<String> = Vec::new();
+            let mut state = 0u8; // 0 = ours, 1 = base, 2 = theirs
+            let mut theirs_label = String::new();
+            let mut closed = false;
+
+            while i < lines.len() {
+                if state == 0 {
+                    if is_marker_line(lines[i], b'|').is_some() {
+                        base = Some(Vec::new());
+                        state = 1;
+                        i += 1;
+                        continue;
+                    }
+                    if is_marker_line(lines[i], b'=').is_some() {
+                        state = 2;
+                        i += 1;
+                        continue;
+                    }
+                    ours.push(lines[i].trim_end_matches('\r').to_string());
+                } else if state == 1 {
+                    if is_marker_line(lines[i], b'=').is_some() {
+                        state = 2;
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(b) = base.as_mut() {
+                        b.push(lines[i].trim_end_matches('\r').to_string());
+                    }
+                } else if let Some(lbl) = is_marker_line(lines[i], b'>') {
+                    theirs_label = lbl;
+                    closed = true;
+                    i += 1;
+                    break;
+                } else {
+                    theirs.push(lines[i].trim_end_matches('\r').to_string());
+                }
+                i += 1;
+            }
+
+            if closed {
+                if !common.is_empty() {
+                    segments.push(ConflictSegment::Common(std::mem::take(&mut common)));
+                }
+                segments.push(ConflictSegment::Conflict(ConflictHunk {
+                    id: next_id,
+                    ours_label: if ours_label.is_empty() {
+                        "Current (Ours)".into()
+                    } else {
+                        ours_label
+                    },
+                    theirs_label: if theirs_label.is_empty() {
+                        "Incoming (Theirs)".into()
+                    } else {
+                        theirs_label
+                    },
+                    ours,
+                    base,
+                    theirs,
+                    choice: HunkChoice::Unresolved,
+                }));
+                next_id += 1;
+                continue;
+            } else {
+                // Malformed/unclosed marker: keep as common text
+                for &raw in &lines[start_i..i] {
+                    common.push(raw.trim_end_matches('\r').to_string());
+                }
+                continue;
+            }
+        }
+        common.push(lines[i].trim_end_matches('\r').to_string());
+        i += 1;
+    }
+
+    if !common.is_empty() {
+        segments.push(ConflictSegment::Common(common));
+    }
+    segments
+}
+
+pub fn render_conflict_segments(segments: &[ConflictSegment], trailing_newline: bool) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for seg in segments {
+        match seg {
+            ConflictSegment::Common(lines) => out.extend(lines.iter().cloned()),
+            ConflictSegment::Conflict(hunk) => match hunk.choice {
+                HunkChoice::Ours => out.extend(hunk.ours.iter().cloned()),
+                HunkChoice::Theirs => out.extend(hunk.theirs.iter().cloned()),
+                HunkChoice::BothOursFirst => {
+                    out.extend(hunk.ours.iter().cloned());
+                    out.extend(hunk.theirs.iter().cloned());
+                }
+                HunkChoice::BothTheirsFirst => {
+                    out.extend(hunk.theirs.iter().cloned());
+                    out.extend(hunk.ours.iter().cloned());
+                }
+                HunkChoice::Neither => {}
+                HunkChoice::Unresolved => {
+                    out.push(format!("<<<<<<< {}", hunk.ours_label));
+                    out.extend(hunk.ours.iter().cloned());
+                    if let Some(base) = &hunk.base {
+                        out.push("||||||| base".into());
+                        out.extend(base.iter().cloned());
+                    }
+                    out.push("=======".into());
+                    out.extend(hunk.theirs.iter().cloned());
+                    out.push(format!(">>>>>>> {}", hunk.theirs_label));
+                }
+            },
+        }
+    }
+    let mut joined = out.join("\n");
+    if trailing_newline && !joined.is_empty() {
+        joined.push('\n');
+    }
+    joined
+}
+
 #[derive(Clone)]
 pub struct ConflictEdit {
     root: String,
@@ -164,6 +352,11 @@ pub struct ConflictEdit {
     original: String,
     stages: Vec<u8>,
     pub text: String,
+    pub segments: Vec<ConflictSegment>,
+    pub trailing_newline: bool,
+    pub ours_label: String,
+    pub theirs_label: String,
+    pub active_hunk: usize,
 }
 
 impl ConflictEdit {
@@ -204,7 +397,103 @@ impl ConflictEdit {
     pub fn open(root: &str, path: String) -> Result<Self, String> {
         let stages = Self::stages(root, &path)?;
         let (original, _) = Self::read(root, &path)?;
-        Ok(Self { root: root.into(), path, text: original.clone(), original, stages })
+        let trailing_newline = original.ends_with('\n');
+        let segments = parse_conflict_segments(&original);
+        let (ours_label, theirs_label) = segments
+            .iter()
+            .find_map(|s| match s {
+                ConflictSegment::Conflict(h) => Some((h.ours_label.clone(), h.theirs_label.clone())),
+                _ => None,
+            })
+            .unwrap_or_else(|| ("Current (Ours)".into(), "Incoming (Theirs)".into()));
+        Ok(Self {
+            root: root.into(),
+            path,
+            text: original.clone(),
+            original,
+            stages,
+            segments,
+            trailing_newline,
+            ours_label,
+            theirs_label,
+            active_hunk: 0,
+        })
+    }
+
+    pub fn total_hunks(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|s| matches!(s, ConflictSegment::Conflict(_)))
+            .count()
+    }
+
+    pub fn resolved_hunks(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|s| matches!(s, ConflictSegment::Conflict(h) if h.choice.is_resolved()))
+            .count()
+    }
+
+    pub fn set_hunk_choice(&mut self, hunk_id: usize, choice: HunkChoice) {
+        for seg in &mut self.segments {
+            if let ConflictSegment::Conflict(h) = seg {
+                if h.id == hunk_id {
+                    h.choice = choice;
+                    self.active_hunk = hunk_id;
+                    break;
+                }
+            }
+        }
+        self.text = render_conflict_segments(&self.segments, self.trailing_newline);
+    }
+
+    pub fn toggle_hunk_side(&mut self, hunk_id: usize, side_theirs: bool) {
+        for seg in &mut self.segments {
+            if let ConflictSegment::Conflict(h) = seg {
+                if h.id == hunk_id {
+                    h.choice = if !side_theirs {
+                        match h.choice {
+                            HunkChoice::Unresolved | HunkChoice::Neither => HunkChoice::Ours,
+                            HunkChoice::Ours => HunkChoice::Unresolved,
+                            HunkChoice::Theirs => HunkChoice::BothOursFirst,
+                            HunkChoice::BothOursFirst | HunkChoice::BothTheirsFirst => {
+                                HunkChoice::Theirs
+                            }
+                        }
+                    } else {
+                        match h.choice {
+                            HunkChoice::Unresolved | HunkChoice::Neither => HunkChoice::Theirs,
+                            HunkChoice::Theirs => HunkChoice::Unresolved,
+                            HunkChoice::Ours => HunkChoice::BothOursFirst,
+                            HunkChoice::BothOursFirst | HunkChoice::BothTheirsFirst => {
+                                HunkChoice::Ours
+                            }
+                        }
+                    };
+                    self.active_hunk = hunk_id;
+                    break;
+                }
+            }
+        }
+        self.text = render_conflict_segments(&self.segments, self.trailing_newline);
+    }
+
+    pub fn accept_all(&mut self, choice: HunkChoice) {
+        for seg in &mut self.segments {
+            if let ConflictSegment::Conflict(h) = seg {
+                h.choice = choice;
+            }
+        }
+        self.text = render_conflict_segments(&self.segments, self.trailing_newline);
+    }
+
+    pub fn reset_choices(&mut self) {
+        for seg in &mut self.segments {
+            if let ConflictSegment::Conflict(h) = seg {
+                h.choice = HunkChoice::Unresolved;
+            }
+        }
+        self.text = self.original.clone();
     }
 
     pub fn save(&self, root: &str) -> Result<(), String> {
@@ -256,6 +545,120 @@ impl ConflictEdit {
         }
         Ok(())
     }
+}
+
+pub fn read_working_tree_file(root: &str, path: &str) -> Result<(String, &'static str), String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !is_own_git_repo_root(root) {
+        return Err("Reopen the repository before editing files.".into());
+    }
+    if !Path::new(path)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err("Invalid file path.".into());
+    }
+    let root_canon = Path::new(root).canonicalize().map_err(|e| e.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
+    #[cfg(not(target_os = "macos"))]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = options.open(root_canon.join(path)).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Only regular files can be edited here.".into());
+    }
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err("File is larger than 2 MB; open it in an external editor instead.".into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.contains(&0) {
+        return Err("Binary files cannot be edited in the text editor.".into());
+    }
+    let raw = String::from_utf8(bytes)
+        .map_err(|_| "File is not valid UTF-8; open it in an external editor instead.".to_string())?;
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let normalized = if eol == "\r\n" {
+        raw.replace("\r\n", "\n")
+    } else {
+        raw
+    };
+    Ok((normalized, eol))
+}
+
+pub fn save_working_tree_file(
+    root: &str,
+    path: &str,
+    text_lf: &str,
+    eol: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
+    if !is_own_git_repo_root(root) {
+        return Err("Reopen the repository before saving files.".into());
+    }
+    if !Path::new(path)
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err("Invalid file path.".into());
+    }
+    let full = Path::new(root)
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY);
+    #[cfg(not(target_os = "macos"))]
+    options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let parent = options
+        .open(full.parent().ok_or("Missing file directory")?)
+        .map_err(|e| e.to_string())?;
+    let permissions = std::fs::symlink_metadata(&full)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions());
+    let content = if eol == "\r\n" {
+        text_lf.replace('\n', "\r\n")
+    } else {
+        text_lf.to_string()
+    };
+    let mut replacement = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
+    replacement
+        .write_all(content.as_bytes())
+        .map_err(|e| e.to_string())?;
+    if let Some(perms) = permissions {
+        replacement
+            .as_file()
+            .set_permissions(perms)
+            .map_err(|e| e.to_string())?;
+    }
+    let source = std::ffi::CString::new(replacement.path().as_os_str().as_bytes())
+        .map_err(|e| e.to_string())?;
+    let name = std::ffi::CString::new(
+        full.file_name()
+            .ok_or("Invalid file name")?
+            .as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    if unsafe {
+        libc::renameat(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            parent.as_raw_fd(),
+            name.as_ptr(),
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }
 
 pub fn resolve_conflict_side(root: &str, path: &str, use_theirs: bool) -> Result<String, String> {

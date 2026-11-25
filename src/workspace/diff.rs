@@ -1514,6 +1514,271 @@ impl App {
                 _ => ("✎", 0xe0b25c),
             }
         };
+        let is_editing_file = self
+            .file_editor
+            .as_ref()
+            .is_some_and(|e| e.path == self.file);
+        let editor_dirty = self
+            .file_editor
+            .as_ref()
+            .is_some_and(|e| e.path == self.file && e.dirty);
+        let header_bar = row()
+            .h(px(36.))
+            .flex_shrink_0()
+            .bg(rgb(PANEL))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .px_3()
+            .gap_2()
+            .when(!hdr_badge.is_empty(), |hdr| {
+                hdr.child(label(hdr_badge, hdr_badge_color))
+            })
+            .child(label(
+                if self.file_history_state.is_some() {
+                    format!("File History: {}", self.file)
+                } else {
+                    self.file.clone()
+                },
+                TEXT,
+            ))
+            .when(editor_dirty, |hdr| {
+                hdr.child(
+                    div()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded_sm()
+                        .bg(rgb(0x3b2f17))
+                        .text_size(px(10.5))
+                        .text_color(rgb(0xf59e0b))
+                        .child("● Unsaved"),
+                )
+            })
+            .child(spacer())
+            .when(self.real(), |header| {
+                let is_wip_file = self.selected.is_none()
+                    && self.selected_stash.is_none()
+                    && self.file_history_state.is_none();
+                let staged_now = self.staged_diff;
+                let file_for_stage = self.file.clone();
+                let file_for_edit = self.file.clone();
+                let can_edit_in_app = is_wip_file
+                    && !is_conflicted_file
+                    && self.binary_file.is_none()
+                    && std::path::Path::new(&self.repo.root)
+                        .join(&self.file)
+                        .is_file();
+                header
+                    .when(is_editing_file, |hdr| {
+                        hdr.child(
+                            simple("editor-save-btn", "Save (Cmd+S)", cx, |app| {
+                                app.save_file_editor();
+                            })
+                            .bg(rgb(if editor_dirty { 0x1f6f4a } else { 0x263240 }))
+                            .text_color(rgb(if editor_dirty { 0xffffff } else { MUTED }))
+                            .px_2p5()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .text_size(px(11.5)),
+                        )
+                        .when(editor_dirty, |hdr| {
+                            hdr.child(outlined(
+                                simple("editor-revert-btn", "Revert", cx, |app| {
+                                    app.revert_file_editor();
+                                })
+                                .text_size(px(11.5)),
+                                false,
+                            ))
+                        })
+                        .child(outlined(
+                            simple("editor-done-btn", "View Diff", cx, |app| {
+                                app.close_file_editor();
+                            })
+                            .text_size(px(11.5)),
+                            false,
+                        ))
+                    })
+                    .when(!is_editing_file && can_edit_in_app, |hdr| {
+                        hdr.child(outlined(
+                            simple("diff-hdr-edit-file", "Edit File", cx, move |app| {
+                                app.open_file_editor(file_for_edit.clone());
+                            })
+                            .text_color(rgb(TEAL))
+                            .text_size(px(11.5)),
+                            false,
+                        ))
+                    })
+                    .when(is_wip_file && !is_editing_file, |hdr| {
+                        hdr.child(outlined(
+                            if is_conflicted_file {
+                                simple(
+                                    "diff-hdr-resolve-conflict",
+                                    "Resolve Conflict",
+                                    cx,
+                                    move |app| app.resolve_file(file_for_stage.clone()),
+                                )
+                                .text_color(rgb(0xf59e0b))
+                            } else {
+                                simple(
+                                    "diff-hdr-stage-file",
+                                    if staged_now {
+                                        "Unstage File"
+                                    } else {
+                                        "Stage File"
+                                    },
+                                    cx,
+                                    move |app| {
+                                        if staged_now {
+                                            app.action(
+                                                "Unstage file",
+                                                &["reset", "HEAD", "--", &file_for_stage],
+                                            );
+                                        } else {
+                                            app.action("Stage file", &["add", "--", &file_for_stage]);
+                                        }
+                                    },
+                                )
+                                .text_color(rgb(if staged_now { 0xe0b25c } else { GREEN }))
+                            },
+                            false,
+                        ))
+                    })
+                    .child(button(
+                        "copy-file-path",
+                        "Copy Path",
+                        cx,
+                        |app, _, cx| {
+                            let path = std::path::Path::new(&app.repo.root).join(&app.file);
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                path.to_string_lossy().into_owned(),
+                            ));
+                            app.notice = "File path copied".into();
+                            app.error = false;
+                        },
+                    ))
+                    .when(
+                        std::path::Path::new(&self.repo.root)
+                            .join(&self.file)
+                            .exists(),
+                        |header| {
+                            header.child(button(
+                                "reveal-file",
+                                "Show in Finder",
+                                cx,
+                                |app, _, cx| {
+                                    let path = std::path::Path::new(&app.repo.root).join(&app.file);
+                                    cx.reveal_path(&path);
+                                },
+                            ))
+                        },
+                    )
+                    .when_some(self.selected, |header, index| {
+                        let rev = self.repo.commits[index].id.clone();
+                        let file_path = self.file.clone();
+                        header.child(outlined(
+                            simple("restore-file-ver", "Restore Version", cx, move |app| {
+                                app.dialog("Restore file version", &file_path);
+                                if let Some(d) = &mut app.dialog {
+                                    d.extra = rev.clone();
+                                }
+                            })
+                            .text_size(px(11.)),
+                            false,
+                        ))
+                    })
+            })
+            .child(label(
+                if self.binary_file.is_some() {
+                    "BINARY"
+                } else {
+                    "UTF-8"
+                },
+                MUTED,
+            ))
+            .child(simple("close-file", "×", cx, |app| {
+                if app.file_history_state.is_some() {
+                    app.open_file_history();
+                } else {
+                    app.file.clear();
+                    app.file_editor = None;
+                    app.blame_lines = None;
+                }
+            }));
+
+        if let Some(editor) = self.file_editor.as_ref().filter(|e| e.path == self.file) {
+            let line_count = editor.text.split('\n').count().max(1);
+            let char_count = editor.text.chars().count();
+            let eol_label = if editor.eol == "\r\n" { "CRLF" } else { "LF" };
+            let gutter_text: String = (1..=line_count)
+                .map(|n| format!("{n:>4}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return row().flex_1().min_w_0().h_full().child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(header_bar)
+                    .child(
+                        div()
+                            .id("in-app-file-editor-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .bg(rgb(BACKGROUND))
+                            .overflow_y_scroll()
+                            .child(
+                                row()
+                                    .w_full()
+                                    .min_h_full()
+                                    .items_start()
+                                    .font_family("Menlo")
+                                    .text_size(px(12. * self.zoom_scale()))
+                                    .child(
+                                        div()
+                                            .w(px(52.))
+                                            .flex_shrink_0()
+                                            .py_2()
+                                            .px_2()
+                                            .bg(rgb(0x161920))
+                                            .border_r_1()
+                                            .border_color(rgb(BORDER))
+                                            .text_color(rgb(0x5b6475))
+                                            .child(gutter_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .p_2()
+                                            .child(self.input(
+                                                Field::FileEditor,
+                                                "File contents…",
+                                                &editor.text,
+                                                cx,
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .h(px(26.))
+                            .flex_shrink_0()
+                            .px_3()
+                            .gap_3()
+                            .items_center()
+                            .bg(rgb(HEADER))
+                            .border_t_1()
+                            .border_color(rgb(BORDER))
+                            .text_size(px(11.))
+                            .child(label("IN-APP EDITOR", TEAL).font_weight(gpui::FontWeight::SEMIBOLD))
+                            .child(label(format!("{line_count} lines · {char_count} chars"), MUTED))
+                            .child(label(eol_label, MUTED))
+                            .child(spacer())
+                            .child(label("Tab indents · Cmd+S to save · Esc to close", MUTED)),
+                    ),
+            );
+        }
+
         row()
             .flex_1()
             .min_w_0()
@@ -1523,144 +1788,7 @@ impl App {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(
-                        row()
-                            .h(px(36.))
-                            .flex_shrink_0()
-                            .bg(rgb(PANEL))
-                            .border_b_1()
-                            .border_color(rgb(BORDER))
-                            .px_3()
-                            .gap_2()
-                            .when(!hdr_badge.is_empty(), |hdr| {
-                                hdr.child(label(hdr_badge, hdr_badge_color))
-                            })
-                            .child(label(
-                                if self.file_history_state.is_some() {
-                                    format!("File History: {}", self.file)
-                                } else {
-                                    self.file.clone()
-                                },
-                                TEXT,
-                            ))
-                            .child(spacer())
-                            .when(self.real(), |header| {
-                                let is_wip_file = self.selected.is_none()
-                                    && self.selected_stash.is_none()
-                                    && self.file_history_state.is_none();
-                                let staged_now = self.staged_diff;
-                                let file_for_stage = self.file.clone();
-                                header
-                                    .when(is_wip_file, |hdr| {
-                                        hdr.child(outlined(
-                                            if is_conflicted_file {
-                                                simple(
-                                                    "diff-hdr-resolve-conflict",
-                                                    "Resolve Conflict",
-                                                    cx,
-                                                    move |app| app.resolve_file(file_for_stage.clone()),
-                                                )
-                                                .text_color(rgb(0xf59e0b))
-                                            } else {
-                                                simple(
-                                                    "diff-hdr-stage-file",
-                                                    if staged_now {
-                                                        "Unstage File"
-                                                    } else {
-                                                        "Stage File"
-                                                    },
-                                                    cx,
-                                                    move |app| {
-                                                        if staged_now {
-                                                            app.action(
-                                                                "Unstage file",
-                                                                &["reset", "HEAD", "--", &file_for_stage],
-                                                            );
-                                                        } else {
-                                                            app.action(
-                                                                "Stage file",
-                                                                &["add", "--", &file_for_stage],
-                                                            );
-                                                        }
-                                                    },
-                                                )
-                                                .text_color(rgb(if staged_now {
-                                                    0xe0b25c
-                                                } else {
-                                                    GREEN
-                                                }))
-                                            },
-                                            false,
-                                        ))
-                                    })
-                                    .child(button(
-                                        "copy-file-path",
-                                        "Copy Path",
-                                        cx,
-                                        |app, _, cx| {
-                                            let path = std::path::Path::new(&app.repo.root)
-                                                .join(&app.file);
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                path.to_string_lossy().into_owned(),
-                                            ));
-                                            app.notice = "File path copied".into();
-                                            app.error = false;
-                                        },
-                                    ))
-                                    .when(
-                                        std::path::Path::new(&self.repo.root)
-                                            .join(&self.file)
-                                            .exists(),
-                                        |header| {
-                                            header.child(button(
-                                                "reveal-file",
-                                                "Show in Finder",
-                                                cx,
-                                                |app, _, cx| {
-                                                    let path = std::path::Path::new(&app.repo.root)
-                                                        .join(&app.file);
-                                                    cx.reveal_path(&path);
-                                                },
-                                            ))
-                                        },
-                                    )
-                                    .when_some(self.selected, |header, index| {
-                                        let rev = self.repo.commits[index].id.clone();
-                                        let file_path = self.file.clone();
-                                        header.child(outlined(
-                                            simple(
-                                                "restore-file-ver",
-                                                "Restore Version",
-                                                cx,
-                                                move |app| {
-                                                    app.dialog("Restore file version", &file_path);
-                                                    if let Some(d) = &mut app.dialog {
-                                                        d.extra = rev.clone();
-                                                    }
-                                                },
-                                            )
-                                            .text_size(px(11.)),
-                                            false,
-                                        ))
-                                    })
-                            })
-                            .child(label(
-                                if self.binary_file.is_some() {
-                                    "BINARY"
-                                } else {
-                                    "UTF-8"
-                                },
-                                MUTED,
-                            ))
-                            .child(simple("close-file", "×", cx, |app| {
-                                if app.file_history_state.is_some() {
-                                    app.open_file_history();
-                                } else {
-                                    app.file.clear();
-                                    app.blame_lines = None;
-                                }
-                            })),
-                    )
+                    .child(header_bar)
                     .child(
                         div()
                             .flex()
