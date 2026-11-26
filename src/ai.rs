@@ -1203,9 +1203,17 @@ fn report_status(status: Option<&StatusReporter>, phase: impl Into<String>) {
     }
 }
 
-fn format_stream_phase(label: &str, chars: usize) -> String {
-    let approx_tokens = chars.div_ceil(4).max(1);
-    format!("{label} ({chars} chars · ~{approx_tokens} tok)")
+pub const PROCESSING_STATUS: &str = "Processing...";
+const THINKING_STATUS: &str = "Thinking...";
+
+fn report_buffered_response(
+    response: Result<String, String>,
+    status: Option<&StatusReporter>,
+) -> Result<String, String> {
+    if response.as_ref().is_ok_and(|text| !text.is_empty()) {
+        report_status(status, THINKING_STATUS);
+    }
+    response
 }
 
 const HTTP_STATUS_MARKER: &str = "\nGitScylla HTTP status: ";
@@ -1247,13 +1255,11 @@ fn post_json_curl_streaming(
     headers: &[(&str, String)],
     payload: &str,
     timeout_secs: u64,
-    status: Option<&StatusReporter>,
     mut on_chunk: impl FnMut(&[u8]) + Send + 'static,
 ) -> Result<String, String> {
     use std::io::Read;
     let secs = timeout_secs.clamp(1, 3600);
     let secs_str = secs.to_string();
-    report_status(status, "Processing prompt…");
     let mut cmd = Command::new("curl");
     let write_out = format!("%{{stderr}}{HTTP_STATUS_MARKER}%{{http_code}}");
     cmd.args([
@@ -1290,7 +1296,6 @@ fn post_json_curl_streaming(
             let _ = w.write_all(&payload_bytes);
         }
     });
-    report_status(status, "Thinking…");
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let out_handle = std::thread::spawn(move || {
@@ -1344,16 +1349,8 @@ fn post_json_curl(
     headers: &[(&str, String)],
     payload: &str,
     timeout_secs: u64,
-    status: Option<&StatusReporter>,
 ) -> Result<String, String> {
-    let status_out = status.cloned();
-    let mut chars = 0usize;
-    post_json_curl_streaming(url, headers, payload, timeout_secs, status, move |chunk| {
-        chars += String::from_utf8_lossy(chunk).chars().count();
-        if chars > 0 {
-            report_status(status_out.as_ref(), format_stream_phase("Answering…", chars));
-        }
-    })
+    post_json_curl_streaming(url, headers, payload, timeout_secs, |_| {})
 }
 
 fn retry_empty_ai_stream(
@@ -1365,28 +1362,32 @@ fn retry_empty_ai_stream(
     parse_response: fn(&str) -> Result<String, String>,
 ) -> Result<String, String> {
     payload["stream"] = serde_json::Value::Bool(false);
-    report_status(status, "Retrying without streaming…".to_string());
     let body = post_json_curl(
         url,
         headers,
         &payload.to_string(),
         cfg.effective_timeout_secs(),
-        status,
     )?;
-    parse_response(&body)
+    report_buffered_response(parse_response(&body), status)
 }
 
 #[derive(Default)]
 struct SseStreamTracker {
     raw_buf: Vec<u8>,
-    thinking_chars: usize,
-    answer_chars: usize,
+    received_text: bool,
     saw_sse: bool,
     answer: String,
     stream_error: Option<String>,
 }
 
 impl SseStreamTracker {
+    fn report_first_text(&mut self, status: Option<&StatusReporter>) {
+        if !self.received_text {
+            self.received_text = true;
+            report_status(status, THINKING_STATUS);
+        }
+    }
+
     fn drain_next_line(&mut self) -> Option<String> {
         let nl = self.raw_buf.iter().position(|&b| b == b'\n')?;
         let line_bytes: Vec<u8> = self.raw_buf.drain(..=nl).collect();
@@ -1422,21 +1423,13 @@ impl SseStreamTracker {
                         .and_then(|v| v.as_str())
                     {
                         if !reasoning.is_empty() {
-                            self.thinking_chars += reasoning.chars().count();
-                            report_status(
-                                status,
-                                format_stream_phase("Thinking…", self.thinking_chars),
-                            );
+                            self.report_first_text(status);
                         }
                     }
                     if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
                         if !content.is_empty() {
                             self.answer.push_str(content);
-                            self.answer_chars += content.chars().count();
-                            report_status(
-                                status,
-                                format_stream_phase("Answering…", self.answer_chars),
-                            );
+                            self.report_first_text(status);
                         }
                     }
                 }
@@ -1475,11 +1468,7 @@ impl SseStreamTracker {
                             Some("thinking_delta") => {
                                 if let Some(thinking) = delta.get("thinking").and_then(|v| v.as_str()) {
                                     if !thinking.is_empty() {
-                                        self.thinking_chars += thinking.chars().count();
-                                        report_status(
-                                            status,
-                                            format_stream_phase("Thinking…", self.thinking_chars),
-                                        );
+                                        self.report_first_text(status);
                                     }
                                 }
                             }
@@ -1487,11 +1476,7 @@ impl SseStreamTracker {
                                 if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
                                     if !text.is_empty() {
                                         self.answer.push_str(text);
-                                        self.answer_chars += text.chars().count();
-                                        report_status(
-                                            status,
-                                            format_stream_phase("Answering…", self.answer_chars),
-                                        );
+                                        self.report_first_text(status);
                                     }
                                 }
                             }
@@ -1631,7 +1616,6 @@ fn call_openai_compatible_with_status(
         &headers,
         &payload.to_string(),
         cfg.effective_timeout_secs(),
-        status,
         move |chunk| {
             if let Ok(mut guard) = tracker_cb.lock() {
                 guard.feed_openai(chunk, status_cb.as_ref());
@@ -1656,7 +1640,7 @@ fn call_openai_compatible_with_status(
     if empty_stream {
         return retry_empty_ai_stream(cfg, &url, &headers, payload, status, parse_openai_response);
     }
-    parse_openai_response(&body)
+    report_buffered_response(parse_openai_response(&body), status)
 }
 
 fn call_anthropic(
@@ -1699,7 +1683,6 @@ fn call_anthropic(
         &headers,
         &payload.to_string(),
         cfg.effective_timeout_secs(),
-        status,
         move |chunk| {
             if let Ok(mut guard) = tracker_cb.lock() {
                 guard.feed_anthropic(chunk, status_cb.as_ref());
@@ -1724,7 +1707,7 @@ fn call_anthropic(
     if empty_stream {
         return retry_empty_ai_stream(cfg, &url, &headers, payload, status, parse_anthropic_response);
     }
-    parse_anthropic_response(&body)
+    report_buffered_response(parse_anthropic_response(&body), status)
 }
 
 fn call_google(
@@ -1757,8 +1740,8 @@ fn call_google(
     })
     .to_string();
     let headers = [("x-goog-api-key", key)];
-    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs(), status)?;
-    parse_google_response(&body)
+    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs())?;
+    report_buffered_response(parse_google_response(&body), status)
 }
 
 fn wait_child_with_timeout(
@@ -1771,23 +1754,18 @@ fn wait_child_with_timeout(
     let secs = timeout_secs.clamp(1, 3600);
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    let answering = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let answering_out = answering.clone();
-    let answering_err = answering.clone();
     let status_out = status.cloned();
-    let status_err = status.cloned();
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
-        let mut chars = 0usize;
         if let Some(ref mut r) = stdout_pipe {
             while let Ok(n) = r.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
-                answering_out.store(true, std::sync::atomic::Ordering::Relaxed);
-                chars += String::from_utf8_lossy(&chunk[..n]).chars().count();
-                report_status(status_out.as_ref(), format_stream_phase("Answering…", chars));
+                if buf.is_empty() {
+                    report_status(status_out.as_ref(), THINKING_STATUS);
+                }
                 buf.extend_from_slice(&chunk[..n]);
             }
         }
@@ -1796,15 +1774,10 @@ fn wait_child_with_timeout(
     let err_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
-        let mut chars = 0usize;
         if let Some(ref mut r) = stderr_pipe {
             while let Ok(n) = r.read(&mut chunk) {
                 if n == 0 {
                     break;
-                }
-                if !answering_err.load(std::sync::atomic::Ordering::Relaxed) {
-                    chars += String::from_utf8_lossy(&chunk[..n]).chars().count();
-                    report_status(status_err.as_ref(), format_stream_phase("Thinking…", chars));
                 }
                 buf.extend_from_slice(&chunk[..n]);
             }
@@ -1917,7 +1890,6 @@ fn call_coding_agent(
             "Could not find `{binary}` in PATH. Install it or set its full path in Preferences → AI."
         )
     })?;
-    report_status(status, "Processing prompt…");
     let (args, pass_prompt_via_stdin) = coding_agent_args(cfg, prompt, review);
     let mut cmd = Command::new(&resolved);
     cmd.args(&args)
@@ -1946,7 +1918,6 @@ fn call_coding_agent(
     } else {
         None
     };
-    report_status(status, "Thinking…");
     let wait_result =
         wait_child_with_timeout(child, cfg.effective_timeout_secs(), &binary, status);
     if let Some(handle) = in_handle {
@@ -1984,6 +1955,7 @@ pub fn call_review_ai_with_status(
 ) -> Result<String, String> {
     if cfg.provider.is_agent() {
         if cfg.allow_agent_reviews {
+            report_status(status.as_ref(), PROCESSING_STATUS);
             return call_coding_agent(cfg, prompt, Some(repo_root), true, status.as_ref());
         }
         return Err("AI review requires a tool-free API provider. To use your coding agent, enable Allow coding agents for AI reviews in Preferences → AI.".into());
@@ -2002,6 +1974,7 @@ pub fn call_ai_with_status(
     status: Option<StatusReporter>,
 ) -> Result<String, String> {
     let status_ref = status.as_ref();
+    report_status(status_ref, PROCESSING_STATUS);
     match cfg.provider {
         AiProvider::Anthropic => call_anthropic(cfg, prompt, status_ref),
         AiProvider::Google => call_google(cfg, prompt, status_ref),
@@ -2367,13 +2340,11 @@ mod tests {
         let out = call_ai_with_status(&cfg, "hello world", None, Some(reporter)).unwrap();
         assert_eq!(out, "hello world");
         let recorded = phases.lock().unwrap();
-        assert_eq!(recorded[0], "Processing prompt…");
-        assert_eq!(recorded[1], "Thinking…");
-        assert!(recorded.last().unwrap().starts_with("Answering… (11 chars · ~3 tok)"));
+        assert_eq!(*recorded, vec!["Processing...", "Thinking..."]);
     }
 
     #[test]
-    fn sse_stream_tracker_counts_thinking_and_answering_chars_and_tokens() {
+    fn sse_stream_tracker_reports_thinking_once_when_text_arrives() {
         let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let phases_cb = phases.clone();
         let reporter: StatusReporter = std::sync::Arc::new(move |phase| {
@@ -2382,6 +2353,11 @@ mod tests {
 
         let mut openai = SseStreamTracker::default();
         openai.feed_openai(
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n",
+            Some(&reporter),
+        );
+        assert!(phases.lock().unwrap().is_empty());
+        openai.feed_openai(
             b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me think\"}}]}\n\
               data: {\"choices\":[{\"delta\":{\"content\":\"Final answer\"}}]}\n\
               data: [DONE]\n",
@@ -2389,8 +2365,6 @@ mod tests {
         );
         assert!(openai.saw_sse);
         assert_eq!(openai.answer, "Final answer");
-        assert_eq!(openai.thinking_chars, 12);
-        assert_eq!(openai.answer_chars, 12);
 
         let mut anthropic = SseStreamTracker::default();
         anthropic.feed_anthropic(
@@ -2400,19 +2374,8 @@ mod tests {
         );
         assert!(anthropic.saw_sse);
         assert_eq!(anthropic.answer, "Result");
-        assert_eq!(anthropic.thinking_chars, 8);
-        assert_eq!(anthropic.answer_chars, 6);
 
-        let recorded = phases.lock().unwrap();
-        assert_eq!(
-            *recorded,
-            vec![
-                "Thinking… (12 chars · ~3 tok)",
-                "Answering… (12 chars · ~3 tok)",
-                "Thinking… (8 chars · ~2 tok)",
-                "Answering… (6 chars · ~2 tok)",
-            ]
-        );
+        assert_eq!(*phases.lock().unwrap(), vec!["Thinking...", "Thinking..."]);
     }
 
     #[test]

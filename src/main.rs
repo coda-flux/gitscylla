@@ -6328,12 +6328,12 @@ impl App {
 
     fn start_ai_generation(&mut self, title: &str) {
         self.ai_busy = true;
-        self.notice = format!("{title} · Processing prompt…");
+        self.notice = format!("{title} · {}", ai::PROCESSING_STATUS);
         self.error = false;
         self.ai_generation_toast = Some(self.push_toast(
             ToastVariant::Loading,
             title,
-            "Processing prompt…",
+            ai::PROCESSING_STATUS,
             0,
         ));
     }
