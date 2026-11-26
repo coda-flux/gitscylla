@@ -3151,7 +3151,12 @@ impl App {
                                             Ok(()) => {
                                                 app.diff_line_selection = None;
                                                 app.hovered_diff_line = None;
-                                                app.action(tooltip_text, &[]);
+                                                app.start(
+                                                    tooltip_text,
+                                                    app.repo.root.clone(),
+                                                    Vec::new(),
+                                                    true,
+                                                );
                                             }
                                             Err(error) => {
                                                 app.notice = error;

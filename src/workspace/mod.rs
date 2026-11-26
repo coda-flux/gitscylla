@@ -3142,7 +3142,12 @@ impl Render for App {
                                                     match res {
                                                         Ok(()) => {
                                                             app.diff_line_selection = None;
-                                                            app.action(primary_label, &[]);
+                                                            app.start(
+                                                                primary_label,
+                                                                app.repo.root.clone(),
+                                                                Vec::new(),
+                                                                true,
+                                                            );
                                                         }
                                                         Err(error) => {
                                                             app.notice = error;
@@ -3178,7 +3183,12 @@ impl Render for App {
                                                         match res {
                                                             Ok(()) => {
                                                                 app.diff_line_selection = None;
-                                                                app.action(discard_label, &[]);
+                                                                app.start(
+                                                                    discard_label,
+                                                                    app.repo.root.clone(),
+                                                                    Vec::new(),
+                                                                    true,
+                                                                );
                                                             }
                                                             Err(error) => {
                                                                 app.notice = error;
