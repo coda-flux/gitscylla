@@ -134,6 +134,12 @@ impl TerminalScreen {
         self.scroll_bottom = rows - 1;
         self.cursor_row = self.cursor_row.min(rows - 1);
         self.cursor_col = self.cursor_col.min(cols - 1);
+        self.trim_scrollback();
+    }
+
+    fn trim_scrollback(&mut self) {
+        let excess = self.scrollback.len().saturating_sub(self.scrollback_limit);
+        self.scrollback.drain(..excess);
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -233,28 +239,26 @@ impl TerminalScreen {
     }
 
     fn line_feed(&mut self) {
-        if self.cursor_row >= self.scroll_bottom {
+        if self.cursor_row == self.scroll_bottom {
             let removed = self.grid.remove(self.scroll_top);
             if self.alt_grid.is_none() && self.scroll_top == 0 {
                 self.scrollback.push(removed);
-                if self.scrollback.len() > self.scrollback_limit {
-                    self.scrollback.remove(0);
-                }
+                self.trim_scrollback();
             }
             self.grid
                 .insert(self.scroll_bottom, vec![Cell::default(); self.cols]);
         } else {
-            self.cursor_row += 1;
+            self.cursor_row = (self.cursor_row + 1).min(self.rows - 1);
         }
     }
 
     fn reverse_index(&mut self) {
-        if self.cursor_row <= self.scroll_top {
+        if self.cursor_row == self.scroll_top {
             self.grid.remove(self.scroll_bottom);
             self.grid
                 .insert(self.scroll_top, vec![Cell::default(); self.cols]);
         } else {
-            self.cursor_row -= 1;
+            self.cursor_row = self.cursor_row.saturating_sub(1);
         }
     }
 
@@ -313,17 +317,13 @@ impl TerminalScreen {
                                     while saved.len() < self.rows {
                                         saved.push(vec![Cell::default(); self.cols]);
                                     }
-                                    while saved.len() > self.rows {
-                                        let removed = saved.remove(0);
-                                        self.scrollback.push(removed);
-                                        if self.scrollback.len() > self.scrollback_limit {
-                                            self.scrollback.remove(0);
-                                        }
-                                    }
+                                    let removed_rows = saved.len().saturating_sub(self.rows);
+                                    self.scrollback.extend(saved.drain(..removed_rows));
+                                    self.trim_scrollback();
                                     self.grid = saved;
                                     self.scroll_top = 0;
                                     self.scroll_bottom = self.rows - 1;
-                                    self.cursor_row = r.min(self.rows - 1);
+                                    self.cursor_row = r.saturating_sub(removed_rows).min(self.rows - 1);
                                     self.cursor_col = c.min(self.cols - 1);
                                 }
                             }
@@ -363,11 +363,12 @@ impl TerminalScreen {
                     let c = (self.cursor_col + 1).min(self.cols);
                     self.grid[self.cursor_row][..c].fill(Cell::default());
                 }
-                2 | 3 => {
+                2 => {
                     for r in &mut self.grid {
                         r.fill(Cell::default());
                     }
                 }
+                3 => self.scrollback.clear(),
                 _ => {}
             },
             b'K' => match raw_n(0) {
@@ -1019,6 +1020,35 @@ mod tests {
         assert_eq!(rows[1].spans[0].text, "mid2");
         assert_eq!(rows[2].spans[0].text, "mid3");
         assert_eq!(rows[3].spans[0].text, "FOOTER");
+
+        scr.feed(b"\x1b[4;1H\n\x1b[1;1H\x1bM");
+        assert_eq!(scr.cursor_row, 0);
+        for (row, expected) in scr.grid.iter().zip(["HEADER", "mid2", "mid3", "FOOTER"]) {
+            let text: String = row.iter().map(|cell| cell.ch).collect();
+            assert_eq!(text.trim_end(), expected);
+        }
+    }
+
+    #[test]
+    fn terminal_preserves_visible_text_when_clearing_history() {
+        let mut scr = TerminalScreen::new(12, 20);
+        scr.scrollback_limit = 3;
+        scr.feed(b"\x1b[10;1Hvisible");
+        scr.resize(4, 20);
+        assert_eq!(scr.scrollback.len(), 3);
+        scr.feed(b"\x1b[3J");
+        assert!(scr.scrollback.is_empty());
+        assert_eq!(scr.grid[1][0].ch, 'v');
+    }
+
+    #[test]
+    fn terminal_restores_cursor_with_its_row_after_alternate_screen_shrinks() {
+        let mut scr = TerminalScreen::new(8, 20);
+        scr.feed(b"\x1b[6;1Hprimary\x1b[?1049h");
+        scr.resize(4, 20);
+        scr.feed(b"\x1b[?1049l!");
+        assert_eq!(scr.cursor_row, 1);
+        assert_eq!(scr.grid[1][7].ch, '!');
     }
 
     #[test]
