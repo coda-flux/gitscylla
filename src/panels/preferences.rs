@@ -276,7 +276,7 @@ impl App {
                             )
                             .child(
                                 label(
-                                    "Choose how often to check GitLab for updates while a GitLab repository is open. Set to Off for manual refresh only.",
+                                    "Choose how often to check GitLab for updates while a GitLab repository is open. Set to Off to disable periodic checks.",
                                     MUTED,
                                 )
                                 .text_size(crate::tpx(11.5)),
@@ -285,7 +285,7 @@ impl App {
                                 row()
                                     .gap_3()
                                     .items_center()
-                                    .child(label("Pipelines", TEXT).w(px(120.)).text_size(crate::tpx(12.)))
+                                    .child(label("Pipelines & Jobs", TEXT).w(px(120.)).text_size(crate::tpx(12.)))
                                     .child(row().gap_1p5().flex_wrap().children(
                                         [(0u64, "Off"), (15, "15s"), (30, "30s"), (60, "1m"), (300, "5m")]
                                             .into_iter()
@@ -303,6 +303,8 @@ impl App {
                                                                 .pipeline_poll_secs = secs;
                                                             app.gitlab_last_pipeline_poll =
                                                                 std::time::Instant::now();
+                                                            app.gitlab_last_jobs_poll =
+                                                                app.gitlab_last_pipeline_poll;
                                                             app.save();
                                                         },
                                                     )

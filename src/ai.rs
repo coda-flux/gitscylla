@@ -1204,16 +1204,9 @@ fn report_status(status: Option<&StatusReporter>, phase: impl Into<String>) {
 }
 
 pub const PROCESSING_STATUS: &str = "Processing...";
-const THINKING_STATUS: &str = "Thinking...";
-
-fn report_buffered_response(
-    response: Result<String, String>,
-    status: Option<&StatusReporter>,
-) -> Result<String, String> {
-    if response.as_ref().is_ok_and(|text| !text.is_empty()) {
-        report_status(status, THINKING_STATUS);
-    }
-    response
+fn report_thinking(status: Option<&StatusReporter>, chars: usize) {
+    let approx_tokens = chars.div_ceil(4).max(1);
+    report_status(status, format!("Thinking... ({chars} chars · ~{approx_tokens} tok)"));
 }
 
 const HTTP_STATUS_MARKER: &str = "\nGitScylla HTTP status: ";
@@ -1358,7 +1351,6 @@ fn retry_empty_ai_stream(
     url: &str,
     headers: &[(&str, String)],
     mut payload: serde_json::Value,
-    status: Option<&StatusReporter>,
     parse_response: fn(&str) -> Result<String, String>,
 ) -> Result<String, String> {
     payload["stream"] = serde_json::Value::Bool(false);
@@ -1368,24 +1360,22 @@ fn retry_empty_ai_stream(
         &payload.to_string(),
         cfg.effective_timeout_secs(),
     )?;
-    report_buffered_response(parse_response(&body), status)
+    parse_response(&body)
 }
 
 #[derive(Default)]
 struct SseStreamTracker {
     raw_buf: Vec<u8>,
-    received_text: bool,
+    streamed_chars: usize,
     saw_sse: bool,
     answer: String,
     stream_error: Option<String>,
 }
 
 impl SseStreamTracker {
-    fn report_first_text(&mut self, status: Option<&StatusReporter>) {
-        if !self.received_text {
-            self.received_text = true;
-            report_status(status, THINKING_STATUS);
-        }
+    fn report_text(&mut self, text: &str, status: Option<&StatusReporter>) {
+        self.streamed_chars += text.chars().count();
+        report_thinking(status, self.streamed_chars);
     }
 
     fn drain_next_line(&mut self) -> Option<String> {
@@ -1423,13 +1413,13 @@ impl SseStreamTracker {
                         .and_then(|v| v.as_str())
                     {
                         if !reasoning.is_empty() {
-                            self.report_first_text(status);
+                            self.report_text(reasoning, status);
                         }
                     }
                     if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
                         if !content.is_empty() {
                             self.answer.push_str(content);
-                            self.report_first_text(status);
+                            self.report_text(content, status);
                         }
                     }
                 }
@@ -1468,7 +1458,7 @@ impl SseStreamTracker {
                             Some("thinking_delta") => {
                                 if let Some(thinking) = delta.get("thinking").and_then(|v| v.as_str()) {
                                     if !thinking.is_empty() {
-                                        self.report_first_text(status);
+                                        self.report_text(thinking, status);
                                     }
                                 }
                             }
@@ -1476,7 +1466,7 @@ impl SseStreamTracker {
                                 if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
                                     if !text.is_empty() {
                                         self.answer.push_str(text);
-                                        self.report_first_text(status);
+                                        self.report_text(text, status);
                                     }
                                 }
                             }
@@ -1638,9 +1628,9 @@ fn call_openai_compatible_with_status(
         }
     }
     if empty_stream {
-        return retry_empty_ai_stream(cfg, &url, &headers, payload, status, parse_openai_response);
+        return retry_empty_ai_stream(cfg, &url, &headers, payload, parse_openai_response);
     }
-    report_buffered_response(parse_openai_response(&body), status)
+    parse_openai_response(&body)
 }
 
 fn call_anthropic(
@@ -1705,16 +1695,12 @@ fn call_anthropic(
         }
     }
     if empty_stream {
-        return retry_empty_ai_stream(cfg, &url, &headers, payload, status, parse_anthropic_response);
+        return retry_empty_ai_stream(cfg, &url, &headers, payload, parse_anthropic_response);
     }
-    report_buffered_response(parse_anthropic_response(&body), status)
+    parse_anthropic_response(&body)
 }
 
-fn call_google(
-    cfg: &AiConfig,
-    prompt: &str,
-    status: Option<&StatusReporter>,
-) -> Result<String, String> {
+fn call_google(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
     let endpoint = if cfg.endpoint.trim().is_empty() {
         AiProvider::Google.default_endpoint()
     } else {
@@ -1741,7 +1727,7 @@ fn call_google(
     .to_string();
     let headers = [("x-goog-api-key", key)];
     let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs())?;
-    report_buffered_response(parse_google_response(&body), status)
+    parse_google_response(&body)
 }
 
 fn wait_child_with_timeout(
@@ -1763,10 +1749,10 @@ fn wait_child_with_timeout(
                 if n == 0 {
                     break;
                 }
-                if buf.is_empty() {
-                    report_status(status_out.as_ref(), THINKING_STATUS);
-                }
                 buf.extend_from_slice(&chunk[..n]);
+                if status_out.is_some() {
+                    report_thinking(status_out.as_ref(), String::from_utf8_lossy(&buf).chars().count());
+                }
             }
         }
         String::from_utf8_lossy(&buf).trim().to_string()
@@ -1977,7 +1963,7 @@ pub fn call_ai_with_status(
     report_status(status_ref, PROCESSING_STATUS);
     match cfg.provider {
         AiProvider::Anthropic => call_anthropic(cfg, prompt, status_ref),
-        AiProvider::Google => call_google(cfg, prompt, status_ref),
+        AiProvider::Google => call_google(cfg, prompt),
         AiProvider::OpenAi | AiProvider::OpenRouter | AiProvider::OpenAiCompatible => {
             call_openai_compatible_with_status(cfg, prompt, status_ref)
         }
@@ -2340,11 +2326,11 @@ mod tests {
         let out = call_ai_with_status(&cfg, "hello world", None, Some(reporter)).unwrap();
         assert_eq!(out, "hello world");
         let recorded = phases.lock().unwrap();
-        assert_eq!(*recorded, vec!["Processing...", "Thinking..."]);
+        assert_eq!(*recorded, vec!["Processing...", "Thinking... (11 chars · ~3 tok)"]);
     }
 
     #[test]
-    fn sse_stream_tracker_reports_thinking_once_when_text_arrives() {
+    fn sse_stream_tracker_reports_cumulative_thinking_only_for_streamed_text() {
         let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let phases_cb = phases.clone();
         let reporter: StatusReporter = std::sync::Arc::new(move |phase| {
@@ -2352,6 +2338,11 @@ mod tests {
         });
 
         let mut openai = SseStreamTracker::default();
+        openai.feed_openai(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+            Some(&reporter),
+        );
+        assert!(phases.lock().unwrap().is_empty());
         openai.feed_openai(
             b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n",
             Some(&reporter),
@@ -2375,7 +2366,12 @@ mod tests {
         assert!(anthropic.saw_sse);
         assert_eq!(anthropic.answer, "Result");
 
-        assert_eq!(*phases.lock().unwrap(), vec!["Thinking...", "Thinking..."]);
+        assert_eq!(*phases.lock().unwrap(), vec![
+            "Thinking... (12 chars · ~3 tok)",
+            "Thinking... (24 chars · ~6 tok)",
+            "Thinking... (8 chars · ~2 tok)",
+            "Thinking... (14 chars · ~4 tok)",
+        ]);
     }
 
     #[test]

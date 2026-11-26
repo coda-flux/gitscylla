@@ -2,7 +2,7 @@ use super::*;
 
 impl App {
     pub(super) fn history(&self, cx: &Context<Self>) -> Div {
-        let wip = self.selected.is_none();
+        let wip = self.selected.is_none() && self.selected_stash.is_none();
         let graph_cache = self
             .graph_cache
             .as_ref()
@@ -54,6 +54,12 @@ impl App {
             .iter()
             .position(|&c| c == crate::GraphColumn::Message)
             .unwrap_or(0);
+        let settings_width = 29.;
+        let trailing_column_inset = if msg_pos + 1 < visible_cols.len() {
+            settings_width
+        } else {
+            0.
+        };
         let col_width = move |col: crate::GraphColumn| -> f32 {
             match col {
                 crate::GraphColumn::Ref => ref_w,
@@ -150,7 +156,9 @@ impl App {
                 app.graph_columns_open = !app.graph_columns_open;
             })
             .min_h(px(20.))
-            .px_2()
+            .w(px(settings_width))
+            .flex_shrink_0()
+            .justify_center()
             .child(icons::icon(
                 "icons/settings.svg",
                 13.,
@@ -333,6 +341,7 @@ impl App {
                                 .id("wip")
                                 .h(px(row_h))
                                 .w_full()
+                                .pr(px(trailing_column_inset))
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .bg(rgb(if wip { SELECTED } else { BACKGROUND }))
@@ -498,6 +507,7 @@ impl App {
                                 .id(("graph-stash", s_idx))
                                 .h(px(row_h))
                                 .w_full()
+                                .pr(px(trailing_column_inset))
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .when(is_selected_stash, |s| s.bg(rgb(SELECTED)))
@@ -1113,12 +1123,15 @@ impl App {
                                         if commit.parents.len() > 1 { 0xa8b0be } else { TEXT },
                                     )
                                         .text_size(px(subject_font * app.zoom_scale()))
-                                        .whitespace_nowrap(),
+                                        .min_w_0()
+                                        .truncate(),
                                 )
                                 .when(!body_preview.is_empty(), |r| {
                                     r.child(
                                         label(body_preview, MUTED)
                                             .text_size(px(meta_font * app.zoom_scale()))
+                                            .min_w_0()
+                                            .max_w(gpui::relative(0.4))
                                             .truncate(),
                                     )
                                 })
@@ -1139,6 +1152,7 @@ impl App {
                             .id(("commit", index))
                             .h(px(row_h))
                             .w_full()
+                            .pr(px(trailing_column_inset))
                             .flex_shrink_0()
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x283140)))

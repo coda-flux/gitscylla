@@ -1432,6 +1432,8 @@ struct App {
     gitlab_browse_loaded: bool,
     gitlab_browse_rx: Option<mpsc::Receiver<Result<Vec<gitlab::GitLabProject>, String>>>,
     gitlab_last_pipeline_poll: std::time::Instant,
+    gitlab_last_jobs_poll: std::time::Instant,
+    gitlab_push_pipeline_checks: Vec<std::time::Instant>,
     gitlab_last_mr_poll: std::time::Instant,
     gitlab_last_issue_poll: std::time::Instant,
     last_repo_fingerprint: Option<(String, String)>,
@@ -1726,6 +1728,8 @@ impl App {
             gitlab_browse_loaded: false,
             gitlab_browse_rx: None,
             gitlab_last_pipeline_poll: std::time::Instant::now(),
+            gitlab_last_jobs_poll: std::time::Instant::now(),
+            gitlab_push_pipeline_checks: Vec::new(),
             gitlab_last_mr_poll: std::time::Instant::now(),
             gitlab_last_issue_poll: std::time::Instant::now(),
             last_repo_fingerprint: None,
@@ -3414,17 +3418,12 @@ impl App {
     }
 
     pub(crate) fn refresh_workspace_and_gitlab(&mut self) {
-        if !self.real() {
-            return;
-        }
-        self.start("Refresh", self.repo.root.clone(), Vec::new(), true);
-        if self.session.preferences.gitlab.enabled {
-            self.detect_gitlab_project(true);
-        }
+        self.action("Refresh", &[]);
     }
 
     pub(crate) fn poll_gitlab_timers(&mut self) -> bool {
         if !self.session.preferences.gitlab.enabled
+            || self.repo.root != self.gitlab_repo_checked_root
             || !matches!(
                 self.gitlab_repo_state,
                 gitlab::GitLabRepoState::Connected { .. }
@@ -3438,11 +3437,24 @@ impl App {
         let issue_secs = cfg.issue_poll_secs;
         let mut started = false;
 
-        if pipe_secs > 0
-            && self.gitlab_pipelines_bg_rx.is_none()
-            && self.gitlab_last_pipeline_poll.elapsed() >= Duration::from_secs(pipe_secs)
-        {
+        let now = std::time::Instant::now();
+        let push_check_due = self
+            .gitlab_push_pipeline_checks
+            .last()
+            .is_some_and(|deadline| *deadline <= now);
+        let pipeline_poll_due = pipe_secs > 0
+            && self.gitlab_last_pipeline_poll.elapsed() >= Duration::from_secs(pipe_secs);
+        if self.gitlab_pipelines_bg_rx.is_none() && (push_check_due || pipeline_poll_due) {
+            self.gitlab_push_pipeline_checks.retain(|deadline| *deadline > now);
             self.fetch_gitlab_pipelines();
+            started = true;
+        }
+        if pipe_secs > 0
+            && self.gitlab_pipeline_viewer.is_some()
+            && self.gitlab_pipeline_jobs_rx.is_none()
+            && self.gitlab_last_jobs_poll.elapsed() >= Duration::from_secs(pipe_secs)
+        {
+            self.fetch_open_gitlab_pipeline_jobs();
             started = true;
         }
         if mr_secs > 0
@@ -3619,6 +3631,16 @@ impl App {
                                         by_sha.entry(p.sha.clone()).or_default().push(p);
                                     }
                                 }
+                                if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
+                                    if let Some(updated) = by_sha
+                                        .get(&viewer.pipeline.sha)
+                                        .and_then(|pipelines| {
+                                            pipelines.iter().find(|p| p.id == viewer.pipeline.id)
+                                        })
+                                    {
+                                        viewer.pipeline = updated.clone();
+                                    }
+                                }
                                 self.gitlab_pipelines_by_sha = by_sha;
                             }
                             Err(err) => {
@@ -3656,6 +3678,13 @@ impl App {
                                 viewer.loading_jobs = false;
                                 match res {
                                     Ok(jobs) => {
+                                        if let Some(selected) = viewer.selected_job.as_mut() {
+                                            if let Some(updated) =
+                                                jobs.iter().find(|job| job.id == selected.id)
+                                            {
+                                                *selected = updated.clone();
+                                            }
+                                        }
                                         viewer.jobs = jobs;
                                         viewer.jobs_error = None;
                                     }
@@ -3866,6 +3895,18 @@ impl App {
                 Err(err) => err.lines().next().unwrap_or("Failed").to_string(),
             };
             let cmd_copy = command.clone();
+            if cmd_copy.starts_with("git push ")
+                && (reload_failed || r.is_ok())
+                && self.session.preferences.gitlab.enabled
+                && self.repo.root == self.gitlab_repo_checked_root
+                && matches!(self.gitlab_repo_state, gitlab::GitLabRepoState::Connected { .. })
+            {
+                // GitLab may create the pipeline asynchronously after accepting the push.
+                let now = std::time::Instant::now();
+                self.gitlab_push_pipeline_checks = [20, 8, 0]
+                    .map(|secs| now + Duration::from_secs(secs))
+                    .to_vec();
+            }
             self.activity_log.push(ActivityEntry {
                 label: label.clone(),
                 command,
@@ -3966,7 +4007,23 @@ impl App {
                             && self.selected.is_none()
                             && self.selected_stash.is_none()
                             && self.file_history_state.is_none();
+                        let remotes_unchanged = self.repo.root == repo.root
+                            && self.repo.remotes == repo.remotes;
                         self.repo = repo;
+                        if label == "Refresh" && self.session.preferences.gitlab.enabled {
+                            if remotes_unchanged
+                                && self.repo.root == self.gitlab_repo_checked_root
+                                && matches!(self.gitlab_repo_state, gitlab::GitLabRepoState::Connected { .. })
+                            {
+                                self.start_gitlab_refresh_toast("Checking the connected project…");
+                                self.fetch_gitlab_merge_requests();
+                                self.fetch_gitlab_pipelines();
+                                self.fetch_gitlab_issues();
+                                self.fetch_open_gitlab_pipeline_jobs();
+                            } else {
+                                self.detect_gitlab_project(true);
+                            }
+                        }
                         self.last_repo_fingerprint = None;
                         self.bg_sync_rx = None;
                         self.last_sync_check = std::time::Instant::now();
@@ -5349,6 +5406,7 @@ impl App {
         self.gitlab_mr_viewer = None;
         self.gitlab_mr_detail_rx = None;
         self.gitlab_pipelines_by_sha.clear();
+        self.gitlab_push_pipeline_checks.clear();
         self.gitlab_pipelines_bg_rx = None;
         self.gitlab_pipeline_viewer = None;
         self.gitlab_pipeline_jobs_rx = None;
@@ -5466,6 +5524,7 @@ impl App {
         self.gitlab_mr_viewer = None;
         self.gitlab_mr_detail_rx = None;
         self.gitlab_pipelines_by_sha.clear();
+        self.gitlab_push_pipeline_checks.clear();
         self.gitlab_pipelines_bg_rx = None;
         self.gitlab_pipeline_viewer = None;
         self.gitlab_pipeline_jobs_rx = None;
@@ -6042,6 +6101,7 @@ impl App {
     }
 
     pub(crate) fn fetch_gitlab_pipelines(&mut self) {
+        self.gitlab_last_pipeline_poll = std::time::Instant::now();
         let project_id = match &self.gitlab_repo_state {
             gitlab::GitLabRepoState::Connected { project, .. } => project.id,
             _ => return,
@@ -6055,7 +6115,6 @@ impl App {
             return;
         };
         let root = self.repo.root.clone();
-        self.gitlab_last_pipeline_poll = std::time::Instant::now();
         let (tx, rx) = mpsc::channel();
         self.gitlab_pipelines_bg_rx = Some(rx);
         std::thread::spawn(move || {
@@ -6065,11 +6124,11 @@ impl App {
     }
 
     pub(crate) fn open_gitlab_pipeline(&mut self, pipeline: gitlab::GitLabPipeline) {
-        let project_id = match &self.gitlab_repo_state {
-            gitlab::GitLabRepoState::Connected { project, .. } => project.id,
-            _ => return,
-        };
-        let pipeline_id = pipeline.id;
+        if !matches!(self.gitlab_repo_state, gitlab::GitLabRepoState::Connected { .. }) {
+            return;
+        }
+        self.gitlab_pipeline_jobs_rx = None;
+        self.gitlab_job_log_rx = None;
         self.gitlab_mr_viewer = None;
         self.gitlab_issue_viewer = None;
         self.gitlab_pipeline_viewer = Some(GitLabPipelineViewerState {
@@ -6082,6 +6141,19 @@ impl App {
             log_text: None,
             log_error: None,
         });
+        self.fetch_open_gitlab_pipeline_jobs();
+    }
+
+    fn fetch_open_gitlab_pipeline_jobs(&mut self) {
+        let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() else {
+            return;
+        };
+        let gitlab::GitLabRepoState::Connected { project, .. } = &self.gitlab_repo_state else {
+            return;
+        };
+        let project_id = project.id;
+        let pipeline_id = viewer.pipeline.id;
+        self.gitlab_last_jobs_poll = std::time::Instant::now();
         let Ok(server_url) =
             gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
         else {
