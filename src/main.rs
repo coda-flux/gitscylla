@@ -5670,9 +5670,17 @@ impl App {
             editor.dirty = false;
             editor.preferred_col = None;
             editor.refresh_highlights();
-            self.cursor = 0;
-            self.selection_anchor = 0;
-            self.reveal_cursor.set(true);
+            if editor.find_open {
+                editor.recompute_matches(0);
+            } else {
+                editor.find_matches.clear();
+                editor.find_current = None;
+            }
+            if self.editing == Some(Field::FileEditor) {
+                self.cursor = 0;
+                self.selection_anchor = 0;
+            }
+            self.editor_reveal_cursor.set(true);
             self.notice = format!("Reverted unsaved edits in {}", editor.path);
             self.error = false;
         }
