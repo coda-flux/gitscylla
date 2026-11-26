@@ -22,8 +22,17 @@ pub(super) fn install(window: WindowHandle<App>, cx: &mut gpui::App) {
     on_workspace_action::<CloneRepository>(window, cx, |app| app.dialog("Clone repository", ""));
     on_workspace_action::<InitializeRepository>(window, cx, App::pick_init);
     on_workspace_action::<RefreshRepository>(window, cx, |app| app.action("Refresh", &[]));
-    on_workspace_action::<ShowLaunchpad>(window, cx, |app| app.tab = "Launchpad".into());
-    on_workspace_action::<ShowCommitGraph>(window, cx, App::working_tree);
+    on_workspace_action::<ShowLaunchpad>(window, cx, |app| {
+        app.settings = false;
+        app.editing = None;
+        app.tab = "Launchpad".into();
+        app.refresh_repo_summaries();
+    });
+    on_workspace_action::<ShowCommitGraph>(window, cx, |app| {
+        app.settings = false;
+        app.editing = None;
+        app.working_tree();
+    });
     on_workspace_action::<CommandPalette>(window, cx, App::toggle_command_palette);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Minimize, cx| {
