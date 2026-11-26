@@ -3693,7 +3693,16 @@ fn git_in_directory(path: &str) -> Command {
     let mut cmd = git_command();
     cmd.arg("-C")
         .arg(path)
-        .args(["-c", "core.quotepath=false", "-c", "submodule.recurse=false"])
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+        ])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
@@ -4727,9 +4736,63 @@ fn apply_hunk_target(
     apply_patch(root, &patch, cached, reverse)
 }
 
+fn unquote_git_path(raw: &str) -> String {
+    if !(raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2) {
+        return raw.to_owned();
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'v' => out.push(0x0b),
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'0'..=b'7' if i + 2 < bytes.len() => {
+                    let o0 = (bytes[i] - b'0') as u8;
+                    let o1 = bytes[i + 1].wrapping_sub(b'0');
+                    let o2 = bytes[i + 2].wrapping_sub(b'0');
+                    if o1 < 8 && o2 < 8 {
+                        out.push((o0 << 6) | (o1 << 3) | o2);
+                        i += 2;
+                    } else {
+                        out.push(bytes[i]);
+                    }
+                }
+                other => out.push(other),
+            }
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn patch_target_paths(patch: &str) -> Vec<String> {
     let mut paths = Vec::new();
+    let mut in_header = true;
     for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            in_header = true;
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            in_header = false;
+            continue;
+        }
+        if !in_header {
+            continue;
+        }
         let raw = if let Some(rest) = line.strip_prefix("+++ ") {
             rest.split('\t').next().unwrap_or("")
         } else if let Some(rest) = line.strip_prefix("--- ") {
@@ -4740,10 +4803,11 @@ fn patch_target_paths(patch: &str) -> Vec<String> {
         if raw == "/dev/null" || raw.is_empty() {
             continue;
         }
-        let cleaned = raw
+        let unquoted = unquote_git_path(raw);
+        let cleaned = unquoted
             .strip_prefix("a/")
-            .or_else(|| raw.strip_prefix("b/"))
-            .unwrap_or(raw);
+            .or_else(|| unquoted.strip_prefix("b/"))
+            .unwrap_or(&unquoted);
         if !cleaned.is_empty() && !paths.iter().any(|p| p == cleaned) {
             paths.push(cleaned.to_owned());
         }
