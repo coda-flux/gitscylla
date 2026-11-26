@@ -831,7 +831,7 @@ impl App {
         let remote_count = if !self.repo.remote_branches.is_empty() {
             self.repo.remote_branches.len()
         } else {
-            self.repo.remotes.len()
+            self.remote_names().len()
         };
         let rail_items: [(&'static str, &'static str, &'static str, usize); 6] = [
             ("rail-local", "icons/laptop.svg", "LOCAL", self.repo.branches.len()),
@@ -898,10 +898,11 @@ impl App {
     }
 
     pub(super) fn sidebar(&self, cx: &Context<Self>) -> Div {
-        let remote_entries = if !self.repo.remote_branches.is_empty() {
+        let has_remote_branches = !self.repo.remote_branches.is_empty();
+        let remote_entries = if has_remote_branches {
             self.repo.remote_branches.clone()
         } else {
-            self.repo.remotes.clone()
+            self.remote_names()
         };
         if self.sidebar_collapsed {
             return self.sidebar_rail(cx);
@@ -1351,7 +1352,53 @@ impl App {
                                                 )
                                                 .into_any_element()
                                         };
-                                        if is_branch_group {
+                                        if group == "REMOTE" && !has_remote_branches {
+                                            for (r_idx, remote_name) in filtered.iter().enumerate() {
+                                                let r_ctx = remote_name.clone();
+                                                let r_fetch = remote_name.clone();
+                                                items.push(
+                                                    row()
+                                                        .h(px(25.))
+                                                        .w_full()
+                                                        .flex_shrink_0()
+                                                        .pl_3()
+                                                        .pr_2()
+                                                        .hover(|s| s.bg(rgb(0x2b313e)))
+                                                        .child(
+                                                            simple(("sb-remote-only", r_idx), "", cx, move |app| {
+                                                                app.action("Fetch remote", &["fetch", "--", &r_fetch]);
+                                                            })
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .h_full()
+                                                            .gap_1p5()
+                                                            .on_mouse_down(
+                                                                gpui::MouseButton::Right,
+                                                                cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                                                                    app.commit_menu = None;
+                                                                    app.file_menu = None;
+                                                                    app.tab_menu = None;
+                                                                    app.ref_menu = Some(RefContextMenu {
+                                                                        kind: "Remote actions",
+                                                                        value: r_ctx.clone(),
+                                                                        x: f32::from(ev.position.x),
+                                                                        y: f32::from(ev.position.y) + 6.,
+                                                                    });
+                                                                    cx.notify();
+                                                                }),
+                                                            )
+                                                            .child(icons::icon("icons/cloud.svg", 13., MUTED))
+                                                            .child(
+                                                                label(remote_name.clone(), TEXT)
+                                                                    .text_size(crate::tpx(12.))
+                                                                    .truncate()
+                                                                    .flex_1(),
+                                                            ),
+                                                        )
+                                                        .into_any_element(),
+                                                );
+                                            }
+                                        } else if is_branch_group {
                                             let path_refs: Vec<&str> =
                                                 filtered.iter().map(String::as_str).collect();
                                             let scope = if group == "LOCAL" {
