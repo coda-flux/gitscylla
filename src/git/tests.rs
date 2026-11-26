@@ -1536,3 +1536,70 @@
         let authors = parse_coauthors(body);
         assert_eq!(authors, vec!["Ada Lovelace"]);
     }
+
+    #[test]
+    fn apply_composed_hunk_commits_splits_same_file_hunks_out_of_order_and_recomposes_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Tester"]).unwrap();
+        run(root, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        let mut base_lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
+        std::fs::write(dir.path().join("app.txt"), base_lines.join("\n") + "\n").unwrap();
+        run(root, &["add", "app.txt"]).unwrap();
+        run(root, &["commit", "-m", "initial"]).unwrap();
+
+        // Modify 3 separated regions in the SAME file (3 distinct hunks) + add a new file.
+        base_lines[1] = "line 2 edited\nline 2 extra".into();
+        base_lines[14] = "line 15 edited".into();
+        base_lines[28] = "line 29 edited\nline 29 extra a\nline 29 extra b".into();
+        std::fs::write(dir.path().join("app.txt"), base_lines.join("\n") + "\n").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "new notes\n").unwrap();
+
+        let mut diff = run(root, &["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color"]).unwrap();
+        diff.push_str(&format_untracked_file_diff("notes.txt", "new notes\n"));
+        let files = vec!["app.txt".to_string(), "notes.txt".to_string()];
+        let hunks = extract_diff_hunks(&diff, &files);
+        assert_eq!(hunks.len(), 4, "expected 3 hunks in app.txt + 1 whole-file unit for notes.txt");
+        assert!(!hunks[0].whole_file && !hunks[1].whole_file && !hunks[2].whole_file);
+        assert!(hunks[3].whole_file);
+
+        // Apply OUT OF ORDER across 3 commits: H3 first, then H1 + H4, then H2!
+        let plan = vec![
+            ("Bottom change".to_string(), String::new(), vec!["H3".to_string()]),
+            ("Top change and notes".to_string(), String::new(), vec!["H1".to_string(), "H4".to_string()]),
+            ("Middle change".to_string(), String::new(), vec!["H2".to_string()]),
+        ];
+        let created = apply_composed_hunk_commits(root, &hunks, &plan, false)
+            .expect("hunk-level compose should succeed");
+        assert_eq!(created, 3);
+        assert!(run(root, &["status", "--porcelain"]).unwrap().trim().is_empty());
+
+        let log = run(root, &["log", "--format=%s", "-n", "4"]).unwrap();
+        let subjects: Vec<&str> = log.lines().collect();
+        assert_eq!(subjects, vec!["Middle change", "Top change and notes", "Bottom change", "initial"]);
+
+        // Now test Recompose HEAD on a single commit with 2 hunks in the same file.
+        let mut v2 = base_lines.clone();
+        v2[0] = "header updated".into();
+        v2[29] = "footer updated".into();
+        std::fs::write(dir.path().join("app.txt"), v2.join("\n") + "\n").unwrap();
+        run(root, &["add", "app.txt"]).unwrap();
+        run(root, &["commit", "-m", "combined header and footer"]).unwrap();
+        let head = head_sha(root).unwrap();
+        let show_diff = run(root, &["show", "--format=", "--no-ext-diff", "--no-textconv", "--no-color", &head, "--"]).unwrap();
+        let re_hunks = extract_diff_hunks(&show_diff, &["app.txt".to_string()]);
+        assert_eq!(re_hunks.len(), 2);
+        let re_plan = vec![
+            ("Update header".to_string(), String::new(), vec!["H1".to_string()]),
+            ("Update footer".to_string(), String::new(), vec!["H2".to_string()]),
+        ];
+        let re_created = apply_composed_hunk_commits(root, &re_hunks, &re_plan, true)
+            .expect("hunk-level recompose of HEAD should succeed");
+        assert_eq!(re_created, 2);
+        assert!(run(root, &["status", "--porcelain"]).unwrap().trim().is_empty());
+        let log2 = run(root, &["log", "--format=%s", "-n", "3"]).unwrap();
+        let subjects2: Vec<&str> = log2.lines().collect();
+        assert_eq!(subjects2, vec!["Update footer", "Update header", "Middle change"]);
+    }

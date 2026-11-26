@@ -1184,6 +1184,7 @@ pub(crate) struct AiComposeState {
     pub(crate) title: String,
     pub(crate) subtitle: String,
     pub(crate) commits: Vec<ai::ComposedCommit>,
+    pub(crate) hunks: Vec<git::DiffHunkUnit>,
     pub(crate) can_apply: bool,
     pub(crate) recompose_head: bool,
     pub(crate) ungrouped_files: Vec<String>,
@@ -6710,38 +6711,49 @@ impl App {
                 }
             }
         }
+        let extracted_hunks = git::extract_diff_hunks(&diff, &files);
+        if extracted_hunks.is_empty() {
+            self.notice = "No uncommitted diff hunks to compose".into();
+            self.error = true;
+            return;
+        }
+        let hunk_summaries: Vec<(String, String, String)> = extracted_hunks
+            .iter()
+            .map(|h| (h.id.clone(), h.path.clone(), h.hunk_header.clone()))
+            .collect();
+        let annotated_diff = git::format_annotated_hunks_diff(&extracted_hunks);
         let cfg = self.session.preferences.ai.clone();
         let root = self.repo.root.clone();
         let branch = self.repo.branch.clone();
         let instructions =
             ai::combine_instructions(&cfg.global_instructions, &cfg.commit_instructions);
         let prompt = ai::build_compose_commits_prompt(
-            &files,
-            &diff,
+            &hunk_summaries,
+            &annotated_diff,
             &branch,
             &instructions,
             cfg.effective_max_prompt_chars(),
         );
-        let valid_files = files.clone();
         let compose_root = self.repo.root.clone();
         self.spawn_ai_with_status(
             "Composing commits with AI…",
             move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
             move |app, res, _| match res {
-                Ok(raw) => match ai::parse_composed_commits_response(&raw, &valid_files) {
+                Ok(raw) => match ai::parse_composed_commits_response(&raw, &hunk_summaries) {
                     Ok(plan) => {
                         let used: std::collections::HashSet<&str> = plan
                             .iter()
-                            .flat_map(|c| c.files.iter().map(String::as_str))
+                            .flat_map(|c| c.hunks.iter().map(String::as_str))
                             .collect();
-                        let ungrouped_files: Vec<String> = valid_files
+                        let ungrouped_files: Vec<String> = hunk_summaries
                             .iter()
-                            .filter(|p| !used.contains(p.as_str()))
-                            .cloned()
+                            .filter(|(id, _, _)| !used.contains(id.as_str()))
+                            .map(|(id, path, _)| format!("{id} ({path})"))
                             .collect();
                         let count = plan.len();
+                        let total_hunks = extracted_hunks.len();
                         app.finish_ai_generation(
-                            &format!("Proposed {count} commit(s) — review before applying"),
+                            &format!("Proposed {count} commit(s) from {total_hunks} hunk(s) — review before applying"),
                             None,
                         );
                         app.ai_compose = Some(AiComposeState {
@@ -6749,9 +6761,10 @@ impl App {
                             expected_head,
                             title: "Compose Commits with AI".into(),
                             subtitle: format!(
-                                "AI grouped your uncommitted changes into {count} logical commit(s). Review and apply below."
+                                "AI grouped {total_hunks} diff hunk(s) into {count} logical commit(s). Review and apply below."
                             ),
                             commits: plan,
+                            hunks: extracted_hunks,
                             can_apply: true,
                             recompose_head: false,
                             ungrouped_files,
@@ -6793,10 +6806,10 @@ impl App {
         let short: String = sha.chars().take(7).collect();
         let single_parent = commit.parents.len() == 1;
         let is_merge = commit.parents.len() > 1;
-        let is_head = index == 0;
+        let expected_head = git::head_sha(&self.repo.root);
+        let is_head = expected_head.as_deref() == Some(sha.as_str());
         let working_tree_clean = self.repo.files.is_empty();
         let can_apply = is_head && single_parent && working_tree_clean;
-        let expected_head = git::head_sha(&self.repo.root);
         let compose_root = self.repo.root.clone();
         let original_message = if commit.body.trim().is_empty() {
             commit.subject.clone()
@@ -6818,10 +6831,23 @@ impl App {
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
+                "--end-of-options",
                 &sha,
+                "--",
             ],
         )
         .unwrap_or_default();
+        let extracted_hunks = git::extract_diff_hunks(&diff, &files);
+        if extracted_hunks.is_empty() {
+            self.notice = "This commit has no diff hunks to recompose".into();
+            self.error = true;
+            return;
+        }
+        let hunk_summaries: Vec<(String, String, String)> = extracted_hunks
+            .iter()
+            .map(|h| (h.id.clone(), h.path.clone(), h.hunk_header.clone()))
+            .collect();
+        let annotated_diff = git::format_annotated_hunks_diff(&extracted_hunks);
         let cfg = self.session.preferences.ai.clone();
         let root = self.repo.root.clone();
         let instructions =
@@ -6829,39 +6855,39 @@ impl App {
         let prompt = ai::build_recompose_commit_prompt(
             &short,
             &original_message,
-            &files,
-            &diff,
+            &hunk_summaries,
+            &annotated_diff,
             &instructions,
             cfg.effective_max_prompt_chars(),
         );
-        let valid_files = files.clone();
         self.spawn_ai_with_status(
             &format!("Recomposing commit {short}…"),
             move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
             move |app, res, _| match res {
-                Ok(raw) => match ai::parse_composed_commits_response(&raw, &valid_files) {
+                Ok(raw) => match ai::parse_composed_commits_response(&raw, &hunk_summaries) {
                     Ok(plan) => {
                         let used: std::collections::HashSet<&str> = plan
                             .iter()
-                            .flat_map(|c| c.files.iter().map(String::as_str))
+                            .flat_map(|c| c.hunks.iter().map(String::as_str))
                             .collect();
-                        let ungrouped_files: Vec<String> = valid_files
+                        let ungrouped_files: Vec<String> = hunk_summaries
                             .iter()
-                            .filter(|p| !used.contains(p.as_str()))
-                            .cloned()
+                            .filter(|(id, _, _)| !used.contains(id.as_str()))
+                            .map(|(id, path, _)| format!("{id} ({path})"))
                             .collect();
                         let count = plan.len();
+                        let total_hunks = extracted_hunks.len();
                         let subtitle = if can_apply {
                             format!(
-                                "AI proposed splitting HEAD ({short}) into {count} commit(s). Applying resets HEAD~1 and creates these commits."
+                                "AI proposed splitting HEAD ({short}, {total_hunks} hunks) into {count} commit(s). Applying resets HEAD~1 and commits each hunk group."
                             )
                         } else if !is_head {
                             format!(
-                                "AI proposed splitting commit {short} into {count} commit(s). Automatic apply is only available for HEAD."
+                                "AI proposed splitting commit {short} ({total_hunks} hunks) into {count} commit(s). Automatic apply is only available for HEAD."
                             )
                         } else if !working_tree_clean {
                             format!(
-                                "AI proposed splitting HEAD ({short}) into {count} commit(s). Commit or stash working-tree changes to apply automatically."
+                                "AI proposed splitting HEAD ({short}, {total_hunks} hunks) into {count} commit(s). Commit or stash working-tree changes to apply automatically."
                             )
                         } else if is_merge {
                             format!(
@@ -6882,6 +6908,7 @@ impl App {
                             title: format!("Recompose Commit · {short}"),
                             subtitle,
                             commits: plan,
+                            hunks: extracted_hunks,
                             can_apply,
                             recompose_head: can_apply,
                             ungrouped_files,
@@ -6928,9 +6955,14 @@ impl App {
         let groups: Vec<(String, String, Vec<String>)> = state
             .commits
             .into_iter()
-            .map(|c| (c.summary, c.body, c.files))
+            .map(|c| (c.summary, c.body, c.hunks))
             .collect();
-        match git::apply_composed_commits(&self.repo.root, &groups, state.recompose_head) {
+        match git::apply_composed_hunk_commits(
+            &self.repo.root,
+            &state.hunks,
+            &groups,
+            state.recompose_head,
+        ) {
             Ok(n) => {
                 self.notice = if state.recompose_head {
                     format!("Recomposed HEAD into {n} commit(s)")

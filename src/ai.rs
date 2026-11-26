@@ -890,54 +890,65 @@ pub fn build_explain_stash_prompt(
 pub struct ComposedCommit {
     pub summary: String,
     pub body: String,
+    pub hunks: Vec<String>,
     pub files: Vec<String>,
 }
 
 pub fn build_compose_commits_prompt(
-    files: &[String],
-    diff: &str,
+    hunks: &[(String, String, String)],
+    annotated_diff: &str,
     branch: &str,
     instructions: &str,
     max_diff_bytes: usize,
 ) -> String {
-    let diff = truncate_diff(diff, max_diff_bytes);
-    let file_list = files.join("\n");
+    let diff = truncate_diff(annotated_diff, max_diff_bytes);
+    let hunk_list = hunks
+        .iter()
+        .map(|(id, path, header)| format!("- {id}: {path} {header}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     format!(
-        "You are a Git assistant helping split uncommitted changes on branch `{branch}` into clean, logical, atomic commits.\n\
-         Group the changed files into 1 or more commits. Every file you include MUST match an exact path from the Changed Files list below, and each file may appear in at most one commit.\n\
+        "You are a Git assistant helping split uncommitted changes on branch `{branch}` into clean, logical, atomic commits at the HUNK level.\n\
+         Group the diff hunks below into 1 or more commits. You SHOULD split unrelated hunks from the SAME file into separate commits whenever they belong to different logical changes.\n\
+         Every hunk ID you include MUST match an exact ID from the Hunks list below (e.g. \"H1\", \"H2\"), and each hunk ID may appear in at most one commit.\n\
          Return ONLY valid JSON with this exact shape (no extra text):\n\
-         {{\"commits\":[{{\"summary\":\"Short imperative subject\",\"body\":\"Optional details\",\"files\":[\"path/to/file\"]}}]}}\n\n\
+         {{\"commits\":[{{\"summary\":\"Short imperative subject\",\"body\":\"Optional details\",\"hunks\":[\"H1\",\"H3\"]}}]}}\n\n\
          Commit message instructions: {instructions}\n\n\
-         Changed Files:\n{file_list}\n\n\
-         Diff:\n{diff}"
+         Hunks:\n{hunk_list}\n\n\
+         Annotated Diff:\n{diff}"
     )
 }
 
 pub fn build_recompose_commit_prompt(
     sha: &str,
     original_message: &str,
-    files: &[String],
-    diff: &str,
+    hunks: &[(String, String, String)],
+    annotated_diff: &str,
     instructions: &str,
     max_diff_bytes: usize,
 ) -> String {
-    let diff = truncate_diff(diff, max_diff_bytes);
-    let file_list = files.join("\n");
+    let diff = truncate_diff(annotated_diff, max_diff_bytes);
+    let hunk_list = hunks
+        .iter()
+        .map(|(id, path, header)| format!("- {id}: {path} {header}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     format!(
-        "You are a Git assistant helping recompose commit `{sha}` into cleaner, logical, atomic commits.\n\
-         Split or reorganize the changed files into 1 or more commits with clear messages. Every file you include MUST match an exact path from the Changed Files list below, and each file may appear in at most one commit.\n\
+        "You are a Git assistant helping recompose commit `{sha}` into cleaner, logical, atomic commits at the HUNK level.\n\
+         Split or reorganize the diff hunks below into 1 or more commits with clear messages. You SHOULD split unrelated hunks from the SAME file into separate commits whenever they belong to different logical changes.\n\
+         Every hunk ID you include MUST match an exact ID from the Hunks list below (e.g. \"H1\", \"H2\"), and each hunk ID may appear in at most one commit.\n\
          Return ONLY valid JSON with this exact shape (no extra text):\n\
-         {{\"commits\":[{{\"summary\":\"Short imperative subject\",\"body\":\"Optional details\",\"files\":[\"path/to/file\"]}}]}}\n\n\
+         {{\"commits\":[{{\"summary\":\"Short imperative subject\",\"body\":\"Optional details\",\"hunks\":[\"H1\",\"H3\"]}}]}}\n\n\
          Commit message instructions: {instructions}\n\n\
          Original commit message:\n{original_message}\n\n\
-         Changed Files:\n{file_list}\n\n\
-         Diff:\n{diff}"
+         Hunks:\n{hunk_list}\n\n\
+         Annotated Diff:\n{diff}"
     )
 }
 
 pub fn parse_composed_commits_response(
     raw: &str,
-    valid_files: &[String],
+    valid_hunks: &[(String, String, String)],
 ) -> Result<Vec<ComposedCommit>, String> {
     let trimmed = raw.trim();
     let json_slice = if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
@@ -956,8 +967,14 @@ pub fn parse_composed_commits_response(
         .and_then(|v| v.as_array())
         .or_else(|| parsed.as_array())
         .ok_or_else(|| "AI response is missing a 'commits' array.".to_string())?;
-    let valid_set: std::collections::HashSet<&str> =
-        valid_files.iter().map(String::as_str).collect();
+    let mut id_lookup: std::collections::HashMap<String, (&str, &str, &str)> =
+        std::collections::HashMap::new();
+    for (id, path, header) in valid_hunks {
+        id_lookup.insert(
+            id.to_ascii_uppercase(),
+            (id.as_str(), path.as_str(), header.as_str()),
+        );
+    }
     let mut used = std::collections::HashSet::new();
     let mut out = Vec::new();
     for item in arr {
@@ -976,28 +993,48 @@ pub fn parse_composed_commits_response(
             .unwrap_or("")
             .trim()
             .to_string();
-        let files: Vec<String> = item
-            .get("files")
-            .and_then(|v| v.as_array())
-            .map(|list| {
-                list.iter()
-                    .filter_map(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|p| valid_set.contains(*p) && used.insert((*p).to_string()))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !summary.is_empty() && !files.is_empty() {
+        let mut hunks: Vec<String> = Vec::new();
+        let mut display_labels: Vec<String> = Vec::new();
+        if let Some(list) = item.get("hunks").and_then(|v| v.as_array()) {
+            for v in list {
+                if let Some(raw_id) = v.as_str().map(str::trim) {
+                    if let Some(&(canon_id, path, header)) =
+                        id_lookup.get(&raw_id.to_ascii_uppercase())
+                    {
+                        if used.insert(canon_id.to_string()) {
+                            hunks.push(canon_id.to_string());
+                            display_labels.push(format!("{canon_id} · {path} {header}"));
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback if a smaller model returns `"files": [...]` instead of `"hunks": [...]`.
+        if hunks.is_empty() {
+            if let Some(list) = item.get("files").and_then(|v| v.as_array()) {
+                for v in list {
+                    if let Some(fp) = v.as_str().map(str::trim) {
+                        for (id, path, header) in valid_hunks {
+                            if path == fp && used.insert(id.clone()) {
+                                hunks.push(id.clone());
+                                display_labels.push(format!("{id} · {path} {header}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !summary.is_empty() && !hunks.is_empty() {
             out.push(ComposedCommit {
                 summary,
                 body,
-                files,
+                hunks,
+                files: display_labels,
             });
         }
     }
     if out.is_empty() {
-        return Err("AI returned no valid commit groups matching the changed files.".into());
+        return Err("AI returned no valid commit groups matching the changed hunks.".into());
     }
     Ok(out)
 }
@@ -2350,30 +2387,40 @@ mod tests {
         assert!(stash_p.contains("WIP auth"));
         assert!(stash_p.contains("+let a = 1;"));
 
-        let files = vec!["src/a.rs".to_string(), "src/b.rs".to_string(), "README.md".to_string()];
-        let compose_p = build_compose_commits_prompt(&files, "+diff", "main", "Imperative", 1000);
-        assert!(compose_p.contains("src/a.rs"));
+        let hunks = vec![
+            ("H1".to_string(), "src/a.rs".to_string(), "@@ -1,3 +1,5 @@ fn one()".to_string()),
+            ("H2".to_string(), "src/a.rs".to_string(), "@@ -40,2 +42,4 @@ fn two()".to_string()),
+            ("H3".to_string(), "README.md".to_string(), "@@ -1,1 +1,2 @@".to_string()),
+        ];
+        let compose_p = build_compose_commits_prompt(&hunks, "[H1] +diff", "main", "Imperative", 1000);
+        assert!(compose_p.contains("H1: src/a.rs"));
+        assert!(compose_p.contains("H2: src/a.rs"));
         assert!(compose_p.contains("main"));
 
         let recompose_p =
-            build_recompose_commit_prompt("abc1234", "Big commit", &files, "+diff", "None", 1000);
+            build_recompose_commit_prompt("abc1234", "Big commit", &hunks, "[H1] +diff", "None", 1000);
         assert!(recompose_p.contains("abc1234"));
         assert!(recompose_p.contains("Big commit"));
 
-        // Parses fenced JSON, filters unknown files, and deduplicates across commits
+        // Parses fenced JSON with hunk IDs (splitting same file across commits), filters unknown IDs, deduplicates
         let raw = "```json\n{\"commits\":[\
-            {\"summary\":\"Update core logic\",\"body\":\"Details\",\"files\":[\"src/a.rs\",\"unknown.txt\"]},\
-            {\"summary\":\"Update docs\",\"body\":\"\",\"files\":[\"src/a.rs\",\"README.md\"]}\
+            {\"summary\":\"Update fn one\",\"body\":\"Details\",\"hunks\":[\"H1\",\"H99\"]},\
+            {\"summary\":\"Update fn two & docs\",\"body\":\"\",\"hunks\":[\"H1\",\"h2\",\"H3\"]}\
         ]}\n```";
-        let plan = parse_composed_commits_response(raw, &files).unwrap();
+        let plan = parse_composed_commits_response(raw, &hunks).unwrap();
         assert_eq!(plan.len(), 2);
-        assert_eq!(plan[0].summary, "Update core logic");
-        assert_eq!(plan[0].files, vec!["src/a.rs"]);
-        assert_eq!(plan[1].summary, "Update docs");
-        assert_eq!(plan[1].files, vec!["README.md"]);
+        assert_eq!(plan[0].summary, "Update fn one");
+        assert_eq!(plan[0].hunks, vec!["H1"]);
+        assert_eq!(plan[1].summary, "Update fn two & docs");
+        assert_eq!(plan[1].hunks, vec!["H2", "H3"]);
 
-        assert!(parse_composed_commits_response("not json", &files).is_err());
-        assert!(parse_composed_commits_response(r#"{"commits":[]}"#, &files).is_err());
+        // Fallback: if a model returns `"files"` instead of `"hunks"`, expand to unused hunks of that file
+        let fallback_raw = r#"{"commits":[{"summary":"All of a.rs","body":"","files":["src/a.rs"]}]}"#;
+        let fb_plan = parse_composed_commits_response(fallback_raw, &hunks).unwrap();
+        assert_eq!(fb_plan[0].hunks, vec!["H1", "H2"]);
+
+        assert!(parse_composed_commits_response("not json", &hunks).is_err());
+        assert!(parse_composed_commits_response(r#"{"commits":[]}"#, &hunks).is_err());
     }
 
     #[test]
