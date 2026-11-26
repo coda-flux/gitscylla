@@ -2091,10 +2091,14 @@ impl App {
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         let count = state.commits.len();
-        let apply_label = if state.recompose_head {
-            format!("Apply Recomposition ({count} commits)")
+        let busy = self.task.is_some();
+        let plural = if count == 1 { "Commit" } else { "Commits" };
+        let apply_label = if busy {
+            "Syncing…".to_string()
+        } else if state.recompose_head {
+            format!("Apply Recomposition ({count} {})", plural.to_lowercase())
         } else {
-            format!("Apply {count} Commit(s)")
+            format!("Apply {count} {plural}")
         };
         gpui::div()
             .id("ai-compose-backdrop")
@@ -2226,11 +2230,11 @@ impl App {
                                                     .px_2p5()
                                                     .h(px(22.))
                                                     .rounded_sm()
-                                                    .bg(rgb(0x245238))
+                                                    .bg(rgb(if busy { 0x26313d } else { 0x245238 }))
                                                     .border_1()
-                                                    .border_color(rgb(GREEN))
+                                                    .border_color(rgb(if busy { BORDER } else { GREEN }))
                                                     .text_size(crate::tpx(11.))
-                                                    .text_color(rgb(0xffffff)),
+                                                    .text_color(rgb(if busy { MUTED } else { 0xffffff })),
                                                 )
                                             }),
                                     )
@@ -2288,10 +2292,10 @@ impl App {
                                     .px_3()
                                     .h(px(28.))
                                     .rounded_sm()
-                                    .bg(rgb(0x245238))
+                                    .bg(rgb(if busy { 0x26313d } else { 0x245238 }))
                                     .border_1()
-                                    .border_color(rgb(GREEN))
-                                    .text_color(rgb(0xffffff)),
+                                    .border_color(rgb(if busy { BORDER } else { GREEN }))
+                                    .text_color(rgb(if busy { MUTED } else { 0xffffff })),
                                 )
                             }),
                     ),
