@@ -909,8 +909,9 @@ pub fn build_compose_commits_prompt(
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "You are a Git assistant helping split staged changes on branch `{branch}` into clean, logical, atomic commits at the HUNK level.\n\
-         Group the diff hunks below into 1 or more commits. You SHOULD split unrelated hunks from the SAME file into separate commits whenever they belong to different logical changes.\n\
+        "You are a Git assistant helping organize staged changes on branch `{branch}` into clean, cohesive commits using diff hunk IDs.\n\
+         Group all hunks that belong to the same complete feature, bug fix, or cohesive change (including its implementation, UI wiring, and tests across files) into a SINGLE commit rather than splitting into tiny micro-commits.\n\
+         Avoid over-decomposing: prefer fewer, self-contained commits that each represent a complete logical change (use a single commit if all staged changes belong to one feature or fix). Split hunks—including hunks from the same file—only when they belong to genuinely separate, independent features or fixes.\n\
          Every hunk ID you include MUST match an exact ID from the Hunks list below (e.g. \"H1\", \"H2\"), and each hunk ID may appear in at most one commit.\n\
          Return ONLY valid JSON with this exact shape (no extra text):\n\
          {{\"commits\":[{{\"summary\":\"Short imperative subject\",\"body\":\"Optional details\",\"hunks\":[\"H1\",\"H3\"]}}]}}\n\n\
@@ -935,8 +936,9 @@ pub fn build_recompose_commit_prompt(
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "You are a Git assistant helping recompose commit `{sha}` into cleaner, logical, atomic commits at the HUNK level.\n\
-         Split or reorganize the diff hunks below into 1 or more commits with clear messages. You SHOULD split unrelated hunks from the SAME file into separate commits whenever they belong to different logical changes.\n\
+        "You are a Git assistant helping recompose commit `{sha}` into clean, cohesive commits using diff hunk IDs.\n\
+         Group all hunks that belong to the same complete feature, bug fix, or cohesive change (including its implementation, UI wiring, and tests across files) into a SINGLE commit rather than splitting into tiny micro-commits.\n\
+         Avoid over-decomposing: prefer fewer, self-contained commits that each represent a complete logical change. Split hunks—including hunks from the same file—only when they belong to genuinely separate, independent features or fixes.\n\
          Every hunk ID you include MUST match an exact ID from the Hunks list below (e.g. \"H1\", \"H2\"), and each hunk ID may appear in at most one commit.\n\
          Return ONLY valid JSON with this exact shape (no extra text):\n\
          {{\"commits\":[{{\"summary\":\"Short imperative subject\",\"body\":\"Optional details\",\"hunks\":[\"H1\",\"H3\"]}}]}}\n\n\
@@ -2444,11 +2446,13 @@ mod tests {
         assert!(compose_p.contains("H1: src/a.rs"));
         assert!(compose_p.contains("H2: src/a.rs"));
         assert!(compose_p.contains("main"));
+        assert!(compose_p.contains("complete feature"));
 
         let recompose_p =
             build_recompose_commit_prompt("abc1234", "Big commit", &hunks, "[H1] +diff", "None", 1000);
         assert!(recompose_p.contains("abc1234"));
         assert!(recompose_p.contains("Big commit"));
+        assert!(recompose_p.contains("complete feature"));
 
         // Parses fenced JSON with hunk IDs (splitting same file across commits), filters unknown IDs, deduplicates
         let raw = "```json\n{\"commits\":[\
