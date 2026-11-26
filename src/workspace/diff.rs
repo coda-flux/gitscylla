@@ -1947,6 +1947,21 @@ impl App {
                     app.file.clear();
                     app.file_editor = None;
                     app.blame_lines = None;
+                    app.file_view = false;
+                    app.binary_file = None;
+                    app.comparison_data = None;
+                    app.whitespace_diff = None;
+                    if matches!(
+                        app.editing,
+                        Some(
+                            Field::FileEditor
+                                | Field::EditorFind
+                                | Field::EditorReplace
+                                | Field::DiffSearch
+                        )
+                    ) {
+                        app.editing = None;
+                    }
                 }
             }));
 

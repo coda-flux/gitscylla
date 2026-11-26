@@ -1061,6 +1061,21 @@ impl App {
                         self.file_editor = None;
                         self.file_history_state = None;
                         self.blame_lines = None;
+                        self.file_view = false;
+                        self.binary_file = None;
+                        self.comparison_data = None;
+                        self.whitespace_diff = None;
+                        if matches!(
+                            self.editing,
+                            Some(
+                                Field::FileEditor
+                                    | Field::EditorFind
+                                    | Field::EditorReplace
+                                    | Field::DiffSearch
+                            )
+                        ) {
+                            self.editing = None;
+                        }
                     } else if self.tab != "Launchpad" && self.real() {
                         let current = self.repo.root.clone();
                         self.close_repo_tab(&current);
