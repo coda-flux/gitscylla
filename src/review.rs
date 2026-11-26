@@ -564,27 +564,30 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
         // Image: ![alt](url)
         if i + 1 < len && bytes[i] == b'!' && bytes[i + 1] == b'[' {
             if let Some(close_bracket) = input[i + 2..].find("](") {
-                let after_open = i + 2 + close_bracket + 2;
-                if let Some(close_paren) = input[after_open..].find(')') {
-                    let alt_text = input[i + 2..i + 2 + close_bracket].trim();
-                    let display = if alt_text.is_empty() {
-                        "[Image]".to_string()
-                    } else {
-                        format!("[Image: {alt_text}]")
-                    };
-                    let start = plain.len();
-                    plain.push_str(&display);
-                    let end = plain.len();
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
-                            color: Some(rgb(MUTED).into()),
-                            font_style: Some(FontStyle::Italic),
-                            ..Default::default()
-                        },
-                    ));
-                    i = after_open + close_paren + 1;
-                    continue;
+                let raw_alt = &input[i + 2..i + 2 + close_bracket];
+                if !raw_alt.contains(']') && !raw_alt.contains('\n') {
+                    let after_open = i + 2 + close_bracket + 2;
+                    if let Some(close_paren) = input[after_open..].find(')') {
+                        let alt_text = raw_alt.trim();
+                        let display = if alt_text.is_empty() {
+                            "[Image]".to_string()
+                        } else {
+                            format!("[Image: {alt_text}]")
+                        };
+                        let start = plain.len();
+                        plain.push_str(&display);
+                        let end = plain.len();
+                        highlights.push((
+                            start..end,
+                            HighlightStyle {
+                                color: Some(rgb(MUTED).into()),
+                                font_style: Some(FontStyle::Italic),
+                                ..Default::default()
+                            },
+                        ));
+                        i = after_open + close_paren + 1;
+                        continue;
+                    }
                 }
             }
         }
@@ -592,28 +595,30 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
         // Link: [label](url)
         if bytes[i] == b'[' {
             if let Some(close_bracket) = input[i + 1..].find("](") {
-                let after_open = i + 1 + close_bracket + 2;
-                if let Some(close_paren) = input[after_open..].find(')') {
-                    let label_text = &input[i + 1..i + 1 + close_bracket];
-                    let start = plain.len();
-                    plain.push_str(label_text);
-                    let end = plain.len();
-                    if start < end {
-                        highlights.push((
-                            start..end,
-                            HighlightStyle {
-                                color: Some(rgb(0x6cb6ff).into()),
-                                underline: Some(UnderlineStyle {
-                                    thickness: px(1.),
+                let label_text = &input[i + 1..i + 1 + close_bracket];
+                if !label_text.contains(']') && !label_text.contains('\n') {
+                    let after_open = i + 1 + close_bracket + 2;
+                    if let Some(close_paren) = input[after_open..].find(')') {
+                        let start = plain.len();
+                        plain.push_str(label_text);
+                        let end = plain.len();
+                        if start < end {
+                            highlights.push((
+                                start..end,
+                                HighlightStyle {
                                     color: Some(rgb(0x6cb6ff).into()),
-                                    wavy: false,
-                                }),
-                                ..Default::default()
-                            },
-                        ));
+                                    underline: Some(UnderlineStyle {
+                                        thickness: px(1.),
+                                        color: Some(rgb(0x6cb6ff).into()),
+                                        wavy: false,
+                                    }),
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                        i = after_open + close_paren + 1;
+                        continue;
                     }
-                    i = after_open + close_paren + 1;
-                    continue;
                 }
             }
         }
