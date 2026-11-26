@@ -1141,18 +1141,33 @@ pub fn parse_jobs_json(body: &str) -> Result<Vec<GitLabJob>, String> {
         .map_err(|e| format!("Unexpected GitLab jobs response: {e}"))
 }
 
-/// Fetch recent CI/CD pipelines via read-only `GET /api/v4/projects/:id/pipelines`.
+/// Load one page of recent history, or all changes since the cached update time.
 pub fn fetch_pipelines(
     server_url: &str,
     token: &str,
     project_id: u64,
+    updated_after: Option<&str>,
 ) -> Result<Vec<GitLabPipeline>, String> {
     let base = normalize_server_url(server_url)?;
-    let url = format!(
+    let mut url = format!(
         "{base}/api/v4/projects/{project_id}/pipelines?per_page=100&order_by=updated_at&sort=desc"
     );
-    let body = gitlab_get_json(&url, token)?;
-    parse_pipelines_json(&body)
+    if let Some(updated_after) = updated_after {
+        url.push_str("&updated_after=");
+        url.push_str(&percent_encode_project_path(updated_after));
+    }
+
+    let mut pipelines = Vec::new();
+    let mut page = 1;
+    loop {
+        let batch = parse_pipelines_json(&gitlab_get_json(&format!("{url}&page={page}"), token)?)?;
+        let last_page = batch.len() < 100;
+        pipelines.extend(batch);
+        if updated_after.is_none() || last_page {
+            return Ok(pipelines);
+        }
+        page += 1;
+    }
 }
 
 /// Fetch jobs for a pipeline via read-only `GET /api/v4/projects/:id/pipelines/:pipeline_id/jobs`.

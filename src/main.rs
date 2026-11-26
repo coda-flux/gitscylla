@@ -3651,12 +3651,18 @@ impl App {
                     if root == self.repo.root {
                         match res {
                             Ok(pipelines) => {
-                                let mut by_sha: HashMap<String, Vec<gitlab::GitLabPipeline>> =
-                                    HashMap::new();
-                                for p in pipelines {
-                                    if !p.sha.is_empty() {
-                                        by_sha.entry(p.sha.clone()).or_default().push(p);
+                                let by_sha = &mut self.gitlab_pipelines_by_sha;
+                                for pipeline in pipelines {
+                                    if pipeline.sha.is_empty() {
+                                        continue;
                                     }
+                                    let entries = by_sha.entry(pipeline.sha.clone()).or_default();
+                                    if let Some(existing) = entries.iter_mut().find(|p| p.id == pipeline.id) {
+                                        *existing = pipeline;
+                                    } else {
+                                        entries.push(pipeline);
+                                    }
+                                    entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                                 }
                                 if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
                                     if let Some(updated) = by_sha
@@ -3671,7 +3677,6 @@ impl App {
                                         viewer.pipeline = updated.clone();
                                     }
                                 }
-                                self.gitlab_pipelines_by_sha = by_sha;
                             }
                             Err(err) => {
                                 if let Some(p) = self.gitlab_refresh_progress.as_mut() {
@@ -6178,6 +6183,9 @@ impl App {
     }
 
     pub(crate) fn fetch_gitlab_pipelines(&mut self) {
+        if self.gitlab_pipelines_bg_rx.is_some() {
+            return;
+        }
         self.gitlab_last_pipeline_poll = std::time::Instant::now();
         let project_id = match &self.gitlab_repo_state {
             gitlab::GitLabRepoState::Connected { project, .. } => project.id,
@@ -6191,11 +6199,19 @@ impl App {
         let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
             return;
         };
+        let updated_after = self
+            .gitlab_pipelines_by_sha
+            .values()
+            .flatten()
+            .map(|pipeline| pipeline.updated_at.as_str())
+            .filter(|timestamp| !timestamp.is_empty())
+            .max()
+            .map(str::to_owned);
         let root = self.repo.root.clone();
         let (tx, rx) = mpsc::channel();
         self.gitlab_pipelines_bg_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_pipelines(&server_url, &token, project_id);
+            let res = gitlab::fetch_pipelines(&server_url, &token, project_id, updated_after.as_deref());
             let _ = tx.send((root, res));
         });
     }
