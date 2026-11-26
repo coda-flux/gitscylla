@@ -2220,12 +2220,21 @@ impl App {
                             .selected
                             .and_then(|i| self.repo.commits.get(i))
                             .map(|c| c.id.clone());
+                        let prev_compare_sha = self
+                            .compare_commit
+                            .and_then(|i| self.repo.commits.get(i))
+                            .map(|c| c.id.clone());
                         self.repo = repo;
                         self.graph_cache = None;
-                        if let Some(sha) = prev_selected_sha {
-                            self.selected = self.repo.commits.iter().position(|c| c.id == sha);
+                        if let Some(sha) = prev_selected_sha.as_ref() {
+                            self.selected = self.repo.commits.iter().position(|c| &c.id == sha);
                         }
-                        if !self.file.is_empty()
+                        if let Some(sha) = prev_compare_sha.as_ref() {
+                            self.compare_commit = self.repo.commits.iter().position(|c| &c.id == sha);
+                        }
+                        if prev_selected_sha.is_some() && self.selected.is_none() {
+                            self.working_tree();
+                        } else if !self.file.is_empty()
                             && self.selected.is_none()
                             && self.selected_stash.is_none()
                         {
