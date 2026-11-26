@@ -64,6 +64,7 @@ impl App {
                 "Create branch from tag",
                 "Compare against current branch",
                 "Copy tag name",
+                "Copy link to tag on remote",
                 "Push tag",
                 "Delete tag",
                 "Delete tag from remote",
@@ -73,6 +74,7 @@ impl App {
                 "Apply stash",
                 "Pop stash",
                 "Create branch from stash",
+                "Edit stash message",
                 "Drop stash",
             ],
             "Worktree actions" => vec!["Open worktree", "Remove worktree"],
@@ -326,6 +328,26 @@ impl App {
                             app.notice = format!("Copied tag name: {val}");
                             app.error = false;
                         }
+                        "Copy link to tag on remote" => {
+                            if app.remote_names().is_empty() {
+                                app.notice = "Add a remote before copying a tag link.".into();
+                                app.error = true;
+                                return;
+                            }
+                            let remote = app.primary_remote();
+                            let raw = git::remote_url(&app.repo.root, &remote);
+                            match git::tag_remote_url(&raw, &val) {
+                                Some(link) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(link));
+                                    app.notice = format!("Copied tag link for {val}");
+                                    app.error = false;
+                                }
+                                None => {
+                                    app.notice = format!("Could not build web link for remote {remote}");
+                                    app.error = true;
+                                }
+                            }
+                        }
                         "Push tag" => {
                             if app.remote_names().is_empty() {
                                 app.notice = "Add a remote before pushing tags.".into();
@@ -354,6 +376,20 @@ impl App {
                         "Pop stash" => app.action("Pop stash", &["stash", "pop", &val]),
                         "Create branch from stash" => {
                             app.dialog("Create branch from stash", "");
+                            if let Some(d) = &mut app.dialog {
+                                d.extra = val.clone();
+                            }
+                        }
+                        "Edit stash message" => {
+                            let current = app
+                                .repo
+                                .stashes
+                                .iter()
+                                .find(|s| s.starts_with(&val))
+                                .and_then(|s| s.split_once(": "))
+                                .map(|(_, msg)| msg.trim().to_string())
+                                .unwrap_or_default();
+                            app.dialog("Edit stash message", &current);
                             if let Some(d) = &mut app.dialog {
                                 d.extra = val.clone();
                             }

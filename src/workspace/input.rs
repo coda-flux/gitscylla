@@ -8,7 +8,18 @@ impl App {
         value: &str,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        self.input_field(field, placeholder, value, false, false, cx)
+        self.input_field_with_id(ElementId::from(placeholder), field, placeholder, value, false, false, cx)
+    }
+
+    pub(crate) fn input_with_id(
+        &self,
+        id: impl Into<ElementId>,
+        field: Field,
+        placeholder: &'static str,
+        value: &str,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.input_field_with_id(id.into(), field, placeholder, value, false, false, cx)
     }
 
     pub(super) fn dialog_input(
@@ -19,7 +30,7 @@ impl App {
         masked: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        self.input_field(field, placeholder, value, masked, true, cx)
+        self.input_field_with_id(ElementId::from(placeholder), field, placeholder, value, masked, true, cx)
     }
 
 
@@ -76,6 +87,11 @@ impl App {
             }
             Field::GitLabServerUrl => Some(self.session.preferences.gitlab.server_url.as_str()),
             Field::GitLabToken => Some(self.gitlab_token_input.as_str()),
+            Field::RebaseReword(idx) => self
+                .interactive_rebase
+                .as_ref()
+                .and_then(|st| st.steps.get(idx))
+                .map(|s| s.new_message.as_str()),
         }
     }
 
@@ -516,8 +532,13 @@ impl App {
         let click_layout = text_layout.clone();
         let click_reveal = reveal_flag.clone();
 
+        let surface_id: usize = match field {
+            Field::Merge => 0,
+            Field::FileEditor => 1,
+            _ => 2,
+        };
         div()
-            .id(("code-editor-surface", field as usize))
+            .id(("code-editor-surface", surface_id))
             .relative()
             .min_w_full()
             .min_h_full()
@@ -684,9 +705,30 @@ impl App {
         spacious: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        self.input_field_with_id(
+            ElementId::from(placeholder),
+            field,
+            placeholder,
+            raw_value,
+            masked,
+            spacious,
+            cx,
+        )
+    }
+
+    pub(crate) fn input_field_with_id(
+        &self,
+        id: ElementId,
+        field: Field,
+        placeholder: &'static str,
+        raw_value: &str,
+        masked: bool,
+        spacious: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let active = self.editing == Some(field);
         let base = div()
-            .id(placeholder)
+            .id(id)
             .flex()
             .items_center()
             .cursor(CursorStyle::IBeam)
@@ -1556,6 +1598,11 @@ impl App {
                 }
                 Field::GitLabServerUrl => Some(&mut self.session.preferences.gitlab.server_url),
                 Field::GitLabToken => Some(&mut self.gitlab_token_input),
+                Field::RebaseReword(idx) => self
+                    .interactive_rebase
+                    .as_mut()
+                    .and_then(|st| st.steps.get_mut(idx))
+                    .map(|s| &mut s.new_message),
             };
             if let Some(value) = value {
                 let cursor = value.floor_char_boundary(self.cursor.min(value.len()));

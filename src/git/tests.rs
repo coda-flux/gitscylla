@@ -867,7 +867,7 @@
         assert_eq!(commits[2].1, "fixup-first");
 
         // Reject malformed rebase instructions
-        assert!(run_interactive_rebase(root, &base_sha, &["exec rm -rf /".into()]).is_err());
+        assert!(run_interactive_rebase(root, &base_sha, &["exec rm -rf /".into()], &[]).is_err());
 
         // Pick first, drop second, fixup third into first
         let plan = vec![
@@ -875,7 +875,7 @@
             format!("drop {}", commits[1].0),
             format!("fixup {}", commits[2].0),
         ];
-        run_interactive_rebase(root, &base_sha, &plan).unwrap();
+        run_interactive_rebase(root, &base_sha, &plan, &[]).unwrap();
 
         let after = rebase_commits(root, &base_sha).unwrap();
         assert_eq!(after.len(), 1);
@@ -1799,4 +1799,86 @@ index 1111111..2222222 160000
             "unstaged note edit\n"
         );
         assert!(run(root, &["status", "--porcelain"]).unwrap().contains("?? extra.txt"));
+    }
+
+    #[test]
+    fn tag_remote_url_supports_github_gitlab_and_bitbucket() {
+        assert_eq!(
+            tag_remote_url("git@github.com:org/repo.git", "v1.2.3").as_deref(),
+            Some("https://github.com/org/repo/releases/tag/v1.2.3")
+        );
+        assert_eq!(
+            tag_remote_url("https://gitlab.example.com/team/app.git", "refs/tags/v2.0").as_deref(),
+            Some("https://gitlab.example.com/team/app/-/tags/v2.0")
+        );
+        assert_eq!(
+            tag_remote_url("https://bitbucket.org/team/repo.git", "v3.1").as_deref(),
+            Some("https://bitbucket.org/team/repo/src/v3.1")
+        );
+    }
+
+    #[test]
+    fn amend_stash_message_preserves_stack_and_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init"]).unwrap();
+        run(root, &["config", "user.name", "Test User"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "base\n").unwrap();
+        run(root, &["add", "a.txt"]).unwrap();
+        run(root, &["commit", "-m", "initial"]).unwrap();
+
+        // Older stash (becomes stash@{1}) with an untracked file.
+        std::fs::write(dir.path().join("a.txt"), "older\n").unwrap();
+        std::fs::write(dir.path().join("untracked.txt"), "hello\n").unwrap();
+        run(root, &["stash", "push", "--include-untracked", "-m", "older stash"]).unwrap();
+
+        // Newer stash (becomes stash@{0}).
+        std::fs::write(dir.path().join("a.txt"), "newer\n").unwrap();
+        run(root, &["stash", "push", "-m", "newer stash"]).unwrap();
+
+        // Amend stash@{1} message.
+        amend_stash_message(root, "stash@{1}", "renamed older stash").unwrap();
+        let list = run(root, &["stash", "list", "--format=%gs"]).unwrap();
+        let msgs: Vec<&str> = list.lines().collect();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[0].contains("newer stash"));
+        assert!(msgs[1].contains("renamed older stash"));
+
+        // Applying stash@{1} still restores the untracked file!
+        run(root, &["stash", "apply", "stash@{1}"]).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("untracked.txt")).unwrap(), "hello\n");
+    }
+
+    #[test]
+    fn interactive_rebase_reword_updates_commit_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init"]).unwrap();
+        run(root, &["config", "user.name", "Test User"]).unwrap();
+        run(root, &["config", "user.email", "test@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        run(root, &["add", "a.txt"]).unwrap();
+        run(root, &["commit", "-m", "base"]).unwrap();
+        let base = head_sha(root).unwrap();
+
+        std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+        run(root, &["add", "a.txt"]).unwrap();
+        run(root, &["commit", "-m", "old subject"]).unwrap();
+        let c1 = head_sha(root).unwrap();
+
+        std::fs::write(dir.path().join("a.txt"), "three\n").unwrap();
+        run(root, &["add", "a.txt"]).unwrap();
+        run(root, &["commit", "-m", "keep subject"]).unwrap();
+        let c2 = head_sha(root).unwrap();
+
+        let todo = vec![format!("reword {c1}"), format!("pick {c2}")];
+        run_interactive_rebase(root, &base, &todo, &["reworded subject".to_string()]).unwrap();
+
+        let log = run(root, &["log", "--format=%s", "-n", "3"]).unwrap();
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            vec!["keep subject", "reworded subject", "base"]
+        );
     }

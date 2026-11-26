@@ -648,6 +648,7 @@ pub(crate) struct RebaseStep {
     pub(crate) action: &'static str,
     pub(crate) sha: String,
     pub(crate) subject: String,
+    pub(crate) new_message: String,
 }
 
 #[derive(Clone, Debug)]
@@ -2014,7 +2015,13 @@ impl App {
                 } else if let Some(state) = interactive_rebase {
                     git::guard_history_target(&path, &state.target)?;
                     let todo: Vec<_> = state.steps.iter().map(|step| format!("{} {}", step.action, step.sha)).collect();
-                    git::run_interactive_rebase(&path, &state.base, &todo)?
+                    let rewords: Vec<_> = state
+                        .steps
+                        .iter()
+                        .filter(|step| step.action == "reword")
+                        .map(|step| step.new_message.clone())
+                        .collect();
+                    git::run_interactive_rebase(&path, &state.base, &todo, &rewords)?
                 } else if operation_control {
                     let operation = expected_operation.ok_or("There is no Git operation in progress.")?;
                     let flag = args.last().ok_or("Missing Git recovery action.")?;
@@ -2639,6 +2646,7 @@ impl App {
                         .map(|(sha, subject)| RebaseStep {
                             action: "pick",
                             sha,
+                            new_message: subject.clone(),
                             subject,
                         })
                         .collect(),
@@ -2666,6 +2674,15 @@ impl App {
                     self.error = true;
                     return;
                 }
+            }
+            if state
+                .steps
+                .iter()
+                .any(|s| s.action == "reword" && s.new_message.trim().is_empty())
+            {
+                self.notice = "Enter a commit message for each reword step.".into();
+                self.error = true;
+                return;
             }
         }
         let Some(state) = self.interactive_rebase.take() else {
@@ -7912,6 +7929,19 @@ impl App {
                     self.action("Stash branch", &["stash", "branch", v, &d.extra]);
                 }
             }
+            "Edit stash message" if !v.is_empty() && !d.extra.is_empty() => {
+                match git::amend_stash_message(&self.repo.root, &d.extra, v) {
+                    Ok(msg) => {
+                        self.notice = msg;
+                        self.error = false;
+                        self.action("Refresh", &[]);
+                    }
+                    Err(err) => {
+                        self.notice = err;
+                        self.error = true;
+                    }
+                }
+            }
             "Cherry-pick commit" if !v.is_empty() && !v.starts_with('-') => {
                 let is_merge = self
                     .repo
@@ -8339,6 +8369,7 @@ pub(crate) enum Field {
     AiExplainInstructions,
     GitLabServerUrl,
     GitLabToken,
+    RebaseReword(usize),
 }
 
 #[cfg(target_os = "macos")]

@@ -475,7 +475,7 @@ impl App {
             )
             .child(
                 label(
-                    "Click an action to cycle pick → squash → fixup → drop, or reorder commits with ↑ / ↓.",
+                    "Click an action to cycle pick → reword → squash → fixup → drop, or reorder commits with ↑ / ↓.",
                     MUTED,
                 )
                 .text_size(crate::tpx(12.)),
@@ -489,58 +489,94 @@ impl App {
                     .children(state.steps.iter().enumerate().map(|(idx, step)| {
                         let action_color = match step.action {
                             "pick" => GREEN,
+                            "reword" => TEAL,
                             "squash" | "fixup" => 0xf0c674,
                             "drop" => 0xfa9f99,
                             _ => TEXT,
                         };
-                        row()
-                            .h(px(32.))
-                            .px_2()
-                            .gap_2()
+                        let is_reword = step.action == "reword";
+                        column()
                             .bg(rgb(BACKGROUND))
                             .rounded_sm()
-                            .child(outlined(
-                                simple(("ireb-act", idx), step.action, cx, move |app| {
-                                    if let Some(st) = &mut app.interactive_rebase {
-                                        if let Some(s) = st.steps.get_mut(idx) {
-                                            s.action = match s.action {
-                                                "pick" => "squash",
-                                                "squash" => "fixup",
-                                                "fixup" => "drop",
-                                                _ => "pick",
-                                            };
-                                        }
-                                    }
-                                })
-                                .w(px(68.))
-                                .justify_center()
-                                .text_color(rgb(action_color)),
-                                false,
-                            ))
                             .child(
-                                label(step.sha.chars().take(7).collect::<String>(), TEAL)
-                                    .font_family("Menlo")
-                                    .text_size(crate::tpx(12.))
-                                    .w(px(64.)),
+                                row()
+                                    .h(px(32.))
+                                    .px_2()
+                                    .gap_2()
+                                    .child(outlined(
+                                        simple(("ireb-act", idx), step.action, cx, move |app| {
+                                            if let Some(st) = &mut app.interactive_rebase {
+                                                if let Some(s) = st.steps.get_mut(idx) {
+                                                    s.action = match s.action {
+                                                        "pick" => "reword",
+                                                        "reword" => "squash",
+                                                        "squash" => "fixup",
+                                                        "fixup" => "drop",
+                                                        _ => "pick",
+                                                    };
+                                                    if s.action == "reword" {
+                                                        app.editing = Some(Field::RebaseReword(idx));
+                                                        app.cursor = s.new_message.len();
+                                                        app.selection_anchor = app.cursor;
+                                                    } else if app.editing == Some(Field::RebaseReword(idx)) {
+                                                        app.editing = None;
+                                                    }
+                                                }
+                                            }
+                                        })
+                                        .w(px(68.))
+                                        .justify_center()
+                                        .text_color(rgb(action_color)),
+                                        false,
+                                    ))
+                                    .child(
+                                        label(step.sha.chars().take(7).collect::<String>(), TEAL)
+                                            .font_family("Menlo")
+                                            .text_size(crate::tpx(12.))
+                                            .w(px(64.)),
+                                    )
+                                    .child(label(step.subject.clone(), TEXT).flex_1().truncate())
+                                    .when(idx > 0, |r| {
+                                        r.child(simple(("ireb-up", idx), "↑", cx, move |app| {
+                                            if let Some(st) = &mut app.interactive_rebase {
+                                                if idx < st.steps.len() {
+                                                    st.steps.swap(idx, idx - 1);
+                                                }
+                                            }
+                                        }))
+                                    })
+                                    .when(idx + 1 < count, |r| {
+                                        r.child(simple(("ireb-dn", idx), "↓", cx, move |app| {
+                                            if let Some(st) = &mut app.interactive_rebase {
+                                                if idx + 1 < st.steps.len() {
+                                                    st.steps.swap(idx, idx + 1);
+                                                }
+                                            }
+                                        }))
+                                    }),
                             )
-                            .child(label(step.subject.clone(), TEXT).flex_1().truncate())
-                            .when(idx > 0, |r| {
-                                r.child(simple(("ireb-up", idx), "↑", cx, move |app| {
-                                    if let Some(st) = &mut app.interactive_rebase {
-                                        if idx < st.steps.len() {
-                                            st.steps.swap(idx, idx - 1);
-                                        }
-                                    }
-                                }))
-                            })
-                            .when(idx + 1 < count, |r| {
-                                r.child(simple(("ireb-dn", idx), "↓", cx, move |app| {
-                                    if let Some(st) = &mut app.interactive_rebase {
-                                        if idx + 1 < st.steps.len() {
-                                            st.steps.swap(idx, idx + 1);
-                                        }
-                                    }
-                                }))
+                            .when(is_reword, |col| {
+                                col.child(
+                                    row()
+                                        .px_2()
+                                        .pb_2()
+                                        .gap_2()
+                                        .child(
+                                            label("New message:", MUTED)
+                                                .text_size(crate::tpx(11.))
+                                                .w(px(84.)),
+                                        )
+                                        .child(
+                                            self.input_with_id(
+                                                ("ireb-reword-msg", idx),
+                                                Field::RebaseReword(idx),
+                                                "Replacement commit message",
+                                                &step.new_message,
+                                                cx,
+                                            )
+                                            .flex_1(),
+                                        ),
+                                )
                             })
                     })),
             )

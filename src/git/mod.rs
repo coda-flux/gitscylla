@@ -1873,6 +1873,7 @@ pub fn run_interactive_rebase(
     root: &str,
     base: &str,
     todo_lines: &[String],
+    reword_messages: &[String],
 ) -> Result<String, String> {
     guard_history_operation(root)?;
     if !is_own_git_repo_root(root) {
@@ -1883,20 +1884,40 @@ pub fn run_interactive_rebase(
     let todo_path = directory.path().join("todo");
     let expected_path = directory.path().join("expected");
     let mut ids = Vec::new();
+    let mut reword_count = 0usize;
     for line in todo_lines {
         let mut fields = line.split_whitespace();
         let action = fields.next();
         let id = fields.next().unwrap_or("");
-        if !matches!(action, Some("pick" | "squash" | "fixup" | "drop"))
+        if !matches!(action, Some("pick" | "reword" | "squash" | "fixup" | "drop"))
             || !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit())
             || line.contains(['\r', '\n']) {
             return Err("Invalid rebase step.".into());
         }
+        if action == Some("reword") {
+            reword_count += 1;
+        }
         ids.push(id);
+    }
+    if reword_count != reword_messages.len() {
+        return Err("Reword message count does not match rebase plan.".into());
+    }
+    if reword_messages.iter().any(|m| m.trim().is_empty()) {
+        return Err("Enter a non-empty commit message for each reword step.".into());
     }
     ids.sort_unstable();
     std::fs::write(&expected_path, ids.join("\n") + "\n").map_err(|e| e.to_string())?;
     std::fs::write(&todo_path, todo_lines.join("\n") + "\n").map_err(|e| e.to_string())?;
+    let reword_dir = directory.path().join("rewords");
+    let reword_idx_path = directory.path().join("reword_idx");
+    if !reword_messages.is_empty() {
+        std::fs::create_dir_all(&reword_dir).map_err(|e| e.to_string())?;
+        for (i, msg) in reword_messages.iter().enumerate() {
+            std::fs::write(reword_dir.join(format!("{i}.txt")), format!("{}\n", msg.trim()))
+                .map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&reword_idx_path, "0\n").map_err(|e| e.to_string())?;
+    }
     // Compare with Git's actual plan after it starts the rebase. Refuse to
     // discard new commits or replace instructions this editor cannot represent.
     let editor = r##"sh -c '
@@ -1915,19 +1936,35 @@ pub fn run_interactive_rebase(
         }
         cat "$GITSCYLLA_TODO" > "$1"
     ' editor"##;
+    let msg_editor = if reword_messages.is_empty() {
+        "true"
+    } else {
+        r##"sh -c '
+            set -eu
+            idx=$(cat "$GITSCYLLA_REWORD_IDX")
+            msg_file="$GITSCYLLA_REWORD_DIR/$idx.txt"
+            if [ -f "$msg_file" ]; then
+                cat "$msg_file" > "$1"
+                echo $((idx + 1)) > "$GITSCYLLA_REWORD_IDX"
+            fi
+        ' msg_editor"##
+    };
     let started = std::time::Instant::now();
-    let out = git_command()
-        .arg("-C")
+    let mut cmd = git_command();
+    cmd.arg("-C")
         .arg(root)
-        .args(["-c", "submodule.recurse=false", "-c", "core.quotepath=false", "-c", "core.editor=true", "-c", "rebase.abbreviateCommands=false", "-c", "core.commentChar=#", "rebase", "-i", "--no-autosquash", "--no-update-refs", "--no-autostash", "--no-rebase-merges", "--", base])
+        .args(["-c", "submodule.recurse=false", "-c", "core.quotepath=false", "-c", "rebase.abbreviateCommands=false", "-c", "core.commentChar=#", "rebase", "-i", "--no-autosquash", "--no-update-refs", "--no-autostash", "--no-rebase-merges", "--", base])
         .env("GIT_SEQUENCE_EDITOR", editor)
         .env("GITSCYLLA_TODO", todo_path)
         .env("GITSCYLLA_EXPECTED", expected_path)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
-        .env("GIT_EDITOR", "true")
-        .output()
-        .map_err(|e| e.to_string())?;
+        .env("GIT_EDITOR", msg_editor);
+    if !reword_messages.is_empty() {
+        cmd.env("GITSCYLLA_REWORD_DIR", &reword_dir)
+            .env("GITSCYLLA_REWORD_IDX", &reword_idx_path);
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let exit_code = out.status.code().unwrap_or(if out.status.success() { 0 } else { 1 });
@@ -2124,6 +2161,112 @@ pub fn branch_remote_url(remote_url: &str, branch: &str) -> Option<String> {
         "tree"
     };
     Some(format!("{base}/{segment}/{branch}"))
+}
+
+/// Convert a Git remote URL and tag name into a web tag URL (local string transform, no network).
+pub fn tag_remote_url(remote_url: &str, tag: &str) -> Option<String> {
+    let base = remote_web_url(remote_url)?;
+    let tag = tag.trim().strip_prefix("refs/tags/").unwrap_or(tag.trim());
+    if tag.is_empty() {
+        return None;
+    }
+    let segment = if base.contains("bitbucket.org") {
+        "src"
+    } else if base.contains("gitlab.") {
+        "-/tags"
+    } else {
+        "releases/tag"
+    };
+    Some(format!("{base}/{segment}/{tag}"))
+}
+
+/// Amend the message of an existing stash entry (`stash@{N}`) while preserving
+/// its tree, index/untracked parent commits, author metadata, and stack order.
+pub fn amend_stash_message(
+    root: &str,
+    stash_ref: &str,
+    new_message: &str,
+) -> Result<String, String> {
+    if !is_own_git_repo_root(root) {
+        return Err("Reopen the repository before editing a stash.".into());
+    }
+    let trimmed = new_message.trim();
+    if trimmed.is_empty() {
+        return Err("Stash message cannot be empty.".into());
+    }
+    let idx: usize = stash_ref
+        .strip_prefix("stash@{")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .and_then(|num| num.parse().ok())
+        .ok_or_else(|| format!("Invalid stash reference: {stash_ref}"))?;
+
+    let list_raw = run(root, &["stash", "list", "--format=%H%x1f%gs"])?;
+    let mut entries: Vec<(String, String)> = list_raw
+        .lines()
+        .filter_map(|line| {
+            let (oid, msg) = line.split_once('\x1f')?;
+            Some((oid.trim().to_string(), msg.to_string()))
+        })
+        .collect();
+    if idx >= entries.len() {
+        return Err(format!("Stash {stash_ref} no longer exists."));
+    }
+
+    let target_oid = entries[idx].0.clone();
+    let tree = run(root, &["rev-parse", "--verify", &format!("{target_oid}^{{tree}}")])?
+        .trim()
+        .to_string();
+    let meta = run(
+        root,
+        &[
+            "show",
+            "-s",
+            "--date=raw",
+            "--format=%P%x1f%an%x1f%ae%x1f%ad%x1f%cn%x1f%ce%x1f%cd",
+            &target_oid,
+        ],
+    )?;
+    let parts: Vec<&str> = meta.trim_end_matches('\n').split('\x1f').collect();
+    if parts.len() < 7 {
+        return Err("Could not read stash metadata.".into());
+    }
+    let parents: Vec<&str> = parts[0].split_whitespace().collect();
+    if parents.is_empty() {
+        return Err("Stash commit has no parent commits.".into());
+    }
+
+    let mut commit_cmd = git_command();
+    commit_cmd
+        .arg("-C")
+        .arg(root)
+        .args(["commit-tree", &tree]);
+    for parent in &parents {
+        commit_cmd.args(["-p", parent]);
+    }
+    commit_cmd
+        .args(["-m", trimmed])
+        .env("GIT_AUTHOR_NAME", parts[1])
+        .env("GIT_AUTHOR_EMAIL", parts[2])
+        .env("GIT_AUTHOR_DATE", parts[3])
+        .env("GIT_COMMITTER_NAME", parts[4])
+        .env("GIT_COMMITTER_EMAIL", parts[5])
+        .env("GIT_COMMITTER_DATE", parts[6]);
+    let out = commit_cmd.output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let new_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    entries[idx] = (new_oid, trimmed.to_string());
+
+    // Drop entries 0..=idx from the top of the stash stack and re-store them in
+    // reverse order so the stack order and messages of all stashes stay intact.
+    for _ in 0..=idx {
+        run(root, &["stash", "drop", "stash@{0}"])?;
+    }
+    for (oid, msg) in entries[..=idx].iter().rev() {
+        run(root, &["stash", "store", "-m", msg, oid])?;
+    }
+    Ok(format!("Updated message for {stash_ref}"))
 }
 
 pub fn read_commit_template(root: &str) -> Option<(String, String)> {

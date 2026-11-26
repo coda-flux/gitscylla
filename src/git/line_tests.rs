@@ -1852,10 +1852,10 @@ exit 1
         let todo = vec![format!("drop {}", head_sha(root).unwrap())];
         run(root, &["commit", "--allow-empty", "-m", "arrived after review"]).unwrap();
         let changed = head_sha(root);
-        assert!(run_interactive_rebase(root, &first_sha, &todo).is_err());
+        assert!(run_interactive_rebase(root, &first_sha, &todo, &[]).is_err());
         assert_eq!(head_sha(root), changed);
         run(root, &["reset", "--soft", "HEAD^"]).unwrap();
-        run_interactive_rebase(root, &first_sha, &todo).unwrap();
+        run_interactive_rebase(root, &first_sha, &todo, &[]).unwrap();
         assert_eq!(head_sha(root).unwrap(), first_sha);
 
         let _ = std::fs::remove_dir_all(&base);

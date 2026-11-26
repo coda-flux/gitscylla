@@ -1208,6 +1208,7 @@ impl App {
                 | "Add submodule"
                 | "Add to .gitignore"
                 | "Save stash"
+                | "Edit stash message"
                 | "Clone repository"
                 | "Merge branch"
                 | "Git Credentials"
@@ -1423,6 +1424,7 @@ impl App {
             "Rename branch" => "Rename Branch",
             "Create tag" | "Create tag at commit" => "Create Tag",
             "Save stash" => "Save Stash",
+            "Edit stash message" => "Save Message",
             "Merge branch" => "Merge Branch",
             "Add remote" => "Add Remote",
             "Edit remote URL" => "Save URL",
@@ -1483,6 +1485,7 @@ impl App {
             "Add worktree" => "Worktree folder path",
             "Add to .gitignore" => "Ignore pattern",
             "Save stash" => "Stash message (optional)",
+            "Edit stash message" => "Stash message",
             "Merge branch" => "Branch to merge",
             "Add remote" | "Edit remote URL" => "Remote name",
             "Create tag" | "Create tag at commit" => "Tag name",
