@@ -5261,7 +5261,13 @@ pub fn apply_composed_hunk_commits_with_state(
             }
         }
 
-        let staged = run(root, &["diff", "--cached", "--name-only"])?;
+        let staged = match run(root, &["diff", "--cached", "--name-only"]) {
+            Ok(s) => s,
+            Err(err) => {
+                rollback_if_needed(created);
+                return Err(format_partial_err(created, summary, err));
+            }
+        };
         if staged.trim().is_empty() {
             continue;
         }
