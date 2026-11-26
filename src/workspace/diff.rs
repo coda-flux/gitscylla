@@ -2905,11 +2905,14 @@ impl App {
                         gpui::MouseButton::Right,
                         cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            let (lo, hi, _sel_side, is_multi) = match app.diff_line_selection {
+                            let (lo, hi, sel_side, is_multi) = match app.diff_line_selection {
                                 Some((a, b, s)) => {
                                     let lo = a.min(b);
                                     let hi = a.max(b);
-                                    if index >= lo && index <= hi {
+                                    if index >= lo
+                                        && index <= hi
+                                        && (layout != DiffLayout::Split || s == addition)
+                                    {
                                         (lo, hi, s, lo != hi)
                                     } else {
                                         app.diff_line_selection = Some((index, index, addition));
@@ -2925,17 +2928,21 @@ impl App {
                             if let Some(comp) = app.comparison_data.as_ref() {
                                 for r_ix in lo..=hi {
                                     if let Some((o_cell, n_cell)) = comp.rows.get(r_ix) {
-                                        if let Some((num, _, true)) = o_cell {
-                                            if let Some(&t) = comp.changes.get(&(false, *num)) {
-                                                if !targets.contains(&t) {
-                                                    targets.push(t);
+                                        if layout != DiffLayout::Split || !sel_side {
+                                            if let Some((num, _, true)) = o_cell {
+                                                if let Some(&t) = comp.changes.get(&(false, *num)) {
+                                                    if !targets.contains(&t) {
+                                                        targets.push(t);
+                                                    }
                                                 }
                                             }
                                         }
-                                        if let Some((num, _, true)) = n_cell {
-                                            if let Some(&t) = comp.changes.get(&(true, *num)) {
-                                                if !targets.contains(&t) {
-                                                    targets.push(t);
+                                        if layout != DiffLayout::Split || sel_side {
+                                            if let Some((num, _, true)) = n_cell {
+                                                if let Some(&t) = comp.changes.get(&(true, *num)) {
+                                                    if !targets.contains(&t) {
+                                                        targets.push(t);
+                                                    }
                                                 }
                                             }
                                         }
