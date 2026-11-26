@@ -3927,6 +3927,41 @@ impl App {
                             self.redo_stack.clear();
                             self.toolbar_prompt = None;
                             self.pending_intent_after_add_remote = None;
+                            self.file_editor = None;
+                            self.solo_branch = None;
+                            self.hidden_branches.clear();
+                            self.compare_commit = None;
+                            self.merge = None;
+                            self.file_history_state = None;
+                            self.blame_lines = None;
+                            self.file_contents = None;
+                            self.binary_file = None;
+                            self.file_inspection = None;
+                            self.commit_files.clear();
+                            self.all_commit_files = None;
+                            self.show_all_commit_files = false;
+                            self.commit_file_statuses.clear();
+                            self.commit_file_stats.clear();
+                            self.ai_compose = None;
+                            self.summary.clear();
+                            self.description.clear();
+                            self.graph_cache = None;
+                            if matches!(
+                                self.editing,
+                                Some(
+                                    Field::FileEditor
+                                        | Field::EditorFind
+                                        | Field::EditorReplace
+                                        | Field::Merge
+                                        | Field::DiffSearch
+                                        | Field::CommitSearch
+                                        | Field::Summary
+                                        | Field::Description
+                                        | Field::StashMessage
+                                )
+                            ) {
+                                self.editing = None;
+                            }
                         } else if undo_direction == 0 {
                             if let Some((prev_head, prev_branch)) = undo_before {
                                 if let Some(after_head) = git::head_sha(&repo.root) {
