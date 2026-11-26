@@ -6374,6 +6374,7 @@ impl App {
     ) {
         self.start_ai_generation(title);
         cx.notify();
+        let origin_root = self.repo.root.clone();
         let (status_tx, status_rx) = mpsc::channel::<String>();
         let (result_tx, result_rx) = mpsc::channel::<Result<T, String>>();
         let reporter: ai::StatusReporter = std::sync::Arc::new(move |phase| {
@@ -6398,14 +6399,28 @@ impl App {
                 match result_rx.try_recv() {
                     Ok(res) => {
                         let _ = app.update(cx, |app, cx| {
-                            on_done(app, res, cx);
+                            if !origin_root.is_empty() && app.repo.root != origin_root {
+                                app.ai_busy = false;
+                                if let Some(id) = app.ai_generation_toast.take() {
+                                    app.toasts.retain(|t| t.id != id);
+                                }
+                            } else {
+                                on_done(app, res, cx);
+                            }
                             cx.notify();
                         });
                         break;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         let _ = app.update(cx, |app, cx| {
-                            on_done(app, Err("AI task ended unexpectedly.".into()), cx);
+                            if !origin_root.is_empty() && app.repo.root != origin_root {
+                                app.ai_busy = false;
+                                if let Some(id) = app.ai_generation_toast.take() {
+                                    app.toasts.retain(|t| t.id != id);
+                                }
+                            } else {
+                                on_done(app, Err("AI task ended unexpectedly.".into()), cx);
+                            }
                             cx.notify();
                         });
                         break;
