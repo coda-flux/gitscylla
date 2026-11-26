@@ -706,8 +706,8 @@ impl PtyTerminal {
             libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        let dup_in = unsafe { libc::dup(slave) };
-        let dup_out = unsafe { libc::dup(slave) };
+        let dup_in = unsafe { libc::fcntl(slave, libc::F_DUPFD_CLOEXEC, 0) };
+        let dup_out = unsafe { libc::fcntl(slave, libc::F_DUPFD_CLOEXEC, 0) };
         if dup_in < 0 || dup_out < 0 {
             unsafe {
                 if dup_in >= 0 {
@@ -752,9 +752,8 @@ impl PtyTerminal {
         let dirty = Arc::new(AtomicBool::new(true));
         let screen_bg = screen.clone();
         let dirty_bg = dirty.clone();
-        let read_fd = unsafe { libc::dup(master) };
+        let read_fd = unsafe { libc::fcntl(master, libc::F_DUPFD_CLOEXEC, 0) };
         if read_fd >= 0 {
-            unsafe { libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 loop {
@@ -792,7 +791,7 @@ impl PtyTerminal {
         if data.is_empty() {
             return;
         }
-        let fd = unsafe { libc::dup(self.master_fd) };
+        let fd = unsafe { libc::fcntl(self.master_fd, libc::F_DUPFD_CLOEXEC, 0) };
         if fd < 0 {
             return;
         }
