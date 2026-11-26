@@ -1756,7 +1756,7 @@ pub fn discard_file(root: &str, path: &str, untracked: bool) -> Result<String, S
                 return Err(format!("{path} is no longer an empty directory"));
             }
             let metadata_path = format!("{path}.DS_Store");
-            run(root, &["--literal-pathspecs", "clean", "-f", "--", &metadata_path])?;
+            run(root, &["--literal-pathspecs", "clean", "-f", "-x", "--", &metadata_path])?;
             std::fs::remove_dir(&full).map_err(|e| format!("Could not delete {path}: {e}"))?;
             return Ok(format!("Removed empty directory {path}"));
         }
