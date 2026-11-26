@@ -1181,6 +1181,7 @@ struct Dialog {
 pub(crate) struct AiComposeState {
     pub(crate) repo_root: String,
     pub(crate) expected_head: Option<String>,
+    pub(crate) expected_index_tree: Option<String>,
     pub(crate) title: String,
     pub(crate) subtitle: String,
     pub(crate) commits: Vec<ai::ComposedCommit>,
@@ -6681,9 +6682,26 @@ impl App {
             return;
         }
         let expected_head = git::head_sha(&self.repo.root);
+        let expected_index_tree = git::run(&self.repo.root, &["write-tree"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let diff = git::run(
             &self.repo.root,
-            &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--"],
+            &[
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--",
+            ],
         )
         .unwrap_or_default();
         let extracted_hunks = git::extract_diff_hunks(&diff, &files);
@@ -6734,6 +6752,7 @@ impl App {
                         app.ai_compose = Some(AiComposeState {
                             repo_root: compose_root,
                             expected_head,
+                            expected_index_tree,
                             title: "Compose Commits with AI".into(),
                             subtitle: format!(
                                 "AI grouped {total_hunks} staged diff hunk(s) into {count} logical commit(s). Unstaged changes stay untouched."
@@ -6800,6 +6819,12 @@ impl App {
         let diff = git::run(
             &self.repo.root,
             &[
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
                 "show",
                 "--format=",
                 "--diff-merges=first-parent",
@@ -6880,6 +6905,7 @@ impl App {
                         app.ai_compose = Some(AiComposeState {
                             repo_root: compose_root,
                             expected_head,
+                            expected_index_tree: None,
                             title: format!("Recompose Commit · {short}"),
                             subtitle,
                             commits: plan,
@@ -6927,6 +6953,17 @@ impl App {
             self.error = true;
             return;
         }
+        if !state.recompose_head && state.expected_index_tree.is_some() {
+            let current_index_tree = git::run(&self.repo.root, &["write-tree"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if current_index_tree != state.expected_index_tree {
+                self.notice = "Staged changes were modified since this AI commit plan was generated. Re-run Compose.".into();
+                self.error = true;
+                return;
+            }
+        }
         let groups: Vec<(String, String, Vec<String>)> = state
             .commits
             .into_iter()
@@ -6937,6 +6974,7 @@ impl App {
             &state.hunks,
             &groups,
             state.recompose_head,
+            self.commit_no_verify,
         ) {
             Ok(n) => {
                 self.notice = if state.recompose_head {

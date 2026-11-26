@@ -4823,6 +4823,7 @@ pub fn format_untracked_file_diff(path: &str, text: &str) -> String {
 pub struct DiffHunkUnit {
     pub id: String,
     pub path: String,
+    pub old_path: Option<String>,
     pub header_lines: Vec<String>,
     pub hunk_header: String,
     pub old_start: isize,
@@ -4872,9 +4873,14 @@ pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit>
             .unwrap_or(section.len());
         let header_slice = &section[..first_hunk];
         let header_text = header_slice.join("\n");
-        let path = patch_target_paths(&header_text)
-            .into_iter()
-            .next()
+        let rename_from = header_slice
+            .iter()
+            .find_map(|l| l.strip_prefix("rename from ").map(str::to_string));
+        let rename_to = header_slice
+            .iter()
+            .find_map(|l| l.strip_prefix("rename to ").map(str::to_string));
+        let path = rename_to
+            .or_else(|| patch_target_paths(&header_text).into_iter().next())
             .or_else(|| {
                 section[0]
                     .strip_prefix("diff --git a/")
@@ -4886,6 +4892,10 @@ pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit>
             continue;
         }
         seen_paths.insert(path.clone());
+        let old_path = rename_from.filter(|old| old != &path);
+        if let Some(ref old) = old_path {
+            seen_paths.insert(old.clone());
+        }
 
         let header_lines: Vec<String> = header_slice
             .iter()
@@ -4925,8 +4935,7 @@ pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit>
             .filter_map(|(i, l)| l.starts_with("@@ -").then_some(i))
             .collect();
 
-        if hunk_starts.is_empty() || force_whole_file || (is_new_or_deleted && hunk_starts.len() == 1)
-        {
+        if hunk_starts.is_empty() || force_whole_file || is_new_or_deleted {
             let (hunk_header, body) = if let Some(&hs) = hunk_starts.first() {
                 let b = section[hs + 1..].join("\n");
                 (
@@ -4939,6 +4948,7 @@ pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit>
             units.push(DiffHunkUnit {
                 id: format!("H{next_id}"),
                 path,
+                old_path,
                 header_lines,
                 hunk_header,
                 old_start: 0,
@@ -4967,6 +4977,7 @@ pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit>
             units.push(DiffHunkUnit {
                 id: format!("H{next_id}"),
                 path: path.clone(),
+                old_path: None,
                 header_lines: header_lines.clone(),
                 hunk_header: hline.to_string(),
                 old_start: os,
@@ -4985,6 +4996,7 @@ pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit>
             units.push(DiffHunkUnit {
                 id: format!("H{next_id}"),
                 path: f.clone(),
+                old_path: None,
                 header_lines: Vec::new(),
                 hunk_header: "(whole file)".into(),
                 old_start: 0,
@@ -5025,6 +5037,7 @@ pub fn apply_composed_hunk_commits(
     all_hunks: &[DiffHunkUnit],
     commits: &[(String, String, Vec<String>)],
     recompose_head: bool,
+    no_verify: bool,
 ) -> Result<usize, String> {
     if commits.is_empty() {
         return Err("No commits to apply.".into());
@@ -5032,18 +5045,26 @@ pub fn apply_composed_hunk_commits(
     guard_history_operation(root)?;
     let orig_head = head_sha(root);
 
+    // Snapshot the original staged index tree so we can restore it intact if commit #1 fails.
+    let orig_index_tree = if !recompose_head {
+        run(root, &["write-tree"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     // When composing from staged changes, snapshot exact staged index entries (mode + blob SHA)
-    // for whole-file units BEFORE resetting the index so unstaged working-tree edits are never pulled in.
+    // for whole-file units (and rename old_paths) BEFORE resetting the index so unstaged
+    // working-tree edits are never pulled in.
     let mut staged_whole_entries: std::collections::HashMap<String, Option<(String, String)>> =
         std::collections::HashMap::new();
     if !recompose_head {
-        for unit in all_hunks.iter().filter(|u| u.whole_file) {
-            if staged_whole_entries.contains_key(&unit.path) {
-                continue;
+        let mut snapshot_path = |p: &str| {
+            if staged_whole_entries.contains_key(p) {
+                return;
             }
             let out = run(
                 root,
-                &["--literal-pathspecs", "ls-files", "--stage", "-z", "--", &unit.path],
+                &["--literal-pathspecs", "ls-files", "--stage", "-z", "--", p],
             )
             .unwrap_or_default();
             let entry = out.split('\0').find_map(|rec| {
@@ -5054,7 +5075,13 @@ pub fn apply_composed_hunk_commits(
                 let stage = parts.next()?;
                 (stage == "0").then(|| (mode.to_string(), sha.to_string()))
             });
-            staged_whole_entries.insert(unit.path.clone(), entry);
+            staged_whole_entries.insert(p.to_string(), entry);
+        };
+        for unit in all_hunks.iter().filter(|u| u.whole_file) {
+            snapshot_path(&unit.path);
+            if let Some(ref old) = unit.old_path {
+                snapshot_path(old);
+            }
         }
     }
 
@@ -5091,9 +5118,13 @@ pub fn apply_composed_hunk_commits(
     let mut created = 0usize;
 
     let rollback_if_needed = |created: usize| {
-        if recompose_head && created == 0 {
-            if let Some(ref sha) = orig_head {
-                let _ = run(root, &["reset", "--hard", sha]);
+        if created == 0 {
+            if recompose_head {
+                if let Some(ref sha) = orig_head {
+                    let _ = run(root, &["reset", "--hard", sha]);
+                }
+            } else if let Some(ref tree) = orig_index_tree {
+                let _ = run(root, &["read-tree", tree]);
             }
         }
     };
@@ -5111,6 +5142,11 @@ pub fn apply_composed_hunk_commits(
                 continue;
             };
             if unit.whole_file {
+                if let Some(ref old) = unit.old_path {
+                    if !whole_paths.contains(&old.as_str()) {
+                        whole_paths.push(old.as_str());
+                    }
+                }
                 if !whole_paths.contains(&unit.path.as_str()) {
                     whole_paths.push(unit.path.as_str());
                 }
@@ -5133,10 +5169,10 @@ pub fn apply_composed_hunk_commits(
             } else {
                 for path in &whole_paths {
                     let res = match staged_whole_entries.get(*path).and_then(|e| e.as_ref()) {
-                        Some((mode, sha)) => {
-                            let spec = format!("{mode},{sha},{path}");
-                            run(root, &["update-index", "--add", "--cacheinfo", &spec])
-                        }
+                        Some((mode, sha)) => run(
+                            root,
+                            &["update-index", "--add", "--cacheinfo", mode, sha, path],
+                        ),
                         None => run(
                             root,
                             &["--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "--", path],
@@ -5192,7 +5228,11 @@ pub fn apply_composed_hunk_commits(
         if staged.trim().is_empty() {
             continue;
         }
-        let mut commit_args = vec!["commit", "-m", summary];
+        let mut commit_args = vec!["commit"];
+        if no_verify {
+            commit_args.push("--no-verify");
+        }
+        commit_args.extend(["-m", summary]);
         let body_trimmed = body.trim();
         if !body_trimmed.is_empty() {
             commit_args.extend(["-m", body_trimmed]);
@@ -5230,6 +5270,7 @@ pub fn apply_composed_commits(
             all_hunks.push(DiffHunkUnit {
                 id: id.clone(),
                 path: f.clone(),
+                old_path: None,
                 header_lines: Vec::new(),
                 hunk_header: "(whole file)".into(),
                 old_start: 0,
@@ -5243,7 +5284,7 @@ pub fn apply_composed_commits(
         }
         mapped.push((summary.clone(), body.clone(), ids));
     }
-    apply_composed_hunk_commits(root, &all_hunks, &mapped, recompose_head)
+    apply_composed_hunk_commits(root, &all_hunks, &mapped, recompose_head, false)
 }
 
 #[cfg(test)]

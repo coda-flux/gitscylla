@@ -1575,7 +1575,7 @@
             ("Top change and notes".to_string(), String::new(), vec!["H1".to_string(), "H4".to_string()]),
             ("Middle change".to_string(), String::new(), vec!["H2".to_string()]),
         ];
-        let created = apply_composed_hunk_commits(root, &hunks, &plan, false)
+        let created = apply_composed_hunk_commits(root, &hunks, &plan, false, false)
             .expect("hunk-level compose should succeed");
         assert_eq!(created, 3);
 
@@ -1617,11 +1617,68 @@
             ("Update header".to_string(), String::new(), vec!["H1".to_string()]),
             ("Update footer".to_string(), String::new(), vec!["H2".to_string()]),
         ];
-        let re_created = apply_composed_hunk_commits(root, &re_hunks, &re_plan, true)
+        let re_created = apply_composed_hunk_commits(root, &re_hunks, &re_plan, true, false)
             .expect("hunk-level recompose of HEAD should succeed");
         assert_eq!(re_created, 2);
         assert!(run(root, &["status", "--porcelain"]).unwrap().trim().is_empty());
         let log2 = run(root, &["log", "--format=%s", "-n", "3"]).unwrap();
         let subjects2: Vec<&str> = log2.lines().collect();
         assert_eq!(subjects2, vec!["Update footer", "Update header", "Middle change"]);
+    }
+
+    #[test]
+    fn apply_composed_hunk_commits_handles_renames_commas_and_restores_index_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Tester"]).unwrap();
+        run(root, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        std::fs::write(dir.path().join("old.txt"), "hello world\n").unwrap();
+        run(root, &["add", "old.txt"]).unwrap();
+        run(root, &["commit", "-m", "initial"]).unwrap();
+
+        // Stage a rename + a newly staged file whose name contains a comma.
+        run(root, &["mv", "old.txt", "new.txt"]).unwrap();
+        std::fs::write(dir.path().join("a,b.txt"), "comma file\n").unwrap();
+        run(root, &["add", "a,b.txt"]).unwrap();
+        let staged_before = run(root, &["write-tree"]).unwrap();
+
+        // 1. Failing plan before commit #1 must restore the exact original staged index!
+        let diff = run(
+            root,
+            &[
+                "-c", "core.quotePath=false",
+                "-c", "diff.noprefix=false",
+                "-c", "diff.mnemonicPrefix=false",
+                "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--",
+            ],
+        )
+        .unwrap();
+        let hunks = extract_diff_hunks(&diff, &["new.txt".into(), "a,b.txt".into()]);
+        assert_eq!(hunks.len(), 2, "expected 1 rename unit + 1 comma-file unit");
+        let rename_unit = hunks.iter().find(|h| h.path == "new.txt").unwrap();
+        assert_eq!(rename_unit.old_path.as_deref(), Some("old.txt"));
+
+        let bad_plan = vec![("No matching hunk".to_string(), String::new(), vec!["H999".to_string()])];
+        assert!(apply_composed_hunk_commits(root, &hunks, &bad_plan, false, false).is_err());
+        assert_eq!(
+            run(root, &["write-tree"]).unwrap(),
+            staged_before,
+            "failed compose must restore original staged index"
+        );
+
+        // 2. Valid plan commits rename (removing old.txt!) and comma filename cleanly.
+        let comma_unit = hunks.iter().find(|h| h.path == "a,b.txt").unwrap();
+        let plan = vec![
+            ("Rename old to new".to_string(), String::new(), vec![rename_unit.id.clone()]),
+            ("Add comma file".to_string(), String::new(), vec![comma_unit.id.clone()]),
+        ];
+        let created = apply_composed_hunk_commits(root, &hunks, &plan, false, false)
+            .expect("rename + comma file compose should succeed");
+        assert_eq!(created, 2);
+        assert!(run(root, &["show", "HEAD:old.txt"]).is_err(), "old.txt must be removed on rename");
+        assert_eq!(run(root, &["show", "HEAD:new.txt"]).unwrap(), "hello world\n");
+        assert_eq!(run(root, &["show", "HEAD:a,b.txt"]).unwrap(), "comma file\n");
+        assert!(run(root, &["status", "--porcelain"]).unwrap().trim().is_empty());
     }
