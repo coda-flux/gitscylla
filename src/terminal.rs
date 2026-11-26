@@ -700,8 +700,27 @@ impl PtyTerminal {
         if rc != 0 {
             return Err("Failed to open PTY".into());
         }
-        let slave_in = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
-        let slave_out = unsafe { Stdio::from_raw_fd(libc::dup(slave)) };
+        unsafe {
+            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let dup_in = unsafe { libc::dup(slave) };
+        let dup_out = unsafe { libc::dup(slave) };
+        if dup_in < 0 || dup_out < 0 {
+            unsafe {
+                if dup_in >= 0 {
+                    libc::close(dup_in);
+                }
+                if dup_out >= 0 {
+                    libc::close(dup_out);
+                }
+                libc::close(slave);
+                libc::close(master);
+            }
+            return Err("Failed to duplicate PTY slave descriptors".into());
+        }
+        let slave_in = unsafe { Stdio::from_raw_fd(dup_in) };
+        let slave_out = unsafe { Stdio::from_raw_fd(dup_out) };
         let slave_err = unsafe { Stdio::from_raw_fd(slave) };
 
         let mut cmd = Command::new(shell_bin);
@@ -732,22 +751,25 @@ impl PtyTerminal {
         let screen_bg = screen.clone();
         let dirty_bg = dirty.clone();
         let read_fd = unsafe { libc::dup(master) };
-        thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = unsafe {
-                    libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                };
-                if n <= 0 {
-                    break;
+        if read_fd >= 0 {
+            unsafe { libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = unsafe {
+                        libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    if let Ok(mut scr) = screen_bg.lock() {
+                        scr.feed(&buf[..n as usize]);
+                    }
+                    dirty_bg.store(true, Ordering::Relaxed);
                 }
-                if let Ok(mut scr) = screen_bg.lock() {
-                    scr.feed(&buf[..n as usize]);
-                }
-                dirty_bg.store(true, Ordering::Relaxed);
-            }
-            unsafe { libc::close(read_fd) };
-        });
+                unsafe { libc::close(read_fd) };
+            });
+        }
 
         let title = std::path::Path::new(shell_bin)
             .file_name()
@@ -768,7 +790,11 @@ impl PtyTerminal {
         if data.is_empty() {
             return;
         }
-        let mut f = unsafe { std::fs::File::from_raw_fd(libc::dup(self.master_fd)) };
+        let fd = unsafe { libc::dup(self.master_fd) };
+        if fd < 0 {
+            return;
+        }
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
         let _ = f.write_all(data);
         let _ = f.flush();
     }
@@ -813,6 +839,13 @@ impl PtyTerminal {
 
 impl Drop for PtyTerminal {
     fn drop(&mut self) {
+        let pid = self.child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGHUP);
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         unsafe {
