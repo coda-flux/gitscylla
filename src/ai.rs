@@ -952,14 +952,32 @@ pub fn parse_composed_commits_response(
     valid_hunks: &[(String, String, String)],
 ) -> Result<Vec<ComposedCommit>, String> {
     let trimmed = raw.trim();
-    let json_slice = if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if start <= end {
-            &trimmed[start..=end]
-        } else {
-            trimmed
+    let json_slice = match (trimmed.find('['), trimmed.find('{')) {
+        (Some(arr_start), obj_start)
+            if obj_start.is_none_or(|o| arr_start < o) =>
+        {
+            if let Some(arr_end) = trimmed.rfind(']') {
+                if arr_start <= arr_end {
+                    &trimmed[arr_start..=arr_end]
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            }
         }
-    } else {
-        trimmed
+        (_, Some(obj_start)) => {
+            if let Some(obj_end) = trimmed.rfind('}') {
+                if obj_start <= obj_end {
+                    &trimmed[obj_start..=obj_end]
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            }
+        }
+        _ => trimmed,
     };
     let parsed: serde_json::Value = serde_json::from_str(json_slice)
         .map_err(|e| format!("AI did not return a valid commit plan JSON: {e}"))?;
