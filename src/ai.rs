@@ -1320,6 +1320,7 @@ struct SseStreamTracker {
     answer_chars: usize,
     saw_sse: bool,
     answer: String,
+    stream_error: Option<String>,
 }
 
 impl SseStreamTracker {
@@ -1342,6 +1343,15 @@ impl SseStreamTracker {
             }
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                 self.saw_sse = true;
+                if let Some(err_msg) = parsed
+                    .pointer("/error/message")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| parsed.get("error").and_then(|v| v.as_str()))
+                {
+                    if !err_msg.trim().is_empty() {
+                        self.stream_error = Some(err_msg.trim().to_string());
+                    }
+                }
                 if let Some(delta) = parsed.pointer("/choices/0/delta") {
                     if let Some(reasoning) = delta
                         .get("reasoning_content")
@@ -1383,6 +1393,19 @@ impl SseStreamTracker {
             }
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
                 self.saw_sse = true;
+                if parsed.get("type").and_then(|v| v.as_str()) == Some("error")
+                    || parsed.get("error").is_some()
+                {
+                    if let Some(err_msg) = parsed
+                        .pointer("/error/message")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| parsed.get("error").and_then(|v| v.as_str()))
+                    {
+                        if !err_msg.trim().is_empty() {
+                            self.stream_error = Some(err_msg.trim().to_string());
+                        }
+                    }
+                }
                 if parsed.get("type").and_then(|v| v.as_str()) == Some("content_block_delta") {
                     if let Some(delta) = parsed.get("delta") {
                         match delta.get("type").and_then(|v| v.as_str()) {
@@ -1550,6 +1573,9 @@ fn call_openai_compatible_with_status(
         if !guard.raw_buf.is_empty() {
             guard.feed_openai(b"\n", status);
         }
+        if let Some(err) = guard.stream_error.clone() {
+            return Err(format!("AI error: {err}"));
+        }
         if guard.saw_sse && !guard.answer.is_empty() {
             return Ok(guard.answer.clone());
         }
@@ -1608,6 +1634,9 @@ fn call_anthropic(
     if let Ok(mut guard) = tracker.lock() {
         if !guard.raw_buf.is_empty() {
             guard.feed_anthropic(b"\n", status);
+        }
+        if let Some(err) = guard.stream_error.clone() {
+            return Err(format!("Anthropic error: {err}"));
         }
         if guard.saw_sse && !guard.answer.is_empty() {
             return Ok(guard.answer.clone());
