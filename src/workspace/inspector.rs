@@ -2282,9 +2282,12 @@ impl App {
                         )
                     })
                     .child({
-                        let has_unstaged =
-                            self.real() && staged_count == 0 && !self.repo.has_conflicts()
-                                && self.repo.files.iter().any(git::File::is_unstaged);
+                        let has_unstaged = self.real()
+                            && staged_count == 0
+                            && self.draft_before_amend.is_none()
+                            && self.repo.pending_operation.is_none()
+                            && !self.repo.has_conflicts()
+                            && self.repo.files.iter().any(git::File::is_unstaged);
                         let submit_label = if self.draft_before_amend.is_some() {
                             "Amend previous commit".to_owned()
                         } else if staged_count > 0 {
@@ -2322,7 +2325,12 @@ impl App {
                                 simple("commit-submit", "", cx, |app| {
                                     if app.can_commit() {
                                         app.commit();
-                                    } else if app.real() && !app.repo.has_conflicts() && app.repo.files.iter().any(git::File::is_unstaged) {
+                                    } else if app.real()
+                                        && app.draft_before_amend.is_none()
+                                        && app.repo.pending_operation.is_none()
+                                        && !app.repo.has_conflicts()
+                                        && app.repo.files.iter().any(git::File::is_unstaged)
+                                    {
                                         let has_staged = app.repo.files.iter().any(git::File::is_staged);
                                         if !has_staged {
                                             app.stage_all_changes_with_empty_dirs();
