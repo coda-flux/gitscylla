@@ -4017,14 +4017,16 @@ impl App {
                                     | "Discard Hunk"
                             ) || (label == "Refresh" && self.file_editor.is_some()));
                         let keep_current_diff = preserve_diff
-                            && self.repo.files.iter().any(|f| {
-                                f.path == self.file
-                                    && if self.staged_diff {
-                                        f.is_staged()
-                                    } else {
-                                        f.is_unstaged()
-                                    }
-                            });
+                            && ((label == "Refresh"
+                                && self.file_editor.as_ref().is_some_and(|e| e.path == self.file))
+                                || self.repo.files.iter().any(|f| {
+                                    f.path == self.file
+                                        && if self.staged_diff {
+                                            f.is_staged()
+                                        } else {
+                                            f.is_unstaged()
+                                        }
+                                }));
                         self.selected = None;
                         self.selected_stash = None;
                         if keep_current_diff {
