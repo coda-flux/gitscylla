@@ -1295,28 +1295,42 @@ impl App {
             && !key.modifiers.platform
             && !key.modifiers.control
         {
+            let solo_ids = self.solo_branch.as_ref().map(|(_, ids)| ids);
+            let query = self.commit_search.trim().to_lowercase();
+            let is_visible_commit = |idx: usize| -> bool {
+                let Some(c) = self.repo.commits.get(idx) else {
+                    return false;
+                };
+                solo_ids.is_none_or(|ids| ids.contains(&c.id))
+                    && !self.hidden_branches.values().any(|ids| ids.contains(&c.id))
+                    && (query.is_empty()
+                        || c.subject.to_lowercase().contains(&query)
+                        || c.author.to_lowercase().contains(&query)
+                        || c.refs.to_lowercase().contains(&query)
+                        || c.id.to_lowercase().starts_with(&query))
+            };
             match key.key.as_str() {
                 "down" if !self.repo.commits.is_empty() => {
-                    let next = match self.selected {
+                    let start = match self.selected {
                         None => 0,
-                        Some(i) => (i + 1).min(self.repo.commits.len() - 1),
+                        Some(i) => i.saturating_add(1),
                     };
-                    self.select_commit(next);
-                    self.scroll_history_to_commit(next);
+                    if let Some(next) = (start..self.repo.commits.len()).find(|&i| is_visible_commit(i)) {
+                        self.select_commit(next);
+                        self.scroll_history_to_commit(next);
+                    }
                     cx.notify();
                     return;
                 }
                 "up" => {
-                    match self.selected {
-                        Some(0) => {
+                    if let Some(cur) = self.selected {
+                        if let Some(prev) = (0..cur).rev().find(|&i| is_visible_commit(i)) {
+                            self.select_commit(prev);
+                            self.scroll_history_to_commit(prev);
+                        } else if query.is_empty() {
                             self.working_tree();
                             self.history_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
                         }
-                        Some(i) => {
-                            self.select_commit(i - 1);
-                            self.scroll_history_to_commit(i - 1);
-                        }
-                        None => {}
                     }
                     cx.notify();
                     return;
