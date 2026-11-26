@@ -154,19 +154,19 @@ impl TerminalScreen {
                 if !self.utf8_buf.is_empty() {
                     if (b & 0xC0) == 0x80 {
                         self.utf8_buf.push(b);
-                        if let Ok(s) = std::str::from_utf8(&self.utf8_buf) {
-                            let chars: Vec<char> = s.chars().collect();
+                        let ch = match std::str::from_utf8(&self.utf8_buf) {
+                            Ok(text) => text.chars().next(),
+                            Err(error) if error.error_len().is_some() => Some(char::REPLACEMENT_CHARACTER),
+                            Err(_) => None,
+                        };
+                        if let Some(ch) = ch {
                             self.utf8_buf.clear();
-                            for ch in chars {
-                                self.put_char(ch);
-                            }
-                        } else if self.utf8_buf.len() >= 4 {
-                            self.utf8_buf.clear();
+                            self.put_char(ch);
                         }
                         return;
-                    } else {
-                        self.utf8_buf.clear();
                     }
+                    self.utf8_buf.clear();
+                    self.put_char(char::REPLACEMENT_CHARACTER);
                 }
                 match b {
                     0x1b => self.state = ParseState::Esc,
@@ -179,7 +179,8 @@ impl TerminalScreen {
                     }
                     0x07 | 0x00 | 0x0e | 0x0f => {}
                     0x20..=0x7e => self.put_char(b as char),
-                    0xC0..=0xFF => self.utf8_buf.push(b),
+                    0xC2..=0xF4 => self.utf8_buf.push(b),
+                    0x80..=0xFF => self.put_char(char::REPLACEMENT_CHARACTER),
                     _ => {}
                 }
             }
@@ -241,7 +242,7 @@ impl TerminalScreen {
     fn line_feed(&mut self) {
         if self.cursor_row == self.scroll_bottom {
             let removed = self.grid.remove(self.scroll_top);
-            if self.alt_grid.is_none() && self.scroll_top == 0 {
+            if self.alt_grid.is_none() && self.scroll_top == 0 && self.scroll_bottom == self.rows - 1 {
                 self.scrollback.push(removed);
                 self.trim_scrollback();
             }
@@ -266,8 +267,8 @@ impl TerminalScreen {
         let s = std::str::from_utf8(raw).unwrap_or("");
         let (private, body) = if let Some(rest) = s.strip_prefix('?') {
             (true, rest)
-        } else if let Some(rest) = s.strip_prefix('>') {
-            (true, rest)
+        } else if s.starts_with('>') {
+            return;
         } else {
             (false, s)
         };
@@ -1027,6 +1028,25 @@ mod tests {
             let text: String = row.iter().map(|cell| cell.ch).collect();
             assert_eq!(text.trim_end(), expected);
         }
+    }
+
+    #[test]
+    fn terminal_keeps_partial_scrolls_out_of_history() {
+        let mut screen = TerminalScreen::new(4, 20);
+        screen.feed(b"first\r\nsecond\r\nthird\r\nfooter");
+        screen.feed(b"\x1b[1;3r\x1b[3;1H\r\nfourth");
+        assert!(screen.scrollback.is_empty());
+        assert_eq!(screen.snapshot(false)[3].spans[0].text, "footer");
+    }
+
+    #[test]
+    fn terminal_recovers_from_invalid_utf8_and_ignores_secondary_controls() {
+        let mut screen = TerminalScreen::new(4, 20);
+        screen.feed(b"A\xf0");
+        screen.feed(b"B\xffC");
+        screen.feed(b"\x1b[>25lD");
+        assert!(screen.cursor_visible);
+        assert_eq!(screen.snapshot(false)[0].spans[0].text, "A�B�CD");
     }
 
     #[test]
