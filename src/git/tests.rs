@@ -1711,3 +1711,92 @@ index 1111111..2222222 160000
         assert_eq!(special[2].path, "sub");
         assert!(special[2].whole_file);
     }
+
+    #[test]
+    fn apply_composed_hunk_commits_supports_individual_out_of_order_commits_preserving_remaining_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
+        run(root, &["config", "user.name", "Tester"]).unwrap();
+        run(root, &["config", "user.email", "tester@example.com"]).unwrap();
+
+        let mut base_lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
+        std::fs::write(dir.path().join("app.txt"), base_lines.join("\n") + "\n").unwrap();
+        run(root, &["add", "app.txt"]).unwrap();
+        run(root, &["commit", "-m", "initial"]).unwrap();
+
+        // Stage 3 separated hunks in app.txt + 1 newly staged file notes.txt, plus unstaged edits.
+        base_lines[1] = "line 2 staged\nline 2 extra".into();
+        base_lines[14] = "line 15 staged".into();
+        base_lines[28] = "line 29 staged\nline 29 extra".into();
+        std::fs::write(dir.path().join("app.txt"), base_lines.join("\n") + "\n").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "staged note\n").unwrap();
+        run(root, &["add", "app.txt", "notes.txt"]).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "unstaged note edit\n").unwrap();
+        std::fs::write(dir.path().join("extra.txt"), "untracked\n").unwrap();
+
+        let diff = run(root, &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--"]).unwrap();
+        let hunks = extract_diff_hunks(&diff, &["app.txt".into(), "notes.txt".into()]);
+        assert_eq!(hunks.len(), 4);
+
+        let mut deltas = std::collections::HashMap::new();
+        // Commit #1 individually: H2 (middle hunk) — H1, H3, H4 must remain staged!
+        let n1 = apply_composed_hunk_commits_with_state(
+            root,
+            &hunks,
+            &[("Middle hunk only".into(), String::new(), vec!["H2".into()])],
+            false,
+            false,
+            true,
+            &mut deltas,
+        )
+        .expect("first individual commit should succeed");
+        assert_eq!(n1, 1);
+        let staged_after_1 = run(root, &["diff", "--cached", "--name-only"]).unwrap();
+        assert!(staged_after_1.contains("app.txt") && staged_after_1.contains("notes.txt"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "unstaged note edit\n"
+        );
+
+        // Commit #2 individually: H1 + H4 — H3 must still remain staged!
+        let n2 = apply_composed_hunk_commits_with_state(
+            root,
+            &hunks,
+            &[("Top hunk and notes".into(), String::new(), vec!["H1".into(), "H4".into()])],
+            false,
+            false,
+            true,
+            &mut deltas,
+        )
+        .expect("second individual commit should succeed");
+        assert_eq!(n2, 1);
+        assert_eq!(run(root, &["show", "HEAD:notes.txt"]).unwrap(), "staged note\n");
+        let staged_after_2 = run(root, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(staged_after_2.trim(), "app.txt");
+
+        // Commit #3 individually: H3 (last remaining) — no more staged changes!
+        let n3 = apply_composed_hunk_commits_with_state(
+            root,
+            &hunks,
+            &[("Bottom hunk".into(), String::new(), vec!["H3".into()])],
+            false,
+            false,
+            false,
+            &mut deltas,
+        )
+        .expect("third individual commit should succeed");
+        assert_eq!(n3, 1);
+        assert!(run(root, &["diff", "--cached", "--name-only"]).unwrap().trim().is_empty());
+        let log = run(root, &["log", "--format=%s", "-n", "4"]).unwrap();
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            vec!["Bottom hunk", "Top hunk and notes", "Middle hunk only", "initial"]
+        );
+        // Unstaged & untracked edits remained completely untouched throughout!
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "unstaged note edit\n"
+        );
+        assert!(run(root, &["status", "--porcelain"]).unwrap().contains("?? extra.txt"));
+    }

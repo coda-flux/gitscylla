@@ -5041,6 +5041,7 @@ pub fn format_annotated_hunks_diff(hunks: &[DiffHunkUnit]) -> String {
 /// When `recompose_head` is true, first verifies the working tree is clean, HEAD is a single-parent
 /// (non-merge) commit, and resets `HEAD` back to `HEAD~1` (mixed) so the old commit's changes are
 /// split across the new commits. If no commits succeed after resetting, restores the original HEAD.
+#[cfg(test)]
 pub fn apply_composed_hunk_commits(
     root: &str,
     all_hunks: &[DiffHunkUnit],
@@ -5048,13 +5049,35 @@ pub fn apply_composed_hunk_commits(
     recompose_head: bool,
     no_verify: bool,
 ) -> Result<usize, String> {
+    let mut committed_deltas = std::collections::HashMap::new();
+    apply_composed_hunk_commits_with_state(
+        root,
+        all_hunks,
+        commits,
+        recompose_head,
+        no_verify,
+        false,
+        &mut committed_deltas,
+    )
+}
+
+pub fn apply_composed_hunk_commits_with_state(
+    root: &str,
+    all_hunks: &[DiffHunkUnit],
+    commits: &[(String, String, Vec<String>)],
+    recompose_head: bool,
+    no_verify: bool,
+    restore_remaining_index: bool,
+    committed_deltas: &mut std::collections::HashMap<String, Vec<(isize, isize)>>,
+) -> Result<usize, String> {
     if commits.is_empty() {
         return Err("No commits to apply.".into());
     }
     guard_history_operation(root)?;
     let orig_head = head_sha(root);
 
-    // Snapshot the original staged index tree so we can restore it intact if commit #1 fails.
+    // Snapshot the original staged index tree so we can restore it intact on failure
+    // (or preserve remaining staged commits when committing one group individually).
     let orig_index_tree = if !recompose_head {
         run(root, &["write-tree"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     } else {
@@ -5121,9 +5144,6 @@ pub fn apply_composed_hunk_commits(
 
     let hunk_map: std::collections::HashMap<&str, &DiffHunkUnit> =
         all_hunks.iter().map(|h| (h.id.as_str(), h)).collect();
-    // Track committed line-count deltas per file so subsequent commits adjust hunk offsets exactly.
-    let mut committed_deltas: std::collections::HashMap<String, Vec<(isize, isize)>> =
-        std::collections::HashMap::new();
     let mut created = 0usize;
 
     let rollback_if_needed = |created: usize| {
@@ -5266,6 +5286,11 @@ pub fn apply_composed_hunk_commits(
     if created == 0 {
         rollback_if_needed(created);
         return Err("No changes were staged for the selected commit groups.".into());
+    }
+    if restore_remaining_index && !recompose_head {
+        if let Some(ref tree) = orig_index_tree {
+            run(root, &["read-tree", tree])?;
+        }
     }
     Ok(created)
 }

@@ -2214,7 +2214,25 @@ impl App {
                                                     .text_size(crate::tpx(13.))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .flex_1(),
-                                            ),
+                                            )
+                                            .when(state.can_apply && !state.recompose_head, |r| {
+                                                r.child(
+                                                    simple(
+                                                        ("ai-compose-commit-one", idx),
+                                                        "Commit",
+                                                        cx,
+                                                        move |app| app.apply_ai_compose_single(idx),
+                                                    )
+                                                    .px_2p5()
+                                                    .h(px(22.))
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x245238))
+                                                    .border_1()
+                                                    .border_color(rgb(GREEN))
+                                                    .text_size(crate::tpx(11.))
+                                                    .text_color(rgb(0xffffff)),
+                                                )
+                                            }),
                                     )
                                     .when(!c.body.trim().is_empty(), |col| {
                                         col.child(

@@ -1182,6 +1182,7 @@ pub(crate) struct AiComposeState {
     pub(crate) repo_root: String,
     pub(crate) expected_head: Option<String>,
     pub(crate) expected_index_tree: Option<String>,
+    pub(crate) committed_deltas: std::collections::HashMap<String, Vec<(isize, isize)>>,
     pub(crate) title: String,
     pub(crate) subtitle: String,
     pub(crate) commits: Vec<ai::ComposedCommit>,
@@ -6761,6 +6762,7 @@ impl App {
                             repo_root: compose_root,
                             expected_head,
                             expected_index_tree,
+                            committed_deltas: std::collections::HashMap::new(),
                             title: "Compose Commits with AI".into(),
                             subtitle: format!(
                                 "AI grouped {total_hunks} staged diff hunk(s) into {count} logical commit(s). Unstaged changes stay untouched."
@@ -6922,6 +6924,7 @@ impl App {
                             repo_root: compose_root,
                             expected_head,
                             expected_index_tree: None,
+                            committed_deltas: std::collections::HashMap::new(),
                             title: format!("Recompose Commit · {short}"),
                             subtitle,
                             commits: plan,
@@ -6980,17 +6983,20 @@ impl App {
                 return;
             }
         }
+        let mut committed_deltas = state.committed_deltas;
         let groups: Vec<(String, String, Vec<String>)> = state
             .commits
             .into_iter()
             .map(|c| (c.summary, c.body, c.hunks))
             .collect();
-        match git::apply_composed_hunk_commits(
+        match git::apply_composed_hunk_commits_with_state(
             &self.repo.root,
             &state.hunks,
             &groups,
             state.recompose_head,
             self.commit_no_verify,
+            false,
+            &mut committed_deltas,
         ) {
             Ok(n) => {
                 let msg = if state.recompose_head {
@@ -7009,6 +7015,78 @@ impl App {
                     7000,
                 );
                 self.start("Reload", self.repo.root.clone(), Vec::new(), true);
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    pub(crate) fn apply_ai_compose_single(&mut self, index: usize) {
+        if !self.real() || self.task.is_some() {
+            return;
+        }
+        let Some(mut state) = self.ai_compose.take() else {
+            return;
+        };
+        if !state.can_apply || state.recompose_head || index >= state.commits.len() {
+            self.ai_compose = Some(state);
+            return;
+        }
+        if state.repo_root != self.repo.root {
+            self.notice = "Repository changed since this AI commit plan was generated.".into();
+            self.error = true;
+            return;
+        }
+        if git::head_sha(&self.repo.root) != state.expected_head {
+            self.notice = "HEAD changed since this AI commit plan was generated. Re-run Compose.".into();
+            self.error = true;
+            return;
+        }
+        if state.expected_index_tree.is_some() {
+            let current_index_tree = git::run(&self.repo.root, &["write-tree"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if current_index_tree != state.expected_index_tree {
+                self.notice = "Staged changes were modified since this AI commit plan was generated. Re-run Compose.".into();
+                self.error = true;
+                return;
+            }
+        }
+        let target = state.commits[index].clone();
+        let groups = vec![(target.summary.clone(), target.body.clone(), target.hunks.clone())];
+        let keep_remaining_staged = state.commits.len() > 1;
+        match git::apply_composed_hunk_commits_with_state(
+            &self.repo.root,
+            &state.hunks,
+            &groups,
+            false,
+            self.commit_no_verify,
+            keep_remaining_staged,
+            &mut state.committed_deltas,
+        ) {
+            Ok(_) => {
+                state.commits.remove(index);
+                state.expected_head = git::head_sha(&self.repo.root);
+                let remaining = state.commits.len();
+                let msg = format!("Committed \"{}\"", target.summary);
+                self.show_toast(ToastVariant::Success, "Commit created", msg.clone(), 4000);
+                if remaining > 0 {
+                    state.subtitle = format!(
+                        "{remaining} composed commit(s) remaining. Commit individually or apply all remaining below."
+                    );
+                    self.ai_compose = Some(state);
+                }
+                self.start(&msg, self.repo.root.clone(), Vec::new(), true);
+            }
+            Err(err) => {
+                self.ai_compose = Some(state);
+                self.show_toast(
+                    ToastVariant::Error,
+                    "Commit failed",
+                    err.clone(),
+                    7000,
+                );
                 self.notice = err;
                 self.error = true;
             }
