@@ -2853,13 +2853,13 @@ impl App {
             } else {
                 BACKGROUND
             };
+            let wrap = self.session.preferences.word_wrap;
             row()
                 .id(("diff-cell", index * 2 + usize::from(addition)))
                 .relative()
-                .h_full()
+                .when(!wrap, |r| r.h_full().overflow_hidden())
                 .flex_1()
                 .min_w_0()
-                .overflow_hidden()
                 .bg(rgb(cell_bg))
                 .when(line_actionable && !blank, |r| {
                     r.on_mouse_move(cx.listener(move |app, _, _, cx| {
@@ -3182,10 +3182,11 @@ impl App {
         };
         let addition = old.is_none();
         let is_search_hit = self.diff_search_open && self.diff_search_match == Some(index);
+        let wrap = self.session.preferences.word_wrap;
         let line = row()
-            .h(px(row_h))
+            .when(wrap, |r| r.min_h(px(row_h)))
+            .when(!wrap, |r| r.h(px(row_h)).overflow_hidden())
             .flex_shrink_0()
-            .overflow_hidden()
             .when(is_search_hit, |r| r.border_l_2().border_color(rgb(0xf5c542)));
         if layout == DiffLayout::Inline {
             line.child(cell(if addition { new } else { old }, addition))
