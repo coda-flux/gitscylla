@@ -6672,48 +6672,23 @@ impl App {
             .repo
             .files
             .iter()
-            .filter(|f| !f.path.ends_with('/'))
+            .filter(|f| f.is_staged() && !f.path.ends_with('/'))
             .map(|f| f.path.clone())
             .collect();
         if files.is_empty() {
-            self.notice = "No uncommitted file changes to compose".into();
+            self.notice = "Stage changes first to compose commits with AI".into();
             self.error = true;
             return;
         }
         let expected_head = git::head_sha(&self.repo.root);
-        let mut diff = if expected_head.is_some() {
-            git::run(
-                &self.repo.root,
-                &["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color"],
-            )
-            .unwrap_or_default()
-        } else {
-            git::run(
-                &self.repo.root,
-                &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"],
-            )
-            .unwrap_or_default()
-        };
-        // Append untracked file diffs so AI can include newly added files in its plan.
-        for f in &self.repo.files {
-            if f.work == '?' && !f.path.ends_with('/') {
-                let full_path = std::path::Path::new(&self.repo.root).join(&f.path);
-                if let Ok(head) = git::read_file_head(&full_path, 4096) {
-                    if !git::is_binary_bytes(&head) {
-                        if let Ok(bytes) = std::fs::read(&full_path) {
-                            let text = String::from_utf8_lossy(&bytes);
-                            if !diff.is_empty() && !diff.ends_with('\n') {
-                                diff.push('\n');
-                            }
-                            diff.push_str(&git::format_untracked_file_diff(&f.path, &text));
-                        }
-                    }
-                }
-            }
-        }
+        let diff = git::run(
+            &self.repo.root,
+            &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--"],
+        )
+        .unwrap_or_default();
         let extracted_hunks = git::extract_diff_hunks(&diff, &files);
         if extracted_hunks.is_empty() {
-            self.notice = "No uncommitted diff hunks to compose".into();
+            self.notice = "No staged diff hunks to compose".into();
             self.error = true;
             return;
         }
@@ -6761,7 +6736,7 @@ impl App {
                             expected_head,
                             title: "Compose Commits with AI".into(),
                             subtitle: format!(
-                                "AI grouped {total_hunks} diff hunk(s) into {count} logical commit(s). Review and apply below."
+                                "AI grouped {total_hunks} staged diff hunk(s) into {count} logical commit(s). Unstaged changes stay untouched."
                             ),
                             commits: plan,
                             hunks: extracted_hunks,

@@ -5015,6 +5015,8 @@ pub fn format_annotated_hunks_diff(hunks: &[DiffHunkUnit]) -> String {
 
 /// Apply a sequence of AI-composed commits by staging each group's exact hunks (or whole files
 /// for binary/new/deleted/mode-only entries) and committing.
+/// When `recompose_head` is false, operates strictly on currently staged changes (leaving any
+/// unstaged or untracked working-tree edits untouched).
 /// When `recompose_head` is true, first verifies the working tree is clean, HEAD is a single-parent
 /// (non-merge) commit, and resets `HEAD` back to `HEAD~1` (mixed) so the old commit's changes are
 /// split across the new commits. If no commits succeed after resetting, restores the original HEAD.
@@ -5029,6 +5031,33 @@ pub fn apply_composed_hunk_commits(
     }
     guard_history_operation(root)?;
     let orig_head = head_sha(root);
+
+    // When composing from staged changes, snapshot exact staged index entries (mode + blob SHA)
+    // for whole-file units BEFORE resetting the index so unstaged working-tree edits are never pulled in.
+    let mut staged_whole_entries: std::collections::HashMap<String, Option<(String, String)>> =
+        std::collections::HashMap::new();
+    if !recompose_head {
+        for unit in all_hunks.iter().filter(|u| u.whole_file) {
+            if staged_whole_entries.contains_key(&unit.path) {
+                continue;
+            }
+            let out = run(
+                root,
+                &["--literal-pathspecs", "ls-files", "--stage", "-z", "--", &unit.path],
+            )
+            .unwrap_or_default();
+            let entry = out.split('\0').find_map(|rec| {
+                let (meta, _) = rec.split_once('\t')?;
+                let mut parts = meta.split_whitespace();
+                let mode = parts.next()?;
+                let sha = parts.next()?;
+                let stage = parts.next()?;
+                (stage == "0").then(|| (mode.to_string(), sha.to_string()))
+            });
+            staged_whole_entries.insert(unit.path.clone(), entry);
+        }
+    }
+
     if recompose_head {
         let status = run(root, &["status", "--porcelain"])?;
         if !status.trim().is_empty() {
@@ -5094,11 +5123,30 @@ pub fn apply_composed_hunk_commits(
         }
 
         if !whole_paths.is_empty() {
-            let mut add_args = vec!["--literal-pathspecs", "add", "-A", "--"];
-            add_args.extend_from_slice(&whole_paths);
-            if let Err(err) = run(root, &add_args) {
-                rollback_if_needed(created);
-                return Err(err);
+            if recompose_head {
+                let mut add_args = vec!["--literal-pathspecs", "add", "-A", "--"];
+                add_args.extend_from_slice(&whole_paths);
+                if let Err(err) = run(root, &add_args) {
+                    rollback_if_needed(created);
+                    return Err(err);
+                }
+            } else {
+                for path in &whole_paths {
+                    let res = match staged_whole_entries.get(*path).and_then(|e| e.as_ref()) {
+                        Some((mode, sha)) => {
+                            let spec = format!("{mode},{sha},{path}");
+                            run(root, &["update-index", "--add", "--cacheinfo", &spec])
+                        }
+                        None => run(
+                            root,
+                            &["--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "--", path],
+                        ),
+                    };
+                    if let Err(err) = res {
+                        rollback_if_needed(created);
+                        return Err(err);
+                    }
+                }
             }
         }
 

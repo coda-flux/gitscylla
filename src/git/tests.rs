@@ -1304,9 +1304,10 @@
         run(root, &["add", "a.txt"]).unwrap();
         run(root, &["commit", "-m", "initial"]).unwrap();
 
-        // 1. Compose 2 commits from 2 uncommitted files (modified + untracked)
+        // 1. Compose 2 commits from 2 staged files (modified + newly staged)
         std::fs::write(dir.path().join("a.txt"), "updated\n").unwrap();
         std::fs::write(dir.path().join("b.txt"), "new file\n").unwrap();
+        run(root, &["add", "a.txt", "b.txt"]).unwrap();
         let created = apply_composed_commits(
             root,
             &[
@@ -1550,18 +1551,21 @@
         run(root, &["add", "app.txt"]).unwrap();
         run(root, &["commit", "-m", "initial"]).unwrap();
 
-        // Modify 3 separated regions in the SAME file (3 distinct hunks) + add a new file.
+        // Modify 3 separated regions in the SAME file (3 distinct hunks) + add a new file,
+        // stage them, then make unstaged edits to notes.txt and add an untracked unstaged.txt.
         base_lines[1] = "line 2 edited\nline 2 extra".into();
         base_lines[14] = "line 15 edited".into();
         base_lines[28] = "line 29 edited\nline 29 extra a\nline 29 extra b".into();
         std::fs::write(dir.path().join("app.txt"), base_lines.join("\n") + "\n").unwrap();
-        std::fs::write(dir.path().join("notes.txt"), "new notes\n").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "staged v1\n").unwrap();
+        run(root, &["add", "app.txt", "notes.txt"]).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "working v2\n").unwrap();
+        std::fs::write(dir.path().join("unstaged.txt"), "keep out of commits\n").unwrap();
 
-        let mut diff = run(root, &["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color"]).unwrap();
-        diff.push_str(&format_untracked_file_diff("notes.txt", "new notes\n"));
+        let diff = run(root, &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--"]).unwrap();
         let files = vec!["app.txt".to_string(), "notes.txt".to_string()];
         let hunks = extract_diff_hunks(&diff, &files);
-        assert_eq!(hunks.len(), 4, "expected 3 hunks in app.txt + 1 whole-file unit for notes.txt");
+        assert_eq!(hunks.len(), 4, "expected 3 staged hunks in app.txt + 1 staged whole-file unit for notes.txt");
         assert!(!hunks[0].whole_file && !hunks[1].whole_file && !hunks[2].whole_file);
         assert!(hunks[3].whole_file);
 
@@ -1574,6 +1578,24 @@
         let created = apply_composed_hunk_commits(root, &hunks, &plan, false)
             .expect("hunk-level compose should succeed");
         assert_eq!(created, 3);
+
+        // Unstaged changes must remain untouched and out of all commits!
+        assert_eq!(
+            run(root, &["show", "HEAD:notes.txt"]).unwrap(),
+            "staged v1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "working v2\n"
+        );
+        let status = run(root, &["status", "--porcelain"]).unwrap();
+        assert!(status.contains(" M notes.txt"), "notes.txt unstaged edit must remain: {status}");
+        assert!(status.contains("?? unstaged.txt"), "unstaged.txt must remain untracked: {status}");
+        assert!(run(root, &["show", "HEAD:unstaged.txt"]).is_err());
+
+        // Clean unstaged changes before testing Recompose HEAD.
+        run(root, &["checkout", "--", "notes.txt"]).unwrap();
+        std::fs::remove_file(dir.path().join("unstaged.txt")).unwrap();
         assert!(run(root, &["status", "--porcelain"]).unwrap().trim().is_empty());
 
         let log = run(root, &["log", "--format=%s", "-n", "4"]).unwrap();

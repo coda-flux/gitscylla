@@ -908,7 +908,7 @@ pub fn build_compose_commits_prompt(
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "You are a Git assistant helping split uncommitted changes on branch `{branch}` into clean, logical, atomic commits at the HUNK level.\n\
+        "You are a Git assistant helping split staged changes on branch `{branch}` into clean, logical, atomic commits at the HUNK level.\n\
          Group the diff hunks below into 1 or more commits. You SHOULD split unrelated hunks from the SAME file into separate commits whenever they belong to different logical changes.\n\
          Every hunk ID you include MUST match an exact ID from the Hunks list below (e.g. \"H1\", \"H2\"), and each hunk ID may appear in at most one commit.\n\
          Return ONLY valid JSON with this exact shape (no extra text):\n\

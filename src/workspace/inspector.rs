@@ -2126,6 +2126,8 @@ impl App {
                                     )
                                     .child(spacer())
                                     .when(self.real() && !self.repo.files.is_empty(), |r| {
+                                        let has_staged =
+                                            self.repo.files.iter().any(git::File::is_staged);
                                         r.child(outlined(
                                             button(
                                                 "compose-commits-ai",
@@ -2140,7 +2142,11 @@ impl App {
                                             .h(px(24.))
                                             .px_2()
                                             .text_size(crate::tpx(11.5))
-                                            .text_color(rgb(0xc4b5fd)),
+                                            .text_color(rgb(if has_staged {
+                                                0xc4b5fd
+                                            } else {
+                                                MUTED
+                                            })),
                                             false,
                                         ))
                                     }),
