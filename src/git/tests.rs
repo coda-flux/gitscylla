@@ -1681,4 +1681,33 @@
         assert_eq!(run(root, &["show", "HEAD:new.txt"]).unwrap(), "hello world\n");
         assert_eq!(run(root, &["show", "HEAD:a,b.txt"]).unwrap(), "comma file\n");
         assert!(run(root, &["status", "--porcelain"]).unwrap().trim().is_empty());
+
+        // 3. Mode-only diff with " b/" in path and symlink/submodule diffs must be whole-file units.
+        let special_diff = "\
+diff --git a/dir b/script.sh b/dir b/script.sh
+old mode 100644
+new mode 100755
+diff --git a/link b/link
+index 1111111..2222222 120000
+--- a/link
++++ b/link
+@@ -1 +1 @@
+-target1
++target2
+diff --git a/sub b/sub
+index 1111111..2222222 160000
+--- a/sub
++++ b/sub
+@@ -1 +1 @@
+-Subproject commit 1111111111111111111111111111111111111111
++Subproject commit 2222222222222222222222222222222222222222
+";
+        let special = extract_diff_hunks(special_diff, &[]);
+        assert_eq!(special.len(), 3);
+        assert_eq!(special[0].path, "dir b/script.sh");
+        assert!(special[0].whole_file);
+        assert_eq!(special[1].path, "link");
+        assert!(special[1].whole_file);
+        assert_eq!(special[2].path, "sub");
+        assert!(special[2].whole_file);
     }

@@ -6669,6 +6669,14 @@ impl App {
             self.error = true;
             return;
         }
+        if let Some(op) = self.repo.pending_operation {
+            self.notice = format!(
+                "Finish or abort the in-progress {} before composing commits with AI",
+                op.name().to_lowercase()
+            );
+            self.error = true;
+            return;
+        }
         let files: Vec<String> = self
             .repo
             .files
@@ -6788,6 +6796,14 @@ impl App {
             return;
         }
         if self.ai_busy {
+            return;
+        }
+        if let Some(op) = self.repo.pending_operation {
+            self.notice = format!(
+                "Finish or abort the in-progress {} before recomposing commits with AI",
+                op.name().to_lowercase()
+            );
+            self.error = true;
             return;
         }
         let Some(index) = self.selected else {
@@ -6977,15 +6993,21 @@ impl App {
             self.commit_no_verify,
         ) {
             Ok(n) => {
-                self.notice = if state.recompose_head {
+                let msg = if state.recompose_head {
                     format!("Recomposed HEAD into {n} commit(s)")
                 } else {
                     format!("Created {n} composed commit(s)")
                 };
-                self.error = false;
-                self.start("Reload", self.repo.root.clone(), Vec::new(), true);
+                self.show_toast(ToastVariant::Success, "AI Commit Compose", msg.clone(), 4500);
+                self.start(&msg, self.repo.root.clone(), Vec::new(), true);
             }
             Err(err) => {
+                self.show_toast(
+                    ToastVariant::Error,
+                    "AI Commit Compose failed",
+                    err.clone(),
+                    7000,
+                );
                 self.start("Reload", self.repo.root.clone(), Vec::new(), true);
                 self.notice = err;
                 self.error = true;

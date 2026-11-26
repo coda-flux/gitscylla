@@ -4882,10 +4882,17 @@ pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit>
         let path = rename_to
             .or_else(|| patch_target_paths(&header_text).into_iter().next())
             .or_else(|| {
-                section[0]
-                    .strip_prefix("diff --git a/")
-                    .and_then(|rest| rest.split(" b/").last())
-                    .map(str::to_string)
+                let rest = section[0].strip_prefix("diff --git a/")?;
+                if rest.len() >= 3 && (rest.len() - 3) % 2 == 0 {
+                    let mid = (rest.len() - 3) / 2;
+                    if rest.is_char_boundary(mid)
+                        && rest.as_bytes().get(mid..mid + 3) == Some(b" b/")
+                        && rest[..mid] == rest[mid + 3..]
+                    {
+                        return Some(rest[..mid].to_string());
+                    }
+                }
+                rest.split(" b/").last().map(str::to_string)
             })
             .unwrap_or_default();
         if path.is_empty() {
@@ -4924,6 +4931,8 @@ pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit>
             ]
             .iter()
             .any(|p| l.starts_with(p))
+                || (l.starts_with("index ")
+                    && (l.ends_with(" 160000") || l.ends_with(" 120000")))
         });
         let is_new_or_deleted = header_slice.iter().any(|l| {
             l.starts_with("new file mode ") || l.starts_with("deleted file mode ")
@@ -5129,6 +5138,14 @@ pub fn apply_composed_hunk_commits(
         }
     };
 
+    let format_partial_err = |created: usize, summary: &str, err: String| -> String {
+        if created > 0 {
+            format!("Created {created} commit(s), then failed on \"{summary}\": {err}")
+        } else {
+            err
+        }
+    };
+
     for (summary, body, hunk_ids) in commits {
         let summary = summary.trim();
         if summary.is_empty() || hunk_ids.is_empty() {
@@ -5164,7 +5181,7 @@ pub fn apply_composed_hunk_commits(
                 add_args.extend_from_slice(&whole_paths);
                 if let Err(err) = run(root, &add_args) {
                     rollback_if_needed(created);
-                    return Err(err);
+                    return Err(format_partial_err(created, summary, err));
                 }
             } else {
                 for path in &whole_paths {
@@ -5180,7 +5197,7 @@ pub fn apply_composed_hunk_commits(
                     };
                     if let Err(err) = res {
                         rollback_if_needed(created);
-                        return Err(err);
+                        return Err(format_partial_err(created, summary, err));
                     }
                 }
             }
@@ -5220,7 +5237,7 @@ pub fn apply_composed_hunk_commits(
             }
             if let Err(err) = apply_patch(root, &patch, true, false) {
                 rollback_if_needed(created);
-                return Err(err);
+                return Err(format_partial_err(created, summary, err));
             }
         }
 
@@ -5239,7 +5256,7 @@ pub fn apply_composed_hunk_commits(
         }
         if let Err(err) = run(root, &commit_args) {
             rollback_if_needed(created);
-            return Err(err);
+            return Err(format_partial_err(created, summary, err));
         }
         for (path, os, delta) in applied_this_commit {
             committed_deltas.entry(path).or_default().push((os, delta));
