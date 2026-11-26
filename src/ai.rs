@@ -337,6 +337,7 @@ impl AiConfig {
         self.provider = provider;
         if provider.is_agent() {
             self.agent_command = provider.default_agent_command().into();
+            self.model.clear();
         } else {
             self.endpoint = provider.default_endpoint().into();
             self.model = provider.default_model().into();
