@@ -1796,10 +1796,16 @@ impl App {
     }
 
     fn save(&self) {
-        let _ = std::fs::write(
-            session_file_path(),
-            serde_json::to_string_pretty(&self.session).unwrap(),
-        );
+        let path = session_file_path();
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if let Ok(mut file) = tempfile::NamedTempFile::new_in(directory) {
+            if serde_json::to_writer_pretty(file.as_file_mut(), &self.session).is_ok() {
+                let _ = file.persist(path);
+            }
+        }
     }
     fn open(&mut self, path: String) {
         if path.is_empty() {
