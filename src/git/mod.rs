@@ -5211,14 +5211,16 @@ pub fn apply_composed_hunk_commits_with_state(
     let mut created = 0usize;
 
     let rollback_if_needed = |created: usize| {
-        if created == 0 {
-            if recompose_head {
+        if recompose_head {
+            if created == 0 {
                 if let Some(ref sha) = orig_head {
                     let _ = run(root, &["reset", "--hard", sha]);
                 }
-            } else if let Some(ref tree) = orig_index_tree {
-                let _ = run(root, &["read-tree", tree]);
             }
+        } else if let Some(ref tree) = orig_index_tree {
+            // Always restore the original index tree on failure so remaining staged hunks
+            // (for commits 1..N or 2..N) are never wiped after an earlier commit succeeded.
+            let _ = run(root, &["read-tree", tree]);
         }
     };
 
