@@ -248,7 +248,6 @@ impl App {
                                         ),
                                 );
                             let wip_msg = div()
-                                .id("wip")
                                 .flex()
                                 .items_center()
                                 .gap_2()
@@ -258,29 +257,6 @@ impl App {
                                 .pl_3()
                                 .border_l_1()
                                 .border_color(rgb(0x282d36))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.editing = None;
-                                    app.working_tree();
-                                    cx.notify();
-                                }))
-                                .on_mouse_down(
-                                    gpui::MouseButton::Right,
-                                    cx.listener(|app, ev: &gpui::MouseDownEvent, _, cx| {
-                                        app.editing = None;
-                                        app.working_tree();
-                                        app.commit_menu = None;
-                                        app.file_menu = None;
-                                        app.tab_menu = None;
-                                        app.ref_menu = Some(RefContextMenu {
-                                            kind: "WIP actions",
-                                            value: "Working Directory".into(),
-                                            x: f32::from(ev.position.x),
-                                            y: f32::from(ev.position.y),
-                                        });
-                                        cx.notify();
-                                    }),
-                                )
                                 .child(
                                     label("// WIP", MUTED)
                                         .px_2()
@@ -354,11 +330,35 @@ impl App {
                             let mut wip_graph_opt = Some(wip_graph);
                             let mut wip_msg_opt = Some(wip_msg);
                             let mut wip_row = row()
+                                .id("wip")
                                 .h(px(row_h))
                                 .w_full()
                                 .flex_shrink_0()
+                                .cursor_pointer()
                                 .bg(rgb(if wip { SELECTED } else { BACKGROUND }))
-                                .hover(|s| s.bg(rgb(if wip { SELECTED } else { 0x242a35 })));
+                                .hover(|s| s.bg(rgb(if wip { SELECTED } else { 0x242a35 })))
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.editing = None;
+                                    app.working_tree();
+                                    cx.notify();
+                                }))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Right,
+                                    cx.listener(|app, ev: &gpui::MouseDownEvent, _, cx| {
+                                        app.editing = None;
+                                        app.working_tree();
+                                        app.commit_menu = None;
+                                        app.file_menu = None;
+                                        app.tab_menu = None;
+                                        app.ref_menu = Some(RefContextMenu {
+                                            kind: "WIP actions",
+                                            value: "Working Directory".into(),
+                                            x: f32::from(ev.position.x),
+                                            y: f32::from(ev.position.y),
+                                        });
+                                        cx.notify();
+                                    }),
+                                );
                             for &col in visible_cols.iter() {
                                 match col {
                                     crate::GraphColumn::Graph => {
