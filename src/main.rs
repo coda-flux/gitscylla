@@ -6963,12 +6963,16 @@ impl App {
             return;
         }
         if state.repo_root != self.repo.root {
-            self.notice = "Repository changed since this AI commit plan was generated.".into();
+            let msg = "Repository changed since this AI commit plan was generated.";
+            self.show_toast(ToastVariant::Error, "AI Commit Compose", msg, 5000);
+            self.notice = msg.into();
             self.error = true;
             return;
         }
         if git::head_sha(&self.repo.root) != state.expected_head {
-            self.notice = "HEAD changed since this AI commit plan was generated. Re-run Compose/Recompose.".into();
+            let msg = "HEAD changed since this AI commit plan was generated. Re-run Compose/Recompose.";
+            self.show_toast(ToastVariant::Error, "AI Commit Compose", msg, 5000);
+            self.notice = msg.into();
             self.error = true;
             return;
         }
@@ -6978,7 +6982,9 @@ impl App {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             if current_index_tree != state.expected_index_tree {
-                self.notice = "Staged changes were modified since this AI commit plan was generated. Re-run Compose.".into();
+                let msg = "Staged changes were modified since this AI commit plan was generated. Re-run Compose.";
+                self.show_toast(ToastVariant::Error, "AI Commit Compose", msg, 5000);
+                self.notice = msg.into();
                 self.error = true;
                 return;
             }
@@ -7033,12 +7039,16 @@ impl App {
             return;
         }
         if state.repo_root != self.repo.root {
-            self.notice = "Repository changed since this AI commit plan was generated.".into();
+            let msg = "Repository changed since this AI commit plan was generated.";
+            self.show_toast(ToastVariant::Error, "AI Commit Compose", msg, 5000);
+            self.notice = msg.into();
             self.error = true;
             return;
         }
         if git::head_sha(&self.repo.root) != state.expected_head {
-            self.notice = "HEAD changed since this AI commit plan was generated. Re-run Compose.".into();
+            let msg = "HEAD changed since this AI commit plan was generated. Re-run Compose.";
+            self.show_toast(ToastVariant::Error, "AI Commit Compose", msg, 5000);
+            self.notice = msg.into();
             self.error = true;
             return;
         }
@@ -7048,7 +7058,9 @@ impl App {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             if current_index_tree != state.expected_index_tree {
-                self.notice = "Staged changes were modified since this AI commit plan was generated. Re-run Compose.".into();
+                let msg = "Staged changes were modified since this AI commit plan was generated. Re-run Compose.";
+                self.show_toast(ToastVariant::Error, "AI Commit Compose", msg, 5000);
+                self.notice = msg.into();
                 self.error = true;
                 return;
             }
