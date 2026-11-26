@@ -883,6 +883,7 @@ pub(crate) struct GitLabMrViewerState {
 pub(crate) struct GitLabPipelineViewerState {
     pub(crate) pipeline: gitlab::GitLabPipeline,
     pub(crate) loading_jobs: bool,
+    final_jobs_loaded: bool,
     pub(crate) jobs: Vec<gitlab::GitLabJob>,
     pub(crate) jobs_error: Option<String>,
     pub(crate) selected_job: Option<gitlab::GitLabJob>,
@@ -1412,7 +1413,7 @@ struct App {
         Option<mpsc::Receiver<(String, Result<Vec<gitlab::GitLabPipeline>, String>)>>,
     gitlab_pipeline_viewer: Option<GitLabPipelineViewerState>,
     gitlab_pipeline_jobs_rx:
-        Option<mpsc::Receiver<(u64, u64, Result<Vec<gitlab::GitLabJob>, String>)>>,
+        Option<mpsc::Receiver<(u64, u64, bool, Result<Vec<gitlab::GitLabJob>, String>)>>,
     gitlab_job_log_rx: Option<mpsc::Receiver<(u64, u64, Result<String, String>)>>,
     gitlab_issues: Vec<gitlab::GitLabIssue>,
     gitlab_issues_loading: bool,
@@ -3450,7 +3451,10 @@ impl App {
             started = true;
         }
         if pipe_secs > 0
-            && self.gitlab_pipeline_viewer.is_some()
+            && self
+                .gitlab_pipeline_viewer
+                .as_ref()
+                .is_some_and(|viewer| !viewer.final_jobs_loaded)
             && self.gitlab_pipeline_jobs_rx.is_none()
             && self.gitlab_last_jobs_poll.elapsed() >= Duration::from_secs(pipe_secs)
         {
@@ -3638,6 +3642,9 @@ impl App {
                                             pipelines.iter().find(|p| p.id == viewer.pipeline.id)
                                         })
                                     {
+                                        if !gitlab::ci_status_is_finished(&updated.status) {
+                                            viewer.final_jobs_loaded = false;
+                                        }
                                         viewer.pipeline = updated.clone();
                                     }
                                 }
@@ -3665,7 +3672,7 @@ impl App {
         }
         if let Some(rx) = self.gitlab_pipeline_jobs_rx.as_ref() {
             match rx.try_recv() {
-                Ok((proj_id, pipeline_id, res)) => {
+                Ok((proj_id, pipeline_id, pipeline_was_finished, res)) => {
                     self.gitlab_pipeline_jobs_rx = None;
                     gitlab_changed = true;
                     let active_proj = match &self.gitlab_repo_state {
@@ -3677,7 +3684,16 @@ impl App {
                             if viewer.pipeline.id == pipeline_id {
                                 viewer.loading_jobs = false;
                                 match res {
-                                    Ok(jobs) => {
+                                    Ok(mut jobs) => {
+                                        for job in &mut jobs {
+                                            if let Some(previous) = viewer.jobs.iter().find(|previous| {
+                                                previous.id == job.id
+                                                    && gitlab::ci_status_is_finished(&previous.status)
+                                            }) {
+                                                job.status.clone_from(&previous.status);
+                                            }
+                                        }
+                                        viewer.final_jobs_loaded = pipeline_was_finished;
                                         if let Some(selected) = viewer.selected_job.as_mut() {
                                             if let Some(updated) =
                                                 jobs.iter().find(|job| job.id == selected.id)
@@ -6134,6 +6150,7 @@ impl App {
         self.gitlab_pipeline_viewer = Some(GitLabPipelineViewerState {
             pipeline,
             loading_jobs: true,
+            final_jobs_loaded: false,
             jobs: Vec::new(),
             jobs_error: None,
             selected_job: None,
@@ -6145,14 +6162,22 @@ impl App {
     }
 
     fn fetch_open_gitlab_pipeline_jobs(&mut self) {
-        let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() else {
+        if self.gitlab_pipeline_jobs_rx.is_some() {
+            return;
+        }
+        let Some(viewer) = self.gitlab_pipeline_viewer.as_ref() else {
             return;
         };
+        if viewer.final_jobs_loaded {
+            return;
+        }
         let gitlab::GitLabRepoState::Connected { project, .. } = &self.gitlab_repo_state else {
             return;
         };
         let project_id = project.id;
         let pipeline_id = viewer.pipeline.id;
+        // A request started before completion may still return an in-progress snapshot.
+        let pipeline_was_finished = gitlab::ci_status_is_finished(&viewer.pipeline.status);
         self.gitlab_last_jobs_poll = std::time::Instant::now();
         let Ok(server_url) =
             gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
@@ -6174,7 +6199,7 @@ impl App {
         self.gitlab_pipeline_jobs_rx = Some(rx);
         std::thread::spawn(move || {
             let res = gitlab::fetch_pipeline_jobs(&server_url, &token, project_id, pipeline_id);
-            let _ = tx.send((project_id, pipeline_id, res));
+            let _ = tx.send((project_id, pipeline_id, pipeline_was_finished, res));
         });
     }
 

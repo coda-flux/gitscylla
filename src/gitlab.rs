@@ -355,6 +355,10 @@ impl GitLabPipeline {
     }
 }
 
+pub fn ci_status_is_finished(status: &str) -> bool {
+    matches!(status, "success" | "failed" | "canceled" | "skipped")
+}
+
 /// Shared status badge styling for pipelines and jobs.
 pub fn pipeline_status_display(status: &str) -> (&'static str, &'static str, u32, u32) {
     match status {
