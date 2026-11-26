@@ -1208,6 +1208,40 @@ fn format_stream_phase(label: &str, chars: usize) -> String {
     format!("{label} ({chars} chars · ~{approx_tokens} tok)")
 }
 
+const HTTP_STATUS_MARKER: &str = "\nGitScylla HTTP status: ";
+
+fn check_ai_http_response(stderr: &str, body: &str) -> Result<(), String> {
+    let code = stderr
+        .rsplit_once(HTTP_STATUS_MARKER)
+        .and_then(|(_, code)| code.trim().parse::<u16>().ok())
+        .ok_or("Could not read the AI server's HTTP status.")?;
+    let guidance = match code {
+        200..=299 if !body.trim().is_empty() => return Ok(()),
+        200..=299 => "The reply was empty. Check the endpoint and model in Preferences → AI.",
+        300..=399 => "The server redirected the request. Set the direct API endpoint in Preferences → AI.",
+        401 | 403 => "Check your API key and model permissions in Preferences → AI.",
+        404 | 405 => "Check the API endpoint and model in Preferences → AI. Use the provider’s API URL.",
+        429 => "Check your provider’s usage limits or try again later.",
+        500..=599 => "The provider could not complete the request. Try again later.",
+        _ => "Check the provider, API endpoint, and model in Preferences → AI.",
+    };
+    Err(format!("AI server returned HTTP {code}. {guidance}"))
+}
+
+fn parse_ai_json(body: &str, provider: &str) -> Result<serde_json::Value, String> {
+    let body = body.trim().trim_start_matches('\u{feff}').trim();
+    serde_json::from_str(body).map_err(|_| {
+        let reply = if body.is_empty() {
+            "an empty reply"
+        } else if body.starts_with('<') {
+            "a web page"
+        } else {
+            "a reply in an unexpected format"
+        };
+        format!("{provider} returned {reply}. Check the provider and API endpoint in Preferences → AI, then try again.")
+    })
+}
+
 fn post_json_curl_streaming(
     url: &str,
     headers: &[(&str, String)],
@@ -1221,8 +1255,12 @@ fn post_json_curl_streaming(
     let secs_str = secs.to_string();
     report_status(status, "Processing prompt…");
     let mut cmd = Command::new("curl");
+    let write_out = format!("%{{stderr}}{HTTP_STATUS_MARKER}%{{http_code}}");
     cmd.args([
+        "-q",
         "-sS",
+        "--write-out",
+        &write_out,
         "-N",
         "-g",
         "--max-time",
@@ -1282,20 +1320,23 @@ fn post_json_curl_streaming(
     let _ = in_handle.join();
     let stdout = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     if !exit_status.success() {
         if exit_status.code() == Some(28) {
             return Err(format!(
                 "AI request timed out after {secs} seconds (increase Response Timeout in Preferences → AI)."
             ));
         }
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        let stderr = stderr.split(HTTP_STATUS_MARKER).next().unwrap_or_default().trim();
         return Err(if stderr.is_empty() {
             format!("AI request failed (exit {exit_status})")
         } else {
             format!("AI request failed: {stderr}")
         });
     }
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    let body = String::from_utf8_lossy(&stdout);
+    check_ai_http_response(&stderr, &body)?;
+    Ok(body.into_owned())
 }
 
 fn post_json_curl(
@@ -1313,6 +1354,26 @@ fn post_json_curl(
             report_status(status_out.as_ref(), format_stream_phase("Answering…", chars));
         }
     })
+}
+
+fn retry_empty_ai_stream(
+    cfg: &AiConfig,
+    url: &str,
+    headers: &[(&str, String)],
+    mut payload: serde_json::Value,
+    status: Option<&StatusReporter>,
+    parse_response: fn(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    payload["stream"] = serde_json::Value::Bool(false);
+    report_status(status, "Retrying without streaming…".to_string());
+    let body = post_json_curl(
+        url,
+        headers,
+        &payload.to_string(),
+        cfg.effective_timeout_secs(),
+        status,
+    )?;
+    parse_response(&body)
 }
 
 #[derive(Default)]
@@ -1444,8 +1505,7 @@ impl SseStreamTracker {
 }
 
 pub fn parse_openai_response(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| format!("Invalid JSON from AI endpoint: {e}\n{body}"))?;
+    let parsed = parse_ai_json(body, "AI endpoint")?;
     if let Some(err_msg) = parsed
         .pointer("/error/message")
         .and_then(|v| v.as_str())
@@ -1453,18 +1513,24 @@ pub fn parse_openai_response(body: &str) -> Result<String, String> {
     {
         return Err(format!("AI endpoint error: {err_msg}"));
     }
-    parsed
+    let content = parsed
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
+        .filter(|text| !text.trim().is_empty());
+    if content.is_none()
+        && parsed.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()) == Some("length")
+    {
+        return Err("The AI reached its output limit before writing a message. Increase Max Output Tokens in Preferences → AI and try again.".into());
+    }
+    content
         .map(|s| s.to_string())
         .ok_or_else(|| {
-            format!("Unexpected AI response format (missing choices[0].message.content): {body}")
+            "The AI reply did not contain a message. Check the provider and model in Preferences → AI.".to_string()
         })
 }
 
 pub fn parse_anthropic_response(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| format!("Invalid JSON from Anthropic: {e}\n{body}"))?;
+    let parsed = parse_ai_json(body, "Anthropic")?;
     if let Some(err_msg) = parsed
         .pointer("/error/message")
         .and_then(|v| v.as_str())
@@ -1478,18 +1544,20 @@ pub fn parse_anthropic_response(body: &str) -> Result<String, String> {
             .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
-        if !combined.is_empty() {
+        if !combined.trim().is_empty() {
             return Ok(combined);
         }
     }
+    if parsed.get("stop_reason").and_then(|v| v.as_str()) == Some("max_tokens") {
+        return Err("The AI reached its output limit before writing a message. Increase Max Output Tokens in Preferences → AI and try again.".into());
+    }
     Err(format!(
-        "Unexpected Anthropic response format (missing content[].text): {body}"
+        "Unexpected Anthropic response format (missing content[].text)."
     ))
 }
 
 pub fn parse_google_response(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| format!("Invalid JSON from Google Gemini: {e}\n{body}"))?;
+    let parsed = parse_ai_json(body, "Google Gemini")?;
     if let Some(err_msg) = parsed
         .pointer("/error/message")
         .and_then(|v| v.as_str())
@@ -1511,7 +1579,7 @@ pub fn parse_google_response(body: &str) -> Result<String, String> {
         }
     }
     Err(format!(
-        "Unexpected Google Gemini response format (missing candidates[0].content.parts[].text): {body}"
+        "Unexpected Google Gemini response format (missing candidates[0].content.parts[].text)."
     ))
 }
 
@@ -1544,8 +1612,7 @@ fn call_openai_compatible_with_status(
         "max_tokens": cfg.effective_max_tokens(),
         "temperature": 0.2,
         "stream": true
-    })
-    .to_string();
+    });
 
     let mut headers: Vec<(&str, String)> = Vec::new();
     let key = cfg.resolved_api_key();
@@ -1562,7 +1629,7 @@ fn call_openai_compatible_with_status(
     let body = post_json_curl_streaming(
         &url,
         &headers,
-        &payload,
+        &payload.to_string(),
         cfg.effective_timeout_secs(),
         status,
         move |chunk| {
@@ -1571,6 +1638,7 @@ fn call_openai_compatible_with_status(
             }
         },
     )?;
+    let mut empty_stream = false;
     if let Ok(mut guard) = tracker.lock() {
         if !guard.raw_buf.is_empty() {
             guard.feed_openai(b"\n", status);
@@ -1578,9 +1646,15 @@ fn call_openai_compatible_with_status(
         if let Some(err) = guard.stream_error.clone() {
             return Err(format!("AI error: {err}"));
         }
-        if guard.saw_sse && !guard.answer.is_empty() {
-            return Ok(guard.answer.clone());
+        if guard.saw_sse {
+            if !guard.answer.trim().is_empty() {
+                return Ok(guard.answer.clone());
+            }
+            empty_stream = true;
         }
+    }
+    if empty_stream {
+        return retry_empty_ai_stream(cfg, &url, &headers, payload, status, parse_openai_response);
     }
     parse_openai_response(&body)
 }
@@ -1612,8 +1686,7 @@ fn call_anthropic(
         "messages": [
             { "role": "user", "content": prompt }
         ]
-    })
-    .to_string();
+    });
     let headers = [
         ("x-api-key", key),
         ("anthropic-version", "2023-06-01".to_string()),
@@ -1624,7 +1697,7 @@ fn call_anthropic(
     let body = post_json_curl_streaming(
         &url,
         &headers,
-        &payload,
+        &payload.to_string(),
         cfg.effective_timeout_secs(),
         status,
         move |chunk| {
@@ -1633,6 +1706,7 @@ fn call_anthropic(
             }
         },
     )?;
+    let mut empty_stream = false;
     if let Ok(mut guard) = tracker.lock() {
         if !guard.raw_buf.is_empty() {
             guard.feed_anthropic(b"\n", status);
@@ -1640,9 +1714,15 @@ fn call_anthropic(
         if let Some(err) = guard.stream_error.clone() {
             return Err(format!("Anthropic error: {err}"));
         }
-        if guard.saw_sse && !guard.answer.is_empty() {
-            return Ok(guard.answer.clone());
+        if guard.saw_sse {
+            if !guard.answer.trim().is_empty() {
+                return Ok(guard.answer.clone());
+            }
+            empty_stream = true;
         }
+    }
+    if empty_stream {
+        return retry_empty_ai_stream(cfg, &url, &headers, payload, status, parse_anthropic_response);
     }
     parse_anthropic_response(&body)
 }
@@ -2043,6 +2123,29 @@ mod tests {
         assert_eq!(
             google_generate_url("https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash"),
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+    }
+
+    #[test]
+    fn distinguishes_http_errors_from_invalid_success_replies() {
+        let page = "<html>private proxy response</html>";
+        for (code, expected) in [(302, "redirected"), (401, "API key"), (404, "API URL"), (429, "usage limits"), (503, "later")] {
+            let status = format!("{HTTP_STATUS_MARKER}{code}");
+            let error = check_ai_http_response(&status, page).unwrap_err();
+            assert!(error.contains(&format!("HTTP {code}")));
+            assert!(error.contains(expected));
+            assert!(!error.contains(page));
+        }
+        assert!(check_ai_http_response(&format!("{HTTP_STATUS_MARKER}200"), page).is_ok());
+        assert!(check_ai_http_response(&format!("{HTTP_STATUS_MARKER}204"), "  ")
+            .unwrap_err()
+            .contains("empty"));
+        let error = parse_openai_response(page).unwrap_err();
+        assert!(error.contains("web page"));
+        assert!(!error.contains(page));
+        assert_eq!(
+            parse_openai_response("\u{feff}{\"choices\":[{\"message\":{\"content\":\"OK\"}}]}").unwrap(),
+            "OK"
         );
     }
 
@@ -2473,6 +2576,15 @@ mod tests {
 
         assert!(parse_composed_commits_response("not json", &hunks).is_err());
         assert!(parse_composed_commits_response(r#"{"commits":[]}"#, &hunks).is_err());
+    }
+
+    #[test]
+    fn empty_replies_explain_when_the_output_limit_was_reached() {
+        let openai = r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#;
+        let anthropic = r#"{"content":[{"type":"thinking","thinking":"Still thinking"}],"stop_reason":"max_tokens"}"#;
+        for error in [parse_openai_response(openai), parse_anthropic_response(anthropic)] {
+            assert!(error.unwrap_err().contains("Increase Max Output Tokens"));
+        }
     }
 
     #[test]
