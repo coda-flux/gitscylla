@@ -59,14 +59,22 @@ impl Default for GitLabConfig {
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Authenticated GitLab user returned by `GET /api/v4/user`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitLabUser {
     pub id: u64,
     pub username: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub web_url: String,
 }
 
@@ -76,21 +84,21 @@ pub struct GitLabProject {
     pub id: u64,
     pub name: String,
     pub path_with_namespace: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub web_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub ssh_url_to_repo: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub http_url_to_repo: String,
     #[serde(default)]
     pub default_branch: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub visibility: String,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub open_issues_count: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub last_activity_at: String,
 }
 
@@ -115,9 +123,9 @@ impl GitLabProject {
 /// Author or assignee summary embedded in GitLab MR/note responses.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct GitLabAuthor {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub username: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
 }
 
@@ -142,31 +150,31 @@ pub struct GitLabMergeRequest {
     pub title: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub draft: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub work_in_progress: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub web_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub source_branch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub target_branch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub author: GitLabAuthor,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub assignees: Vec<GitLabAuthor>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: Vec<String>,
     #[serde(default)]
     pub detailed_merge_status: Option<String>,
     #[serde(default)]
     pub merge_status: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub user_notes_count: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub updated_at: String,
     #[serde(default)]
     pub sha: Option<String>,
@@ -218,15 +226,15 @@ impl GitLabMergeRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitLabMrNote {
     pub id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub body: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub author: GitLabAuthor,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub created_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub system: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub resolvable: bool,
     #[serde(default)]
     pub resolved: Option<bool>,
@@ -235,23 +243,23 @@ pub struct GitLabMrNote {
 /// File diff entry inside `GET /api/v4/projects/:id/merge_requests/:iid/changes`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitLabMrChange {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub old_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub new_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub new_file: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub renamed_file: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub deleted_file: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub diff: String,
 }
 
 #[derive(Deserialize)]
 struct GitLabMrChangesEnvelope {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     changes: Vec<GitLabMrChange>,
 }
 
@@ -266,9 +274,9 @@ pub struct GitLabMrDetail {
 /// Milestone summary embedded in GitLab issue responses.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct GitLabMilestone {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state: String,
 }
 
@@ -279,21 +287,21 @@ pub struct GitLabIssue {
     pub title: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub state: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub web_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub author: GitLabAuthor,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub assignees: Vec<GitLabAuthor>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: Vec<String>,
     #[serde(default)]
     pub milestone: Option<GitLabMilestone>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub user_notes_count: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub updated_at: String,
 }
 
@@ -326,17 +334,17 @@ pub struct GitLabPipeline {
     pub id: u64,
     #[serde(default)]
     pub iid: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub sha: String,
-    #[serde(default, rename = "ref")]
+    #[serde(default, rename = "ref", deserialize_with = "deserialize_null_default")]
     pub ref_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub web_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub created_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub updated_at: String,
 }
 
@@ -366,17 +374,17 @@ pub fn pipeline_status_display(status: &str) -> (&'static str, &'static str, u32
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct GitLabJob {
     pub id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stage: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
     #[serde(default)]
     pub duration: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub web_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub allow_failure: bool,
 }
 
