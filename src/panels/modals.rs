@@ -91,11 +91,19 @@ impl App {
                 )
             }),
             ("Jump to HEAD Commit", |app| {
-                if !app.repo.commits.is_empty() {
+                if let Some(idx) = app.repo.commits.iter().position(|c| {
+                    c.refs.split(',').any(|r| {
+                        let t = r.trim();
+                        t == "HEAD" || t.starts_with("HEAD -> ")
+                    })
+                }) {
                     app.tab = "Graph".into();
                     app.settings = false;
-                    app.select_commit(0);
-                    app.scroll_history_to_commit(0);
+                    app.select_commit(idx);
+                    app.scroll_history_to_commit(idx);
+                } else {
+                    app.notice = "HEAD commit is not in the loaded commit graph".into();
+                    app.error = false;
                 }
             }),
             ("Search in Repository Files (git grep)…", Self::open_grep),
@@ -244,9 +252,9 @@ impl App {
                     self.settings = false;
                     self.select_commit(idx);
                     self.scroll_history_to_commit(idx);
-                } else if self.real() {
-                    let tag_ref = format!("refs/tags/{tag}");
-                    self.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
+                } else {
+                    self.notice = format!("Tag '{tag}' is outside the currently loaded commits");
+                    self.error = false;
                 }
             }
             PaletteEntry::Stash(stash_ref, _) => {
