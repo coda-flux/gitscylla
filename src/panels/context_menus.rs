@@ -9,8 +9,14 @@ impl App {
         let kind = menu.kind;
         let value = menu.value.clone();
         let is_soloed = self.solo_branch.as_ref().is_some_and(|(b, _)| b == &value);
+        let is_pinned = self.pinned_branch.as_ref().is_some_and(|(b, _)| b == &value);
         let is_hidden = self.hidden_branches.contains_key(&value);
         let solo_label = if is_soloed { "Stop soloing" } else { "Solo branch" };
+        let pin_label = if is_pinned {
+            "Unpin branch from left"
+        } else {
+            "Pin branch to left"
+        };
         let hide_label = if is_hidden { "Unhide branch" } else { "Hide branch" };
         let already_maximized =
             self.sidebar_sections.len() == 1 && self.sidebar_sections.contains(value.as_str());
@@ -24,6 +30,7 @@ impl App {
                 "Unset upstream",
                 "Compare against current branch",
                 "Fast-forward current branch",
+                pin_label,
                 solo_label,
                 hide_label,
                 "Copy branch name",
@@ -45,6 +52,7 @@ impl App {
                 "Fetch remote",
                 "View remote in browser",
                 "Copy link to branch on remote",
+                pin_label,
                 solo_label,
                 hide_label,
                 "Copy branch name",
@@ -204,6 +212,9 @@ impl App {
                         }
                         "Unset upstream" => {
                             app.action("Unset upstream", &["branch", "--unset-upstream", "--", &val]);
+                        }
+                        "Pin branch to left" | "Unpin branch from left" => {
+                            app.toggle_pin_branch(&val, kind == "Remote branch actions");
                         }
                         "Solo branch" | "Stop soloing" => app.solo_branch(&val, kind == "Remote branch actions"),
                         "Hide branch" | "Unhide branch" => app.toggle_hide_branch(&val, kind == "Remote branch actions"),

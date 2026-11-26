@@ -8,7 +8,8 @@ impl App {
             .as_ref()
             .map(|(_, _, c)| c.clone())
             .unwrap_or_else(|| {
-                let (rows, max_lanes) = compute_graph_lanes(&self.repo.commits);
+                let pinned_sha = self.pinned_branch.as_ref().map(|(_, sha)| sha.as_str());
+                let (rows, max_lanes) = compute_graph_lanes(&self.repo.commits, pinned_sha);
                 std::rc::Rc::new(GraphCache { rows, max_lanes })
             });
         let m = self.session.preferences.ui_metrics.clone();
@@ -1369,6 +1370,28 @@ impl App {
                             app.commit_search_open = false;
                             app.commit_search.clear();
                         })),
+                )
+            })
+            .when_some(self.pinned_branch.as_ref().map(|(b, _)| b.clone()), |col, pinned_name| {
+                col.child(
+                    row()
+                        .h(px(30.))
+                        .flex_shrink_0()
+                        .px_3()
+                        .gap_2()
+                        .bg(rgb(0x23333d))
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .child(label(format!("Pinned to left: {pinned_name}"), TEAL))
+                        .child(spacer())
+                        .child(outlined(
+                            simple("unpin-branch", "Unpin", cx, |app| {
+                                app.pinned_branch = None;
+                                app.graph_cache = None;
+                            })
+                            .text_size(crate::tpx(11.)),
+                            false,
+                        )),
                 )
             })
             .when_some(self.solo_branch.as_ref().map(|(b, _)| b.clone()), |col, solo_name| {

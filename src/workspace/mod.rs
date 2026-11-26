@@ -1914,7 +1914,8 @@ impl Render for App {
             .as_ref()
             .is_none_or(|(id, len, _)| id != graph_key_id || *len != graph_key_len)
         {
-            let (rows, max_lanes) = compute_graph_lanes(&self.repo.commits);
+            let pinned_sha = self.pinned_branch.as_ref().map(|(_, sha)| sha.as_str());
+            let (rows, max_lanes) = compute_graph_lanes(&self.repo.commits, pinned_sha);
             self.graph_cache = Some((
                 graph_key_id.to_string(),
                 graph_key_len,
@@ -3627,12 +3628,28 @@ struct GraphRow {
     branch_name: Option<String>,
 }
 
-fn compute_graph_lanes(commits: &[git::Commit]) -> (Vec<GraphRow>, usize) {
+fn compute_graph_lanes(commits: &[git::Commit], pinned_sha: Option<&str>) -> (Vec<GraphRow>, usize) {
     let positions: std::collections::HashMap<_, _> = commits
         .iter()
         .enumerate()
         .map(|(index, commit)| (commit.id.as_str(), index))
         .collect();
+    // Build the first-parent chain for any branch pinned to the leftmost lane.
+    let mut pinned_chain: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut last_pinned_idx: Option<usize> = None;
+    if let Some(mut cur) = pinned_sha {
+        while let Some(&idx) = positions.get(cur) {
+            if !pinned_chain.insert(commits[idx].id.as_str()) {
+                break;
+            }
+            last_pinned_idx = Some(last_pinned_idx.map_or(idx, |m| m.max(idx)));
+            if let Some(p0) = commits[idx].parents.first() {
+                cur = p0.as_str();
+            } else {
+                break;
+            }
+        }
+    }
     let mut branch_names: Vec<Option<String>> = vec![None; commits.len()];
     for (index, commit) in commits.iter().enumerate() {
         let (pills, _) = parse_ref_pills(&commit.refs);
@@ -3660,20 +3677,29 @@ fn compute_graph_lanes(commits: &[git::Commit]) -> (Vec<GraphRow>, usize) {
 
     for (index, commit) in commits.iter().enumerate() {
         let before: Vec<bool> = lanes.iter().map(Option::is_some).collect();
+        let is_pinned = pinned_chain.contains(commit.id.as_str());
+        let reserve_lane0 = last_pinned_idx.is_some_and(|end| index <= end);
         let matching: Vec<usize> = lanes
             .iter()
             .enumerate()
             .filter_map(|(i, slot)| (*slot == Some(commit.id.as_str())).then_some(i))
             .collect();
-        let lane = if let Some(&first) = matching.first() {
+        let lane = if is_pinned {
+            0
+        } else if let Some(&first) = matching.first() {
             first
         } else {
-            lanes
+            let start_lane = if reserve_lane0 { 1 } else { 0 };
+            while lanes.len() < start_lane {
+                lanes.push(None);
+            }
+            lanes[start_lane..]
                 .iter()
                 .position(Option::is_none)
+                .map(|off| start_lane + off)
                 .unwrap_or(lanes.len())
         };
-        if lane == lanes.len() {
+        while lanes.len() <= lane {
             lanes.push(None);
         }
         let mut incoming = Vec::new();
@@ -3692,20 +3718,28 @@ fn compute_graph_lanes(commits: &[git::Commit]) -> (Vec<GraphRow>, usize) {
             {
                 continue;
             }
+            let parent_pinned = pinned_chain.contains(parent.as_str());
             // Keep first-parent lineage straight on the current lane so the main trunk never drifts.
-            let target = if parent_idx == 0 && lanes[lane].is_none() {
+            let target = if parent_pinned {
+                0
+            } else if parent_idx == 0 && lanes[lane].is_none() && !(reserve_lane0 && lane == 0) {
                 lane
             } else if let Some(existing) = lanes.iter().position(|slot| *slot == Some(parent.as_str())) {
                 existing
-            } else if lanes[lane].is_none() {
+            } else if lanes[lane].is_none() && !(reserve_lane0 && lane == 0) {
                 lane
             } else {
-                lanes
+                let start_lane = if reserve_lane0 { 1 } else { 0 };
+                while lanes.len() < start_lane {
+                    lanes.push(None);
+                }
+                lanes[start_lane..]
                     .iter()
                     .position(Option::is_none)
+                    .map(|off| start_lane + off)
                     .unwrap_or(lanes.len())
             };
-            if target == lanes.len() {
+            while lanes.len() <= target {
                 lanes.push(None);
             }
             lanes[target] = Some(parent.as_str());
@@ -4276,7 +4310,7 @@ mod comparison_tests {
             mk("C", &["R"]),
             mk("R", &[]),
         ];
-        let (rows, max_lanes) = compute_graph_lanes(&commits);
+        let (rows, max_lanes) = compute_graph_lanes(&commits, None);
         assert_eq!(max_lanes, 2);
         assert_eq!(rows[0].lane, 0); // M on trunk
         assert_eq!(rows[1].lane, 1); // B on side lane
@@ -4431,7 +4465,7 @@ diff --git a/f.txt b/f.txt
 
     #[test]
     fn compute_graph_lanes_handles_empty_and_octopus_merge() {
-        let (empty_rows, empty_lanes) = compute_graph_lanes(&[]);
+        let (empty_rows, empty_lanes) = compute_graph_lanes(&[], None);
         assert!(empty_rows.is_empty());
         assert_eq!(empty_lanes, 1);
 
@@ -4447,7 +4481,7 @@ diff --git a/f.txt b/f.txt
             mk("P3", &["ROOT"]),
             mk("ROOT", &[]),
         ];
-        let (rows, max_lanes) = compute_graph_lanes(&commits);
+        let (rows, max_lanes) = compute_graph_lanes(&commits, None);
         assert_eq!(rows.len(), 5);
         assert!(max_lanes >= 3);
         assert_eq!(rows[0].lane, 0);

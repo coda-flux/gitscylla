@@ -1323,6 +1323,7 @@ struct App {
     reflog_entries: Option<Vec<(String, String, String)>>,
     interactive_rebase: Option<InteractiveRebaseState>,
     solo_branch: Option<(String, HashSet<String>)>,
+    pinned_branch: Option<(String, String)>,
     hidden_branches: HashMap<String, HashSet<String>>,
     hide_tags_in_graph: bool,
     hide_stashes_in_graph: bool,
@@ -1631,6 +1632,7 @@ impl App {
             reflog_entries: None,
             interactive_rebase: None,
             solo_branch: None,
+            pinned_branch: None,
             hidden_branches: HashMap::new(),
             hide_tags_in_graph: false,
             hide_stashes_in_graph: false,
@@ -2366,6 +2368,7 @@ impl App {
                 self.toolbar_prompt = None;
                 self.pending_intent_after_add_remote = None;
                 self.solo_branch = None;
+                self.pinned_branch = None;
                 self.hidden_branches.clear();
                 self.gitlab_mrs.clear();
                 self.gitlab_pipelines_by_sha.clear();
@@ -2717,6 +2720,32 @@ impl App {
             }
             Err(err) => {
                 self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
+    fn toggle_pin_branch(&mut self, branch: &str, remote: bool) {
+        if !self.real() {
+            return;
+        }
+        if self.pinned_branch.as_ref().is_some_and(|(b, _)| b == branch) {
+            self.pinned_branch = None;
+            self.graph_cache = None;
+            self.notice = format!("Unpinned branch {branch}");
+            self.error = false;
+            return;
+        }
+        let reference = Self::branch_ref(branch, remote);
+        match git::head_of_ref(&self.repo.root, &reference) {
+            Some(sha) => {
+                self.pinned_branch = Some((branch.to_string(), sha));
+                self.graph_cache = None;
+                self.notice = format!("Pinned branch {branch} to left");
+                self.error = false;
+            }
+            None => {
+                self.notice = format!("Could not resolve branch {branch}");
                 self.error = true;
             }
         }
@@ -4011,6 +4040,7 @@ impl App {
                             self.pending_intent_after_add_remote = None;
                             self.file_editor = None;
                             self.solo_branch = None;
+                self.pinned_branch = None;
                             self.hidden_branches.clear();
                             self.compare_commit = None;
                             self.merge = None;
