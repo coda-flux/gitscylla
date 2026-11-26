@@ -2222,25 +2222,8 @@ impl App {
                     }
                     self.last_repo_fingerprint = Some((root, fp));
                     if let Some(repo) = maybe_repo {
-                        let prev_selected_sha = self
-                            .selected
-                            .and_then(|i| self.repo.commits.get(i))
-                            .map(|c| c.id.clone());
-                        let prev_compare_sha = self
-                            .compare_commit
-                            .and_then(|i| self.repo.commits.get(i))
-                            .map(|c| c.id.clone());
-                        self.repo = repo;
-                        self.graph_cache = None;
-                        if let Some(sha) = prev_selected_sha.as_ref() {
-                            self.selected = self.repo.commits.iter().position(|c| &c.id == sha);
-                        }
-                        if let Some(sha) = prev_compare_sha.as_ref() {
-                            self.compare_commit = self.repo.commits.iter().position(|c| &c.id == sha);
-                        }
-                        if prev_selected_sha.is_some() && self.selected.is_none() {
-                            self.working_tree();
-                        } else if !self.file.is_empty()
+                        self.replace_repo_preserving_commit_selection(repo);
+                        if !self.file.is_empty()
                             && self.selected.is_none()
                             && self.selected_stash.is_none()
                         {
@@ -3895,16 +3878,7 @@ impl App {
             if history_only {
                 match r {
                     Ok((_, Some(repo))) => {
-                        let selected = self
-                            .selected
-                            .and_then(|index| self.repo.commits.get(index))
-                            .map(|commit| commit.id.as_str());
-                        self.selected = selected
-                            .and_then(|id| repo.commits.iter().position(|commit| commit.id == id));
-                        if selected.is_some() && self.selected.is_none() {
-                            self.working_tree();
-                        }
-                        self.repo = repo;
+                        self.replace_repo_preserving_commit_selection(repo);
                         self.last_repo_fingerprint = None;
                         self.bg_sync_rx = None;
                         self.last_sync_check = std::time::Instant::now();
@@ -4523,6 +4497,28 @@ impl App {
     fn pick_open(&mut self) {
         self.pending_pick = Some(PendingPick::OpenRepo);
     }
+
+    fn replace_repo_preserving_commit_selection(&mut self, repo: git::Repo) {
+        let remap = |index: Option<usize>| {
+            let id = &self.repo.commits.get(index?)?.id;
+            repo.commits.iter().position(|commit| &commit.id == id)
+        };
+        let selected = remap(self.selected);
+        let compared = remap(self.compare_commit);
+        let lost_selection = self.selected.is_some() && selected.is_none();
+        let lost_comparison = self.compare_commit.is_some() && compared.is_none();
+
+        self.repo = repo;
+        self.graph_cache = None;
+        self.selected = selected;
+        self.compare_commit = compared;
+        if lost_selection {
+            self.working_tree();
+        } else if let Some(index) = selected.filter(|_| lost_comparison) {
+            self.select_commit(index);
+        }
+    }
+
     fn select_commit(&mut self, i: usize) {
         self.comparison_data = None;
         self.selected = Some(i);
