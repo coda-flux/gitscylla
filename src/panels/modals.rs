@@ -142,7 +142,7 @@ impl App {
             ("Reopen Closed Tab", Self::reopen_closed_tab),
             ("Open Preferences", Self::open_preferences),
             ("GitLab: Open Integration Settings", |app| {
-                app.settings = true;
+                app.open_preferences();
                 app.prefs_section = "Integrations";
                 app.load_gitlab_keychain_status();
             }),

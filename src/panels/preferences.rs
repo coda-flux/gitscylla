@@ -24,6 +24,14 @@ impl App {
             .gap_2()
             .child(
                 simple("exit-prefs", "", cx, |app| {
+                    let branch = app.session.preferences.default_branch_name.trim().to_string();
+                    app.session.preferences.default_branch_name =
+                        if branch.is_empty() { "main".into() } else { branch };
+                    let shell = app.session.preferences.terminal_shell.trim().to_string();
+                    app.session.preferences.terminal_shell =
+                        if shell.is_empty() { "/bin/zsh".into() } else { shell };
+                    app.prefs_initial_commits_text =
+                        app.session.preferences.initial_commits.to_string();
                     app.settings = false;
                     app.editing = None;
                     app.save();

@@ -693,7 +693,7 @@ impl App {
                                         "Open GitLab Integration Settings",
                                         cx,
                                         |app| {
-                                            app.settings = true;
+                                            app.open_preferences();
                                             app.prefs_section = "Integrations";
                                             app.load_gitlab_keychain_status();
                                         },
