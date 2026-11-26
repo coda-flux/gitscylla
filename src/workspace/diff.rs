@@ -2958,17 +2958,31 @@ impl App {
                                 let y0 = f32::from(bounds.origin.y);
                                 let w = f32::from(bounds.size.width);
                                 let h = f32::from(bounds.size.height);
-                                let step = 8.0_f32;
-                                let mut offset = -h;
-                                while offset < w + h {
-                                    let mut pb = gpui::PathBuilder::stroke(px(1.0));
-                                    pb.move_to(gpui::point(px(x0 + offset), px(y0 + h)));
-                                    pb.line_to(gpui::point(px(x0 + offset + h), px(y0)));
-                                    if let Ok(path) = pb.build() {
-                                        window.paint_path(path, rgb(0x2c3240));
-                                    }
-                                    offset += step;
-                                }
+                                let step = (8.0 * z).round().max(5.0);
+                                // Align every 45-degree diagonal to continuous document-space
+                                // `(x - x0) + (index * row_h + y - y0) = k * step` and extend
+                                // past the row edges under a content mask so consecutive missing
+                                // lines form one seamless, unbroken hatched block.
+                                let doc_y0 = index as f32 * row_h;
+                                let bleed = 2.0_f32;
+                                let k_start = ((doc_y0 - bleed) / step).floor() as i64;
+                                let k_end = ((w + doc_y0 + h + bleed) / step).ceil() as i64;
+                                window.with_content_mask(
+                                    Some(gpui::ContentMask { bounds }),
+                                    |window| {
+                                        for k in k_start..=k_end {
+                                            let c = k as f32 * step;
+                                            let x_bot = x0 + c - (doc_y0 + h + bleed);
+                                            let x_top = x0 + c - (doc_y0 - bleed);
+                                            let mut pb = gpui::PathBuilder::stroke(px(1.0));
+                                            pb.move_to(gpui::point(px(x_bot), px(y0 + h + bleed)));
+                                            pb.line_to(gpui::point(px(x_top), px(y0 - bleed)));
+                                            if let Ok(path) = pb.build() {
+                                                window.paint_path(path, rgb(0x2c3240));
+                                            }
+                                        }
+                                    },
+                                );
                             },
                         )
                         .absolute()
