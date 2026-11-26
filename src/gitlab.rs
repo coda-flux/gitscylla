@@ -1113,9 +1113,7 @@ pub fn fetch_merge_request_detail(
     let notes = gitlab_get_json(&notes_url, token)
         .and_then(|b| parse_mr_notes_json(&b))
         .unwrap_or_default();
-    let changes = gitlab_get_json(&changes_url, token)
-        .and_then(|b| parse_mr_changes_json(&b))
-        .unwrap_or_default();
+    let changes = parse_mr_changes_json(&gitlab_get_json(&changes_url, token)?)?;
 
     Ok(GitLabMrDetail { mr, notes, changes })
 }
