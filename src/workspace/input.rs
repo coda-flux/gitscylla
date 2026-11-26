@@ -1236,7 +1236,16 @@ impl App {
                     self.action("Unstage all", &["reset", "--mixed", "HEAD"])
                 }
                 "z" | "Z" if self.editing.is_none() && key.modifiers.shift => self.perform_redo(),
+                "y" | "Y" if self.editing.is_none() => self.perform_redo(),
                 "z" | "Z" if self.editing.is_none() => self.perform_undo(),
+                "m" | "M" if key.modifiers.shift && self.dialog.is_none() && self.real() => {
+                    self.working_tree();
+                    self.inspector_collapsed = false;
+                    self.stash_tab_active = false;
+                    self.editing = Some(Field::Summary);
+                    self.cursor = self.summary.len();
+                    self.selection_anchor = self.cursor;
+                }
                 "enter" if self.can_commit() => self.commit(),
                 _ => break 'shortcut,
             }
@@ -1352,7 +1361,7 @@ impl App {
                         || c.id.to_lowercase().starts_with(&query))
             };
             match key.key.as_str() {
-                "down" if !self.repo.commits.is_empty() => {
+                "down" | "j" if !self.repo.commits.is_empty() => {
                     let start = match self.selected {
                         None => 0,
                         Some(i) => i.saturating_add(1),
@@ -1364,7 +1373,7 @@ impl App {
                     cx.notify();
                     return;
                 }
-                "up" => {
+                "up" | "k" => {
                     if let Some(cur) = self.selected {
                         if let Some(prev) = (0..cur).rev().find(|&i| is_visible_commit(i)) {
                             self.select_commit(prev);
