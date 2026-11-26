@@ -5596,6 +5596,7 @@ impl App {
                 self.binary_file = None;
                 let highlights = syntax::highlight_document(&text, &path);
                 self.file_editor = Some(FileEditState {
+                    repo_root: self.repo.root.clone(),
                     path,
                     original: text.clone(),
                     text,
@@ -5635,6 +5636,13 @@ impl App {
         let Some(editor) = self.file_editor.as_mut() else {
             return;
         };
+        if !editor.repo_root.is_empty() && editor.repo_root != self.repo.root {
+            let err = "Active repository changed; reopen the file before saving.".to_string();
+            self.notice = err.clone();
+            self.error = true;
+            self.show_toast(ToastVariant::Error, "Save Blocked", err, 4500);
+            return;
+        }
         let path = editor.path.clone();
         let text = editor.text.clone();
         let eol = editor.eol;
@@ -7981,6 +7989,7 @@ pub(crate) fn tpx(size: f32) -> gpui::Pixels {
 
 #[derive(Clone, Debug)]
 pub(crate) struct FileEditState {
+    pub(crate) repo_root: String,
     pub(crate) path: String,
     pub(crate) original: String,
     pub(crate) text: String,
@@ -8501,6 +8510,7 @@ mod app_tests {
     #[test]
     fn file_editor_find_matches_case_sensitivity_unicode_and_undo_cap() {
         let mut ed = FileEditState {
+            repo_root: String::new(),
             path: "demo.rs".into(),
             original: "Alpha beta\nALPHA café\nalpha\n".into(),
             text: "Alpha beta\nALPHA café\nalpha\n".into(),
@@ -8641,6 +8651,7 @@ mod app_tests {
         assert_eq!(App::branch_ref("origin/feat/ui", true), "refs/remotes/origin/feat/ui");
 
         let mut ed = FileEditState {
+            repo_root: String::new(),
             path: "demo.txt".into(),
             original: "hello".into(),
             text: "hello".into(),
