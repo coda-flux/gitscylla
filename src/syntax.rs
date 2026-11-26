@@ -416,6 +416,7 @@ pub fn highlight_line_with_state(
 ) -> Vec<(Range<usize>, u32)> {
     let lang = detect_lang(path);
     match lang {
+        Lang::Plain => Vec::new(),
         Lang::Markdown => highlight_markdown(line),
         Lang::Json => highlight_json(line),
         Lang::TomlYaml => highlight_toml_yaml(line),
@@ -709,7 +710,7 @@ fn highlight_code_with_state(
     let bytes = line.as_bytes();
     let mut i = 0;
     let hash_comments = matches!(lang, Lang::Python | Lang::Shell);
-    let slash_comments = matches!(lang, Lang::Rust | Lang::JsTs | Lang::CLike | Lang::Plain);
+    let slash_comments = matches!(lang, Lang::Rust | Lang::JsTs | Lang::CLike);
     let dash_comments = lang == Lang::Sql;
 
     match *state {
