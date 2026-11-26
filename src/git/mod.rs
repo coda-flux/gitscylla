@@ -1919,7 +1919,7 @@ pub fn run_interactive_rebase(
     let out = git_command()
         .arg("-C")
         .arg(root)
-        .args(["-c", "submodule.recurse=false", "-c", "core.quotepath=false", "-c", "core.editor=true", "-c", "rebase.abbreviateCommands=false", "-c", "core.commentChar=#", "rebase", "-i", "--no-update-refs", "--no-autostash", "--no-rebase-merges", "--", base])
+        .args(["-c", "submodule.recurse=false", "-c", "core.quotepath=false", "-c", "core.editor=true", "-c", "rebase.abbreviateCommands=false", "-c", "core.commentChar=#", "rebase", "-i", "--no-autosquash", "--no-update-refs", "--no-autostash", "--no-rebase-merges", "--", base])
         .env("GIT_SEQUENCE_EDITOR", editor)
         .env("GITSCYLLA_TODO", todo_path)
         .env("GITSCYLLA_EXPECTED", expected_path)
