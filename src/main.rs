@@ -870,13 +870,16 @@ impl Default for Preferences {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct GitLabMrViewerState {
     pub(crate) mr: gitlab::GitLabMergeRequest,
     pub(crate) loading: bool,
     pub(crate) detail: Option<gitlab::GitLabMrDetail>,
     pub(crate) error: Option<String>,
     pub(crate) active_tab: &'static str,
+    pub(crate) changes: Option<Vec<gitlab::GitLabMrChange>>,
+    pub(crate) changes_error: Option<String>,
+    pub(crate) changes_rx: Option<mpsc::Receiver<Result<Vec<gitlab::GitLabMrChange>, String>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -3482,6 +3485,7 @@ impl App {
         self.gitlab_bg_rx.is_some()
             || self.gitlab_mrs_bg_rx.is_some()
             || self.gitlab_mr_detail_rx.is_some()
+            || self.gitlab_mr_viewer.as_ref().is_some_and(|viewer| viewer.changes_rx.is_some())
             || self.gitlab_pipelines_bg_rx.is_some()
             || self.gitlab_pipeline_jobs_rx.is_some()
             || self.gitlab_job_log_rx.is_some()
@@ -3616,6 +3620,25 @@ impl App {
                     self.gitlab_mr_detail_rx = None;
                     if let Some(viewer) = self.gitlab_mr_viewer.as_mut() {
                         viewer.loading = false;
+                    }
+                }
+            }
+        }
+        if let Some(viewer) = self.gitlab_mr_viewer.as_mut() {
+            if let Some(rx) = viewer.changes_rx.as_ref() {
+                let result = match rx.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err("Could not load GitLab merge request changes".into()))
+                    }
+                };
+                if let Some(result) = result {
+                    viewer.changes_rx = None;
+                    gitlab_changed = true;
+                    match result {
+                        Ok(changes) => viewer.changes = Some(changes),
+                        Err(error) => viewer.changes_error = Some(error),
                     }
                 }
             }
@@ -6091,6 +6114,9 @@ impl App {
             detail: None,
             error: None,
             active_tab: "Overview",
+            changes: None,
+            changes_error: None,
+            changes_rx: None,
         });
         let Ok(server_url) =
             gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
@@ -6113,6 +6139,41 @@ impl App {
         std::thread::spawn(move || {
             let res = gitlab::fetch_merge_request_detail(&server_url, &token, project_id, iid);
             let _ = tx.send((project_id, iid, res));
+        });
+    }
+
+    pub(crate) fn show_gitlab_mr_changes(&mut self) {
+        let gitlab::GitLabRepoState::Connected { project, .. } = &self.gitlab_repo_state else {
+            return;
+        };
+        let Some(viewer) = self.gitlab_mr_viewer.as_mut() else {
+            return;
+        };
+        viewer.active_tab = "Changes";
+        if viewer.changes.is_some() || viewer.changes_rx.is_some() {
+            return;
+        }
+
+        viewer.changes_error = None;
+        let credentials = gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
+            .and_then(|server_url| {
+                let token = gitlab::load_token_keychain(&server_url)?
+                    .ok_or_else(|| "No GitLab token saved in Keychain".to_string())?;
+                Ok((server_url, token))
+            });
+        let (server_url, token) = match credentials {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                viewer.changes_error = Some(error);
+                return;
+            }
+        };
+        let (project_id, iid) = (project.id, viewer.mr.iid);
+        let (tx, rx) = mpsc::channel();
+        viewer.changes_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = gitlab::fetch_merge_request_changes(&server_url, &token, project_id, iid);
+            let _ = tx.send(result);
         });
     }
 
@@ -7343,7 +7404,7 @@ impl App {
             return;
         };
         let mr = viewer.mr.clone();
-        let loaded_changes = viewer.detail.as_ref().map(|d| d.changes.clone());
+        let loaded_changes = viewer.changes.as_ref();
         let project_id = match &self.gitlab_repo_state {
             gitlab::GitLabRepoState::Connected { project, .. } => project.id,
             _ => return,
@@ -7351,7 +7412,7 @@ impl App {
         let server_url = self.session.preferences.gitlab.server_url.clone();
         let target = format!("Merge Request !{} ({})", mr.iid, mr.title);
         let (context, preloaded_patch) = if let Some(changes) = loaded_changes {
-            let (ctx, patch) = gitlab::format_mr_review_input(&mr, &changes);
+            let (ctx, patch) = gitlab::format_mr_review_input(&mr, changes);
             (ctx, Some(patch))
         } else {
             let (ctx, _) = gitlab::format_mr_review_input(&mr, &[]);
@@ -7373,8 +7434,8 @@ impl App {
                 let norm = gitlab::normalize_server_url(&server_url)?;
                 let token = gitlab::load_token_keychain(&norm)?
                     .ok_or_else(|| "No GitLab token saved in Keychain".to_string())?;
-                let detail = gitlab::fetch_merge_request_detail(&norm, &token, project_id, mr_iid)?;
-                let (_, patch) = gitlab::format_mr_review_input(&detail.mr, &detail.changes);
+                let changes = gitlab::fetch_merge_request_changes(&norm, &token, project_id, mr_iid)?;
+                let (_, patch) = gitlab::format_mr_review_input(&mr, &changes);
                 Ok(git::ReviewDiff {
                     patch,
                     rename_warning: None,

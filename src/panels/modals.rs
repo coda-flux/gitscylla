@@ -1015,7 +1015,10 @@ impl App {
         let mr = &viewer.mr;
         let web_url = mr.web_url.clone();
         let active_tab = viewer.active_tab;
-        let changes_count = viewer.detail.as_ref().map_or(0, |d| d.changes.len());
+        let changes_tab_label = viewer.changes.as_ref().map_or_else(
+            || "Changes".to_string(),
+            |changes| format!("Changes ({})", changes.len()),
+        );
         let user_notes: Vec<gitlab::GitLabMrNote> = viewer
             .detail
             .as_ref()
@@ -1220,13 +1223,9 @@ impl App {
                     .child(outlined(
                         simple(
                             "mr-tab-changes",
-                            format!("Changes ({changes_count})"),
+                            changes_tab_label,
                             cx,
-                            |app| {
-                                if let Some(v) = app.gitlab_mr_viewer.as_mut() {
-                                    v.active_tab = "Changes";
-                                }
-                            },
+                            |app| app.show_gitlab_mr_changes(),
                         )
                         .text_size(crate::tpx(12.)),
                         active_tab == "Changes",
@@ -1320,15 +1319,14 @@ impl App {
                         )
                     })
                     .when(active_tab == "Changes", |body| {
-                        let changes = viewer
-                            .detail
-                            .as_ref()
-                            .map(|d| d.changes.clone())
-                            .unwrap_or_default();
-                        body.when(viewer.loading, |b| {
+                        let changes = viewer.changes.clone().unwrap_or_default();
+                        body.when(viewer.changes_rx.is_some(), |b| {
                             b.child(label("Loading changed files…", MUTED).text_size(crate::tpx(12.)))
                         })
-                        .when(!viewer.loading && changes.is_empty(), |b| {
+                        .when_some(viewer.changes_error.as_ref(), |b, error| {
+                            b.child(label(error.clone(), 0xe88b8b).text_size(crate::tpx(12.)))
+                        })
+                        .when(viewer.changes.is_some() && changes.is_empty(), |b| {
                             b.child(
                                 label("No file diffs returned for this Merge Request.", MUTED)
                                     .text_size(crate::tpx(12.)),

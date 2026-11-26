@@ -263,12 +263,11 @@ struct GitLabMrChangesEnvelope {
     changes: Vec<GitLabMrChange>,
 }
 
-/// Full read-only Merge Request detail payload for the MR viewer modal.
+/// Merge request overview and discussion for the viewer modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitLabMrDetail {
     pub mr: GitLabMergeRequest,
     pub notes: Vec<GitLabMrNote>,
-    pub changes: Vec<GitLabMrChange>,
 }
 
 /// Milestone summary embedded in GitLab issue responses.
@@ -1098,7 +1097,7 @@ pub fn fetch_merge_requests(
     parse_merge_requests_json(&body)
 }
 
-/// Fetch full read-only Merge Request details, discussions, and diffs via HTTP GET only.
+/// Fetch the merge request overview and discussion.
 pub fn fetch_merge_request_detail(
     server_url: &str,
     token: &str,
@@ -1108,18 +1107,26 @@ pub fn fetch_merge_request_detail(
     let base = normalize_server_url(server_url)?;
     let mr_url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}");
     let notes_url = format!(
-        "{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/notes?per_page=100&sort=asc"
+        "{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/notes?per_page=100&sort=asc&activity_filter=only_comments"
     );
-    let changes_url =
-        format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/changes");
 
     let mr = parse_merge_request_json(&gitlab_get_json(&mr_url, token)?)?;
     let notes = gitlab_get_json(&notes_url, token)
         .and_then(|b| parse_mr_notes_json(&b))
         .unwrap_or_default();
-    let changes = parse_mr_changes_json(&gitlab_get_json(&changes_url, token)?)?;
+    Ok(GitLabMrDetail { mr, notes })
+}
 
-    Ok(GitLabMrDetail { mr, notes, changes })
+/// Fetch file changes only when the viewer or local reviewer needs them.
+pub fn fetch_merge_request_changes(
+    server_url: &str,
+    token: &str,
+    project_id: u64,
+    mr_iid: u64,
+) -> Result<Vec<GitLabMrChange>, String> {
+    let base = normalize_server_url(server_url)?;
+    let url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/changes");
+    parse_mr_changes_json(&gitlab_get_json(&url, token)?)
 }
 
 /// Parse `/api/v4/projects/:id/pipelines` JSON response.
@@ -1218,7 +1225,7 @@ pub fn fetch_issue_detail(
     let base = normalize_server_url(server_url)?;
     let issue_url = format!("{base}/api/v4/projects/{project_id}/issues/{issue_iid}");
     let notes_url = format!(
-        "{base}/api/v4/projects/{project_id}/issues/{issue_iid}/notes?per_page=100&sort=asc"
+        "{base}/api/v4/projects/{project_id}/issues/{issue_iid}/notes?per_page=100&sort=asc&activity_filter=only_comments"
     );
     let issue = parse_issue_json(&gitlab_get_json(&issue_url, token)?)?;
     let notes = gitlab_get_json(&notes_url, token)
