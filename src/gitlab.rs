@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SERVER_URL: &str = "https://gitlab.com";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "com.gitscylla.gitlab.readonly";
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
 pub const PROJECT_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -792,11 +793,13 @@ pub fn percent_encode_project_path(path: &str) -> String {
     out
 }
 
+#[cfg(target_os = "macos")]
 fn keychain_account(server_url: &str) -> Result<String, String> {
     let normalized = normalize_server_url(server_url)?;
     extract_host(&normalized).ok_or_else(|| "Could not determine GitLab server host".into())
 }
 
+#[cfg(target_os = "macos")]
 fn escape_security_arg(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');

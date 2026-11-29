@@ -76,9 +76,9 @@ pub(crate) fn show(title: &str, text: &str, cx: &mut App) -> gpui::Result<()> {
             ..Default::default()
         },
         |window, cx| {
-            window.defer(cx, |window, cx| {
+            window.defer(cx, |window, _cx| {
                 #[cfg(target_os = "macos")]
-                window.restore_and_save_window_frame("GitScyllaReview", cx);
+                window.restore_and_save_window_frame("GitScyllaReview", _cx);
                 window.activate_window();
             });
 
