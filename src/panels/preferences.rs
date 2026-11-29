@@ -28,8 +28,11 @@ impl App {
                     app.session.preferences.default_branch_name =
                         if branch.is_empty() { "main".into() } else { branch };
                     let shell = app.session.preferences.terminal_shell.trim().to_string();
-                    app.session.preferences.terminal_shell =
-                        if shell.is_empty() { "/bin/zsh".into() } else { shell };
+                    app.session.preferences.terminal_shell = if shell.is_empty() {
+                        crate::platform::default_shell()
+                    } else {
+                        shell
+                    };
                     app.prefs_initial_commits_text =
                         app.session.preferences.initial_commits.to_string();
                     app.settings = false;
@@ -1795,7 +1798,13 @@ impl App {
                         .child(
                             self.input(
                                 Field::TerminalShell,
-                                "/bin/zsh",
+                                if cfg!(target_os = "windows") {
+                                    "powershell.exe"
+                                } else if cfg!(target_os = "macos") {
+                                    "/bin/zsh"
+                                } else {
+                                    "/bin/bash"
+                                },
                                 &self.session.preferences.terminal_shell,
                                 cx,
                             )
@@ -1806,7 +1815,8 @@ impl App {
                     row().pl(px(236.)).child(outlined(
                         simple("save-shell", "Save Shell", cx, |app| {
                             if app.session.preferences.terminal_shell.trim().is_empty() {
-                                app.session.preferences.terminal_shell = "/bin/zsh".into();
+                                app.session.preferences.terminal_shell =
+                                    crate::platform::default_shell();
                             }
                             app.save();
                             app.notice = "Terminal shell saved".into();

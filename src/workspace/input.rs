@@ -1078,12 +1078,10 @@ impl App {
                     self.pick_init();
                 }
                 "e" | "E" if key.modifiers.shift && self.dialog.is_none() && self.real() => {
-                    let ed = self.session.preferences.external_editor.trim();
-                    let mut cmd = std::process::Command::new("open");
-                    if !ed.is_empty() && ed != "Default" {
-                        cmd.args(["-a", ed]);
-                    }
-                    if let Err(err) = cmd.arg(&self.repo.root).spawn() {
+                    if let Err(err) = crate::platform::open_in_editor(
+                        std::path::Path::new(&self.repo.root),
+                        &self.session.preferences.external_editor,
+                    ) {
                         self.notice = format!("Could not open editor: {err}");
                         self.error = true;
                     }
@@ -1274,16 +1272,10 @@ impl App {
                     return;
                 }
                 "t" | "T" if self.real() => {
-                    let term = self.session.preferences.external_terminal.trim();
-                    let app_name = if term.is_empty() || term == "Default" {
-                        "Terminal"
-                    } else {
-                        term
-                    };
-                    if let Err(err) = std::process::Command::new("open")
-                        .args(["-a", app_name, &self.repo.root])
-                        .spawn()
-                    {
+                    if let Err(err) = crate::platform::open_in_terminal(
+                        std::path::Path::new(&self.repo.root),
+                        &self.session.preferences.external_terminal,
+                    ) {
                         self.notice = format!("Could not open terminal: {err}");
                         self.error = true;
                     }
@@ -1291,11 +1283,8 @@ impl App {
                     return;
                 }
                 "o" | "O" if self.real() => {
-                    if let Err(err) = std::process::Command::new("open")
-                        .arg(&self.repo.root)
-                        .spawn()
-                    {
-                        self.notice = format!("Could not open Finder: {err}");
+                    if let Err(err) = crate::platform::open_path(std::path::Path::new(&self.repo.root)) {
+                        self.notice = format!("Could not open file manager: {err}");
                         self.error = true;
                     }
                     cx.notify();

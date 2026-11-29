@@ -345,13 +345,12 @@ impl App {
                     .when(self.real() && !self.git_console_active, |bar| {
                         bar.child(
                             simple("term-external", "External", cx, |app| {
-                                #[cfg(target_os = "macos")]
-                                {
-                                    let term = app.session.preferences.external_terminal.trim();
-                                    let term_app = if term.is_empty() { "Terminal" } else { term };
-                                    let _ = std::process::Command::new("open")
-                                        .args(["-a", term_app, &app.repo.root])
-                                        .spawn();
+                                if let Err(err) = crate::platform::open_in_terminal(
+                                    std::path::Path::new(&app.repo.root),
+                                    &app.session.preferences.external_terminal,
+                                ) {
+                                    app.notice = format!("Could not open terminal: {err}");
+                                    app.error = true;
                                 }
                             })
                             .text_size(crate::tpx(11.))
@@ -393,7 +392,7 @@ impl App {
                         .px_3()
                         .py_2()
                         .gap_2()
-                        .font_family("Menlo")
+                        .font_family(crate::platform::MONO_FONT)
                         .text_size(px(11.5 * z))
                         .when(console_entries.is_empty(), |c| {
                             c.child(label("No Git commands recorded yet.", MUTED))
@@ -462,7 +461,7 @@ impl App {
                         .overflow_y_scroll()
                         .px_3()
                         .py_2()
-                        .font_family("Menlo")
+                        .font_family(crate::platform::MONO_FONT)
                         .text_size(crate::tpx(self.session.preferences.ui_metrics.terminal_font))
                         .cursor(gpui::CursorStyle::IBeam)
                         .on_mouse_down(
@@ -1092,13 +1091,12 @@ impl App {
                                         .child({
                                             let term_path = path.clone();
                                             simple(("rm-term", row_id), "", cx, move |app| {
-                                                #[cfg(target_os = "macos")]
-                                                {
-                                                    let term = app.session.preferences.external_terminal.trim();
-                                                    let term_app = if term.is_empty() { "Terminal" } else { term };
-                                                    let _ = std::process::Command::new("open")
-                                                        .args(["-a", term_app, &term_path])
-                                                        .spawn();
+                                                if let Err(err) = crate::platform::open_in_terminal(
+                                                    std::path::Path::new(&term_path),
+                                                    &app.session.preferences.external_terminal,
+                                                ) {
+                                                    app.notice = format!("Could not open terminal: {err}");
+                                                    app.error = true;
                                                 }
                                             })
                                             .child(icons::icon("icons/terminal.svg", 13., MUTED))
@@ -1187,7 +1185,7 @@ impl App {
                     .px_3()
                     .py_2()
                     .gap_1()
-                    .font_family("Menlo")
+                    .font_family(crate::platform::MONO_FONT)
                     .text_size(crate::tpx(12.))
                     .when(self.activity_log.is_empty(), |col| {
                         col.child(label("No Git operations recorded in this session yet.", MUTED))
@@ -1409,7 +1407,7 @@ impl App {
                                         .gap_1p5()
                                         .child(
                                             label(val_text, if is_custom { TEAL } else { MUTED })
-                                                .font_family("Menlo")
+                                                .font_family(crate::platform::MONO_FONT)
                                                 .text_size(crate::tpx(11.)),
                                         )
                                         .when(is_custom, |r| {

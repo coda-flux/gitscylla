@@ -337,7 +337,7 @@ impl App {
                             .bg(rgb(0x181b21))
                             .border_b_1()
                             .border_color(rgb(0x1f232b))
-                            .font_family("Menlo")
+                            .font_family(crate::platform::MONO_FONT)
                             .text_size(crate::tpx(11.))
                             .child(
                                 row()
@@ -612,7 +612,7 @@ impl App {
                         .border_r_1()
                         .py_1()
                         .px_2()
-                        .font_family("Menlo")
+                        .font_family(crate::platform::MONO_FONT)
                         .text_size(crate::tpx(self.session.preferences.ui_metrics.merge_code_font))
                         .when(hunk.ours.is_empty(), |col| {
                             col.child(label("(no lines in Ours)", MUTED).text_size(crate::tpx(10.5)))
@@ -642,7 +642,7 @@ impl App {
                         .border_color(rgb(if theirs_on { 0x7aa2f7 } else { 0x3b4352 }))
                         .py_1()
                         .px_2()
-                        .font_family("Menlo")
+                        .font_family(crate::platform::MONO_FONT)
                         .text_size(crate::tpx(self.session.preferences.ui_metrics.merge_code_font))
                         .when(hunk.theirs.is_empty(), |col| {
                             col.child(label("(no lines in Theirs)", MUTED).text_size(crate::tpx(10.5)))
@@ -685,7 +685,7 @@ impl App {
                                     .border_color(rgb(0x2f3542))
                                     .px_2p5()
                                     .py_1()
-                                    .font_family("Menlo")
+                                    .font_family(crate::platform::MONO_FONT)
                                     .text_size(crate::tpx(10.5))
                                     .child(label("Base (Common Ancestor):", MUTED).text_size(crate::tpx(10.)))
                                     .children(base_lines.iter().take(6).map(|l| {
@@ -908,7 +908,7 @@ impl App {
                             .min_h_0()
                             .p_2()
                             .overflow_scroll()
-                            .font_family("Menlo")
+                            .font_family(crate::platform::MONO_FONT)
                             .text_size(crate::tpx(self.session.preferences.ui_metrics.merge_code_font))
                             .child(self.code_editor_input(
                                 Field::Merge,
@@ -1736,7 +1736,7 @@ impl App {
                                 .rounded_md()
                                 .border_1()
                                 .border_color(rgb(BORDER))
-                                .font_family("Menlo")
+                                .font_family(crate::platform::MONO_FONT)
                                 .text_size(crate::tpx(12.))
                         })
                         .when(commit_failed, |d| {
@@ -2533,7 +2533,7 @@ impl Render for App {
                             .rounded_sm()
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(0x282e3a)).text_color(rgb(TEXT)))
-                            .font_family("Menlo")
+                            .font_family(crate::platform::MONO_FONT)
                             .text_size(crate::tpx(10.5))
                             .text_color(rgb(MUTED))
                             .child(format!(
@@ -3043,7 +3043,7 @@ impl Render for App {
                                             .child(label("SHA:", MUTED).text_size(crate::tpx(11.)))
                                             .child(
                                                 label(commit.id.clone(), TEAL)
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::platform::MONO_FONT)
                                                     .text_size(crate::tpx(10.5))
                                                     .truncate(),
                                             ),

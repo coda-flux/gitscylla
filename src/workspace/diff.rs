@@ -212,17 +212,12 @@ impl App {
                     cx,
                     move |app| {
                         if app.real() {
-                            #[cfg(target_os = "macos")]
-                            {
-                                let ed = app.session.preferences.external_editor.trim();
-                                let mut cmd = std::process::Command::new("open");
-                                if !ed.is_empty() && ed != "Default" {
-                                    cmd.args(["-a", ed]);
-                                }
-                                if let Err(error) = cmd.arg(&edit_path).spawn() {
-                                    app.notice = error.to_string();
-                                    app.error = true;
-                                }
+                            if let Err(error) = crate::platform::open_in_editor(
+                                &edit_path,
+                                &app.session.preferences.external_editor,
+                            ) {
+                                app.notice = error;
+                                app.error = true;
                             }
                         }
                     },
@@ -490,7 +485,7 @@ impl App {
             .min_h_0()
             .overflow_scroll()
             .track_scroll(&self.diff_scroll)
-            .font_family("Menlo")
+            .font_family(crate::platform::MONO_FONT)
             .text_size(crate::tpx(code_font));
         let inspection = self
             .file_inspection
@@ -665,7 +660,7 @@ impl App {
                     .flex_1()
                     .h_full()
                     .min_h_0()
-                    .font_family("Menlo")
+                    .font_family(crate::platform::MONO_FONT)
                     .text_size(crate::tpx(code_font));
                     if self.session.preferences.show_minimap && total_lines > 0 {
                         let tab_sz = self.session.preferences.tab_size;
@@ -911,7 +906,7 @@ impl App {
                 .flex_1()
                 .h_full()
                 .min_h_0()
-                .font_family("Menlo")
+                .font_family(crate::platform::MONO_FONT)
                 .text_size(crate::tpx(code_font));
                 if self.session.preferences.show_minimap && total_lines > 0 {
                     let tab_sz = self.session.preferences.tab_size;
@@ -1071,7 +1066,7 @@ impl App {
                         .child(label(bin.path.clone(), MUTED).text_size(crate::tpx(12.)))
                         .child(
                             label(size_summary, TEAL)
-                                .font_family("Menlo")
+                                .font_family(crate::platform::MONO_FONT)
                                 .text_size(crate::tpx(12.)),
                         )
                         .when_some(
@@ -1079,7 +1074,7 @@ impl App {
                             |card, (w, h)| {
                                 card.child(
                                     label(format!("{w} × {h} px"), MUTED)
-                                        .font_family("Menlo")
+                                        .font_family(crate::platform::MONO_FONT)
                                         .text_size(crate::tpx(11.)),
                                 )
                             },
@@ -1158,7 +1153,7 @@ impl App {
                                 .child(outlined(
                                     simple("bin-open-default", "Open with Default App", cx, move |app| {
                                         let full = std::path::Path::new(&app.repo.root).join(&bin_path_open);
-                                        if let Err(err) = std::process::Command::new("open").arg(&full).spawn() {
+                                        if let Err(err) = crate::platform::open_path(&full) {
                                             app.notice = format!("Could not open file: {err}");
                                             app.error = true;
                                         }
@@ -1166,13 +1161,9 @@ impl App {
                                     false,
                                 ))
                                 .child(outlined(
-                                    simple("bin-show-finder", "Show in Finder", cx, move |app| {
+                                    simple("bin-show-finder", crate::platform::REVEAL_LABEL, cx, move |app| {
                                         let full = std::path::Path::new(&app.repo.root).join(&bin_path_finder);
-                                        if let Err(err) = std::process::Command::new("open")
-                                            .args(["-R"])
-                                            .arg(&full)
-                                            .spawn()
-                                        {
+                                        if let Err(err) = crate::platform::reveal_in_file_manager(&full) {
                                             app.notice = format!("Could not reveal file: {err}");
                                             app.error = true;
                                         }
@@ -1264,7 +1255,7 @@ impl App {
                         )
                         .child(
                             label(dir_display, TEAL)
-                                .font_family("Menlo")
+                                .font_family(crate::platform::MONO_FONT)
                                 .text_size(crate::tpx(12.5)),
                         )
                         .child(
@@ -1312,7 +1303,7 @@ impl App {
                                 .child(outlined(
                                     button(
                                         "dir-show-finder",
-                                        "Show in Finder",
+                                        crate::platform::REVEAL_LABEL,
                                         cx,
                                         move |app, _, cx| {
                                             let full = std::path::Path::new(&app.repo.root)
@@ -1356,7 +1347,7 @@ impl App {
                     let diff_font = app.session.preferences.ui_metrics.diff_font;
                     app.comparison_row(&list_data, index, cx)
                         .w_full()
-                        .font_family("Menlo")
+                        .font_family(crate::platform::MONO_FONT)
                         .text_size(px(diff_font * z))
                         .into_any_element()
                 })
@@ -1701,7 +1692,7 @@ impl App {
                                         .child(
                                             label(entry.short_sha.clone(), MUTED)
                                                 .flex_none()
-                                                .font_family("Menlo")
+                                                .font_family(crate::platform::MONO_FONT)
                                                 .text_size(crate::tpx(11.)),
                                         ),
                                 )
@@ -1904,7 +1895,7 @@ impl App {
                         |header| {
                             header.child(button(
                                 "reveal-file",
-                                "Show in Finder",
+                                crate::platform::REVEAL_LABEL,
                                 cx,
                                 |app, _, cx| {
                                     let path = std::path::Path::new(&app.repo.root).join(&app.file);
@@ -2181,7 +2172,7 @@ impl App {
                                     .w_full()
                                     .min_h_full()
                                     .items_start()
-                                    .font_family("Menlo")
+                                    .font_family(crate::platform::MONO_FONT)
                                     .text_size(crate::tpx(editor_font))
                                     .child(
                                         div()

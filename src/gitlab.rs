@@ -711,10 +711,7 @@ pub fn open_web_url(url: &str) -> Result<(), String> {
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err("Refused to open invalid web URL".into());
     }
-    Command::new("open")
-        .args(["--", trimmed])
-        .spawn()
-        .map_err(|e| format!("Failed to open browser: {e}"))?;
+    crate::platform::open_url(trimmed).map_err(|e| format!("Failed to open browser: {e}"))?;
     Ok(())
 }
 

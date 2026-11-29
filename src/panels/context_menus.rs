@@ -278,7 +278,7 @@ impl App {
                                 let raw = git::remote_url(&app.repo.root, &remote);
                                 match git::remote_web_url(&raw) {
                                     Some(url) => {
-                                        if let Err(err) = std::process::Command::new("open").arg(&url).spawn() {
+                                        if let Err(err) = crate::platform::open_url(&url) {
                                             app.notice = format!("Could not open browser: {err}");
                                             app.error = true;
                                         } else {
@@ -686,21 +686,28 @@ impl App {
                     app.error = false;
                 },
             ))
-            .child(f_item("fctx-reveal", "Show in Finder".into(), cx, move |app, _, cx| {
+            .child(f_item("fctx-reveal", crate::platform::REVEAL_LABEL.into(), cx, move |app, _, cx| {
                 let full =
                     std::path::Path::new(&app.repo.root).join(p_reveal.trim_end_matches('/'));
+                #[cfg(target_os = "macos")]
                 cx.reveal_path(&full);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = cx;
+                    if let Err(err) = crate::platform::reveal_in_file_manager(&full) {
+                        app.notice = format!("Could not reveal file: {err}");
+                        app.error = true;
+                    }
+                }
             }))
             .when(!is_dir, |col| {
                 let p_ed = path.clone();
                 col.child(f_item("fctx-editor", "Open in External Editor".into(), cx, move |app, _, _| {
                     let full = std::path::Path::new(&app.repo.root).join(&p_ed);
-                    let ed = app.session.preferences.external_editor.trim();
-                    let mut cmd = std::process::Command::new("open");
-                    if !ed.is_empty() && ed != "Default" {
-                        cmd.args(["-a", ed]);
-                    }
-                    if let Err(err) = cmd.arg(&full).spawn() {
+                    if let Err(err) = crate::platform::open_in_editor(
+                        &full,
+                        &app.session.preferences.external_editor,
+                    ) {
                         app.notice = format!("Could not open editor: {err}");
                         app.error = true;
                     }
@@ -1425,7 +1432,7 @@ impl App {
             ))
             .child(t_item(
                 "tctx-reveal",
-                "Show in Finder".into(),
+                crate::platform::REVEAL_LABEL.into(),
                 cx,
                 move |_, _, cx| {
                     cx.reveal_path(std::path::Path::new(&p_reveal));

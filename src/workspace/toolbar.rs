@@ -30,7 +30,7 @@ impl App {
             .items_end()
             .h(px(tab_bar_h))
             .flex_shrink_0()
-            .pl(px(76.))
+            .pl(px(if crate::platform::has_macos_traffic_lights() { 76. } else { 12. }))
             .pr_3()
             .gap(px(2.))
             .bg(rgb(tab_bar_bg))

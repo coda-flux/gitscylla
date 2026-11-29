@@ -380,18 +380,29 @@ impl ConflictEdit {
 
     fn read(root: &str, path: &str) -> Result<(String, std::fs::Permissions), String> {
         use std::io::Read;
-        use std::os::unix::fs::OpenOptionsExt;
         if !Path::new(path).components().all(|part| matches!(part, std::path::Component::Normal(_))) {
             return Err("Invalid conflict path.".into());
         }
         let root = Path::new(root).canonicalize().map_err(|e| e.to_string())?;
+        let full = root.join(path);
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
-        #[cfg(target_os = "macos")]
-        options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
-        #[cfg(not(target_os = "macos"))]
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let mut file = options.open(root.join(path)).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_os = "macos")]
+            options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
+            #[cfg(not(target_os = "macos"))]
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(not(unix))]
+        {
+            let link_meta = std::fs::symlink_metadata(&full).map_err(|e| e.to_string())?;
+            if link_meta.file_type().is_symlink() {
+                return Err("Only regular text files can be edited here.".into());
+            }
+        }
+        let mut file = options.open(&full).map_err(|e| e.to_string())?;
         let meta = file.metadata().map_err(|e| e.to_string())?;
         if !meta.is_file() {
             return Err("Only regular text files can be edited here.".into());
@@ -531,7 +542,6 @@ impl ConflictEdit {
 
     pub fn save(&self, root: &str) -> Result<(), String> {
         use std::io::Write;
-        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
         if root != self.root || Self::stages(root, &self.path)? != self.stages {
             return Err("The conflict changed. Reopen the merge editor.".into());
         }
@@ -555,31 +565,43 @@ impl ConflictEdit {
             return Err("Conflict markers remain in the result".into());
         }
         let full = Path::new(root).canonicalize().map_err(|e| e.to_string())?.join(&self.path);
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(target_os = "macos")]
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY);
-        #[cfg(not(target_os = "macos"))]
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-        let parent = options.open(full.parent().ok_or("Missing conflict directory")?).map_err(|e| e.to_string())?;
         let (current, permissions) = Self::read(root, &self.path)?;
         if current != self.original {
             return Err("The file changed. Reopen the merge editor before saving.".into());
         }
-        let mut replacement = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
         let out_text = if self.eol == "\r\n" {
             self.text.replace('\n', "\r\n")
         } else {
             self.text.clone()
         };
-        replacement.write_all(out_text.as_bytes()).map_err(|e| e.to_string())?;
-        replacement.as_file().set_permissions(permissions).map_err(|e| e.to_string())?;
-        let source = std::ffi::CString::new(replacement.path().as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-        let name = std::ffi::CString::new(full.file_name().ok_or("Invalid conflict path")?.as_bytes()).map_err(|e| e.to_string())?;
-        // Replace the entry relative to the opened parent, without following links
-        // or truncating the old contents if the write fails.
-        if unsafe { libc::renameat(libc::AT_FDCWD, source.as_ptr(), parent.as_raw_fd(), name.as_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(target_os = "macos")]
+            options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY);
+            #[cfg(not(target_os = "macos"))]
+            options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+            let parent = options.open(full.parent().ok_or("Missing conflict directory")?).map_err(|e| e.to_string())?;
+            let mut replacement = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
+            replacement.write_all(out_text.as_bytes()).map_err(|e| e.to_string())?;
+            replacement.as_file().set_permissions(permissions).map_err(|e| e.to_string())?;
+            let source = std::ffi::CString::new(replacement.path().as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+            let name = std::ffi::CString::new(full.file_name().ok_or("Invalid conflict path")?.as_bytes()).map_err(|e| e.to_string())?;
+            // Replace the entry relative to the opened parent, without following links
+            // or truncating the old contents if the write fails.
+            if unsafe { libc::renameat(libc::AT_FDCWD, source.as_ptr(), parent.as_raw_fd(), name.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let parent = full.parent().ok_or("Missing conflict directory")?;
+            let mut replacement = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+            replacement.write_all(out_text.as_bytes()).map_err(|e| e.to_string())?;
+            let _ = replacement.as_file().set_permissions(permissions);
+            replacement.persist(&full).map_err(|e| e.error.to_string())?;
         }
         Ok(())
     }
@@ -587,7 +609,6 @@ impl ConflictEdit {
 
 pub fn read_working_tree_file(root: &str, path: &str) -> Result<(String, &'static str), String> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     if !is_own_git_repo_root(root) {
         return Err("Reopen the repository before editing files.".into());
     }
@@ -598,13 +619,25 @@ pub fn read_working_tree_file(root: &str, path: &str) -> Result<(String, &'stati
         return Err("Invalid file path.".into());
     }
     let root_canon = Path::new(root).canonicalize().map_err(|e| e.to_string())?;
+    let full = root_canon.join(path);
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "macos")]
-    options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
-    #[cfg(not(target_os = "macos"))]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = options.open(root_canon.join(path)).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
+        #[cfg(not(target_os = "macos"))]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        let link_meta = std::fs::symlink_metadata(&full).map_err(|e| e.to_string())?;
+        if link_meta.file_type().is_symlink() {
+            return Err("Only regular files can be edited here.".into());
+        }
+    }
+    let mut file = options.open(&full).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("Only regular files can be edited here.".into());
@@ -635,7 +668,6 @@ pub fn save_working_tree_file(
     eol: &str,
 ) -> Result<(), String> {
     use std::io::Write;
-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
     if !is_own_git_repo_root(root) {
         return Err("Reopen the repository before saving files.".into());
     }
@@ -649,15 +681,6 @@ pub fn save_working_tree_file(
         .canonicalize()
         .map_err(|e| e.to_string())?
         .join(path);
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(target_os = "macos")]
-    options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY);
-    #[cfg(not(target_os = "macos"))]
-    options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-    let parent = options
-        .open(full.parent().ok_or("Missing file directory")?)
-        .map_err(|e| e.to_string())?;
     let permissions = std::fs::symlink_metadata(&full)
         .ok()
         .filter(|m| m.is_file())
@@ -667,34 +690,59 @@ pub fn save_working_tree_file(
     } else {
         text_lf.to_string()
     };
-    let mut replacement = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
-    replacement
-        .write_all(content.as_bytes())
-        .map_err(|e| e.to_string())?;
-    if let Some(perms) = permissions {
-        replacement
-            .as_file()
-            .set_permissions(perms)
-            .map_err(|e| e.to_string())?;
-    }
-    let source = std::ffi::CString::new(replacement.path().as_os_str().as_bytes())
-        .map_err(|e| e.to_string())?;
-    let name = std::ffi::CString::new(
-        full.file_name()
-            .ok_or("Invalid file name")?
-            .as_bytes(),
-    )
-    .map_err(|e| e.to_string())?;
-    if unsafe {
-        libc::renameat(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            parent.as_raw_fd(),
-            name.as_ptr(),
-        )
-    } != 0
+    #[cfg(unix)]
     {
-        return Err(std::io::Error::last_os_error().to_string());
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY);
+        #[cfg(not(target_os = "macos"))]
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        let parent = options
+            .open(full.parent().ok_or("Missing file directory")?)
+            .map_err(|e| e.to_string())?;
+        let mut replacement = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
+        replacement
+            .write_all(content.as_bytes())
+            .map_err(|e| e.to_string())?;
+        if let Some(perms) = permissions {
+            replacement
+                .as_file()
+                .set_permissions(perms)
+                .map_err(|e| e.to_string())?;
+        }
+        let source = std::ffi::CString::new(replacement.path().as_os_str().as_bytes())
+            .map_err(|e| e.to_string())?;
+        let name = std::ffi::CString::new(
+            full.file_name()
+                .ok_or("Invalid file name")?
+                .as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        if unsafe {
+            libc::renameat(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                parent.as_raw_fd(),
+                name.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let parent = full.parent().ok_or("Missing file directory")?;
+        let mut replacement = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        replacement
+            .write_all(content.as_bytes())
+            .map_err(|e| e.to_string())?;
+        if let Some(perms) = permissions {
+            let _ = replacement.as_file().set_permissions(perms);
+        }
+        replacement.persist(&full).map_err(|e| e.error.to_string())?;
     }
     Ok(())
 }
@@ -897,17 +945,33 @@ impl PullUpstream {
     }
 }
 
+fn path_from_git_bytes(bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    let trimmed = bytes
+        .strip_suffix(b"\r\n")
+        .or_else(|| bytes.strip_suffix(b"\n"))
+        .unwrap_or(bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(std::path::PathBuf::from(OsStr::from_bytes(trimmed)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(trimmed)
+            .map(std::path::PathBuf::from)
+            .map_err(|_| "Git returned a non-UTF-8 path.".to_string())
+    }
+}
+
 pub(crate) fn edit_local_config_atomically<'a>(
     root: &str,
     prepare_edits: impl FnOnce() -> Result<Vec<[&'a str; 3]>, String>,
 ) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
-
     if !is_own_git_repo_root(root) {
         return Err("Reopen the repository before editing Git config.".into());
     }
     let (path, _) = git_bytes(root, &["rev-parse", "--path-format=absolute", "--git-path", "config"])?;
-    let config = Path::new(OsStr::from_bytes(path.strip_suffix(b"\n").unwrap_or(&path)));
+    let config = path_from_git_bytes(&path)?;
     let config = config.canonicalize().map_err(|error| error.to_string())?;
     let directory = config.parent().ok_or("Missing Git config directory.")?;
     let staged = tempfile::tempdir_in(directory).map_err(|error| error.to_string())?;
@@ -1054,6 +1118,7 @@ pub fn guard_reset_obstructions(root: &str, target: &str, ignored_only: bool) ->
     guard_history_obstructions(root, target, ignored_only, "Reset", false)
 }
 
+#[cfg(unix)]
 fn guard_history_obstructions(
     root: &str,
     target: &str,
@@ -1136,6 +1201,57 @@ fn guard_history_obstructions(
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn guard_history_obstructions(
+    root: &str,
+    target: &str,
+    ignored_only: bool,
+    operation: &str,
+    replay: bool,
+) -> Result<(), String> {
+    use std::collections::HashSet;
+
+    let mut args = vec!["ls-files", "--others", "-z"];
+    if ignored_only {
+        args.extend(["--ignored", "--exclude-standard"]);
+    }
+    let (ignored, _) = git_bytes(root, &args)?;
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let (tree, _) = git_output(root, &["rev-parse", "--verify", "--end-of-options", &format!("{target}^{{tree}}")])?;
+    let (mut tracked, _) = git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", tree.trim_end(), "--"])?;
+    if replay {
+        let range = format!("{target}..HEAD");
+        let (paths, _) = git_bytes(root, &[
+            "log", "--format=", "--name-only", "-z", "--no-renames",
+            "--diff-filter=AMT", "--no-merges", &range, "--",
+        ])?;
+        tracked.extend(paths);
+    }
+    let tracked: HashSet<String> = tracked
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .filter_map(|p| std::str::from_utf8(p).ok())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let kind = if ignored_only { "ignored" } else { "untracked" };
+    for raw in ignored.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
+        let Ok(s) = std::str::from_utf8(raw.strip_suffix(b"/").unwrap_or(raw)) else {
+            continue;
+        };
+        let path = Path::new(s);
+        for ancestor in path.ancestors().take_while(|a| !a.as_os_str().is_empty()) {
+            let norm = ancestor.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            if tracked.contains(&norm) {
+                return Err(format!("{operation} would overwrite the {kind} path {}.", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn discard_unborn_changes(root: &str) -> Result<(), String> {
     use std::collections::BTreeSet;
     use std::ffi::{CStr, CString};
@@ -1270,10 +1386,30 @@ fn discard_unborn_changes(root: &str) -> Result<(), String> {
     result
 }
 
+#[cfg(not(unix))]
+fn discard_unborn_changes(root: &str) -> Result<(), String> {
+    let (entries, _) = git_bytes(root, &["ls-files", "--stage", "-z"])?;
+    let root_path = Path::new(root);
+    for entry in entries.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+        let tab = entry.iter().position(|byte| *byte == b'\t').ok_or("Invalid staged file entry.")?;
+        let rel = std::str::from_utf8(&entry[tab + 1..]).map_err(|_| "Invalid staged UTF-8 path.".to_string())?;
+        if entry.starts_with(b"160000 ") {
+            return Err(format!("Cannot discard the staged submodule or embedded repository {rel}."));
+        }
+        let full = root_path.join(rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&full) {
+            if meta.is_file() || meta.file_type().is_symlink() {
+                std::fs::remove_file(&full).map_err(|e| format!("{rel}: {e}"))?;
+            }
+        }
+    }
+    run(root, &["read-tree", "--empty"])?;
+    Ok(())
+}
+
 pub fn guard_history_operation(root: &str) -> Result<(), String> {
     let (dir, _) = git_bytes(root, &["rev-parse", "--absolute-git-dir"])?;
-    use std::os::unix::ffi::OsStrExt;
-    let git_dir = Path::new(OsStr::from_bytes(dir.strip_suffix(b"\n").unwrap_or(&dir)));
+    let git_dir = path_from_git_bytes(&dir)?;
     let operation_markers = [
         "rebase-apply",
         "rebase-merge",
@@ -1639,13 +1775,14 @@ pub fn repo_summary(path: &str) -> RepoSummary {
 
 #[cfg(test)]
 pub fn run_shell(root: &str, shell: &str, command: &str) -> Result<String, String> {
+    let default = crate::platform::default_shell();
     let shell_bin = if shell.trim().is_empty() {
-        "/bin/zsh"
+        default.as_str()
     } else {
         shell.trim()
     };
     let output = Command::new(shell_bin)
-        .arg("-c")
+        .arg(crate::platform::shell_command_flag(shell_bin))
         .arg(command)
         .current_dir(root)
         .env("TERM", "dumb")
@@ -1665,10 +1802,10 @@ pub fn run_shell(root: &str, shell: &str, command: &str) -> Result<String, Strin
 }
 
 pub fn list_ssh_public_keys() -> Vec<(String, String)> {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(home) = crate::platform::home_dir() else {
         return vec![];
     };
-    let ssh_dir = std::path::PathBuf::from(home).join(".ssh");
+    let ssh_dir = home.join(".ssh");
     let Ok(entries) = std::fs::read_dir(&ssh_dir) else {
         return vec![];
     };
@@ -1689,8 +1826,8 @@ pub fn list_ssh_public_keys() -> Vec<(String, String)> {
 }
 
 pub fn generate_ssh_key(name: &str) -> Result<String, String> {
-    let home = std::env::var_os("HOME").ok_or("HOME directory is not set")?;
-    let ssh_dir = std::path::PathBuf::from(home).join(".ssh");
+    let home = crate::platform::home_dir().ok_or("Home directory is not set")?;
+    let ssh_dir = home.join(".ssh");
     std::fs::create_dir_all(&ssh_dir).map_err(|e| e.to_string())?;
     let clean = name
         .trim()
@@ -1726,8 +1863,6 @@ pub struct DiscardFileSnapshot {
 
 impl DiscardFileSnapshot {
     pub fn read(root: &str, path: &str) -> Result<Self, String> {
-        use std::os::unix::fs::MetadataExt;
-
         let relative = Path::new(path.trim_end_matches('/'));
         if relative.as_os_str().is_empty()
             || !relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
@@ -1737,10 +1872,26 @@ impl DiscardFileSnapshot {
         }
         let (index, _) = git_bytes(root, &["--literal-pathspecs", "ls-files", "--stage", "-z", "--", path])?;
         let worktree = match Path::new(root).join(relative).symlink_metadata() {
-            Ok(meta) => Some((
-                meta.dev(), meta.ino(), meta.len(),
-                meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(),
-            )),
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    Some((
+                        meta.dev(), meta.ino(), meta.len(),
+                        meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(),
+                    ))
+                }
+                #[cfg(not(unix))]
+                {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+                        .unwrap_or((0, 0));
+                    Some((0, 0, meta.len(), mtime.0, mtime.1, 0, 0))
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.to_string()),
         };
@@ -1806,14 +1957,23 @@ pub fn append_gitignore(root: &str, pattern: &str) -> Result<String, String> {
         return Err("Enter one nonempty ignore pattern.".into());
     }
     use std::io::{Read, Write};
-    use std::os::unix::fs::OpenOptionsExt;
 
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(Path::new(root).join(".gitignore"))
+    let gitignore_path = Path::new(root).join(".gitignore");
+    #[cfg(not(unix))]
+    if let Ok(meta) = std::fs::symlink_metadata(&gitignore_path) {
+        if meta.file_type().is_symlink() {
+            return Err(".gitignore must be a regular file".into());
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(&gitignore_path)
         .map_err(|error| error.to_string())?;
     if !file.metadata().map_err(|error| error.to_string())?.is_file() {
         return Err(".gitignore must be a regular file".into());
@@ -1873,11 +2033,20 @@ pub fn guard_drop_commit(root: &str, commit: &str) -> Result<(), String> {
 }
 
 fn private_git_tempdir() -> Result<tempfile::TempDir, String> {
-    use std::os::unix::fs::PermissionsExt;
-    tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .map_err(|e| e.to_string())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        tempfile::Builder::new()
+            .tempdir()
+            .map_err(|e| e.to_string())
+    }
 }
 
 pub fn run_interactive_rebase(
@@ -2286,9 +2455,9 @@ pub fn read_commit_template(root: &str) -> Option<(String, String)> {
     if trimmed.is_empty() {
         return None;
     }
-    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
-        std::env::var_os("HOME")
-            .map(|h| std::path::PathBuf::from(h).join(rest))
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        crate::platform::home_dir()
+            .map(|h| h.join(rest))
             .unwrap_or_else(|| std::path::PathBuf::from(trimmed))
     } else {
         let p = std::path::PathBuf::from(trimmed);
@@ -3763,7 +3932,12 @@ esac
     // Limit storage on the explicit retry to the helper the user selected.
     let mut config = vec!["-c", "credential.helper="];
     if save_to_keychain {
+        #[cfg(target_os = "macos")]
         config.extend(["-c", "credential.helper=osxkeychain"]);
+        #[cfg(target_os = "windows")]
+        config.extend(["-c", "credential.helper=manager"]);
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        config.extend(["-c", "credential.helper=libsecret"]);
     }
     let mut cmd = network_command(path, args, &config)?;
     cmd.env("GIT_ASKPASS", &script_path)

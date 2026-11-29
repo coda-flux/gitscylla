@@ -1,7 +1,7 @@
+#[cfg(unix)]
+use std::os::unix::{io::FromRawFd, process::CommandExt};
 use std::{
     io::{self, Read, Write},
-    os::unix::io::FromRawFd,
-    os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -9,6 +9,10 @@ use std::{
     },
     thread,
 };
+
+#[cfg(target_os = "linux")]
+#[link(name = "util")]
+extern "C" {}
 
 pub const DEFAULT_FG: u32 = 0xd3d6de;
 pub const DEFAULT_BG: u32 = 0x14171c;
@@ -550,6 +554,7 @@ impl TerminalScreen {
 const COMMAND_COLUMNS: u16 = 120;
 
 // Give hooks terminal output streams so tools can detect colour support.
+#[cfg(unix)]
 pub fn capture_command(mut cmd: Command) -> io::Result<std::process::Output> {
     use std::os::fd::{AsRawFd, OwnedFd};
 
@@ -604,6 +609,14 @@ pub fn capture_command(mut cmd: Command) -> io::Result<std::process::Output> {
         stdout: output,
         stderr: Vec::new(),
     })
+}
+
+#[cfg(not(unix))]
+pub fn capture_command(mut cmd: Command) -> io::Result<std::process::Output> {
+    cmd.env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor")
+        .stdin(Stdio::null());
+    cmd.output()
 }
 
 pub fn command_output_rows(output: &str) -> Vec<RenderRow> {
@@ -667,6 +680,7 @@ fn xterm256(n: usize) -> u32 {
     }
 }
 
+#[cfg(unix)]
 pub struct PtyTerminal {
     pub title: String,
     master_fd: libc::c_int,
@@ -675,10 +689,12 @@ pub struct PtyTerminal {
     dirty: Arc<AtomicBool>,
 }
 
+#[cfg(unix)]
 impl PtyTerminal {
     pub fn spawn(cwd: &str, shell: &str, rows: u16, cols: u16) -> Result<Self, String> {
+        let default_shell = crate::platform::default_shell();
         let shell_bin = if shell.trim().is_empty() {
-            "/bin/zsh"
+            default_shell.as_str()
         } else {
             shell.trim()
         };
@@ -737,7 +753,7 @@ impl PtyTerminal {
         unsafe {
             cmd.pre_exec(move || {
                 libc::setsid();
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0);
                 Ok(())
             });
@@ -775,7 +791,7 @@ impl PtyTerminal {
         let title = std::path::Path::new(shell_bin)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("zsh")
+            .unwrap_or("sh")
             .to_string();
 
         Ok(Self {
@@ -838,6 +854,7 @@ impl PtyTerminal {
     }
 }
 
+#[cfg(unix)]
 impl Drop for PtyTerminal {
     fn drop(&mut self) {
         let pid = self.child.id() as libc::pid_t;
@@ -852,6 +869,150 @@ impl Drop for PtyTerminal {
         unsafe {
             libc::close(self.master_fd);
         }
+    }
+}
+
+#[cfg(not(unix))]
+pub struct PtyTerminal {
+    pub title: String,
+    stdin: Arc<Mutex<std::process::ChildStdin>>,
+    child: Child,
+    screen: Arc<Mutex<TerminalScreen>>,
+    dirty: Arc<AtomicBool>,
+}
+
+#[cfg(not(unix))]
+impl PtyTerminal {
+    pub fn spawn(cwd: &str, shell: &str, rows: u16, cols: u16) -> Result<Self, String> {
+        let default_shell = crate::platform::default_shell();
+        let shell_bin = if shell.trim().is_empty() {
+            default_shell.as_str()
+        } else {
+            shell.trim()
+        };
+        let mut cmd = Command::new(shell_bin);
+        cmd.current_dir(cwd)
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start {shell_bin}: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("Failed to open stdin for {shell_bin}"))?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let screen = Arc::new(Mutex::new(TerminalScreen::new(rows as usize, cols as usize)));
+        let dirty = Arc::new(AtomicBool::new(true));
+
+        let spawn_reader = |mut reader: Box<dyn Read + Send>,
+                            scr: Arc<Mutex<TerminalScreen>>,
+                            flg: Arc<AtomicBool>| {
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut s) = scr.lock() {
+                                for &b in &buf[..n] {
+                                    if b == b'\n' {
+                                        s.process_byte(b'\r');
+                                    }
+                                    s.process_byte(b);
+                                }
+                            }
+                            flg.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        };
+        if let Some(out) = stdout {
+            spawn_reader(Box::new(out), screen.clone(), dirty.clone());
+        }
+        if let Some(err) = stderr {
+            spawn_reader(Box::new(err), screen.clone(), dirty.clone());
+        }
+
+        let title = std::path::Path::new(shell_bin)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("shell")
+            .to_string();
+
+        Ok(Self {
+            title,
+            stdin: Arc::new(Mutex::new(stdin)),
+            child,
+            screen,
+            dirty,
+        })
+    }
+
+    pub fn write_bytes(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let normalized: Vec<u8> = data
+            .iter()
+            .map(|&b| if b == b'\r' { b'\n' } else { b })
+            .collect();
+        if let Ok(mut input) = self.stdin.lock() {
+            let _ = input.write_all(&normalized);
+            let _ = input.flush();
+        }
+        if let Ok(mut scr) = self.screen.lock() {
+            for &b in data {
+                if b == b'\r' {
+                    scr.feed(b"\r\n");
+                } else if b >= 0x20 && b < 0x7f {
+                    scr.process_byte(b);
+                }
+            }
+        }
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut scr) = self.screen.lock() {
+            scr.clear_all();
+        }
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let rows = rows.max(4);
+        let cols = cols.max(20);
+        if let Ok(mut scr) = self.screen.lock() {
+            scr.resize(rows as usize, cols as usize);
+        }
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn snapshot(&self, focused: bool) -> Vec<RenderRow> {
+        self.screen
+            .lock()
+            .map(|s| s.snapshot(focused))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for PtyTerminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

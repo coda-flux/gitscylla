@@ -41,12 +41,21 @@ pub(super) fn install(window: WindowHandle<App>, cx: &mut gpui::App) {
         }
     });
 
+    #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("cmd-,", Preferences, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-o", OpenRepository, None),
         KeyBinding::new("cmd-r", RefreshRepository, None),
         KeyBinding::new("cmd-m", Minimize, None),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-,", Preferences, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-o", OpenRepository, None),
+        KeyBinding::new("ctrl-r", RefreshRepository, None),
+        KeyBinding::new("ctrl-m", Minimize, None),
     ]);
     cx.set_menus(vec![
         Menu {

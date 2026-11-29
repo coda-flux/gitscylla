@@ -4,13 +4,14 @@ mod gitlab;
 mod icons;
 mod menu;
 mod panels;
+mod platform;
 mod review;
 mod syntax;
 mod terminal;
 mod workspace;
 use gpui::{
     point, px, size, AppContext, Application, Bounds, Context, FocusHandle, ScrollHandle,
-    TitlebarOptions, WindowBounds, WindowOptions,
+    WindowBounds, WindowOptions,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -99,7 +100,7 @@ fn default_initial_commits() -> usize {
     2000
 }
 fn default_shell() -> String {
-    "/bin/zsh".into()
+    platform::default_shell()
 }
 fn default_tab_size() -> usize {
     4
@@ -1451,11 +1452,7 @@ fn session_file_path() -> std::path::PathBuf {
     if manifest_dir.exists() {
         return manifest_dir.join("session.json");
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let dir = std::path::Path::new(&home)
-            .join("Library")
-            .join("Application Support")
-            .join("GitScylla");
+    if let Some(dir) = platform::app_data_dir() {
         let _ = std::fs::create_dir_all(&dir);
         return dir.join("session.json");
     }
@@ -1463,31 +1460,7 @@ fn session_file_path() -> std::path::PathBuf {
 }
 
 fn ensure_macos_gui_path() {
-    let current = std::env::var("PATH").unwrap_or_default();
-    let mut parts: Vec<String> = current
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    let mut extras = vec![
-        "/opt/homebrew/bin".to_string(),
-        "/opt/homebrew/sbin".to_string(),
-        "/usr/local/bin".to_string(),
-        "/usr/bin".to_string(),
-        "/bin".to_string(),
-        "/usr/sbin".to_string(),
-        "/sbin".to_string(),
-    ];
-    if let Ok(home) = std::env::var("HOME") {
-        extras.push(format!("{home}/.cargo/bin"));
-        extras.push(format!("{home}/.local/bin"));
-    }
-    for extra in extras {
-        if !parts.iter().any(|p| p == &extra) {
-            parts.push(extra);
-        }
-    }
-    std::env::set_var("PATH", parts.join(":"));
+    platform::ensure_gui_path();
 }
 
 impl App {
@@ -8148,15 +8121,7 @@ impl App {
                     return;
                 }
                 let raw_dest = d.extra.trim();
-                let dest = if let Some(rest) = raw_dest.strip_prefix("~/") {
-                    if let Ok(home) = std::env::var("HOME") {
-                        format!("{home}/{rest}")
-                    } else {
-                        raw_dest.to_string()
-                    }
-                } else {
-                    raw_dest.to_string()
-                };
+                let dest = platform::expand_tilde(raw_dest);
                 let Some(parent) = std::path::Path::new(&dest).parent()
                     .filter(|parent| parent.is_absolute() && parent.is_dir())
                     .and_then(std::path::Path::to_str)
@@ -8515,11 +8480,7 @@ fn main() {
             .open_window(
                 WindowOptions {
                     window_bounds: Some(initial_bounds),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("GitScylla".into()),
-                        appears_transparent: true,
-                        traffic_light_position: Some(point(px(8.), px(14.))),
-                    }),
+                    titlebar: Some(platform::window_titlebar_options("GitScylla")),
                     window_min_size: Some(size(px(1000.), px(650.))),
                     focus: !screenshot,
                     ..Default::default()

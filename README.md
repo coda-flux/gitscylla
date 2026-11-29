@@ -1,10 +1,10 @@
 # GitScylla
 
-GitScylla is a macOS desktop Git client written in Rust. GPUI renders the interface and Metal commit graph. Repository operations use the installed Git executable and respect your Git configuration, hooks, and credential helpers.
+GitScylla is a cross-platform desktop Git client for macOS, Linux, and Windows written in Rust. GPUI renders the interface and hardware-accelerated commit graph (Metal on macOS, Vulkan/Blade on Linux, DirectX on Windows). Repository operations use the installed Git executable and respect your Git configuration, hooks, and credential helpers.
 
 ## Build and run
 
-Install stable Rust, Git, and the Xcode Command Line Tools.
+Install stable Rust and Git (plus Xcode Command Line Tools on macOS, X11/Wayland and Vulkan dev libraries on Linux, or Visual Studio Build Tools on Windows).
 
 ```sh
 cargo build --locked
@@ -12,7 +12,7 @@ cargo run --locked
 cargo test --locked
 ```
 
-Run `./bundle_macos.sh` to build a release app bundle and disk image under `target/release/`. The vendored GPUI includes a Metal frame capture extension. To save a PNG of the current workspace, run `cargo run --locked -- --screenshot /absolute/path/to/workspace.png`. Add `--screenshot-diff <full-commit-id> <path>` to capture a committed file comparison.
+On macOS, run `./bundle_macos.sh` to build a release app bundle and disk image under `target/release/`. The vendored GPUI includes a frame capture extension. To save a PNG of the current workspace, run `cargo run --locked -- --screenshot /absolute/path/to/workspace.png`. Add `--screenshot-diff <full-commit-id> <path>` to capture a committed file comparison.
 
 ## Working with a repository
 
