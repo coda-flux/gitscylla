@@ -605,30 +605,40 @@ impl App {
                         .border_color(rgb(0x3b537d))
                         .child(label(msg, TEXT).text_size(crate::tpx(12.5)))
                         .child(
-                            simple("prompt-add-remote-yes", "Yes", cx, |app| {
-                                app.toolbar_prompt = None;
-                                app.dialog("Add remote", "origin");
-                            })
-                            .h(px(26.))
-                            .px_3()
-                            .rounded(px(3.))
-                            .bg(rgb(0x2d6cdf))
-                            .hover(|s| s.bg(rgb(0x3b7bf0)))
-                            .text_size(crate::tpx(12.))
-                            .text_color(rgb(0xffffff)),
+                            row()
+                                .id("prompt-add-remote-yes")
+                                .h(px(26.))
+                                .px_3()
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .bg(rgb(0x2d6cdf))
+                                .hover(|s| s.bg(rgb(0x3b7bf0)))
+                                .text_size(crate::tpx(12.))
+                                .text_color(rgb(0xffffff))
+                                .child("Yes")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.toolbar_prompt = None;
+                                    app.dialog("Add remote", "origin");
+                                    cx.notify();
+                                })),
                         )
                         .child(
-                            simple("prompt-add-remote-cancel", "Cancel", cx, |app| {
-                                app.toolbar_prompt = None;
-                                app.pending_intent_after_add_remote = None;
-                            })
-                            .h(px(26.))
-                            .px_3()
-                            .rounded(px(3.))
-                            .bg(rgb(0xd9413d))
-                            .hover(|s| s.bg(rgb(0xe6534f)))
-                            .text_size(crate::tpx(12.))
-                            .text_color(rgb(0xffffff)),
+                            row()
+                                .id("prompt-add-remote-cancel")
+                                .h(px(26.))
+                                .px_3()
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .bg(rgb(0xd9413d))
+                                .hover(|s| s.bg(rgb(0xe6534f)))
+                                .text_size(crate::tpx(12.))
+                                .text_color(rgb(0xffffff))
+                                .child("Cancel")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.toolbar_prompt = None;
+                                    app.pending_intent_after_add_remote = None;
+                                    cx.notify();
+                                })),
                         ),
                 )
             }
@@ -661,27 +671,31 @@ impl App {
                             .justify_center()
                             .child(label(msg, TEXT).text_size(crate::tpx(12.5)))
                             .child(
-                                simple("upstream-remote-select", "", cx, |app| {
-                                    if let Some(crate::ToolbarPrompt::SetUpstream {
-                                        remote_dropdown_open,
-                                        ..
-                                    }) = &mut app.toolbar_prompt
-                                    {
-                                        *remote_dropdown_open = !*remote_dropdown_open;
-                                    }
-                                })
-                                .h(px(28.))
-                                .min_w(px(110.))
-                                .px_2p5()
-                                .rounded(px(3.))
-                                .bg(rgb(0x181c24))
-                                .border_1()
-                                .border_color(rgb(0x3f4656))
-                                .hover(|s| s.border_color(rgb(0x5b657a)))
-                                .justify_between()
-                                .gap_2()
-                                .child(label(remote.clone(), TEXT).text_size(crate::tpx(12.)))
-                                .child(icons::icon("icons/caret-down.svg", 11., MUTED)),
+                                row()
+                                    .id("upstream-remote-select")
+                                    .h(px(28.))
+                                    .min_w(px(110.))
+                                    .px_2p5()
+                                    .rounded(px(3.))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x181c24))
+                                    .border_1()
+                                    .border_color(rgb(0x3f4656))
+                                    .hover(|s| s.border_color(rgb(0x5b657a)))
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(label(remote.clone(), TEXT).text_size(crate::tpx(12.)))
+                                    .child(icons::icon("icons/caret-down.svg", 11., MUTED))
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        if let Some(crate::ToolbarPrompt::SetUpstream {
+                                            remote_dropdown_open,
+                                            ..
+                                        }) = &mut app.toolbar_prompt
+                                        {
+                                            *remote_dropdown_open = !*remote_dropdown_open;
+                                        }
+                                        cx.notify();
+                                    })),
                             )
                             .child(
                                 label("/", TEXT)
@@ -704,31 +718,41 @@ impl App {
                                 )
                             })
                             .child(
-                                simple("upstream-prompt-submit", "Submit", cx, |app| {
-                                    app.submit_toolbar_prompt();
-                                })
-                                .h(px(28.))
-                                .px_3()
-                                .rounded(px(3.))
-                                .bg(rgb(0x09944a))
-                                .hover(|s| s.bg(rgb(0x10b35a)))
-                                .text_size(crate::tpx(12.))
-                                .text_color(rgb(0xffffff)),
+                                row()
+                                    .id("upstream-prompt-submit")
+                                    .h(px(28.))
+                                    .px_3()
+                                    .rounded(px(3.))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x09944a))
+                                    .hover(|s| s.bg(rgb(0x10b35a)))
+                                    .text_size(crate::tpx(12.))
+                                    .text_color(rgb(0xffffff))
+                                    .child("Submit")
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.submit_toolbar_prompt();
+                                        cx.notify();
+                                    })),
                             )
                             .child(
-                                simple("upstream-prompt-cancel", "Cancel", cx, |app| {
-                                    app.toolbar_prompt = None;
-                                    if app.editing == Some(Field::UpstreamBranch) {
-                                        app.editing = None;
-                                    }
-                                })
-                                .h(px(28.))
-                                .px_3()
-                                .rounded(px(3.))
-                                .bg(rgb(0xd9413d))
-                                .hover(|s| s.bg(rgb(0xe6534f)))
-                                .text_size(crate::tpx(12.))
-                                .text_color(rgb(0xffffff)),
+                                row()
+                                    .id("upstream-prompt-cancel")
+                                    .h(px(28.))
+                                    .px_3()
+                                    .rounded(px(3.))
+                                    .cursor_pointer()
+                                    .bg(rgb(0xd9413d))
+                                    .hover(|s| s.bg(rgb(0xe6534f)))
+                                    .text_size(crate::tpx(12.))
+                                    .text_color(rgb(0xffffff))
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|app, _, _, cx| {
+                                        app.toolbar_prompt = None;
+                                        if app.editing == Some(Field::UpstreamBranch) {
+                                            app.editing = None;
+                                        }
+                                        cx.notify();
+                                    })),
                             ),
                     );
                 if remote_dropdown_open && remotes.len() > 1 {
