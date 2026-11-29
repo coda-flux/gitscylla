@@ -52,17 +52,38 @@ impl App {
         file_count: usize,
         collapsed: bool,
         wip_staged: Option<bool>,
+        row_h: f32,
         cx: &Context<Self>,
     ) -> Div {
         let toggle_key = key.clone();
         let action_path = full_path.clone();
+        let ctx_dir_path = format!("{}/", full_path.trim_end_matches('/'));
         row()
-            .h(px(26.))
+            .h(px(row_h))
             .w_full()
             .flex_shrink_0()
             .pr_1()
             .rounded_sm()
             .hover(|s| s.bg(rgb(0x2b313e)))
+            .when(wip_staged == Some(false), |r| {
+                r.on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                        app.commit_menu = None;
+                        app.ref_menu = None;
+                        app.tab_menu = None;
+                        app.file_menu = Some(FileContextMenu {
+                            path: ctx_dir_path.clone(),
+                            staged: false,
+                            untracked: true,
+                            commit_sha: None,
+                            x: f32::from(event.position.x),
+                            y: f32::from(event.position.y),
+                        });
+                        cx.notify();
+                    }),
+                )
+            })
             .children(Self::tree_indent_guides(depth))
             .child(
                 simple((id_prefix, idx), "", cx, move |app| {
@@ -605,231 +626,186 @@ impl App {
                                 }),
                         ),
                 )
-                .child(
-                    column()
-                        .id("commit-files")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .px_3()
-                        .pt_2()
-                        .children({
-                            let mut items: Vec<gpui::AnyElement> = Vec::new();
-                            if self.tree_view {
-                                let path_refs: Vec<&str> =
-                                    visible_paths.iter().map(|p| p.as_str()).collect();
-                                let tree_rows = flatten_file_tree(
-                                    &path_refs,
-                                    "commit",
-                                    &self.collapsed_tree_folders,
-                                    self.reverse_file_order,
-                                );
-                                for (row_idx, trow) in tree_rows.into_iter().enumerate() {
-                                    match trow {
-                                        FileTreeRow::Folder {
-                                            key,
-                                            full_path,
-                                            label: folder_label,
-                                            depth,
-                                            file_count,
-                                            collapsed,
-                                        } => {
-                                            items.push(
-                                                self.tree_folder_row(
-                                                    "commit-tree-dir",
-                                                    row_idx,
-                                                    key,
-                                                    full_path,
-                                                    folder_label,
-                                                    depth,
-                                                    file_count,
-                                                    collapsed,
-                                                    None,
-                                                    cx,
+                .child({
+                    let commit_sha = commit.id.clone();
+                    let list_rows: std::rc::Rc<Vec<FileTreeRow>> = std::rc::Rc::new(if self.tree_view {
+                        let path_refs: Vec<&str> = visible_paths.iter().map(|p| p.as_str()).collect();
+                        flatten_file_tree(
+                            &path_refs,
+                            "commit",
+                            &self.collapsed_tree_folders,
+                            self.reverse_file_order,
+                        )
+                    } else {
+                        visible_paths
+                            .into_iter()
+                            .enumerate()
+                            .map(|(orig_index, p)| FileTreeRow::File {
+                                path: p.clone(),
+                                name: p.clone(),
+                                depth: 0,
+                                orig_index,
+                            })
+                            .collect()
+                    });
+                    let total_rows = list_rows.len();
+                    let is_tree = self.tree_view;
+                    gpui::uniform_list(
+                        "commit-files",
+                        total_rows,
+                        cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                            let mut items = Vec::with_capacity(range.len());
+                            for row_idx in range {
+                                let Some(trow) = list_rows.get(row_idx) else {
+                                    continue;
+                                };
+                                match trow {
+                                    FileTreeRow::Folder {
+                                        key,
+                                        full_path,
+                                        label: folder_label,
+                                        depth,
+                                        file_count,
+                                        collapsed,
+                                    } => {
+                                        items.push(
+                                            app.tree_folder_row(
+                                                "commit-tree-dir",
+                                                row_idx,
+                                                key.clone(),
+                                                full_path.clone(),
+                                                folder_label.clone(),
+                                                *depth,
+                                                *file_count,
+                                                *collapsed,
+                                                None,
+                                                28.,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        );
+                                    }
+                                    FileTreeRow::File {
+                                        path,
+                                        name,
+                                        depth,
+                                        orig_index,
+                                    } => {
+                                        let selected = app.file == *path;
+                                        let target = path.clone();
+                                        let ctx_target = path.clone();
+                                        let ctx_sha = commit_sha.clone();
+                                        let status_opt = app
+                                            .commit_file_statuses
+                                            .get(path)
+                                            .copied()
+                                            .or_else(|| {
+                                                app.commit_files
+                                                    .binary_search(path)
+                                                    .ok()
+                                                    .map(|_| 'M')
+                                            });
+                                        let (badge, badge_color) = match status_opt {
+                                            Some('A') => ("+", GREEN),
+                                            Some('D') => ("−", 0xe87b7b),
+                                            Some('R') | Some('C') => ("→", TEAL),
+                                            Some(_) => ("✎", 0xe0b25c),
+                                            None => (" ", MUTED),
+                                        };
+                                        let item_row = row()
+                                            .h(px(28.))
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .children(Self::tree_indent_guides(*depth))
+                                            .child(
+                                                simple(("commit-file", *orig_index), "", cx, move |app| {
+                                                    app.select_file(target.clone(), false)
+                                                })
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Right,
+                                                    cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                                                        app.commit_menu = None;
+                                                        app.ref_menu = None;
+                                                        app.tab_menu = None;
+                                                        app.file_menu = Some(FileContextMenu {
+                                                            path: ctx_target.clone(),
+                                                            staged: false,
+                                                            untracked: false,
+                                                            commit_sha: Some(ctx_sha.clone()),
+                                                            x: f32::from(ev.position.x),
+                                                            y: f32::from(ev.position.y),
+                                                        });
+                                                        cx.notify();
+                                                    }),
                                                 )
-                                                .into_any_element(),
-                                            );
-                                        }
-                                        FileTreeRow::File {
-                                            path,
-                                            name,
-                                            depth,
-                                            orig_index,
-                                        } => {
-                                            let selected = self.file == path;
-                                            let target = path.clone();
-                                            let ctx_target = path.clone();
-                                            let ctx_sha = commit.id.clone();
-                                            let status_opt = self
-                                                .commit_file_statuses
-                                                .get(&path)
-                                                .copied()
-                                                .or_else(|| {
-                                                    self.commit_files
-                                                        .binary_search(&path)
-                                                        .ok()
-                                                        .map(|_| 'M')
-                                                });
-                                            let (badge, badge_color) = match status_opt {
-                                                Some('A') => ("+", GREEN),
-                                                Some('D') => ("−", 0xe87b7b),
-                                                Some('R') | Some('C') => ("→", TEAL),
-                                                Some(_) => ("✎", 0xe0b25c),
-                                                None => (" ", MUTED),
-                                            };
-                                            items.push(
-                                                row()
-                                                    .h(px(28.))
-                                                    .w_full()
-                                                    .flex_shrink_0()
-                                                    .children(Self::tree_indent_guides(depth))
-                                                    .child(
-                                                        simple(("commit-file", orig_index), "", cx, move |app| {
-                                                            app.select_file(target.clone(), false)
-                                                        })
-                                                        .on_mouse_down(
-                                                            gpui::MouseButton::Right,
-                                                            cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
-                                                                app.commit_menu = None;
-                                                                app.ref_menu = None;
-                                                                app.tab_menu = None;
-                                                                app.file_menu = Some(FileContextMenu {
-                                                                    path: ctx_target.clone(),
-                                                                    staged: false,
-                                                                    untracked: false,
-                                                                    commit_sha: Some(ctx_sha.clone()),
-                                                                    x: f32::from(ev.position.x),
-                                                                    y: f32::from(ev.position.y),
-                                                                });
-                                                                cx.notify();
-                                                            }),
-                                                        )
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .h_full()
-                                                        .gap_1p5()
-                                                        .when(selected, |item| item.bg(rgb(SELECTED)))
-                                                        .child(label(badge, badge_color).w(px(14.)).flex_none())
-                                                        .child(
-                                                            label(name, TEXT)
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h_full()
+                                                .gap_1p5()
+                                                .when(selected, |item| item.bg(rgb(SELECTED)))
+                                                .child(label(badge, badge_color).w(px(14.)).flex_none())
+                                                .child({
+                                                    if !is_tree {
+                                                        if let Some((dir, fname)) = path.rsplit_once('/') {
+                                                            row()
                                                                 .flex_1()
                                                                 .min_w_0()
-                                                                .truncate(),
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .child(label(format!("{dir}/"), MUTED))
+                                                                .child(label(fname.to_string(), TEXT))
+                                                        } else {
+                                                            row()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .child(label(path.clone(), TEXT))
+                                                        }
+                                                    } else {
+                                                        row()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .child(label(name.clone(), TEXT))
+                                                    }
+                                                })
+                                                .when_some(
+                                                    app.commit_file_stats
+                                                        .get(path)
+                                                        .copied()
+                                                        .filter(|&(ins, del)| ins > 0 || del > 0),
+                                                    |item, (ins, del)| {
+                                                        item.child(
+                                                            row()
+                                                                .flex_none()
+                                                                .gap_1()
+                                                                .font_family("Menlo")
+                                                                .text_size(crate::tpx(10.5))
+                                                                .when(ins > 0, |s| {
+                                                                    s.child(label(format!("+{ins}"), GREEN))
+                                                                })
+                                                                .when(del > 0, |s| {
+                                                                    s.child(label(format!("−{del}"), 0xe87b7b))
+                                                                }),
                                                         )
-                                                        .when_some(
-                                                            self.commit_file_stats
-                                                                .get(&path)
-                                                                .copied()
-                                                                .filter(|&(ins, del)| ins > 0 || del > 0),
-                                                            |item, (ins, del)| {
-                                                                item.child(
-                                                                    row()
-                                                                        .flex_none()
-                                                                        .gap_1()
-                                                                        .font_family("Menlo")
-                                                                        .text_size(crate::tpx(10.5))
-                                                                        .when(ins > 0, |s| {
-                                                                            s.child(label(format!("+{ins}"), GREEN))
-                                                                        })
-                                                                        .when(del > 0, |s| {
-                                                                            s.child(label(format!("−{del}"), 0xe87b7b))
-                                                                        }),
-                                                                )
-                                                            },
-                                                        ),
-                                                    )
-                                                    .into_any_element(),
+                                                    },
+                                                ),
                                             );
-                                        }
+                                        items.push(item_row.into_any_element());
                                     }
-                                }
-                            } else {
-                                for (index, path) in visible_paths.into_iter().enumerate() {
-                                    let selected = self.file == *path;
-                                    let target = path.clone();
-                                    let ctx_target = path.clone();
-                                    let ctx_sha = commit.id.clone();
-                                    let status_opt = self.commit_file_statuses.get(path).copied().or_else(|| {
-                                        self.commit_files.binary_search(path).ok().map(|_| 'M')
-                                    });
-                                    let (badge, badge_color) = match status_opt {
-                                        Some('A') => ("+", GREEN),
-                                        Some('D') => ("−", 0xe87b7b),
-                                        Some('R') | Some('C') => ("→", TEAL),
-                                        Some(_) => ("✎", 0xe0b25c),
-                                        None => (" ", MUTED),
-                                    };
-                                    items.push(
-                                        simple(("commit-file", index), "", cx, move |app| {
-                                            app.select_file(target.clone(), false)
-                                        })
-                                        .on_mouse_down(
-                                            gpui::MouseButton::Right,
-                                            cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
-                                                app.commit_menu = None;
-                                                app.ref_menu = None;
-                                                app.tab_menu = None;
-                                                app.file_menu = Some(FileContextMenu {
-                                                    path: ctx_target.clone(),
-                                                    staged: false,
-                                                    untracked: false,
-                                                    commit_sha: Some(ctx_sha.clone()),
-                                                    x: f32::from(ev.position.x),
-                                                    y: f32::from(ev.position.y),
-                                                });
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .h(px(30.))
-                                        .gap_2()
-                                        .when(selected, |item| item.bg(rgb(SELECTED)))
-                                        .child(label(badge, badge_color).w(px(14.)).flex_none())
-                                        .child({
-                                            if let Some((dir, name)) = path.rsplit_once('/') {
-                                                row()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .child(label(format!("{dir}/"), MUTED))
-                                                    .child(label(name.to_string(), TEXT))
-                                            } else {
-                                                row()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .child(label(path.clone(), TEXT))
-                                            }
-                                        })
-                                        .when_some(
-                                            self.commit_file_stats
-                                                .get(path)
-                                                .copied()
-                                                .filter(|&(ins, del)| ins > 0 || del > 0),
-                                            |item, (ins, del)| {
-                                                item.child(
-                                                    row()
-                                                        .flex_none()
-                                                        .gap_1()
-                                                        .font_family("Menlo")
-                                                        .text_size(crate::tpx(10.5))
-                                                        .when(ins > 0, |s| {
-                                                            s.child(label(format!("+{ins}"), GREEN))
-                                                        })
-                                                        .when(del > 0, |s| {
-                                                            s.child(label(format!("−{del}"), 0xe87b7b))
-                                                        }),
-                                                )
-                                            },
-                                        )
-                                        .into_any_element(),
-                                    );
                                 }
                             }
                             items
                         }),
-                );
+                    )
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .px_3()
+                    .pt_2()
+                });
         }
 
         let staged_count = self
@@ -1040,9 +1016,17 @@ impl App {
                         .inset_0(),
                     )
                     .when(self.repo.has_conflicts(), |panel| {
-                        let conflicts: Vec<_> = self.repo.files.iter()
-                            .filter(|file| file.is_conflicted())
-                            .collect();
+                        let conflict_indices: std::rc::Rc<Vec<usize>> = std::rc::Rc::new(
+                            self.repo
+                                .files
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, file)| file.is_conflicted().then_some(i))
+                                .collect(),
+                        );
+                        let conflict_count = conflict_indices.len();
+                        let row_h = self.session.preferences.ui_metrics.file_row_h;
+                        let list_h = ((conflict_count as f32) * row_h).min(112.).max(row_h);
                         panel.child(
                             column()
                                 .flex_shrink_0()
@@ -1052,71 +1036,91 @@ impl App {
                                         .border_b_1()
                                         .border_color(rgb(BORDER))
                                         .child(label(
-                                            format!("Conflicted Files ({})", conflicts.len() + self.repo.non_utf8_conflicts),
+                                            format!("Conflicted Files ({})", conflict_count + self.repo.non_utf8_conflicts),
                                             0xf59e0b,
                                         )),
                                 )
                                 .child(
-                                    column()
-                                        .id("conflicted-files")
-                                        .max_h(px(112.))
-                                        .overflow_y_scroll()
-                                        .children(conflicts.into_iter().enumerate().map(|(index, file)| {
-                                            let path = file.path.clone();
-                                            let ours_path = path.clone();
-                                            let theirs_path = path.clone();
-                                            let external_path = path.clone();
-                                            row()
-                                                .flex_shrink_0()
-                                                .gap_1()
-                                                .h(px(self.session.preferences.ui_metrics.file_row_h))
-                                                .child(
-                                                    simple(("open-conflict", index), "", cx, move |app| {
-                                                        app.resolve_file(path.clone());
-                                                    })
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .gap_1p5()
-                                                    .child(label("!", 0xf59e0b))
-                                                    .child(label(file.path.clone(), TEXT).truncate()),
-                                                )
-                                                .child(simple(("conflict-ours", index), "Ours", cx, move |app| {
-                                                    app.resolve_conflict_side(&ours_path, false);
-                                                }).flex_shrink_0().text_size(crate::tpx(10.5)))
-                                                .child(simple(("conflict-theirs", index), "Theirs", cx, move |app| {
-                                                    app.resolve_conflict_side(&theirs_path, true);
-                                                }).flex_shrink_0().text_size(crate::tpx(10.5)))
-                                                .child(simple(("external-conflict", index), "External", cx, move |app| {
-                                                    app.external_merge(&external_path);
-                                                }).flex_shrink_0().text_size(crate::tpx(10.5)))
-                                        }))
-                                        .when(self.repo.non_utf8_conflicts > 0, |list| {
-                                            list.child(label("Use the terminal for paths with invalid UTF-8.", MUTED))
+                                    gpui::uniform_list(
+                                        "conflicted-files",
+                                        conflict_count,
+                                        cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                                            let row_h = app.session.preferences.ui_metrics.file_row_h;
+                                            let mut out = Vec::with_capacity(range.len());
+                                            for index in range {
+                                                let Some(&file_idx) = conflict_indices.get(index) else {
+                                                    continue;
+                                                };
+                                                let Some(file) = app.repo.files.get(file_idx) else {
+                                                    continue;
+                                                };
+                                                let path = file.path.clone();
+                                                let ours_path = path.clone();
+                                                let theirs_path = path.clone();
+                                                let external_path = path.clone();
+                                                out.push(
+                                                    row()
+                                                        .flex_shrink_0()
+                                                        .gap_1()
+                                                        .h(px(row_h))
+                                                        .w_full()
+                                                        .child(
+                                                            simple(("open-conflict", index), "", cx, move |app| {
+                                                                app.resolve_file(path.clone());
+                                                            })
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .gap_1p5()
+                                                            .child(label("!", 0xf59e0b))
+                                                            .child(label(file.path.clone(), TEXT).truncate()),
+                                                        )
+                                                        .child(simple(("conflict-ours", index), "Ours", cx, move |app| {
+                                                            app.resolve_conflict_side(&ours_path, false);
+                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)))
+                                                        .child(simple(("conflict-theirs", index), "Theirs", cx, move |app| {
+                                                            app.resolve_conflict_side(&theirs_path, true);
+                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)))
+                                                        .child(simple(("external-conflict", index), "External", cx, move |app| {
+                                                            app.external_merge(&external_path);
+                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)))
+                                                        .into_any_element(),
+                                                );
+                                            }
+                                            out
                                         }),
-                                ),
+                                    )
+                                    .h(px(list_h))
+                                    .w_full(),
+                                )
+                                .when(self.repo.non_utf8_conflicts > 0, |col| {
+                                    col.child(label("Use the terminal for paths with invalid UTF-8.", MUTED))
+                                }),
                         )
                     })
                     .children([false, true].into_iter().map(|staged| {
                         let file_q = self.file_filter.trim().to_lowercase();
-                        let mut files: Vec<_> = self
+                        let mut file_indices: Vec<usize> = self
                             .repo
                             .files
                             .iter()
-                            .filter(|file| {
+                            .enumerate()
+                            .filter_map(|(idx, file)| {
                                 let in_group = if staged {
                                     file.is_staged()
                                 } else {
                                     file.is_unstaged()
                                 };
-                                in_group
+                                (in_group
                                     && (file_q.is_empty()
-                                        || file.path.to_lowercase().contains(&file_q))
+                                        || file.path.to_lowercase().contains(&file_q)))
+                                .then_some(idx)
                             })
                             .collect();
                         if self.reverse_file_order {
-                            files.reverse();
+                            file_indices.reverse();
                         }
+                        let file_count_total = file_indices.len();
                         let group = if staged { "Staged" } else { "Unstaged" };
                         let group_open = if staged {
                             self.staged_open
@@ -1142,7 +1146,7 @@ impl App {
                             .clamp(64.0, 520.0);
                         let pane_h = if staged { staged_h } else { unstaged_h };
                         let pair_staged_next = !staged && self.staged_open && ignored_open;
-                        let has_files = !files.is_empty();
+                        let has_files = file_count_total > 0;
                         let mut pane = column().min_w_0();
                         if !group_open {
                             pane = pane.flex_shrink_0();
@@ -1183,7 +1187,7 @@ impl App {
                                             MUTED,
                                         ))
                                         .child(label(
-                                            format!("{group} Files ({})", files.len()),
+                                            format!("{group} Files ({file_count_total})"),
                                             TEXT,
                                         )),
                                     )
@@ -1229,17 +1233,46 @@ impl App {
                                     }),
                             )
                             .when(group_open, |sec| {
+                                let dir_prefix = if staged {
+                                    "wip-s-tree-dir"
+                                } else {
+                                    "wip-u-tree-dir"
+                                };
+                                let list_id = if staged {
+                                    "staged-files-list"
+                                } else {
+                                    "unstaged-files-list"
+                                };
+                                let tree_rows: Option<std::rc::Rc<Vec<FileTreeRow>>> = if self.tree_view {
+                                    let path_refs: Vec<&str> = file_indices
+                                        .iter()
+                                        .filter_map(|&idx| self.repo.files.get(idx).map(|f| f.path.as_str()))
+                                        .collect();
+                                    let scope = if staged { "wip-s" } else { "wip-u" };
+                                    Some(std::rc::Rc::new(flatten_file_tree(
+                                        &path_refs,
+                                        scope,
+                                        &self.collapsed_tree_folders,
+                                        self.reverse_file_order,
+                                    )))
+                                } else {
+                                    None
+                                };
+                                let file_indices = std::rc::Rc::new(file_indices);
+                                let total_rows = tree_rows
+                                    .as_ref()
+                                    .map_or(file_indices.len(), |r| r.len());
                                 sec.child(
-                                    column()
-                                        .id(("file-group", staged as usize))
-                                        .flex_1()
-                                        .min_h_0()
-                                        .overflow_y_scroll()
-                                        .children({
+                                    gpui::uniform_list(
+                                        list_id,
+                                        total_rows,
+                                        cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                                            let row_h = app.session.preferences.ui_metrics.file_row_h;
                                             let render_wip_file = |index: usize,
                                                                    file: &git::File,
                                                                    display_name: String,
-                                                                   depth: usize| {
+                                                                   depth: usize,
+                                                                   cx: &Context<Self>| {
                                                 let target = file.path.clone();
                                                 let stage_target = target.clone();
                                                 let ctx_target = target.clone();
@@ -1252,7 +1285,7 @@ impl App {
                                                     "{}:{target}",
                                                     if staged { "unstage" } else { "stage" }
                                                 ));
-                                                let is_selected = self.file == target && self.staged_diff == staged;
+                                                let is_selected = app.file == target && app.staged_diff == staged;
                                                 let change = if staged { file.index } else { file.work };
                                                 let (glyph, glyph_color) = match change {
                                                     '?' | 'A' => ("+", GREEN),
@@ -1264,7 +1297,7 @@ impl App {
                                                     .id(row_group.clone())
                                                     .group(row_group.clone())
                                                     .relative()
-                                                    .h(px(self.session.preferences.ui_metrics.file_row_h))
+                                                    .h(px(row_h))
                                                     .w_full()
                                                     .flex_shrink_0()
                                                     .rounded_sm()
@@ -1451,23 +1484,13 @@ impl App {
                                                     )
                                                     .into_any_element()
                                             };
-                                            let mut out: Vec<gpui::AnyElement> = Vec::new();
-                                            if self.tree_view {
-                                                let path_refs: Vec<&str> =
-                                                    files.iter().map(|f| f.path.as_str()).collect();
-                                                let scope = if staged { "wip-s" } else { "wip-u" };
-                                                let dir_prefix = if staged {
-                                                    "wip-s-tree-dir"
-                                                } else {
-                                                    "wip-u-tree-dir"
-                                                };
-                                                let tree_rows = flatten_file_tree(
-                                                    &path_refs,
-                                                    scope,
-                                                    &self.collapsed_tree_folders,
-                                                    self.reverse_file_order,
-                                                );
-                                                for (row_idx, trow) in tree_rows.into_iter().enumerate() {
+
+                                            let mut out = Vec::with_capacity(range.len());
+                                            if let Some(trows) = &tree_rows {
+                                                for row_idx in range {
+                                                    let Some(trow) = trows.get(row_idx) else {
+                                                        continue;
+                                                    };
                                                     match trow {
                                                         FileTreeRow::Folder {
                                                             key,
@@ -1478,16 +1501,17 @@ impl App {
                                                             collapsed,
                                                         } => {
                                                             out.push(
-                                                                self.tree_folder_row(
+                                                                app.tree_folder_row(
                                                                     dir_prefix,
                                                                     row_idx,
-                                                                    key,
-                                                                    full_path,
-                                                                    folder_label,
-                                                                    depth,
-                                                                    file_count,
-                                                                    collapsed,
+                                                                    key.clone(),
+                                                                    full_path.clone(),
+                                                                    folder_label.clone(),
+                                                                    *depth,
+                                                                    *file_count,
+                                                                    *collapsed,
                                                                     Some(staged),
+                                                                    row_h,
                                                                     cx,
                                                                 )
                                                                 .into_any_element(),
@@ -1499,29 +1523,41 @@ impl App {
                                                             orig_index,
                                                             ..
                                                         } => {
-                                                            if let Some(file) = files.get(orig_index) {
-                                                                out.push(render_wip_file(
-                                                                    orig_index,
-                                                                    file,
-                                                                    name,
-                                                                    depth,
-                                                                ));
+                                                            if let Some(&repo_idx) = file_indices.get(*orig_index) {
+                                                                if let Some(file) = app.repo.files.get(repo_idx) {
+                                                                    out.push(render_wip_file(
+                                                                        *orig_index,
+                                                                        file,
+                                                                        name.clone(),
+                                                                        *depth,
+                                                                        cx,
+                                                                    ));
+                                                                }
                                                             }
                                                         }
                                                     }
                                                 }
                                             } else {
-                                                for (index, file) in files.iter().enumerate() {
-                                                    out.push(render_wip_file(
-                                                        index,
-                                                        file,
-                                                        file.path.clone(),
-                                                        0,
-                                                    ));
+                                                for index in range {
+                                                    if let Some(&repo_idx) = file_indices.get(index) {
+                                                        if let Some(file) = app.repo.files.get(repo_idx) {
+                                                            out.push(render_wip_file(
+                                                                index,
+                                                                file,
+                                                                file.path.clone(),
+                                                                0,
+                                                                cx,
+                                                            ));
+                                                        }
+                                                    }
                                                 }
                                             }
                                             out
                                         }),
+                                    )
+                                    .flex_1()
+                                    .w_full()
+                                    .min_h_0(),
                                 )
                             })
                             .when(group_open && has_below_open, |sec| {
@@ -1624,22 +1660,61 @@ impl App {
                                     ),
                             )
                             .when(ignored_open, |sec| {
+                                let ignored_indices: Vec<usize> = self
+                                    .repo
+                                    .ignored_files
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, p)| {
+                                        (file_q.is_empty() || p.to_lowercase().contains(&file_q))
+                                            .then_some(i)
+                                    })
+                                    .collect();
+                                let mut ignored_indices = ignored_indices;
+                                if self.reverse_file_order {
+                                    ignored_indices.reverse();
+                                }
+                                let tree_rows: Option<std::rc::Rc<Vec<FileTreeRow>>> = if self.tree_view {
+                                    let cleaned: Vec<String> = ignored_indices
+                                        .iter()
+                                        .filter_map(|&i| {
+                                            self.repo
+                                                .ignored_files
+                                                .get(i)
+                                                .map(|p| p.trim_end_matches('/').to_string())
+                                        })
+                                        .collect();
+                                    let path_refs: Vec<&str> =
+                                        cleaned.iter().map(String::as_str).collect();
+                                    Some(std::rc::Rc::new(flatten_file_tree(
+                                        &path_refs,
+                                        "wip-i",
+                                        &self.collapsed_tree_folders,
+                                        self.reverse_file_order,
+                                    )))
+                                } else {
+                                    None
+                                };
+                                let ignored_indices = std::rc::Rc::new(ignored_indices);
+                                let total_rows = tree_rows
+                                    .as_ref()
+                                    .map_or(ignored_indices.len(), |r| r.len());
                                 sec.child(
-                                    column()
-                                        .id("ignored-files-list")
-                                        .flex_1()
-                                        .min_h_0()
-                                        .overflow_y_scroll()
-                                        .children({
+                                    gpui::uniform_list(
+                                        "ignored-files-list",
+                                        total_rows,
+                                        cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                                            let row_h = app.session.preferences.ui_metrics.file_row_h;
                                             let render_ignored_row = |index: usize,
                                                                       full_path: &str,
                                                                       display_name: String,
-                                                                      depth: usize| {
+                                                                      depth: usize,
+                                                                      cx: &Context<Self>| {
                                                 let is_dir = full_path.ends_with('/');
                                                 let target = full_path.to_string();
                                                 let ctx_target = target.clone();
                                                 row()
-                                                    .h(px(self.session.preferences.ui_metrics.file_row_h))
+                                                    .h(px(row_h))
                                                     .w_full()
                                                     .flex_shrink_0()
                                                     .children(Self::tree_indent_guides(depth))
@@ -1725,27 +1800,13 @@ impl App {
                                                     )
                                                     .into_any_element()
                                             };
-                                            let mut out: Vec<gpui::AnyElement> = Vec::new();
-                                            if self.tree_view {
-                                                let cleaned: Vec<String> = ignored
-                                                    .iter()
-                                                    .map(|p| {
-                                                        p.trim_end_matches('/').to_string()
-                                                    })
-                                                    .collect();
-                                                let path_refs: Vec<&str> = cleaned
-                                                    .iter()
-                                                    .map(|s| s.as_str())
-                                                    .collect();
-                                                let tree_rows = flatten_file_tree(
-                                                    &path_refs,
-                                                    "wip-i",
-                                                    &self.collapsed_tree_folders,
-                                                    self.reverse_file_order,
-                                                );
-                                                for (row_idx, trow) in
-                                                    tree_rows.into_iter().enumerate()
-                                                {
+
+                                            let mut out = Vec::with_capacity(range.len());
+                                            if let Some(trows) = &tree_rows {
+                                                for row_idx in range {
+                                                    let Some(trow) = trows.get(row_idx) else {
+                                                        continue;
+                                                    };
                                                     match trow {
                                                         FileTreeRow::Folder {
                                                             key,
@@ -1756,16 +1817,17 @@ impl App {
                                                             collapsed,
                                                         } => {
                                                             out.push(
-                                                                self.tree_folder_row(
+                                                                app.tree_folder_row(
                                                                     "wip-i-tree-dir",
                                                                     row_idx,
-                                                                    key,
-                                                                    full_path,
-                                                                    folder_label,
-                                                                    depth,
-                                                                    file_count,
-                                                                    collapsed,
+                                                                    key.clone(),
+                                                                    full_path.clone(),
+                                                                    folder_label.clone(),
+                                                                    *depth,
+                                                                    *file_count,
+                                                                    *collapsed,
                                                                     None,
+                                                                    row_h,
                                                                     cx,
                                                                 )
                                                                 .into_any_element(),
@@ -1777,35 +1839,46 @@ impl App {
                                                             orig_index,
                                                             ..
                                                         } => {
-                                                            if let Some(orig) =
-                                                                ignored.get(orig_index)
-                                                            {
-                                                                let display =
-                                                                    if orig.ends_with('/') {
+                                                            if let Some(&repo_idx) = ignored_indices.get(*orig_index) {
+                                                                if let Some(orig) = app.repo.ignored_files.get(repo_idx) {
+                                                                    let display = if orig.ends_with('/') {
                                                                         format!("{name}/")
                                                                     } else {
-                                                                        name
+                                                                        name.clone()
                                                                     };
-                                                                out.push(render_ignored_row(
-                                                                    orig_index, orig, display,
-                                                                    depth,
-                                                                ));
+                                                                    out.push(render_ignored_row(
+                                                                        *orig_index,
+                                                                        orig,
+                                                                        display,
+                                                                        *depth,
+                                                                        cx,
+                                                                    ));
+                                                                }
                                                             }
                                                         }
                                                     }
                                                 }
                                             } else {
-                                                for (index, p) in ignored.iter().enumerate() {
-                                                    out.push(render_ignored_row(
-                                                        index,
-                                                        p,
-                                                        (*p).clone(),
-                                                        0,
-                                                    ));
+                                                for index in range {
+                                                    if let Some(&repo_idx) = ignored_indices.get(index) {
+                                                        if let Some(p) = app.repo.ignored_files.get(repo_idx) {
+                                                            out.push(render_ignored_row(
+                                                                index,
+                                                                p,
+                                                                p.clone(),
+                                                                0,
+                                                                cx,
+                                                            ));
+                                                        }
+                                                    }
                                                 }
                                             }
                                             out
                                         }),
+                                    )
+                                    .flex_1()
+                                    .w_full()
+                                    .min_h_0(),
                                 )
                             }),
                         )
