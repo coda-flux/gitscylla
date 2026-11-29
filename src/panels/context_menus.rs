@@ -509,6 +509,13 @@ impl App {
                     .filter(|e| !e.is_empty() && !e.contains('/'))
             })
             .flatten();
+        let parent_dir = (!is_dir)
+            .then(|| {
+                path.rsplit_once('/')
+                    .map(|(d, _)| d.to_string())
+                    .filter(|d| !d.is_empty())
+            })
+            .flatten();
         // Folder actions that create or delete files are only safe for genuinely empty folders
         // (e.g. an ignored "target/" folder must never be offered "Delete" or ".gitkeep").
         let is_empty_dir = is_dir && self.real() && git::is_empty_dir_path(&self.repo.root, &path);
@@ -704,7 +711,7 @@ impl App {
                     .child(f_item(
                         "fctx-ign-file",
                         if is_dir {
-                            "Ignore Folder (.gitignore)".into()
+                            "Ignore Directory (.gitignore)".into()
                         } else {
                             "Ignore File (.gitignore)".into()
                         },
@@ -719,6 +726,30 @@ impl App {
                             }
                         },
                     ))
+                    .when_some(parent_dir, |col, dir| {
+                        let dir_with_slash = format!("{dir}/");
+                        let pattern = git::literal_ignore_pattern(&dir_with_slash);
+                        let short_dir = if dir.len() > 24 {
+                            let start = dir.floor_char_boundary(dir.len() - 23);
+                            format!("…{}", &dir[start..])
+                        } else {
+                            dir.clone()
+                        };
+                        col.child(f_item(
+                            "fctx-ign-dir",
+                            format!("Ignore Directory ({short_dir}/)"),
+                            cx,
+                            move |app, _, _| {
+                                match git::append_gitignore(&app.repo.root, &pattern) {
+                                    Ok(_) => app.action("Ignore directory", &[]),
+                                    Err(err) => {
+                                        app.notice = err;
+                                        app.error = true;
+                                    }
+                                }
+                            },
+                        ))
+                    })
                     .when_some(ext, |col, e| {
                         let pattern = format!("*.{e}");
                         col.child(f_item(
