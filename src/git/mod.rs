@@ -1468,7 +1468,7 @@ pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<St
     if !root_path.is_dir() {
         return Vec::new();
     }
-    let ignored_identities: Vec<&str> = ignored_files
+    let ignored_identities: std::collections::HashSet<&str> = ignored_files
         .iter()
         .map(|s| s.trim_end_matches('/'))
         .filter(|s| !s.is_empty())
@@ -1476,12 +1476,29 @@ pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<St
     let mut visited = 0usize;
     let mut candidates = Vec::new();
 
+    fn is_ignored_rel(rel: &str, ignored: &std::collections::HashSet<&str>) -> bool {
+        if ignored.is_empty() {
+            return false;
+        }
+        if ignored.contains(rel) {
+            return true;
+        }
+        let mut prefix = rel;
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            if ignored.contains(parent) {
+                return true;
+            }
+            prefix = parent;
+        }
+        false
+    }
+
     fn walk(
         root_path: &Path,
         cur: &Path,
         depth: usize,
         visited: &mut usize,
-        ignored_identities: &[&str],
+        ignored_identities: &std::collections::HashSet<&str>,
         candidates: &mut Vec<String>,
     ) {
         if depth > MAX_DEPTH || *visited >= MAX_DIRS_VISITED {
@@ -1490,13 +1507,7 @@ pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<St
         let Some(rel) = cur.strip_prefix(root_path).ok().and_then(Path::to_str) else {
             return;
         };
-        if ignored_identities.iter().any(|ignored| {
-            rel == *ignored
-                || rel
-                    .strip_prefix(ignored)
-                    .is_some_and(|tail| tail.starts_with('/'))
-        }) || cur.join(".git").exists()
-        {
+        if is_ignored_rel(rel, ignored_identities) || cur.join(".git").exists() {
             return;
         }
         *visited += 1;
@@ -2311,6 +2322,7 @@ pub fn remote_url(root: &str, remote: &str) -> String {
         .to_string()
 }
 
+#[allow(dead_code)]
 fn load_ignored_files(root: &str) -> Vec<String> {
     let Ok((out, _)) = git_bytes(root, &["status", "--porcelain=v1", "-z", "--ignored=matching", "--no-renames"]) else {
         return vec![];
@@ -3962,15 +3974,26 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
     Ok((commits, has_more))
 }
 
-fn parse_worktree_status(status: &[u8]) -> (Vec<File>, usize, usize) {
+fn parse_worktree_status_with_ignored(
+    status: &[u8],
+) -> (Vec<File>, Vec<String>, usize, usize) {
     let mut entries = status.split(|byte| *byte == 0);
     let mut files = vec![];
+    let mut ignored_files = vec![];
     let mut non_utf8_changes = 0;
     let mut non_utf8_conflicts = 0;
     while let Some(entry) = entries.next() {
         let [index, work, b' ', path @ ..] = entry else {
             continue;
         };
+        if *index == b'!' && *work == b'!' {
+            if let Ok(path) = std::str::from_utf8(path) {
+                if !path.is_empty() {
+                    ignored_files.push(path.to_string());
+                }
+            }
+            continue;
+        }
         if matches!(index, b'R' | b'C') || matches!(work, b'R' | b'C') {
             entries.next();
         }
@@ -3986,6 +4009,12 @@ fn parse_worktree_status(status: &[u8]) -> (Vec<File>, usize, usize) {
             non_utf8_conflicts += usize::from(File::unmerged_status(*index, *work));
         }
     }
+    (files, ignored_files, non_utf8_changes, non_utf8_conflicts)
+}
+
+fn parse_worktree_status(status: &[u8]) -> (Vec<File>, usize, usize) {
+    let (files, _, non_utf8_changes, non_utf8_conflicts) =
+        parse_worktree_status_with_ignored(status);
     (files, non_utf8_changes, non_utf8_conflicts)
 }
 
@@ -3995,6 +4024,14 @@ fn merge_unmerged_index_entries(
     non_utf8_changes: &mut usize,
     non_utf8_conflicts: &mut usize,
 ) {
+    if unmerged.is_empty() {
+        return;
+    }
+    let mut path_index: std::collections::HashMap<String, usize> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.path.clone(), i))
+        .collect();
     let mut seen_non_utf8: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
     for entry in unmerged.split(|&byte| byte == 0) {
         let Some(tab) = entry.iter().position(|&byte| byte == b'\t') else {
@@ -4005,17 +4042,20 @@ fn merge_unmerged_index_entries(
             continue;
         }
         if let Ok(path) = std::str::from_utf8(raw_path) {
-            if let Some(existing) = files.iter_mut().find(|f| f.path == path) {
+            if let Some(&idx) = path_index.get(path) {
+                let existing = &mut files[idx];
                 if !existing.is_conflicted() {
                     existing.index = 'U';
                     existing.work = 'U';
                 }
             } else {
+                let idx = files.len();
                 files.push(File {
                     path: path.into(),
                     index: 'U',
                     work: 'U',
                 });
+                path_index.insert(path.into(), idx);
             }
         } else {
             seen_non_utf8.insert(raw_path);
@@ -4275,8 +4315,22 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
     let (commits, has_more_commits) = history(&root, limit)?;
     // File actions use a single literal path. Show both sides of a rename
     // so the staged deletion can be reviewed and unstaged independently.
-    let (status, _) = git_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none"])?;
-    let (mut files, mut non_utf8_changes, mut non_utf8_conflicts) = parse_worktree_status(&status);
+    // Request --ignored=matching in the same status pass so we only scan the
+    // working tree once even when there are thousands of changed/untracked files.
+    let (status, _) = git_bytes(
+        &root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uall",
+            "--ignored=matching",
+            "--no-renames",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    let (mut files, ignored_files, mut non_utf8_changes, mut non_utf8_conflicts) =
+        parse_worktree_status_with_ignored(&status);
     // Cross-check the index directly so unmerged entries (e.g. skip-worktree or
     // sparse-checkout conflicts) can never leak into Unstaged or Staged Files.
     if let Ok((unmerged, _)) = git_bytes(&root, &["ls-files", "--unmerged", "-z"]) {
@@ -4287,14 +4341,18 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
             &mut non_utf8_conflicts,
         );
     }
-    let ignored_files = load_ignored_files(&root);
-    for empty_dir in find_empty_untracked_dirs(&root, &ignored_files) {
-        if !files.iter().any(|f| f.path == empty_dir) {
-            files.push(File {
-                path: empty_dir,
-                index: '?',
-                work: '?',
-            });
+    let empty_dirs = find_empty_untracked_dirs(&root, &ignored_files);
+    if !empty_dirs.is_empty() {
+        let existing_paths: std::collections::HashSet<String> =
+            files.iter().map(|f| f.path.clone()).collect();
+        for empty_dir in empty_dirs {
+            if !existing_paths.contains(&empty_dir) {
+                files.push(File {
+                    path: empty_dir,
+                    index: '?',
+                    work: '?',
+                });
+            }
         }
     }
     let lines = |args: &[&str]| -> Result<Vec<String>, String> {

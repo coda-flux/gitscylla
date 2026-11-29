@@ -1882,3 +1882,57 @@ index 1111111..2222222 160000
             vec!["keep subject", "reworded subject", "base"]
         );
     }
+
+    #[test]
+    fn load_empty_repo_with_many_changed_files_is_fast_and_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init"]).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("ignored_dir")).unwrap();
+        std::fs::write(dir.path().join("ignored_dir/skip.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("debug.log"), "log").unwrap();
+        std::fs::create_dir_all(dir.path().join("empty_sub")).unwrap();
+
+        for batch in 0..20 {
+            let sub = dir.path().join(format!("dir_{batch:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for i in 0..100 {
+                std::fs::write(sub.join(format!("file_{i:03}.txt")), "x").unwrap();
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let repo = load_with_history(root, 300).expect("empty repo with 2000 files should load");
+        assert!(!repo.has_head);
+        assert!(repo.commits.is_empty());
+        // 2000 untracked files + .gitignore + empty_sub/
+        assert!(repo.files.len() >= 2002, "expected >= 2002 files, got {}", repo.files.len());
+        assert!(repo.ignored_files.iter().any(|p| p == "debug.log"));
+        assert!(repo.ignored_files.iter().any(|p| p == "ignored_dir/"));
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "loading 2000-file empty repo took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn ignore_directory_pattern_hides_nested_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        run(root, &["init"]).unwrap();
+        let sub = dir.path().join("build output/nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("artifact.o"), "bin").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), "ok").unwrap();
+
+        let pattern = literal_ignore_pattern("build output/");
+        assert_eq!(pattern, "/build\\ output/");
+        append_gitignore(root, &pattern).unwrap();
+
+        let repo = load_with_history(root, 300).unwrap();
+        assert!(!repo.files.iter().any(|f| f.path.starts_with("build output/")));
+        assert!(repo.files.iter().any(|f| f.path == "keep.txt"));
+        assert!(repo.ignored_files.iter().any(|p| p == "build output/"));
+    }
