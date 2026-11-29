@@ -19,6 +19,7 @@ libc = "0.2"
 
 [patch.crates-io]
 gpui = { path = "vendor/gpui" }
+xattr = { path = "vendor/xattr" }
 
 [profile.dev]
 debug = "line-tables-only"
