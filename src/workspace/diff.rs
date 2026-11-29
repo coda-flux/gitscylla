@@ -2698,63 +2698,73 @@ impl App {
                         false,
                     ))
                 })
-                .when(hunk_stageable, |row| {
-                    row.when(!reverse, |row| {
-                        row.child(
-                            simple(("discard-hunk", hunk), "Discard Hunk", cx, move |app| {
+                .when(hunk_stageable, |row_el| {
+                    row_el.when(!reverse, |row_el| {
+                        row_el.child(
+                            row()
+                                .id(("discard-hunk", hunk))
+                                .h(px(btn_h))
+                                .px_1p5()
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .bg(rgb(0xd9413d))
+                                .hover(|s| s.bg(rgb(0xe6534f)))
+                                .text_size(px(11. * z))
+                                .text_color(rgb(0xffffff))
+                                .child("Discard Hunk")
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    if app.task.is_some() {
+                                        return;
+                                    }
+                                    let result = app.current_action_diff().and_then(|current| {
+                                        git::discard_hunk(&app.repo.root, &current, hunk)
+                                    });
+                                    match result {
+                                        Ok(()) => app.start(
+                                            "Discard Hunk",
+                                            app.repo.root.clone(),
+                                            Vec::new(),
+                                            true,
+                                        ),
+                                        Err(error) => {
+                                            app.notice = error;
+                                            app.error = true;
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        row()
+                            .id(("index-hunk", hunk))
+                            .h(px(btn_h))
+                            .px_1p5()
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .bg(rgb(if reverse { 0xd9413d } else { 0x09944a }))
+                            .hover(move |s| s.bg(rgb(if reverse { 0xe6534f } else { 0x10b35a })))
+                            .text_size(px(11. * z))
+                            .text_color(rgb(0xffffff))
+                            .child(action)
+                            .on_click(cx.listener(move |app, _, _, cx| {
                                 if app.task.is_some() {
                                     return;
                                 }
                                 let result = app.current_action_diff().and_then(|current| {
-                                    git::discard_hunk(&app.repo.root, &current, hunk)
+                                    git::apply_hunk(&app.repo.root, &current, hunk, reverse)
                                 });
                                 match result {
-                                    Ok(()) => app.start(
-                                        "Discard Hunk",
-                                        app.repo.root.clone(),
-                                        Vec::new(),
-                                        true,
-                                    ),
+                                    Ok(()) => {
+                                        app.start(action, app.repo.root.clone(), Vec::new(), true)
+                                    }
                                     Err(error) => {
                                         app.notice = error;
                                         app.error = true;
                                     }
                                 }
-                            })
-                            .h(px(btn_h))
-                            .px_1p5()
-                            .rounded(px(3.))
-                            .bg(rgb(0xd9413d))
-                            .hover(|s| s.bg(rgb(0xe6534f)))
-                            .text_size(px(11. * z))
-                            .text_color(rgb(0xffffff)),
-                        )
-                    })
-                    .child(
-                        simple(("index-hunk", hunk), action, cx, move |app| {
-                            if app.task.is_some() {
-                                return;
-                            }
-                            let result = app.current_action_diff().and_then(|current| {
-                                git::apply_hunk(&app.repo.root, &current, hunk, reverse)
-                            });
-                            match result {
-                                Ok(()) => {
-                                    app.start(action, app.repo.root.clone(), Vec::new(), true)
-                                }
-                                Err(error) => {
-                                    app.notice = error;
-                                    app.error = true;
-                                }
-                            }
-                        })
-                        .h(px(btn_h))
-                        .px_1p5()
-                        .rounded(px(3.))
-                        .bg(rgb(if reverse { 0xd9413d } else { 0x09944a }))
-                        .hover(move |s| s.bg(rgb(if reverse { 0xe6534f } else { 0x10b35a })))
-                        .text_size(px(11. * z))
-                        .text_color(rgb(0xffffff)),
+                                cx.notify();
+                            })),
                     )
                 });
         }
