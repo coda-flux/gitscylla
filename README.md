@@ -12,7 +12,13 @@ cargo run --locked
 cargo test --locked
 ```
 
-On macOS, run `./bundle_macos.sh` to build a release app bundle and disk image under `target/release/`. The vendored GPUI includes a frame capture extension. To save a PNG of the current workspace, run `cargo run --locked -- --screenshot /absolute/path/to/workspace.png`. Add `--screenshot-diff <full-commit-id> <path>` to capture a committed file comparison.
+On macOS, run `./bundle_macos.sh` to build a release app bundle and disk image under `target/release/`.
+
+To cross-compile from an Apple Silicon macOS host:
+- **Linux (Docker)**: Start Docker and run `./build_linux.sh` (defaults to native Apple Silicon `linux/arm64`; pass `--arch amd64` for `linux/amd64`, or `--debug` for a debug build). Outputs `target/linux-<arch>/<profile>/GitScylla`.
+- **Windows (`cargo-xwin`)**: Run `./build_windows.sh` (defaults to `x86_64-pc-windows-msvc` release; pass `--debug` for a debug build). Outputs `target/x86_64-pc-windows-msvc/<profile>/GitScylla.exe`.
+
+The vendored GPUI includes a frame capture extension. To save a PNG of the current workspace, run `cargo run --locked -- --screenshot /absolute/path/to/workspace.png`. Add `--screenshot-diff <full-commit-id> <path>` to capture a committed file comparison.
 
 ## Working with a repository
 

@@ -1,14 +1,33 @@
-# macOS metadata
-.DS_Store
-._*
-.Spotlight-V100
-.Trashes
-
-# Rust build artifacts
+# Rust and cross-platform build artifacts
 /target/
 **/*.rs.bk
+*.exe
+*.pdb
+*.dmg
+*.app/
+*.AppImage
+*.deb
+*.rpm
+.xwin-cache/
 
-# Local runtime state, secrets, and screenshots
+# Local runtime state, secrets, logs, and temporary captures
 /session.json
 /shots/
 /checks/
+*.log
+.env
+.env.*
+
+# Vendored crate registry/CI metadata
+/vendor/*/.cargo-ok
+/vendor/*/.cargo_vcs_info.json
+/vendor/*/Cargo.toml.orig
+/vendor/*/.travis.yml
+/vendor/*/.cirrus.yml
+
+# OS metadata (macOS, Windows, Linux)
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+*~
