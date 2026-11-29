@@ -697,6 +697,18 @@ pub(crate) enum ToolbarPrompt {
         intent: UpstreamPromptIntent,
         error: Option<String>,
     },
+    PushRejected {
+        branch: String,
+        stale_lease: bool,
+    },
+}
+
+fn is_non_fast_forward_push_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("non-fast-forward")
+        || lower.contains("fetch first")
+        || lower.contains("stale info")
+        || (lower.contains("[rejected]") && lower.contains("failed to push some refs"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4247,6 +4259,23 @@ impl App {
                         }
                     } else if matches!(label.as_str(), "Pop stash" | "Apply stash") {
                         self.dialog("Details", &e);
+                    } else if !reload_failed
+                        && matches!(
+                            label.as_str(),
+                            "Push" | "Set upstream & push" | "Force push (with lease)"
+                        )
+                        && !git::needs_http_auth(&e)
+                        && is_non_fast_forward_push_error(&e)
+                    {
+                        let branch = self.repo.branch.trim().to_string();
+                        if !branch.is_empty() && branch != "HEAD" && branch != "Detached HEAD" {
+                            let stale_lease = label == "Force push (with lease)"
+                                || e.to_ascii_lowercase().contains("stale info");
+                            self.toolbar_prompt = Some(ToolbarPrompt::PushRejected {
+                                branch,
+                                stale_lease,
+                            });
+                        }
                     }
                     if !reload_failed && !is_commit && git::needs_http_auth(&e) {
                         if let Some(mut ctx) = retry_ctx {
@@ -4613,6 +4642,25 @@ impl App {
         }
         let branch = self.repo.branch.trim().to_string();
         self.push_branch(&branch, false);
+    }
+
+    pub(crate) fn force_push_branch_overwrite(&mut self, branch: &str) {
+        if !self.real() {
+            return;
+        }
+        let branch = branch.trim().to_string();
+        if branch.is_empty() || branch == "HEAD" || branch == "Detached HEAD" {
+            self.notice = "Switch to a local branch before pushing.".into();
+            self.error = true;
+            return;
+        }
+        let (remote, remote_branch) = git::branch_upstream(&self.repo.root, &branch)
+            .unwrap_or_else(|| (self.primary_remote(), branch.clone()));
+        let refspec = format!("refs/heads/{branch}:refs/heads/{remote_branch}");
+        self.action(
+            "Force push",
+            &["push", "--force", "--set-upstream", "--", &remote, &refspec],
+        );
     }
 
     fn pick_open(&mut self) {

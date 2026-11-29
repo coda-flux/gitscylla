@@ -25,6 +25,7 @@ impl App {
                 "Checkout branch",
                 "Create branch here",
                 "Push",
+                "Force push (with lease)",
                 "Set Upstream",
                 "Set upstream & push",
                 "Unset upstream",
@@ -200,6 +201,9 @@ impl App {
                         }
                         "Push" => {
                             app.push_branch(&val, false);
+                        }
+                        "Force push (with lease)" => {
+                            app.push_branch(&val, true);
                         }
                         "Set Upstream" => {
                             app.open_set_upstream_prompt(

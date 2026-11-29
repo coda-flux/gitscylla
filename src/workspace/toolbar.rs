@@ -791,6 +791,103 @@ impl App {
                 }
                 container
             }
+            crate::ToolbarPrompt::PushRejected {
+                branch,
+                stale_lease,
+            } => {
+                let msg = if stale_lease {
+                    format!(
+                        "Force push rejected because remote \"{branch}\" has unfetched commits. Pull to integrate, or Force Push to overwrite remote."
+                    )
+                } else {
+                    format!(
+                        "Push rejected (non-fast-forward): \"{branch}\" diverged from remote. Pull to integrate, or Force Push (with lease) to overwrite."
+                    )
+                };
+                let branch_for_force = branch.clone();
+                column().w_full().child(
+                    row()
+                        .id("toolbar-prompt-push-rejected")
+                        .w_full()
+                        .min_h(px(38.))
+                        .px_4()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(0x3a2629))
+                        .border_b_1()
+                        .border_color(rgb(0x7d3b42))
+                        .child(label(msg, TEXT).text_size(crate::tpx(12.)))
+                        .child(
+                            row()
+                                .id("push-rejected-pull")
+                                .h(px(26.))
+                                .px_3()
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .bg(rgb(0x2d6cdf))
+                                .hover(|s| s.bg(rgb(0x3b7bf0)))
+                                .text_size(crate::tpx(12.))
+                                .text_color(rgb(0xffffff))
+                                .child("Pull")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.toolbar_prompt = None;
+                                    let mode = match app.session.pull_mode {
+                                        crate::PullMode::FetchAll => crate::PullMode::PullMerge,
+                                        other => other,
+                                    };
+                                    app.execute_specific_pull_mode(mode);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            row()
+                                .id("push-rejected-force")
+                                .h(px(26.))
+                                .px_3()
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .bg(rgb(if stale_lease { 0xd9413d } else { 0xb4690e }))
+                                .hover(move |s| {
+                                    s.bg(rgb(if stale_lease { 0xe6534f } else { 0xcf7c17 }))
+                                })
+                                .text_size(crate::tpx(12.))
+                                .text_color(rgb(0xffffff))
+                                .child(if stale_lease {
+                                    "Force Push"
+                                } else {
+                                    "Force Push (with lease)"
+                                })
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.toolbar_prompt = None;
+                                    if stale_lease {
+                                        app.force_push_branch_overwrite(&branch_for_force);
+                                    } else {
+                                        app.push_branch(&branch_for_force, true);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            row()
+                                .id("push-rejected-cancel")
+                                .h(px(26.))
+                                .px_3()
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .bg(rgb(0x3c414d))
+                                .hover(|s| s.bg(rgb(0x4b5160)))
+                                .text_size(crate::tpx(12.))
+                                .text_color(rgb(TEXT))
+                                .child("Cancel")
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.toolbar_prompt = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            }
         }
     }
 
