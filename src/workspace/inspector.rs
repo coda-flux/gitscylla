@@ -1935,52 +1935,38 @@ impl App {
                     })
                     .child(
                         row()
-                            .h(px(34.))
-                            .gap_1()
-                            .border_b_1()
-                            .border_color(rgb(BORDER))
-                            .child(
-                                simple("tab-commit-box", "", cx, |app| {
-                                    app.stash_tab_active = false;
-                                })
-                                .h_full()
-                                .px_2()
-                                .gap_1p5()
-                                .rounded_t_sm()
-                                .bg(rgb(if !self.stash_tab_active { BACKGROUND } else { PANEL }))
-                                .border_b_2()
-                                .border_color(rgb(if !self.stash_tab_active { TEAL } else { PANEL }))
-                                .child(icons::icon(
-                                    "icons/commit.svg",
-                                    14.,
-                                    if !self.stash_tab_active { TEXT } else { MUTED },
-                                ))
-                                .child(label(
-                                    "Commit",
-                                    if !self.stash_tab_active { TEXT } else { MUTED },
-                                )),
+                            .h(px(31.))
+                            .children(
+                                [
+                                    ("tab-commit-box", "Commit", "icons/commit.svg", false),
+                                    ("tab-stash-box", "Stash", "icons/stash.svg", true),
+                                ]
+                                .into_iter()
+                                .map(|(id, title, icon, stash)| {
+                                    let active = self.stash_tab_active == stash;
+                                    let color = if active { TEXT } else { MUTED };
+                                    row()
+                                        .id(id)
+                                        .h_full()
+                                        .px_2()
+                                        .gap_1p5()
+                                        .cursor_pointer()
+                                        .border_color(rgb(BORDER))
+                                        .when(active, |tab| {
+                                            tab.border_t_1().border_l_1().border_r_1()
+                                        })
+                                        .when(!active, |tab| {
+                                            tab.border_b_1().hover(|tab| tab.bg(rgb(HEADER)))
+                                        })
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            app.stash_tab_active = stash;
+                                            cx.notify();
+                                        }))
+                                        .child(icons::icon(icon, 14., color))
+                                        .child(label(title, color))
+                                }),
                             )
-                            .child(
-                                simple("tab-stash-box", "", cx, |app| {
-                                    app.stash_tab_active = true;
-                                })
-                                .h_full()
-                                .px_2()
-                                .gap_1p5()
-                                .rounded_t_sm()
-                                .bg(rgb(if self.stash_tab_active { BACKGROUND } else { PANEL }))
-                                .border_b_2()
-                                .border_color(rgb(if self.stash_tab_active { TEAL } else { PANEL }))
-                                .child(icons::icon(
-                                    "icons/stash.svg",
-                                    13.,
-                                    if self.stash_tab_active { TEXT } else { MUTED },
-                                ))
-                                .child(label(
-                                    "Stash",
-                                    if self.stash_tab_active { TEXT } else { MUTED },
-                                )),
-                            ),
+                            .child(spacer().h_full().border_b_1().border_color(rgb(BORDER))),
                     )
                     .when(self.stash_tab_active, |form| {
                         let has_changes = self.real() && self.repo.change_count() > 0;
