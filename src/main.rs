@@ -2417,7 +2417,7 @@ impl App {
         }
     }
 
-    fn close_repo_tab(&mut self, path: &str) {
+    fn close_repo_tab(&mut self, path: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let closed_pos = self.session.open_tabs.iter().position(|p| p == path);
         if !path.is_empty() && closed_pos.is_some() {
             self.closed_tabs.retain(|p| p != path);
@@ -2474,6 +2474,31 @@ impl App {
             }
         }
         self.save();
+        if closed_pos.is_some() {
+            self.close_window_if_empty(window, cx);
+        }
+    }
+
+    fn close_window_if_empty(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.ordered_tabs().is_empty() {
+            let last_workspace = !cx.windows().iter().any(|handle| {
+                *handle != window.window_handle() && handle.downcast::<App>().is_some()
+            });
+            self.save_closing_workspace(window, last_workspace);
+            window.remove_window();
+        }
+    }
+
+    fn save_closing_workspace(&mut self, window: &gpui::Window, last_workspace: bool) {
+        self.capture_window_bounds(window);
+        if self.detached_window && last_workspace {
+            let mut session = Session::load();
+            self.session.workspace_window().apply(&mut session);
+            session.additional_windows.clear();
+            session.write();
+        } else {
+            self.save();
+        }
     }
 
     pub(crate) fn close_other_repo_tabs(&mut self, keep_path: &str) {
@@ -6506,7 +6531,7 @@ impl App {
         };
         match tab {
             WorkspaceTab::Repo(path) => {
-                self.close_repo_tab(&path);
+                self.close_repo_tab(&path, window, cx);
                 self.closed_tabs.retain(|closed| closed != &path);
                 if self.session.active == path {
                     self.session.active = self.session.open_tabs.first().cloned().unwrap_or_default();
@@ -6540,7 +6565,7 @@ impl App {
                     app.activate_doc_tab(doc);
                     cx.notify();
                 });
-                self.finish_closing_doc_tab(doc, open);
+                self.finish_closing_doc_tab(doc, open, window, cx);
             }
         }
         window.refresh();
@@ -6599,7 +6624,7 @@ impl App {
         }
     }
 
-    pub(crate) fn close_doc_tab(&mut self, tab: DocTab) {
+    pub(crate) fn close_doc_tab(&mut self, tab: DocTab, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let open = self.open_doc_tabs();
         match tab {
             DocTab::GitLabMr => {
@@ -6617,13 +6642,19 @@ impl App {
             }
             DocTab::AiResult => self.ai_result_tab = None,
         }
-        self.finish_closing_doc_tab(tab, open);
+        self.finish_closing_doc_tab(tab, open, window, cx);
     }
 
-    fn finish_closing_doc_tab(&mut self, tab: DocTab, open: Vec<DocTab>) {
+    fn finish_closing_doc_tab(
+        &mut self,
+        tab: DocTab,
+        open: Vec<DocTab>,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = open.iter().position(|t| *t == tab);
         self.tab_order.retain(|entry| *entry != WorkspaceTab::Document(tab));
         if self.tab == tab.key() {
-            let pos = open.iter().position(|t| *t == tab);
             let remaining: Vec<DocTab> = open.into_iter().filter(|t| *t != tab).collect();
             let next = pos.and_then(|p| {
                 remaining
@@ -6635,6 +6666,9 @@ impl App {
                 None if self.real() => "Graph".into(),
                 None => "Repository Management".into(),
             };
+        }
+        if pos.is_some() {
+            self.close_window_if_empty(window, cx);
         }
     }
 
@@ -9095,15 +9129,7 @@ fn open_workspace_window(
                         .filter(|handle| handle.downcast::<App>().is_some())
                         .count() == 1;
                     close_entity.update(cx, |app, _| {
-                        app.capture_window_bounds(window);
-                        if app.detached_window && last_workspace {
-                            let mut session = Session::load();
-                            app.session.workspace_window().apply(&mut session);
-                            session.additional_windows.clear();
-                            session.write();
-                        } else {
-                            app.save();
-                        }
+                        app.save_closing_workspace(window, last_workspace);
                     });
                     true
                 });

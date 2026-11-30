@@ -283,9 +283,9 @@ impl App {
                                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
                                         })
-                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                        .on_click(cx.listener(move |app, _, window, cx| {
                                             cx.stop_propagation();
-                                            app.close_repo_tab(&close_path);
+                                            app.close_repo_tab(&close_path, window, cx);
                                             cx.notify();
                                         }))
                                         .child("×"),
@@ -317,8 +317,8 @@ impl App {
                             .bg(rgb(tab_bg))
                             .cursor_pointer()
                             .when(!selected, |t| t.hover(|s| s.bg(rgb(0x262b35))))
-                            .on_mouse_down(gpui::MouseButton::Middle, cx.listener(move |app, _, _, cx| {
-                                app.close_doc_tab(doc);
+                            .on_mouse_down(gpui::MouseButton::Middle, cx.listener(move |app, _, window, cx| {
+                                app.close_doc_tab(doc, window, cx);
                                 cx.notify();
                             }))
                             .on_click(cx.listener(move |app, _, _, cx| {
@@ -348,9 +348,9 @@ impl App {
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
-                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                    .on_click(cx.listener(move |app, _, window, cx| {
                                         cx.stop_propagation();
-                                        app.close_doc_tab(doc);
+                                        app.close_doc_tab(doc, window, cx);
                                         cx.notify();
                                     }))
                                     .child("×"),

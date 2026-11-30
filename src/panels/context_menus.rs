@@ -1387,8 +1387,8 @@ impl App {
                     .truncate(),
             )
             .child(sep())
-            .child(t_item("tctx-close", "Close Tab".into(), cx, move |app, _, _| {
-                app.close_repo_tab(&p_close);
+            .child(t_item("tctx-close", "Close Tab".into(), cx, move |app, window, cx| {
+                app.close_repo_tab(&p_close, window, cx);
             }))
             .when(has_others, |col| {
                 col.child(t_item(

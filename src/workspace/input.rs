@@ -1112,11 +1112,11 @@ impl App {
                             self.editing = None;
                         }
                     } else if let Some(doc) = self.active_doc_tab() {
-                        self.close_doc_tab(doc);
+                        self.close_doc_tab(doc, window, cx);
 
                     } else if self.real() {
                         let current = self.repo.root.clone();
-                        self.close_repo_tab(&current);
+                        self.close_repo_tab(&current, window, cx);
                     } else {
                         break 'shortcut;
                     }

@@ -1146,8 +1146,8 @@ impl App {
                                 ))
                             })
                             .child(outlined(
-                                simple("mr-close", "Close Tab", cx, |app| {
-                                    app.close_doc_tab(crate::DocTab::GitLabMr);
+                                button("mr-close", "Close Tab", cx, |app, window, cx| {
+                                    app.close_doc_tab(crate::DocTab::GitLabMr, window, cx);
                                 }),
                                 false,
                             )),
@@ -1545,8 +1545,8 @@ impl App {
                                 ))
                             })
                             .child(outlined(
-                                simple("pipe-close", "Close Tab", cx, |app| {
-                                    app.close_doc_tab(crate::DocTab::GitLabPipeline);
+                                button("pipe-close", "Close Tab", cx, |app, window, cx| {
+                                    app.close_doc_tab(crate::DocTab::GitLabPipeline, window, cx);
                                 }),
                                 false,
                             )),
@@ -1866,8 +1866,8 @@ impl App {
                                 ))
                             })
                             .child(outlined(
-                                simple("issue-close", "Close Tab", cx, |app| {
-                                    app.close_doc_tab(crate::DocTab::GitLabIssue);
+                                button("issue-close", "Close Tab", cx, |app, window, cx| {
+                                    app.close_doc_tab(crate::DocTab::GitLabIssue, window, cx);
                                 }),
                                 false,
                             )),
@@ -2063,8 +2063,8 @@ impl App {
                                 false,
                             ))
                             .child(outlined(
-                                simple("ai-result-close", "Close Tab", cx, |app| {
-                                    app.close_doc_tab(crate::DocTab::AiResult);
+                                button("ai-result-close", "Close Tab", cx, |app, window, cx| {
+                                    app.close_doc_tab(crate::DocTab::AiResult, window, cx);
                                 }),
                                 false,
                             )),

@@ -1109,13 +1109,13 @@ impl App {
                                             .child(icons::icon("icons/folder.svg", 13., MUTED))
                                         })
                                         .child(
-                                            simple(
+                                            button(
                                                 ("rm-del", row_id),
                                                 "×",
                                                 cx,
-                                                move |app| {
+                                                move |app, window, cx| {
                                                     if is_open_sec {
-                                                        app.close_repo_tab(&remove_path);
+                                                        app.close_repo_tab(&remove_path, window, cx);
                                                     } else {
                                                         app.session
                                                             .paths
