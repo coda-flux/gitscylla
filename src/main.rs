@@ -884,6 +884,44 @@ impl Default for Preferences {
     }
 }
 
+/// Document tabs open next to the repository tabs (merge requests, pipelines,
+/// issues and AI results open here instead of in floating popups).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DocTab {
+    GitLabMr,
+    GitLabPipeline,
+    GitLabIssue,
+    AiResult,
+}
+
+impl DocTab {
+    pub(crate) const ALL: [DocTab; 4] = [
+        DocTab::GitLabMr,
+        DocTab::GitLabPipeline,
+        DocTab::GitLabIssue,
+        DocTab::AiResult,
+    ];
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            DocTab::GitLabMr => "doc:gitlab-mr",
+            DocTab::GitLabPipeline => "doc:gitlab-pipeline",
+            DocTab::GitLabIssue => "doc:gitlab-issue",
+            DocTab::AiResult => "doc:ai-result",
+        }
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.key() == key)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AiResultTab {
+    pub(crate) title: String,
+    pub(crate) text: String,
+}
+
 #[derive(Debug)]
 pub(crate) struct GitLabMrViewerState {
     pub(crate) mr: gitlab::GitLabMergeRequest,
@@ -1382,10 +1420,8 @@ struct App {
     ui_tuner_size: (f32, f32),
     dragging_tuner_move: Option<(f32, f32, f32, f32)>,
     dragging_tuner_resize: Option<(f32, f32, f32, f32)>,
-    gitlab_popup_pos: Option<(f32, f32)>,
-    gitlab_popup_size: (f32, f32),
-    dragging_gitlab_popup_move: Option<(f32, f32, f32, f32)>,
-    dragging_gitlab_popup_resize: Option<(f32, f32, f32, f32)>,
+    ai_result_tab: Option<AiResultTab>,
+    sample_mr_pending: bool,
     dragging_slider: Option<(UiMetricKey, f32, f32)>,
     dragging_graph_col: Option<GraphColumn>,
     hover_graph_col: Option<GraphColumn>,
@@ -1662,10 +1698,8 @@ impl App {
             ui_tuner_size: (360.0, 480.0),
             dragging_tuner_move: None,
             dragging_tuner_resize: None,
-            gitlab_popup_pos: None,
-            gitlab_popup_size: (860.0, 620.0),
-            dragging_gitlab_popup_move: None,
-            dragging_gitlab_popup_resize: None,
+            ai_result_tab: None,
+            sample_mr_pending: false,
             dragging_slider: None,
             dragging_graph_col: None,
             hover_graph_col: None,
@@ -4109,6 +4143,9 @@ impl App {
                         ) {
                             self.tab = "Graph".into();
                             self.settings = false;
+                            if std::mem::take(&mut self.sample_mr_pending) {
+                                self.show_sample_mr_tab();
+                            }
                         }
                         if matches!(label.as_str(), "Pop stash" | "Apply stash" | "Drop stash") {
                             self.selected_stash = None;
@@ -6173,14 +6210,149 @@ impl App {
         });
     }
 
+    pub(crate) fn activate_doc_tab(&mut self, tab: DocTab) {
+        self.settings = false;
+        self.editing = None;
+        self.hovered_tab = None;
+        self.tab = tab.key().into();
+    }
+
+    pub(crate) fn doc_tab_is_open(&self, tab: DocTab) -> bool {
+        match tab {
+            DocTab::GitLabMr => self.gitlab_mr_viewer.is_some(),
+            DocTab::GitLabPipeline => self.gitlab_pipeline_viewer.is_some(),
+            DocTab::GitLabIssue => self.gitlab_issue_viewer.is_some(),
+            DocTab::AiResult => self.ai_result_tab.is_some(),
+        }
+    }
+
+    pub(crate) fn open_doc_tabs(&self) -> Vec<DocTab> {
+        DocTab::ALL
+            .into_iter()
+            .filter(|t| self.doc_tab_is_open(*t))
+            .collect()
+    }
+
+    /// The document tab currently shown in the main area, if any.
+    pub(crate) fn active_doc_tab(&self) -> Option<DocTab> {
+        if self.settings {
+            return None;
+        }
+        DocTab::from_key(&self.tab).filter(|t| self.doc_tab_is_open(*t))
+    }
+
+    /// True while the repository graph view (not Launchpad, Preferences or a
+    /// document tab) is showing.
+    pub(crate) fn in_repo_view(&self) -> bool {
+        self.tab != "Launchpad"
+            && DocTab::from_key(&self.tab)
+                .filter(|t| self.doc_tab_is_open(*t))
+                .is_none()
+    }
+
+    pub(crate) fn doc_tab_title(&self, tab: DocTab) -> String {
+        match tab {
+            DocTab::GitLabMr => self
+                .gitlab_mr_viewer
+                .as_ref()
+                .map(|v| format!("!{} {}", v.mr.iid, v.mr.title))
+                .unwrap_or_default(),
+            DocTab::GitLabPipeline => self
+                .gitlab_pipeline_viewer
+                .as_ref()
+                .map(|v| format!("Pipeline #{}", v.pipeline.id))
+                .unwrap_or_default(),
+            DocTab::GitLabIssue => self
+                .gitlab_issue_viewer
+                .as_ref()
+                .map(|v| format!("#{} {}", v.issue.iid, v.issue.title))
+                .unwrap_or_default(),
+            DocTab::AiResult => self
+                .ai_result_tab
+                .as_ref()
+                .map(|r| r.title.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn close_doc_tab(&mut self, tab: DocTab) {
+        let open = self.open_doc_tabs();
+        let pos = open.iter().position(|t| *t == tab);
+        match tab {
+            DocTab::GitLabMr => {
+                self.gitlab_mr_viewer = None;
+                self.gitlab_mr_detail_rx = None;
+            }
+            DocTab::GitLabPipeline => {
+                self.gitlab_pipeline_viewer = None;
+                self.gitlab_pipeline_jobs_rx = None;
+                self.gitlab_job_log_rx = None;
+            }
+            DocTab::GitLabIssue => {
+                self.gitlab_issue_viewer = None;
+                self.gitlab_issue_detail_rx = None;
+            }
+            DocTab::AiResult => self.ai_result_tab = None,
+        }
+        if self.tab == tab.key() {
+            let remaining: Vec<DocTab> = open.into_iter().filter(|t| *t != tab).collect();
+            let next = pos.and_then(|p| {
+                remaining
+                    .get(p.min(remaining.len().saturating_sub(1)))
+                    .copied()
+            });
+            self.tab = match next {
+                Some(next) => next.key().into(),
+                None if self.real() => "Graph".into(),
+                None => "Launchpad".into(),
+            };
+        }
+    }
+
+    /// Fills the merge request tab with local sample data (used only by
+    /// `--screenshot-sample-mr`, never contacts a server).
+    fn show_sample_mr_tab(&mut self) {
+        let Ok(mr) = serde_json::from_value::<gitlab::GitLabMergeRequest>(serde_json::json!({
+            "iid": 42,
+            "title": "Add offline mode to the sync service",
+            "description": "## Summary\n\nLets the sync service queue changes while offline and replay them later.\n\n- Adds a local queue\n- Retries with backoff",
+            "state": "opened",
+            "source_branch": "feature/offline-sync",
+            "target_branch": "main",
+            "author": { "name": "Sample Author", "username": "sample" },
+            "labels": ["feature", "sync"],
+            "detailed_merge_status": "mergeable"
+        })) else {
+            return;
+        };
+        self.gitlab_mr_viewer = Some(GitLabMrViewerState {
+            mr,
+            loading: false,
+            detail: None,
+            error: None,
+            active_tab: "Overview",
+            changes: None,
+            changes_error: None,
+            changes_rx: None,
+        });
+        self.activate_doc_tab(DocTab::GitLabMr);
+    }
+
+    pub(crate) fn open_ai_result_tab(&mut self, title: &str, text: &str) {
+        self.ai_result_tab = Some(AiResultTab {
+            title: title.to_string(),
+            text: text.to_string(),
+        });
+        self.activate_doc_tab(DocTab::AiResult);
+    }
+
     pub(crate) fn open_gitlab_mr(&mut self, mr: gitlab::GitLabMergeRequest) {
         let project_id = match &self.gitlab_repo_state {
             gitlab::GitLabRepoState::Connected { project, .. } => project.id,
             _ => return,
         };
         let iid = mr.iid;
-        self.gitlab_pipeline_viewer = None;
-        self.gitlab_issue_viewer = None;
+        self.activate_doc_tab(DocTab::GitLabMr);
         self.gitlab_mr_viewer = Some(GitLabMrViewerState {
             mr,
             loading: true,
@@ -6290,8 +6462,7 @@ impl App {
         }
         self.gitlab_pipeline_jobs_rx = None;
         self.gitlab_job_log_rx = None;
-        self.gitlab_mr_viewer = None;
-        self.gitlab_issue_viewer = None;
+        self.activate_doc_tab(DocTab::GitLabPipeline);
         self.gitlab_pipeline_viewer = Some(GitLabPipelineViewerState {
             pipeline,
             loading_jobs: true,
@@ -6422,8 +6593,7 @@ impl App {
             _ => return,
         };
         let iid = issue.iid;
-        self.gitlab_mr_viewer = None;
-        self.gitlab_pipeline_viewer = None;
+        self.activate_doc_tab(DocTab::GitLabIssue);
         self.gitlab_issue_viewer = Some(GitLabIssueViewerState {
             issue,
             loading: true,
@@ -6861,7 +7031,7 @@ impl App {
         self.spawn_ai_with_status(
             &format!("Explaining commit {short}…"),
             move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
-            move |app, res, cx| match res {
+            move |app, res, _cx| match res {
                 Ok(raw) => {
                     let (summary, body) = ai::parse_tagged_response(&raw);
                     let formatted = if body.is_empty() {
@@ -6873,11 +7043,7 @@ impl App {
                     };
                     app.finish_ai_generation(&format!("Explained commit {short}"), None);
                     let title = format!("Commit explanation · {short}");
-                    review::with_workspace_fallback(
-                        review::show(&title, &formatted, cx),
-                        &formatted,
-                        |text| app.dialog("Details", text),
-                    );
+                    app.open_ai_result_tab(&title, &formatted);
                 }
                 Err(err) => {
                     app.finish_ai_generation(&format!("Could not explain commit {short}"), Some(err));
@@ -6943,7 +7109,7 @@ impl App {
         self.spawn_ai_with_status(
             &format!("Explaining stash {stash_ref}…"),
             move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
-            move |app, res, cx| match res {
+            move |app, res, _cx| match res {
                 Ok(raw) => {
                     let (summary, body) = ai::parse_tagged_response(&raw);
                     let formatted = if body.is_empty() {
@@ -6955,11 +7121,7 @@ impl App {
                     };
                     app.finish_ai_generation(&format!("Explained stash {sref_title}"), None);
                     let title = format!("Stash explanation · {sref_title}");
-                    review::with_workspace_fallback(
-                        review::show(&title, &formatted, cx),
-                        &formatted,
-                        |text| app.dialog("Details", text),
-                    );
+                    app.open_ai_result_tab(&title, &formatted);
                 }
                 Err(err) => {
                     app.finish_ai_generation(
@@ -7580,7 +7742,7 @@ impl App {
                 }
                 Ok((review, limitation))
             },
-            move |app, result, cx| match result {
+            move |app, result, _cx| match result {
                 Ok((review, limitation)) => {
                     app.finish_ai_generation(&format!("Reviewed {target}"), None);
                     let heading = match limitation {
@@ -7588,11 +7750,7 @@ impl App {
                         None => target,
                     };
                     let text = format!("{heading}\n\n{}", review.trim());
-                    review::with_workspace_fallback(
-                        review::show(title, &text, cx),
-                        &text,
-                        |text| app.dialog(title, text),
-                    );
+                    app.open_ai_result_tab(title, &text);
                 }
                 Err(err) => app.finish_ai_generation(&format!("Could not review {target}"), Some(err)),
             },
@@ -8508,6 +8666,8 @@ fn main() {
         let index = args.iter().position(|arg| arg == "--screenshot-diff")?;
         Some((args.get(index + 1)?.clone(), args.get(index + 2)?.clone()))
     });
+    // Screenshot-only preview of the merge request tab with sample data.
+    let sample_doc_tab = args.iter().any(|arg| arg == "--screenshot-sample-mr");
     Application::new()
         .with_assets(icons::IconAssets)
         .run(move |cx| {
@@ -8535,7 +8695,11 @@ fn main() {
                 },
                 |window, cx| {
                     let entity = cx.new(|cx| {
-                        let app = App::new(cx, shot, shot_diff);
+                        let mut app = App::new(cx, shot, shot_diff);
+                        if screenshot && sample_doc_tab {
+                            app.sample_mr_pending = true;
+                            app.show_sample_mr_tab();
+                        }
                         app.focus.focus(window);
                         if !screenshot {
                             cx.observe_window_bounds(window, |app, window, _| {

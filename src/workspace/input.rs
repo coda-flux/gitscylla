@@ -799,9 +799,6 @@ impl App {
                 || std::mem::take(&mut self.bisect_open)
                 || self.git_config_entries.take().is_some()
                 || std::mem::take(&mut self.grep_open)
-                || self.gitlab_mr_viewer.take().is_some()
-                || self.gitlab_pipeline_viewer.take().is_some()
-                || self.gitlab_issue_viewer.take().is_some()
                 || std::mem::take(&mut self.actions_open)
                 || self.merge.take().is_some()
                 || self.dialog.take().is_some();
@@ -1116,6 +1113,8 @@ impl App {
                         ) {
                             self.editing = None;
                         }
+                    } else if let Some(doc) = self.active_doc_tab() {
+                        self.close_doc_tab(doc);
                     } else if self.tab != "Launchpad" && self.real() {
                         let current = self.repo.root.clone();
                         self.close_repo_tab(&current);
@@ -1328,7 +1327,7 @@ impl App {
         if !in_modal
             && self.editing.is_none()
             && !self.settings
-            && self.tab != "Launchpad"
+            && self.in_repo_view()
             && self.file.is_empty()
             && self.dialog.is_none()
             && !self.palette_open
@@ -1388,7 +1387,7 @@ impl App {
         if !in_modal
             && self.editing.is_none()
             && !self.settings
-            && self.tab != "Launchpad"
+            && self.in_repo_view()
             && self.dialog.is_none()
             && !self.palette_open
             && !key.modifiers.platform

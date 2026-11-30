@@ -20,6 +20,12 @@ impl App {
                 )
             })
             .collect();
+        let active_doc = self.active_doc_tab();
+        let doc_tabs: Vec<(DocTab, String, bool)> = self
+            .open_doc_tabs()
+            .into_iter()
+            .map(|doc| (doc, self.doc_tab_title(doc), active_doc == Some(doc)))
+            .collect();
         let tab_bar_h = self.session.preferences.ui_metrics.tab_bar_h;
         let toolbar_h = self.session.preferences.ui_metrics.toolbar_h;
         let toolbar_font = self.session.preferences.ui_metrics.toolbar_font;
@@ -105,7 +111,7 @@ impl App {
                 let ctx_path = path.clone();
                 let hover_path = path.clone();
                 let est_left = 214. + (idx as f32) * 116.;
-                let selected = is_active && self.tab != "Launchpad" && !self.settings;
+                let selected = is_active && self.in_repo_view() && !self.settings;
                 let tab_bg = if selected { HEADER } else { tab_bar_bg };
                 div()
                     .id(("repo-tab-wrap", idx))
@@ -199,6 +205,66 @@ impl App {
                                 .child("×"),
                         )
                     })
+            }))
+            .children(doc_tabs.into_iter().map(|(doc, title, selected)| {
+                let icon = match doc {
+                    DocTab::GitLabMr => "icons/code.svg",
+                    DocTab::GitLabPipeline => "icons/actions.svg",
+                    DocTab::GitLabIssue => "icons/list.svg",
+                    DocTab::AiResult => "icons/toast-info.svg",
+                };
+                let tab_bg = if selected { HEADER } else { tab_bar_bg };
+                div()
+                    .id(("doc-tab", doc as usize))
+                    .flex()
+                    .items_center()
+                    .h(px(32.))
+                    .max_w(px(240.))
+                    .pl_3()
+                    .pr_2()
+                    .gap_2()
+                    .rounded_t(px(6.))
+                    .bg(rgb(tab_bg))
+                    .cursor_pointer()
+                    .when(!selected, |t| t.hover(|s| s.bg(rgb(0x262b35))))
+                    .on_mouse_down(gpui::MouseButton::Middle, cx.listener(move |app, _, _, cx| {
+                        app.close_doc_tab(doc);
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.activate_doc_tab(doc);
+                        cx.notify();
+                    }))
+                    .child(icons::icon(icon, 13., if selected { TEXT } else { MUTED }))
+                    .child(
+                        label(title, if selected { TEXT } else { MUTED })
+                            .text_size(crate::tpx(12.5))
+                            .whitespace_nowrap()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(
+                        div()
+                            .id(("close-doc-tab", doc as usize))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.))
+                            .rounded_sm()
+                            .text_size(crate::tpx(13.))
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.bg(rgb(0x414857)).text_color(rgb(TEXT)))
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.close_doc_tab(doc);
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    )
             }))
             .child(
                 div()
@@ -375,7 +441,7 @@ impl App {
         };
 
         let mut bar = column().flex_shrink_0().child(tabs);
-        if !self.settings && self.tab != "Launchpad" {
+        if !self.settings && self.in_repo_view() {
             bar = bar.child(
                 row()
                     .h(px(toolbar_h))

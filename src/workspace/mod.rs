@@ -971,9 +971,6 @@ impl App {
             || self.bisect_open
             || self.git_config_entries.is_some()
             || self.grep_open
-            || self.gitlab_mr_viewer.is_some()
-            || self.gitlab_pipeline_viewer.is_some()
-            || self.gitlab_issue_viewer.is_some()
             || self.actions_open
             || self.merge.is_some()
             || self.dialog.is_some()
@@ -1120,15 +1117,6 @@ impl App {
         }
         if self.grep_open {
             return Some(self.grep_modal(cx));
-        }
-        if self.gitlab_mr_viewer.is_some() {
-            return Some(self.gitlab_mr_modal(cx));
-        }
-        if self.gitlab_pipeline_viewer.is_some() {
-            return Some(self.gitlab_pipeline_modal(cx));
-        }
-        if self.gitlab_issue_viewer.is_some() {
-            return Some(self.gitlab_issue_modal(cx));
         }
         if self.actions_open {
             return Some(
@@ -2010,6 +1998,8 @@ impl Render for App {
             .clamp(260., (win_w * 0.55).max(320.));
         let body = if self.settings {
             self.preferences_view(cx)
+        } else if let Some(doc) = self.active_doc_tab() {
+            self.doc_tab_view(doc, cx)
         } else if self.tab == "Launchpad" || !self.real() {
             self.repo_management(cx)
         } else {
@@ -3355,20 +3345,6 @@ impl Render for App {
                 )
             })
             .when_some(modal, |root, modal| {
-                let is_gitlab_popup = self.gitlab_mr_viewer.is_some()
-                    || self.gitlab_pipeline_viewer.is_some()
-                    || self.gitlab_issue_viewer.is_some();
-                let win_w = f32::from(window.viewport_size().width);
-                let win_h = f32::from(window.viewport_size().height);
-                let (pw, ph) = self.gitlab_popup_size;
-                let (gx, gy) = self.gitlab_popup_pos.unwrap_or_else(|| {
-                    (
-                        ((win_w - pw) * 0.5).max(12.),
-                        ((win_h - ph) * 0.5).max(36.),
-                    )
-                });
-                let gx = gx.clamp(8., (win_w - 160.).max(8.));
-                let gy = gy.clamp(36., (win_h - 80.).max(36.));
                 let mut backdrop = div()
                     .id("modal-backdrop")
                     .track_focus(&self.modal_focus)
@@ -3408,11 +3384,7 @@ impl Render for App {
                     .on_scroll_wheel(|_, _, cx| {
                         cx.stop_propagation();
                     });
-                backdrop = if is_gitlab_popup {
-                    backdrop.child(div().absolute().left(px(gx)).top(px(gy)).child(modal))
-                } else {
-                    backdrop.flex().items_center().justify_center().child(modal)
-                };
+                backdrop = backdrop.flex().items_center().justify_center().child(modal);
                 root.child(gpui::deferred(backdrop))
             })
     }
