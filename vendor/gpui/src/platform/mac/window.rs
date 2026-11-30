@@ -130,6 +130,10 @@ unsafe fn build_classes() {
                     handle_view_event as extern "C" fn(&Object, Sel, id),
                 );
                 decl.add_method(
+                    sel!(mouseDownCanMoveWindow),
+                    mouse_down_can_move_window as extern "C" fn(&Object, Sel) -> BOOL,
+                );
+                decl.add_method(
                     sel!(mouseUp:),
                     handle_view_event as extern "C" fn(&Object, Sel, id),
                 );
@@ -403,9 +407,11 @@ struct MacWindowState {
     appearance_changed_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
+    drag_preview: Option<(id, Point<Pixels>)>,
     synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
     transparent_titlebar: bool,
+    is_movable: bool,
     previous_modifiers_changed_event: Option<PlatformInput>,
     keystroke_for_do_command: Option<Keystroke>,
     do_command_handled: Option<bool>,
@@ -422,6 +428,30 @@ struct MacWindowState {
 }
 
 impl MacWindowState {
+    fn update_drag_preview(&self) {
+        if let Some((preview, offset)) = self.drag_preview {
+            unsafe {
+                let pointer: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+                let top_left = NSPoint::new(
+                    pointer.x - f64::from(f32::from(offset.x)),
+                    pointer.y + f64::from(f32::from(offset.y)),
+                );
+                let () = msg_send![preview, setFrameTopLeftPoint: top_left];
+            }
+        }
+    }
+
+    fn end_drag_preview(&mut self) {
+        let preview = self.drag_preview.take();
+        if let Some((preview, _)) = preview {
+            unsafe {
+                preview.close();
+                let () = msg_send![preview, release];
+            }
+        }
+    }
+
+
     fn move_traffic_light(&self) {
         if let Some(traffic_light_position) = self.traffic_light_position {
             if self.is_fullscreen() {
@@ -706,6 +736,7 @@ impl MacWindow {
                 appearance_changed_callback: None,
                 input_handler: None,
                 last_key_equivalent: None,
+                drag_preview: None,
                 synthetic_drag_counter: 0,
                 traffic_light_position: titlebar
                     .as_ref()
@@ -713,6 +744,7 @@ impl MacWindow {
                 transparent_titlebar: titlebar
                     .as_ref()
                     .is_none_or(|titlebar| titlebar.appears_transparent),
+                is_movable,
                 previous_modifiers_changed_event: None,
                 keystroke_for_do_command: None,
                 do_command_handled: None,
@@ -744,7 +776,10 @@ impl MacWindow {
                 window.set_title(title);
             }
 
-            native_window.setMovable_(is_movable as BOOL);
+            // A full-size content view owns its drag regions. Disable AppKit's
+            // implicit title-bar drag so controls in that area get the gesture.
+            let has_native_titlebar = !window.0.lock().transparent_titlebar;
+            native_window.setMovable_((is_movable && has_native_titlebar) as BOOL);
 
             if let Some(window_min_size) = window_min_size {
                 native_window.setContentMinSize_(NSSize {
@@ -931,6 +966,7 @@ impl MacWindow {
 
 impl Drop for MacWindow {
     fn drop(&mut self) {
+        self.0.lock().end_drag_preview();
         let mut this = self.0.lock();
         this.renderer.destroy();
         let window = this.native_window;
@@ -1078,6 +1114,87 @@ impl PlatformWindow for MacWindow {
                 .mouseLocationOutsideOfEventStream()
         };
         convert_mouse_position(position, self.content_size().height)
+    }
+
+    fn pointer_over_window(&self) -> Option<Point<Pixels>> {
+        let window = self.0.lock().native_window;
+        unsafe {
+            let screen_point: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+            let top_window: NSInteger = msg_send![
+                class!(NSWindow),
+                windowNumberAtPoint: screen_point
+                belowWindowWithWindowNumber: 0 as NSInteger
+            ];
+            if top_window != window.windowNumber() {
+                return None;
+            }
+            let position: NSPoint = msg_send![window, convertPointFromScreen: screen_point];
+            Some(convert_mouse_position(position, self.content_size().height))
+        }
+    }
+
+    fn begin_text_drag_preview(
+        &self,
+        title: &str,
+        offset: Point<Pixels>,
+        background: u32,
+        foreground: u32,
+        font_size: Pixels,
+    ) -> bool {
+        self.0.lock().end_drag_preview();
+        unsafe {
+            let color = |rgb: u32| {
+                let channel = |shift: u32| f64::from((rgb >> shift) & 255) / 255.0;
+                NSColor::colorWithSRGBRed_green_blue_alpha_(
+                    nil, channel(16), channel(8), channel(0), 1.0,
+                )
+            };
+            let label: id = msg_send![class!(NSTextField), labelWithString: ns_string(title)];
+            let font: id = msg_send![class!(NSFont), systemFontOfSize: f64::from(f32::from(font_size))];
+            let () = msg_send![label, setFont: font];
+            let () = msg_send![label, setTextColor: color(foreground)];
+            // NSLineBreakByTruncatingTail.
+            let () = msg_send![label, setLineBreakMode: 4 as NSUInteger];
+            let () = msg_send![label, setMaximumNumberOfLines: 1 as NSInteger];
+            let fitting: NSSize = msg_send![label, fittingSize];
+            let width = (fitting.width.ceil() + 24.0).min(240.0);
+            let height = 32.0;
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height));
+            let preview = NSWindow::alloc(nil).initWithContentRect_styleMask_backing_defer_(
+                frame,
+                NSWindowStyleMask::NSBorderlessWindowMask,
+                NSBackingStoreBuffered,
+                NO,
+            );
+            if preview == nil {
+                return false;
+            }
+            let () = msg_send![preview, setReleasedWhenClosed: NO];
+            let () = msg_send![preview, setIgnoresMouseEvents: YES];
+            let () = msg_send![preview, setExcludedFromWindowsMenu: YES];
+            let () = msg_send![preview, setOpaque: NO];
+            let () = msg_send![preview, setHasShadow: YES];
+            let clear: id = msg_send![class!(NSColor), clearColor];
+            preview.setBackgroundColor_(clear);
+            preview.setLevel_(NSPopUpWindowLevel);
+            let content = preview.contentView();
+            let () = msg_send![content, setWantsLayer: YES];
+            let layer: id = msg_send![content, layer];
+            let background: *const c_void = msg_send![color(background), CGColor];
+            let () = msg_send![layer, setBackgroundColor: background];
+            let () = msg_send![layer, setCornerRadius: 6.0_f64];
+            let label_frame = NSRect::new(
+                NSPoint::new(12.0, ((height - fitting.height) / 2.0).floor()),
+                NSSize::new(width - 24.0, fitting.height),
+            );
+            let () = msg_send![label, setFrame: label_frame];
+            content.addSubview_(label);
+            let mut state = self.0.lock();
+            state.drag_preview = Some((preview, offset));
+            state.update_drag_preview();
+            let () = msg_send![preview, orderFrontRegardless];
+        }
+        true
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -1354,7 +1471,12 @@ impl PlatformWindow for MacWindow {
     }
 
     fn start_window_move(&self) {
-        let window = self.0.lock().native_window;
+        let state = self.0.lock();
+        if !state.is_movable {
+            return;
+        }
+        let window = state.native_window;
+        drop(state);
         unsafe {
             let app = NSApplication::sharedApplication(nil);
             let event: id = msg_send![app, currentEvent];
@@ -1799,6 +1921,11 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
     }
 }
 
+extern "C" fn mouse_down_can_move_window(_: &Object, _: Sel) -> BOOL {
+    // GPUI decides which content regions can start an explicit window drag.
+    NO
+}
+
 extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
     let window_state = unsafe { get_window_state(this) };
     let weak_window_state = Arc::downgrade(&window_state);
@@ -1850,7 +1977,7 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
                     modifiers: Modifiers { control: true, .. },
                     ..
                 },
-            ) => {
+            ) if lock.drag_preview.is_none() => {
                 *event = MouseUpEvent {
                     button: MouseButton::Right,
                     modifiers: Modifiers {
@@ -1880,6 +2007,7 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
                     ..
                 },
             ) => {
+                lock.update_drag_preview();
                 // Synthetic drag is used for selecting long buffer contents while buffer is being scrolled.
                 // External file drag and drop is able to emit its own synthetic mouse events which will conflict
                 // with these ones.
@@ -1896,7 +2024,10 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
                 }
             }
 
-            PlatformInput::MouseUp(MouseUpEvent { .. }) => {
+            PlatformInput::MouseUp(MouseUpEvent { button, .. }) => {
+                if *button == MouseButton::Left {
+                    lock.end_drag_preview();
+                }
                 lock.synthetic_drag_counter += 1;
             }
 

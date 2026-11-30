@@ -1,5 +1,5 @@
 use crate::App;
-use gpui::{actions, Action, KeyBinding, Menu, MenuItem, WindowHandle};
+use gpui::{actions, Action, KeyBinding, Menu, MenuItem};
 
 actions!(
     git_scylla_menu,
@@ -17,23 +17,23 @@ actions!(
     ]
 );
 
-pub(super) fn install(window: WindowHandle<App>, cx: &mut gpui::App) {
-    on_workspace_action::<OpenRepository>(window, cx, App::pick_open);
-    on_workspace_action::<CloneRepository>(window, cx, |app| app.dialog("Clone repository", ""));
-    on_workspace_action::<InitializeRepository>(window, cx, App::pick_init);
-    on_workspace_action::<RefreshRepository>(window, cx, |app| app.action("Refresh", &[]));
-    on_workspace_action::<ShowLaunchpad>(window, cx, |app| {
+pub(super) fn install(cx: &mut gpui::App) {
+    on_workspace_action::<OpenRepository>(cx, App::pick_open);
+    on_workspace_action::<CloneRepository>(cx, |app| app.dialog("Clone repository", ""));
+    on_workspace_action::<InitializeRepository>(cx, App::pick_init);
+    on_workspace_action::<RefreshRepository>(cx, |app| app.action("Refresh", &[]));
+    on_workspace_action::<ShowLaunchpad>(cx, |app| {
         app.settings = false;
         app.editing = None;
         app.tab = "Launchpad".into();
         app.refresh_repo_summaries();
     });
-    on_workspace_action::<ShowCommitGraph>(window, cx, |app| {
+    on_workspace_action::<ShowCommitGraph>(cx, |app| {
         app.settings = false;
         app.editing = None;
         app.working_tree();
     });
-    on_workspace_action::<CommandPalette>(window, cx, App::toggle_command_palette);
+    on_workspace_action::<CommandPalette>(cx, App::toggle_command_palette);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Minimize, cx| {
         if let Some(active) = cx.active_window() {
@@ -93,11 +93,13 @@ pub(super) fn install(window: WindowHandle<App>, cx: &mut gpui::App) {
 }
 
 fn on_workspace_action<A: Action>(
-    window: WindowHandle<App>,
     cx: &mut gpui::App,
     run: fn(&mut App),
 ) {
     cx.on_action(move |_: &A, cx| {
+        let Some(window) = cx.active_window().and_then(|window| window.downcast::<App>()) else {
+            return;
+        };
         let _ = window.update(cx, |app, window, cx| {
             if window.is_window_active() && !app.modal_focus.is_focused(window) && !app.has_focused_popup() {
                 run(app);

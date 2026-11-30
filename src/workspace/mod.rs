@@ -2366,7 +2366,7 @@ impl Render for App {
                     }
                 }),
             )
-            .child(self.toolbar(cx))
+            .child(self.toolbar(window, cx))
             .child(body)
             .when(self.activity_open, |root| {
                 root.child(self.activity_log_panel(cx))

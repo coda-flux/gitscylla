@@ -1,37 +1,144 @@
 use super::*;
 
+#[derive(Clone)]
+struct TabDrag {
+    tab: WorkspaceTab,
+    title: String,
+    source: gpui::AnyWindowHandle,
+    native_preview: bool,
+}
+
+impl Render for TabDrag {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(240.))
+            .px_3()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(HEADER))
+            .text_size(crate::tpx(12.5))
+            .text_color(rgb(TEXT))
+            .truncate()
+            .child(self.title.clone())
+            .when(self.native_preview, |preview| preview.opacity(0.))
+    }
+}
+
+#[derive(Default)]
+struct TabDropLayout {
+    area: Option<gpui::Bounds<gpui::Pixels>>,
+    tabs: Vec<gpui::Bounds<gpui::Pixels>>,
+    empty_marker: Option<gpui::Bounds<gpui::Pixels>>,
+}
+
+impl TabDropLayout {
+    fn slot_at(&self, position: gpui::Point<gpui::Pixels>) -> Option<usize> {
+        self.area.filter(|area| area.contains(&position))?;
+        Some(self.tabs.partition_point(|tab| tab.center().x <= position.x))
+    }
+
+    fn marker_at(&self, slot: usize) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let previous = slot.checked_sub(1).and_then(|index| self.tabs.get(index));
+        let next = self.tabs.get(slot);
+        let Some(tab) = next.or(previous) else {
+            return self.empty_marker;
+        };
+        let x = match (previous, next) {
+            (Some(left), Some(right)) => (left.right() + right.left()) / 2.,
+            (Some(left), None) => left.right() + px(1.),
+            _ => tab.left() - px(1.),
+        };
+        Some(gpui::Bounds::new(
+            gpui::point(x - px(1.5), tab.top() + px(3.)),
+            gpui::size(px(3.), tab.size.height - px(6.)),
+        ))
+    }
+}
+
 impl App {
-    pub(super) fn toolbar(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let name = if self.real() {
             git::name(&self.repo.root)
         } else {
             "No repository".into()
         };
-        let open_tabs: Vec<(String, String, bool)> = self
-            .session
-            .open_tabs
-            .iter()
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                (
-                    p.clone(),
-                    git::name(p),
-                    p == &self.repo.root || p == &self.session.active,
-                )
-            })
-            .collect();
-        let active_doc = self.active_doc_tab();
-        let doc_tabs: Vec<(DocTab, String, bool)> = self
-            .open_doc_tabs()
-            .into_iter()
-            .map(|doc| (doc, self.doc_tab_title(doc), active_doc == Some(doc)))
-            .collect();
+        let tab_order = self.ordered_tabs();
+        let window_handle = window.window_handle();
         let tab_bar_h = self.session.preferences.ui_metrics.tab_bar_h;
         let toolbar_h = self.session.preferences.ui_metrics.toolbar_h;
         let toolbar_font = self.session.preferences.ui_metrics.toolbar_font;
         let tab_bar_bg = 0x2b2d34;
         let launchpad_active = self.tab == "Launchpad" && !self.settings;
+        let tab_midpoints = self.tab_midpoints.clone();
+        let measured_tabs = tab_order.clone();
+        let finish_tab_drag = std::rc::Rc::new(cx.listener(
+            move |app, event: &gpui::MouseUpEvent, window, cx| {
+                if event.button != gpui::MouseButton::Left {
+                    return;
+                }
+                let Some(drag) = cx.active_drag_value::<TabDrag>().cloned() else {
+                    return;
+                };
+                cx.refresh_windows();
+                let position = event.position;
+                let near_tab_bar = position.x >= px(0.)
+                    && position.x < window.viewport_size().width
+                    && position.y >= px(0.)
+                    && position.y <= px(tab_bar_h + 10.);
+                let over_source = !cfg!(target_os = "macos") || window.pointer_over_window().is_some();
+                if drag.source != window.window_handle() || (near_tab_bar && over_source) {
+                    return;
+                }
+                let tab = drag.tab;
+                cx.stop_propagation();
+                cx.defer_in(window, move |app, window, cx| {
+                    app.drop_tab_outside_bar(tab, !near_tab_bar, window, cx);
+                });
+                app.hovered_tab = None;
+                cx.notify();
+            },
+        ));
+        let finish_outside = finish_tab_drag.clone();
+        let drop_layout = std::rc::Rc::new(std::cell::RefCell::new(TabDropLayout::default()));
+        let measure_drop_layout = drop_layout.clone();
+        let paint_drop_layout = drop_layout.clone();
         let tabs = div()
+            .relative()
+            .on_children_prepainted(move |bounds, _, _| {
+                // The folder button and Launchpad precede the movable tabs.
+                let mut layout = measure_drop_layout.borrow_mut();
+                let after_tabs = 2 + measured_tabs.len();
+                let launchpad = bounds[1];
+                layout.empty_marker = Some(gpui::Bounds::new(
+                    gpui::point(launchpad.right() - px(0.5), launchpad.top() + px(3.)),
+                    gpui::size(px(3.), launchpad.size.height - px(6.)),
+                ));
+                layout.tabs.clear();
+                layout.tabs.extend_from_slice(&bounds[2..after_tabs]);
+                layout.area = layout.tabs.first().map(|first| {
+                    let left = bounds[1].right();
+                    let right = bounds[after_tabs].right();
+                    gpui::Bounds::new(
+                        gpui::point(left, px(0.)),
+                        gpui::size(right - left, first.bottom()),
+                    )
+                });
+                *tab_midpoints.borrow_mut() = measured_tabs
+                    .iter()
+                    .cloned()
+                    .zip(layout.tabs.iter().map(|bounds| bounds.center().x))
+                    .collect();
+            })
+            .on_drag_move::<TabDrag>(|_, _, cx| cx.refresh_windows())
+            .on_drop(cx.listener(move |app, drag: &TabDrag, window, cx| {
+                if drag.source != window_handle {
+                    return;
+                }
+                if let Some(slot) = drop_layout.borrow().slot_at(window.mouse_position()) {
+                    app.reorder_tabs(&drag.tab, slot);
+                    cx.notify();
+                }
+            }))
             .flex()
             .items_end()
             .h(px(tab_bar_h))
@@ -40,6 +147,10 @@ impl App {
             .pr_3()
             .gap(px(2.))
             .bg(rgb(tab_bar_bg))
+            .capture_any_mouse_up(move |event, window, cx| finish_tab_drag(event, window, cx))
+            .on_mouse_up_out(gpui::MouseButton::Left, move |event, window, cx| {
+                finish_outside(event, window, cx);
+            })
             .child(
                 div()
                     .h_full()
@@ -105,165 +216,203 @@ impl App {
                             .text_size(crate::tpx(12.5)),
                     ),
             )
-            .children(open_tabs.into_iter().enumerate().map(|(idx, (path, title, is_active))| {
-                let open_path = path.clone();
-                let close_path = path.clone();
-                let ctx_path = path.clone();
-                let hover_path = path.clone();
-                let est_left = 214. + (idx as f32) * 116.;
-                let selected = is_active && self.in_repo_view() && !self.settings;
-                let tab_bg = if selected { HEADER } else { tab_bar_bg };
-                div()
-                    .id(("repo-tab-wrap", idx))
-                    .flex()
-                    .items_center()
-                    .h(px(32.))
-                    .pl_3()
-                    .pr_2()
-                    .gap_2()
-                    .rounded_t(px(6.))
-                    .bg(rgb(tab_bg))
-                    .cursor_pointer()
-                    .when(!selected, |t| t.hover(|s| s.bg(rgb(0x262b35))))
-                    .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
-                        if *hovered {
-                            if app.repo.root != hover_path
-                                && !hover_path.is_empty()
-                                && !app.repo_summaries.contains_key(&hover_path)
-                            {
-                                app.repo_summaries
-                                    .insert(hover_path.clone(), git::repo_summary(&hover_path));
-                            }
-                            app.hovered_tab =
-                                Some((HoveredTab::Repo(hover_path.clone()), est_left));
-                        } else if matches!(
-                            &app.hovered_tab,
-                            Some((HoveredTab::Repo(p), _)) if p == &hover_path
-                        ) {
-                            app.hovered_tab = None;
-                        }
-                        cx.notify();
-                    }))
-                    .when(!path.is_empty(), |tab| {
-                        tab.on_mouse_down(
-                            gpui::MouseButton::Right,
-                            cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
-                                app.commit_menu = None;
-                                app.file_menu = None;
-                                app.ref_menu = None;
-                                app.hovered_tab = None;
-                                app.tab_menu = Some(TabContextMenu {
-                                    path: ctx_path.clone(),
-                                    x: f32::from(ev.position.x),
-                                    y: f32::from(ev.position.y),
-                                });
-                                cx.notify();
-                            }),
-                        )
-                    })
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.editing = None;
-                        app.hovered_tab = None;
-                        app.settings = false;
-                        if app.repo.root == open_path {
-                            app.tab = "Graph".into();
-                        } else if !open_path.is_empty() {
-                            app.open(open_path.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .child(icons::icon(
-                        "icons/branch.svg",
-                        13.,
-                        if selected { TEXT } else { MUTED },
-                    ))
-                    .child(
-                        label(title, if selected { TEXT } else { MUTED })
-                            .text_size(crate::tpx(12.5))
-                            .whitespace_nowrap(),
-                    )
-                    .when(!path.is_empty(), |tab| {
-                        tab.child(
-                            div()
-                                .id(("close-tab", idx))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(18.))
-                                .rounded_sm()
-                                .text_size(crate::tpx(13.))
-                                .text_color(rgb(MUTED))
-                                .hover(|s| s.bg(rgb(0x414857)).text_color(rgb(TEXT)))
-                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(move |app, _, _, cx| {
-                                    cx.stop_propagation();
-                                    app.close_repo_tab(&close_path);
-                                    cx.notify();
-                                }))
-                                .child("×"),
-                        )
-                    })
-            }))
-            .children(doc_tabs.into_iter().map(|(doc, title, selected)| {
-                let icon = match doc {
-                    DocTab::GitLabMr => "icons/code.svg",
-                    DocTab::GitLabPipeline => "icons/actions.svg",
-                    DocTab::GitLabIssue => "icons/list.svg",
-                    DocTab::AiResult => "icons/toast-info.svg",
-                };
-                let tab_bg = if selected { HEADER } else { tab_bar_bg };
-                div()
-                    .id(("doc-tab", doc as usize))
-                    .flex()
-                    .items_center()
-                    .h(px(32.))
-                    .max_w(px(240.))
-                    .pl_3()
-                    .pr_2()
-                    .gap_2()
-                    .rounded_t(px(6.))
-                    .bg(rgb(tab_bg))
-                    .cursor_pointer()
-                    .when(!selected, |t| t.hover(|s| s.bg(rgb(0x262b35))))
-                    .on_mouse_down(gpui::MouseButton::Middle, cx.listener(move |app, _, _, cx| {
-                        app.close_doc_tab(doc);
-                        cx.notify();
-                    }))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.activate_doc_tab(doc);
-                        cx.notify();
-                    }))
-                    .child(icons::icon(icon, 13., if selected { TEXT } else { MUTED }))
-                    .child(
-                        label(title, if selected { TEXT } else { MUTED })
-                            .text_size(crate::tpx(12.5))
-                            .whitespace_nowrap()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(
-                        div()
-                            .id(("close-doc-tab", doc as usize))
+            .children(tab_order.into_iter().enumerate().map(|(idx, tab)| {
+                let (title, element) = match &tab {
+                    WorkspaceTab::Repo(path) => {
+                        let title = git::name(path);
+                        let is_active = path == &self.repo.root || path == &self.session.active;
+                        let open_path = path.clone();
+                        let close_path = path.clone();
+                        let ctx_path = path.clone();
+                        let hover_path = path.clone();
+                        let est_left = 214. + (idx as f32) * 116.;
+                        let selected = is_active && self.in_repo_view() && !self.settings;
+                        let tab_bg = if selected { HEADER } else { tab_bar_bg };
+                        let element = div()
+                            .id(SharedString::from(format!("repo-tab:{path}")))
                             .flex()
-                            .flex_shrink_0()
                             .items_center()
-                            .justify_center()
-                            .size(px(18.))
-                            .rounded_sm()
-                            .text_size(crate::tpx(13.))
-                            .text_color(rgb(MUTED))
-                            .hover(|s| s.bg(rgb(0x414857)).text_color(rgb(TEXT)))
-                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
+                            .h(px(32.))
+                            .pl_3()
+                            .pr_2()
+                            .gap_2()
+                            .rounded_t(px(6.))
+                            .bg(rgb(tab_bg))
+                            .cursor_pointer()
+                            .when(!selected, |t| t.hover(|s| s.bg(rgb(0x262b35))))
+                            .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    if app.repo.root != hover_path
+                                        && !hover_path.is_empty()
+                                        && !app.repo_summaries.contains_key(&hover_path)
+                                    {
+                                        app.repo_summaries
+                                            .insert(hover_path.clone(), git::repo_summary(&hover_path));
+                                    }
+                                    app.hovered_tab =
+                                        Some((HoveredTab::Repo(hover_path.clone()), est_left));
+                                } else if matches!(
+                                    &app.hovered_tab,
+                                    Some((HoveredTab::Repo(p), _)) if p == &hover_path
+                                ) {
+                                    app.hovered_tab = None;
+                                }
+                                cx.notify();
+                            }))
+                            .when(!path.is_empty(), |tab| {
+                                tab.on_mouse_down(
+                                    gpui::MouseButton::Right,
+                                    cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                                        app.commit_menu = None;
+                                        app.file_menu = None;
+                                        app.ref_menu = None;
+                                        app.hovered_tab = None;
+                                        app.tab_menu = Some(TabContextMenu {
+                                            path: ctx_path.clone(),
+                                            x: f32::from(ev.position.x),
+                                            y: f32::from(ev.position.y),
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
                             })
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                cx.stop_propagation();
+                                app.editing = None;
+                                app.hovered_tab = None;
+                                app.settings = false;
+                                if app.repo.root == open_path {
+                                    app.tab = "Graph".into();
+                                } else if !open_path.is_empty() {
+                                    app.open(open_path.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .child(icons::icon(
+                                "icons/branch.svg",
+                                13.,
+                                if selected { TEXT } else { MUTED },
+                            ))
+                            .child(
+                                label(title.clone(), if selected { TEXT } else { MUTED })
+                                    .text_size(crate::tpx(12.5))
+                                    .whitespace_nowrap(),
+                            )
+                            .when(!path.is_empty(), |tab| {
+                                tab.child(
+                                    div()
+                                        .id("close-tab")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(18.))
+                                        .rounded_sm()
+                                        .text_size(crate::tpx(13.))
+                                        .text_color(rgb(MUTED))
+                                        .hover(|s| s.bg(rgb(0x414857)).text_color(rgb(TEXT)))
+                                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |app, _, _, cx| {
+                                            cx.stop_propagation();
+                                            app.close_repo_tab(&close_path);
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                )
+                            });
+                        (title, element)
+                    }
+                    WorkspaceTab::Document(doc) => {
+                        let doc = *doc;
+                        let title = self.doc_tab_title(doc);
+                        let selected = self.active_doc_tab() == Some(doc);
+                        let icon = match doc {
+                            DocTab::GitLabMr => "icons/code.svg",
+                            DocTab::GitLabPipeline => "icons/actions.svg",
+                            DocTab::GitLabIssue => "icons/list.svg",
+                            DocTab::AiResult => "icons/toast-info.svg",
+                        };
+                        let tab_bg = if selected { HEADER } else { tab_bar_bg };
+                        let element = div()
+                            .id(("doc-tab", doc as usize))
+                            .flex()
+                            .items_center()
+                            .h(px(32.))
+                            .max_w(px(240.))
+                            .pl_3()
+                            .pr_2()
+                            .gap_2()
+                            .rounded_t(px(6.))
+                            .bg(rgb(tab_bg))
+                            .cursor_pointer()
+                            .when(!selected, |t| t.hover(|s| s.bg(rgb(0x262b35))))
+                            .on_mouse_down(gpui::MouseButton::Middle, cx.listener(move |app, _, _, cx| {
                                 app.close_doc_tab(doc);
                                 cx.notify();
                             }))
-                            .child("×"),
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.activate_doc_tab(doc);
+                                cx.notify();
+                            }))
+                            .child(icons::icon(icon, 13., if selected { TEXT } else { MUTED }))
+                            .child(
+                                label(title.clone(), if selected { TEXT } else { MUTED })
+                                    .text_size(crate::tpx(12.5))
+                                    .whitespace_nowrap()
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(
+                                div()
+                                    .id(("close-doc-tab", doc as usize))
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(18.))
+                                    .rounded_sm()
+                                    .text_size(crate::tpx(13.))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|s| s.bg(rgb(0x414857)).text_color(rgb(TEXT)))
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        cx.stop_propagation();
+                                        app.close_doc_tab(doc);
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            );
+                        (title, element)
+                    }
+                };
+                let source = cx.entity().downgrade();
+                element
+                    .on_drag(
+                        TabDrag {
+                            tab: tab.clone(),
+                            title,
+                            source: window_handle,
+                            native_preview: false,
+                        },
+                        move |drag, offset, window, cx| {
+                            let _ = source.update(cx, |app, cx| {
+                                app.hovered_tab = None;
+                                app.tab_menu = None;
+                                cx.notify();
+                            });
+                            let mut preview = drag.clone();
+                            preview.native_preview = window.begin_text_drag_preview(
+                                &drag.title,
+                                offset,
+                                HEADER,
+                                TEXT,
+                                crate::tpx(12.5),
+                            );
+                            cx.refresh_windows();
+                            cx.new(|_| preview)
+                        },
                     )
             }))
             .child(
@@ -353,6 +502,32 @@ impl App {
                                 if self.settings { TEAL } else { TEXT },
                             )),
                     ),
+            )
+            .child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        let Some(drag) = cx.active_drag_value::<TabDrag>() else {
+                            return;
+                        };
+                        let layout = paint_drop_layout.borrow();
+                        let slot = if drag.source == window_handle {
+                            if drag.native_preview && window.pointer_over_window().is_none() {
+                                return;
+                            }
+                            layout.slot_at(window.mouse_position())
+                        } else {
+                            App::incoming_tab_position(window, tab_bar_h).map(|position| {
+                                layout.tabs.partition_point(|tab| tab.center().x <= position.x)
+                            })
+                        };
+                        if let Some(marker) = slot.and_then(|slot| layout.marker_at(slot)) {
+                            window.paint_quad(gpui::fill(marker, rgb(TEAL)));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
             );
 
         let can_undo = !self.undo_stack.is_empty() && self.real();

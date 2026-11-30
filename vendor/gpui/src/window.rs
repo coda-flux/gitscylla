@@ -1689,6 +1689,26 @@ impl Window {
         self.platform_window.bounds()
     }
 
+    /// Returns the live pointer position if this window is under the pointer,
+    /// even when another window is receiving the drag events.
+    pub fn pointer_over_window(&self) -> Option<Point<Pixels>> {
+        self.platform_window.pointer_over_window()
+    }
+
+    /// Show a pointer-following text preview in a native overlay when supported.
+    pub fn begin_text_drag_preview(
+        &self,
+        title: &str,
+        offset: Point<Pixels>,
+        background: u32,
+        foreground: u32,
+        font_size: Pixels,
+    ) -> bool {
+        self.platform_window
+            .begin_text_drag_preview(title, offset, background, foreground, font_size)
+    }
+
+
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);
@@ -3687,6 +3707,12 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        if event.is::<MouseUpEvent>() || event.is::<crate::MouseDownEvent>() {
+            self.platform_window.end_drag_preview();
+        } else if event.is::<MouseMoveEvent>() {
+            self.platform_window.update_drag_preview();
+        }
+
         let hit_test = self.rendered_frame.hit_test(self.mouse_position());
         if hit_test != self.mouse_hit_test {
             self.mouse_hit_test = hit_test;

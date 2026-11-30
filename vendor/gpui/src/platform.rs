@@ -467,6 +467,21 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
     fn mouse_position(&self) -> Point<Pixels>;
+    fn pointer_over_window(&self) -> Option<Point<Pixels>> {
+        self.is_hovered().then(|| self.mouse_position())
+    }
+    fn begin_text_drag_preview(
+        &self,
+        _title: &str,
+        _offset: Point<Pixels>,
+        _background: u32,
+        _foreground: u32,
+        _font_size: Pixels,
+    ) -> bool {
+        false
+    }
+    fn update_drag_preview(&self) {}
+    fn end_drag_preview(&self) {}
     fn modifiers(&self) -> Modifiers;
     fn capslock(&self) -> Capslock;
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler);

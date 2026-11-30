@@ -14,7 +14,9 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::mpsc,
     time::Duration,
 };
@@ -916,6 +918,12 @@ impl DocTab {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorkspaceTab {
+    Repo(String),
+    Document(DocTab),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AiResultTab {
     pub(crate) title: String,
@@ -1088,7 +1096,7 @@ impl SavedWindowBounds {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
 struct Session {
     paths: Vec<String>,
     active: String,
@@ -1110,6 +1118,53 @@ struct Session {
     preferences: Preferences,
     #[serde(default)]
     window_bounds: Option<SavedWindowBounds>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_windows: Vec<SavedWorkspaceWindow>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct SavedWorkspaceWindow {
+    active: String,
+    open_tabs: Vec<String>,
+    bounds: Option<SavedWindowBounds>,
+}
+
+impl SavedWorkspaceWindow {
+    fn apply(self, session: &mut Session) {
+        session.active = self.active;
+        session.open_tabs = self.open_tabs;
+        session.window_bounds = self.bounds;
+    }
+}
+
+impl Session {
+    fn load() -> Self {
+        std::fs::read_to_string(session_file_path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn write(&self) {
+        let path = session_file_path();
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if let Ok(mut file) = tempfile::NamedTempFile::new_in(directory) {
+            if serde_json::to_writer_pretty(file.as_file_mut(), self).is_ok() {
+                let _ = file.persist(path);
+            }
+        }
+    }
+
+    fn workspace_window(&self) -> SavedWorkspaceWindow {
+        SavedWorkspaceWindow {
+            active: self.active.clone(),
+            open_tabs: self.open_tabs.clone(),
+            bounds: self.window_bounds,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 struct RetryContext {
@@ -1402,6 +1457,9 @@ struct App {
     diff_line_selection: Option<(usize, usize, bool)>,
     dragging_diff_selection: bool,
     closed_tabs: Vec<String>,
+    tab_order: Vec<WorkspaceTab>,
+    tab_midpoints: Rc<RefCell<Vec<(WorkspaceTab, gpui::Pixels)>>>,
+    detached_window: bool,
     grep_open: bool,
     grep_query: String,
     grep_results: Vec<(String, usize, String)>,
@@ -1512,16 +1570,16 @@ fn ensure_macos_gui_path() {
 }
 
 impl App {
-    fn new(
+    fn from_session(
         cx: &mut Context<Self>,
+        session: Session,
         shot: Option<String>,
         shot_diff: Option<(String, String)>,
+        detached_window: bool,
     ) -> Self {
-        let session: Session = std::fs::read_to_string(session_file_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        git::set_selected_ssh_key(&session.preferences.ssh_key_path);
+        if !detached_window {
+            git::set_selected_ssh_key(&session.preferences.ssh_key_path);
+        }
         let mut app = Self {
             repo: git::Repo::default(),
             session,
@@ -1680,6 +1738,9 @@ impl App {
             diff_line_selection: None,
             dragging_diff_selection: false,
             closed_tabs: Vec::new(),
+            tab_order: Vec::new(),
+            tab_midpoints: Default::default(),
+            detached_window,
             grep_open: false,
             grep_query: String::new(),
             grep_results: Vec::new(),
@@ -1786,7 +1847,7 @@ impl App {
                 && git::is_own_git_repo_root(p)
         };
         app.session.open_tabs.retain(|p| is_git_dir(p));
-        if !app.session.preferences.remember_tabs {
+        if !detached_window && !app.session.preferences.remember_tabs {
             app.session.open_tabs.clear();
             app.session.active.clear();
             app.tab = "Launchpad".into();
@@ -1826,15 +1887,8 @@ impl App {
     }
 
     fn save(&self) {
-        let path = session_file_path();
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        if let Ok(mut file) = tempfile::NamedTempFile::new_in(directory) {
-            if serde_json::to_writer_pretty(file.as_file_mut(), &self.session).is_ok() {
-                let _ = file.persist(path);
-            }
+        if !self.detached_window && self.shot.is_none() {
+            self.session.write();
         }
     }
     fn open(&mut self, path: String) {
@@ -2351,6 +2405,7 @@ impl App {
             self.closed_tabs.push(path.to_string());
         }
         self.session.open_tabs.retain(|p| p != path);
+        self.tab_order.retain(|tab| !matches!(tab, WorkspaceTab::Repo(p) if p == path));
         let was_active = self.repo.root == path || self.session.active == path;
         if was_active {
             let next = if self.session.open_tabs.is_empty() {
@@ -2414,6 +2469,7 @@ impl App {
             self.closed_tabs.push(p);
         }
         self.session.open_tabs.retain(|p| p == keep_path);
+        self.tab_order.retain(|tab| !matches!(tab, WorkspaceTab::Repo(path) if path != keep_path));
         if self.repo.root != keep_path && !keep_path.is_empty() {
             self.open(keep_path.to_string());
         } else {
@@ -2429,6 +2485,7 @@ impl App {
             return;
         }
         let closed: Vec<String> = self.session.open_tabs.drain((pos + 1)..).collect();
+        self.tab_order.retain(|tab| !matches!(tab, WorkspaceTab::Repo(path) if closed.contains(path)));
         let active_was_closed = closed
             .iter()
             .any(|p| p == &self.repo.root || p == &self.session.active);
@@ -4141,7 +4198,9 @@ impl App {
                             label.as_str(),
                             "Opening repository" | "Clone repository" | "Initialize repository"
                         ) {
-                            self.tab = "Graph".into();
+                            if !self.detached_window || self.active_doc_tab().is_none() {
+                                self.tab = "Graph".into();
+                            }
                             self.settings = false;
                             if std::mem::take(&mut self.sample_mr_pending) {
                                 self.show_sample_mr_tab();
@@ -6226,10 +6285,255 @@ impl App {
         }
     }
 
+    fn ordered_tabs(&self) -> Vec<WorkspaceTab> {
+        let mut tabs: Vec<_> = self
+            .tab_order
+            .iter()
+            .filter(|tab| match tab {
+                WorkspaceTab::Repo(path) => self.session.open_tabs.contains(path),
+                WorkspaceTab::Document(doc) => self.doc_tab_is_open(*doc),
+            })
+            .cloned()
+            .collect();
+        for path in self.session.open_tabs.iter().filter(|path| !path.is_empty()) {
+            let tab = WorkspaceTab::Repo(path.clone());
+            if !tabs.contains(&tab) {
+                let index = tabs
+                    .iter()
+                    .rposition(|tab| matches!(tab, WorkspaceTab::Repo(_)))
+                    .map_or(0, |index| index + 1);
+                tabs.insert(index, tab);
+            }
+        }
+        for doc in DocTab::ALL {
+            let tab = WorkspaceTab::Document(doc);
+            if self.doc_tab_is_open(doc) && !tabs.contains(&tab) {
+                tabs.push(tab);
+            }
+        }
+        tabs
+    }
+
+    fn reorder_tabs(&mut self, source: &WorkspaceTab, slot: usize) {
+        let mut tabs = self.ordered_tabs();
+        let Some(from) = tabs.iter().position(|tab| tab == source) else {
+            return;
+        };
+        let to = slot.min(tabs.len());
+        let to = to - usize::from(from < to);
+        if from == to {
+            return;
+        }
+        let moved = tabs.remove(from);
+        tabs.insert(to, moved);
+        self.save_tab_order(tabs);
+    }
+
+    fn place_transferred_tab(&mut self, tab: WorkspaceTab, index: usize) {
+        let mut tabs = self.ordered_tabs();
+        tabs.retain(|existing| existing != &tab);
+        tabs.insert(index.min(tabs.len()), tab);
+        self.save_tab_order(tabs);
+    }
+
+    fn save_tab_order(&mut self, tabs: Vec<WorkspaceTab>) {
+        self.session.open_tabs = tabs
+            .iter()
+            .filter_map(|tab| match tab {
+                WorkspaceTab::Repo(path) => Some(path.clone()),
+                WorkspaceTab::Document(_) => None,
+            })
+            .collect();
+        self.tab_order = tabs;
+        self.save();
+    }
+
+    fn incoming_tab_position(
+        window: &gpui::Window,
+        tab_bar_height: f32,
+    ) -> Option<gpui::Point<gpui::Pixels>> {
+        window.pointer_over_window().filter(|position| {
+            position.x >= px(0.)
+                && position.x < window.viewport_size().width
+                && position.y >= px(0.)
+                && position.y < px(tab_bar_height)
+        })
+    }
+
+    fn drop_tab_outside_bar(
+        &mut self,
+        tab: WorkspaceTab,
+        detach_if_missed: bool,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = cx.windows().into_iter().find_map(|handle| {
+            if handle == window.window_handle() {
+                return None;
+            }
+            let handle = handle.downcast::<App>()?;
+            let index = handle.update(cx, |app, window, _| {
+                let position = Self::incoming_tab_position(
+                    window,
+                    app.session.preferences.ui_metrics.tab_bar_h,
+                )?;
+                Some(
+                    app.tab_midpoints
+                        .borrow()
+                        .iter()
+                        .filter(|(existing, midpoint)| existing != &tab && *midpoint <= position.x)
+                        .count(),
+                )
+            }).ok()??;
+            Some((handle, index))
+        });
+        if target.is_some() || detach_if_missed {
+            self.move_tab_to_window(tab, window, cx, target);
+        }
+    }
+
+    fn move_tab_to_window(
+        &mut self,
+        tab: WorkspaceTab,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+        target: Option<(gpui::WindowHandle<App>, usize)>,
+    ) {
+        let path = match &tab {
+            WorkspaceTab::Repo(path) if self.session.open_tabs.contains(path) => {
+                if self.task.is_some() {
+                    self.show_toast(
+                        ToastVariant::Info,
+                        "Repository is busy",
+                        "Wait for the current operation to finish before moving its tab.",
+                        3500,
+                    );
+                    cx.notify();
+                    return;
+                }
+                if !git::is_own_git_repo_root(path) {
+                    self.notice = "The repository is no longer available.".into();
+                    self.error = true;
+                    cx.notify();
+                    return;
+                }
+                path.clone()
+            }
+            WorkspaceTab::Document(doc) if self.doc_tab_is_open(*doc) => self.repo.root.clone(),
+            _ => return,
+        };
+        let handle = if let Some((target, index)) = target {
+            let accepted = target.update(cx, |app, target_window, cx| {
+                match &tab {
+                    WorkspaceTab::Repo(path) => {
+                        if app.task.is_some() && app.repo.root != *path {
+                            return false;
+                        }
+                        app.place_transferred_tab(tab.clone(), index);
+                        app.settings = false;
+                        if app.repo.root == *path {
+                            app.tab = "Graph".into();
+                        } else {
+                            app.open(path.clone());
+                        }
+                    }
+                    WorkspaceTab::Document(doc) => {
+                        if app.doc_tab_is_open(*doc)
+                            || (*doc != DocTab::AiResult && app.repo.root != path)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                target_window.activate_window();
+                cx.notify();
+                true
+            }).unwrap_or(false);
+            if !accepted {
+                self.show_toast(
+                    ToastVariant::Info,
+                    "Tab kept in this window",
+                    "The destination is busy or cannot accept this tab.",
+                    3500,
+                );
+                cx.notify();
+                return;
+            }
+            target
+        } else {
+            let mut session = self.session.clone();
+            session.active = path.clone();
+            session.open_tabs = if path.is_empty() { Vec::new() } else { vec![path] };
+            let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
+            session.window_bounds = None;
+            match open_workspace_window(
+                cx,
+                session,
+                WindowBounds::Windowed(bounds),
+                true,
+                None,
+                None,
+                false,
+            ) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    self.notice = format!("Could not move tab to a new window: {error}");
+                    self.error = true;
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        match tab {
+            WorkspaceTab::Repo(path) => {
+                self.close_repo_tab(&path);
+                self.closed_tabs.retain(|closed| closed != &path);
+                if self.session.active == path {
+                    self.session.active = self.session.open_tabs.first().cloned().unwrap_or_default();
+                    self.save();
+                }
+            }
+            WorkspaceTab::Document(doc) => {
+                let open = self.open_doc_tabs();
+                let _ = handle.update(cx, |app, _, cx| {
+                    app.gitlab_repo_state = self.gitlab_repo_state.clone();
+                    app.gitlab_repo_checked_root = self.gitlab_repo_checked_root.clone();
+                    match doc {
+                        DocTab::GitLabMr => {
+                            app.gitlab_mr_viewer = self.gitlab_mr_viewer.take();
+                            app.gitlab_mr_detail_rx = self.gitlab_mr_detail_rx.take();
+                        }
+                        DocTab::GitLabPipeline => {
+                            app.gitlab_pipeline_viewer = self.gitlab_pipeline_viewer.take();
+                            app.gitlab_pipeline_jobs_rx = self.gitlab_pipeline_jobs_rx.take();
+                            app.gitlab_job_log_rx = self.gitlab_job_log_rx.take();
+                        }
+                        DocTab::GitLabIssue => {
+                            app.gitlab_issue_viewer = self.gitlab_issue_viewer.take();
+                            app.gitlab_issue_detail_rx = self.gitlab_issue_detail_rx.take();
+                        }
+                        DocTab::AiResult => app.ai_result_tab = self.ai_result_tab.take(),
+                    }
+                    if let Some((_, index)) = target {
+                        app.place_transferred_tab(WorkspaceTab::Document(doc), index);
+                    }
+                    app.activate_doc_tab(doc);
+                    cx.notify();
+                });
+                self.finish_closing_doc_tab(doc, open);
+            }
+        }
+        window.refresh();
+        cx.notify();
+    }
+
     pub(crate) fn open_doc_tabs(&self) -> Vec<DocTab> {
-        DocTab::ALL
+        self.ordered_tabs()
             .into_iter()
-            .filter(|t| self.doc_tab_is_open(*t))
+            .filter_map(|tab| match tab {
+                WorkspaceTab::Document(doc) => Some(doc),
+                WorkspaceTab::Repo(_) => None,
+            })
             .collect()
     }
 
@@ -6277,7 +6581,6 @@ impl App {
 
     pub(crate) fn close_doc_tab(&mut self, tab: DocTab) {
         let open = self.open_doc_tabs();
-        let pos = open.iter().position(|t| *t == tab);
         match tab {
             DocTab::GitLabMr => {
                 self.gitlab_mr_viewer = None;
@@ -6294,7 +6597,13 @@ impl App {
             }
             DocTab::AiResult => self.ai_result_tab = None,
         }
+        self.finish_closing_doc_tab(tab, open);
+    }
+
+    fn finish_closing_doc_tab(&mut self, tab: DocTab, open: Vec<DocTab>) {
+        self.tab_order.retain(|entry| *entry != WorkspaceTab::Document(tab));
         if self.tab == tab.key() {
+            let pos = open.iter().position(|t| *t == tab);
             let remaining: Vec<DocTab> = open.into_iter().filter(|t| *t != tab).collect();
             let next = pos.and_then(|p| {
                 remaining
@@ -8722,6 +9031,98 @@ fn set_macos_app_icon() {
     }
 }
 
+fn open_workspace_window(
+    cx: &mut gpui::App,
+    session: Session,
+    bounds: WindowBounds,
+    detached: bool,
+    shot: Option<String>,
+    shot_diff: Option<(String, String)>,
+    sample_doc_tab: bool,
+) -> gpui::Result<gpui::WindowHandle<App>> {
+    let screenshot = shot.is_some();
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(bounds),
+            titlebar: Some(platform::window_titlebar_options("GitScylla")),
+            window_min_size: Some(size(px(1000.), px(650.))),
+            focus: !screenshot,
+            ..Default::default()
+        },
+        |window, cx| {
+            let entity = cx.new(|cx| {
+                let mut app = App::from_session(cx, session, shot, shot_diff, detached);
+                if screenshot && sample_doc_tab {
+                    app.sample_mr_pending = true;
+                    app.show_sample_mr_tab();
+                }
+                app.focus.focus(window);
+                if !screenshot {
+                    cx.observe_window_bounds(window, |app, window, _| {
+                        app.capture_window_bounds(window);
+                    })
+                    .detach();
+                }
+                app.run_updates(window, cx);
+                app
+            });
+            if !screenshot {
+                let close_entity = entity.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let last_workspace = cx
+                        .windows()
+                        .iter()
+                        .filter(|handle| handle.downcast::<App>().is_some())
+                        .count() == 1;
+                    close_entity.update(cx, |app, _| {
+                        app.capture_window_bounds(window);
+                        if app.detached_window && last_workspace {
+                            let mut session = Session::load();
+                            app.session.workspace_window().apply(&mut session);
+                            session.additional_windows.clear();
+                            session.write();
+                        } else {
+                            app.save();
+                        }
+                    });
+                    true
+                });
+            }
+            entity
+        },
+    )
+}
+
+fn save_open_workspace_windows(cx: &mut gpui::App) {
+    let mut primary = None;
+    let mut additional = Vec::new();
+    for handle in cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<App>())
+    {
+        let _ = handle.update(cx, |app, window, _| {
+            app.capture_window_bounds(window);
+            if app.detached_window {
+                additional.push(app.session.workspace_window());
+            } else {
+                primary = Some(app.session.clone());
+            }
+        });
+    }
+    let mut session = match primary {
+        Some(session) => session,
+        None if additional.is_empty() => return,
+        None => {
+            let mut session = Session::load();
+            additional.remove(0).apply(&mut session);
+            session
+        }
+    };
+    session.additional_windows = additional;
+    session.write();
+}
+
 fn main() {
     ensure_macos_gui_path();
     let args: Vec<_> = std::env::args().collect();
@@ -8740,63 +9141,45 @@ fn main() {
         .with_assets(icons::IconAssets)
         .run(move |cx| {
         let screenshot = shot.is_some();
-        let initial_bounds = if screenshot {
-            WindowBounds::Windowed(Bounds::centered(None, size(px(1470.), px(923.)), cx))
-        } else {
-            std::fs::read_to_string(session_file_path())
-                .ok()
-                .and_then(|text| serde_json::from_str::<Session>(&text).ok())
-                .and_then(|session| session.window_bounds)
-                .map(|saved| saved.to_window_bounds(cx))
-                .unwrap_or_else(|| {
-                    WindowBounds::Windowed(Bounds::centered(None, size(px(1470.), px(923.)), cx))
-                })
-        };
-        let handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(initial_bounds),
-                    titlebar: Some(platform::window_titlebar_options("GitScylla")),
-                    window_min_size: Some(size(px(1000.), px(650.))),
-                    focus: !screenshot,
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let entity = cx.new(|cx| {
-                        let mut app = App::new(cx, shot, shot_diff);
-                        if screenshot && sample_doc_tab {
-                            app.sample_mr_pending = true;
-                            app.show_sample_mr_tab();
-                        }
-                        app.focus.focus(window);
-                        if !screenshot {
-                            cx.observe_window_bounds(window, |app, window, _| {
-                                app.capture_window_bounds(window);
-                            })
-                            .detach();
-                        }
-                        app
-                    });
-                    if !screenshot {
-                        let close_entity = entity.clone();
-                        window.on_window_should_close(cx, move |window, cx| {
-                            let _ = close_entity.update(cx, |app, _| {
-                                app.capture_window_bounds(window);
-                                app.save();
-                            });
-                            true
-                        });
-                    }
-                    entity
-                },
-            )
-            .expect("open GitScylla window");
+        let mut session = Session::load();
+        let additional = std::mem::take(&mut session.additional_windows);
+        let initial_bounds = session
+            .window_bounds
+            .filter(|_| !screenshot)
+            .map(|saved| saved.to_window_bounds(cx))
+            .unwrap_or_else(|| {
+                WindowBounds::Windowed(Bounds::centered(None, size(px(1470.), px(923.)), cx))
+            });
+        open_workspace_window(
+            cx,
+            session.clone(),
+            initial_bounds,
+            false,
+            shot,
+            shot_diff,
+            sample_doc_tab,
+        )
+        .expect("open GitScylla window");
         if !screenshot {
-            cx.on_app_quit(move |cx| {
-                let _ = handle.update(cx, |app, window, _| {
-                    app.capture_window_bounds(window);
-                    app.save();
-                });
+            if session.preferences.remember_tabs {
+                for saved in additional {
+                    let mut workspace = session.clone();
+                    saved.apply(&mut workspace);
+                    let bounds = workspace
+                        .window_bounds
+                        .map(|saved| saved.to_window_bounds(cx))
+                        .unwrap_or_else(|| {
+                            WindowBounds::Windowed(Bounds::centered(None, size(px(1100.), px(720.)), cx))
+                        });
+                    if let Err(error) =
+                        open_workspace_window(cx, workspace, bounds, true, None, None, false)
+                    {
+                        eprintln!("Could not restore workspace window: {error}");
+                    }
+                }
+            }
+            cx.on_app_quit(|cx| {
+                save_open_workspace_windows(cx);
                 async {}
             })
             .detach();
@@ -8807,11 +9190,8 @@ fn main() {
             }
         })
         .detach();
-        handle
-            .update(cx, |app, window, cx| app.run_updates(window, cx))
-            .expect("start window updates");
         if !screenshot {
-            menu::install(handle, cx);
+            menu::install(cx);
             cx.activate(true);
             #[cfg(target_os = "macos")]
             {
@@ -8896,6 +9276,7 @@ mod app_tests {
     fn legacy_session_deserializes_with_defaults() {
         let legacy = r#"{"paths":["/tmp/a"],"active":"/tmp/a","diff_layout":"split","ignore_whitespace":false}"#;
         let session: Session = serde_json::from_str(legacy).unwrap();
+        assert!(session.additional_windows.is_empty());
         assert_eq!(session.pull_mode, PullMode::PullMerge);
         assert!(session.preferences.auto_prune);
         assert_eq!(session.preferences.default_branch_name, "main");
@@ -8905,6 +9286,42 @@ mod app_tests {
         assert!(session.preferences.show_commit_descriptions);
         let preferences: Preferences = serde_json::from_str("{}").unwrap();
         assert!(preferences.show_commit_descriptions);
+    }
+
+    #[test]
+    fn roundtrips_separate_workspace_windows() {
+        let mut primary = Session {
+            active: "/tmp/main".into(),
+            open_tabs: vec!["/tmp/main".into()],
+            ..Session::default()
+        };
+        for (path, x) in [("/tmp/second", 40.), ("/tmp/third", 80.)] {
+            let mut detached = Session {
+                active: path.into(),
+                open_tabs: vec![path.into()],
+                ..Session::default()
+            };
+            detached.window_bounds = SavedWindowBounds::from_window_bounds(
+                WindowBounds::Windowed(Bounds::new(
+                    point(px(x), px(50.)),
+                    size(px(1100.), px(720.)),
+                )),
+            );
+            primary.additional_windows.push(detached.workspace_window());
+        }
+
+        let mut restored: Session =
+            serde_json::from_slice(&serde_json::to_vec(&primary).unwrap()).unwrap();
+        let additional = std::mem::take(&mut restored.additional_windows);
+        assert_eq!(restored.active, "/tmp/main");
+        assert_eq!(additional.len(), 2);
+        for (saved, (path, x)) in additional.into_iter().zip([("/tmp/second", 40.), ("/tmp/third", 80.)]) {
+            let mut workspace = restored.clone();
+            saved.apply(&mut workspace);
+            assert_eq!(workspace.active, path);
+            assert_eq!(workspace.open_tabs, [path]);
+            assert_eq!(workspace.window_bounds.unwrap().x, x);
+        }
     }
 
     #[test]
