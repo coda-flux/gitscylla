@@ -1244,6 +1244,31 @@ impl App {
                         active_tab == "Changes",
                     )),
             )
+            .child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(outlined(
+                        button("mr-explain-ai", "Explain this MR with AI", cx, |app, _, cx| {
+                            app.explain_gitlab_mr_ai(cx);
+                        }),
+                        !self.ai_busy,
+                    ))
+                    .when(
+                        self.session.preferences.ai.enabled
+                            && !self.session.preferences.ai.provider.is_agent(),
+                        |r| {
+                            r.child(
+                                label(
+                                    "Sends project and merge request details, comments, commit messages, and file changes to your configured AI service.",
+                                    MUTED,
+                                )
+                                .text_size(crate::tpx(11.)),
+                            )
+                        },
+                    ),
+            )
             .when_some(viewer.error.as_ref(), |col, err| {
                 col.child(label(err.clone(), 0xe88b8b).text_size(crate::tpx(12.)))
             })

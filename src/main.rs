@@ -7645,6 +7645,74 @@ impl App {
         );
     }
 
+    pub(crate) fn explain_gitlab_mr_ai(&mut self, cx: &mut Context<Self>) {
+        if !self.real() || self.ai_busy {
+            return;
+        }
+        let Some(viewer) = self.gitlab_mr_viewer.as_ref() else {
+            return;
+        };
+        let gitlab::GitLabRepoState::Connected { project, .. } = &self.gitlab_repo_state else {
+            return;
+        };
+        let cfg = self.session.preferences.ai.clone();
+        if !cfg.enabled || cfg.provider.is_agent() {
+            self.settings = true;
+            self.prefs_section = "AI";
+            self.notice =
+                "Choose a local or hosted AI service in Preferences → AI to explain merge requests."
+                    .into();
+            self.error = false;
+            cx.notify();
+            return;
+        }
+
+        let iid = viewer.mr.iid;
+        let project = project.clone();
+        let server_url = self.session.preferences.gitlab.server_url.clone();
+        let target = format!("merge request !{iid}");
+        let result_title = format!("Merge request explanation · !{iid}");
+        self.spawn_ai_with_status(
+            &format!("Explaining {target}…"),
+            move |status| {
+                let server_url = gitlab::normalize_server_url(&server_url)?;
+                let token = gitlab::load_token_keychain(&server_url)?
+                    .ok_or_else(|| "No GitLab token saved in Keychain".to_string())?;
+                let detail =
+                    gitlab::fetch_merge_request_detail(&server_url, &token, project.id, iid)?;
+                let changes =
+                    gitlab::fetch_merge_request_changes(&server_url, &token, project.id, iid)?;
+                let commits =
+                    gitlab::fetch_mr_commit_messages(&server_url, &token, project.id, iid).ok();
+                let (context, patch) =
+                    gitlab::format_mr_explanation_input(&project, &detail, &changes, commits.as_deref());
+                let instructions =
+                    ai::combine_instructions(&cfg.global_instructions, &cfg.explain_instructions);
+                let prompt = ai::build_explain_mr_prompt(
+                    &context,
+                    &patch,
+                    &instructions,
+                    cfg.effective_max_prompt_chars(),
+                );
+                let response = ai::call_ai_with_status(&cfg, &prompt, None, Some(status))?;
+                if response.trim().is_empty() {
+                    return Err("The AI service returned an empty explanation.".into());
+                }
+                Ok(format!("# {}\n\n{}", detail.mr.title, response.trim()))
+            },
+            move |app, result, _cx| match result {
+                Ok(text) => {
+                    app.finish_ai_generation(&format!("Explained {target}"), None);
+                    app.open_ai_result_tab(&result_title, &text);
+                }
+                Err(err) => {
+                    app.finish_ai_generation(&format!("Could not explain {target}"), Some(err));
+                }
+            },
+            cx,
+        );
+    }
+
     pub(crate) fn review_gitlab_mr_ai(&mut self, cx: &mut Context<Self>) {
         let Some(viewer) = self.gitlab_mr_viewer.as_ref() else {
             return;

@@ -269,6 +269,7 @@ struct GitLabMrChangesEnvelope {
 pub struct GitLabMrDetail {
     pub mr: GitLabMergeRequest,
     pub notes: Vec<GitLabMrNote>,
+    pub notes_complete: bool,
 }
 
 /// Milestone summary embedded in GitLab issue responses.
@@ -1111,10 +1112,54 @@ pub fn fetch_merge_request_detail(
     );
 
     let mr = parse_merge_request_json(&gitlab_get_json(&mr_url, token)?)?;
-    let notes = gitlab_get_json(&notes_url, token)
-        .and_then(|b| parse_mr_notes_json(&b))
-        .unwrap_or_default();
-    Ok(GitLabMrDetail { mr, notes })
+    let mut notes = Vec::new();
+    let mut notes_complete = false;
+    for page in 1.. {
+        let Ok(batch) = gitlab_get_json(&format!("{notes_url}&page={page}"), token)
+            .and_then(|body| parse_mr_notes_json(&body))
+        else {
+            break;
+        };
+        let last_page = batch.len() < 100;
+        notes.extend(batch);
+        if last_page {
+            notes_complete = true;
+            break;
+        }
+    }
+    Ok(GitLabMrDetail {
+        mr,
+        notes,
+        notes_complete,
+    })
+}
+
+/// Collect commit messages for the explanation, including the body of each commit.
+pub fn fetch_mr_commit_messages(
+    server_url: &str,
+    token: &str,
+    project_id: u64,
+    mr_iid: u64,
+) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    struct Commit {
+        message: String,
+    }
+
+    let base = normalize_server_url(server_url)?;
+    let url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/commits");
+    let mut messages = Vec::new();
+    for page in 1.. {
+        let body = gitlab_get_json(&format!("{url}?per_page=100&page={page}"), token)?;
+        let commits = serde_json::from_str::<Vec<Commit>>(&body)
+            .map_err(|e| format!("Unexpected GitLab commit response: {e}"))?;
+        let last_page = commits.len() < 100;
+        messages.extend(commits.into_iter().map(|commit| commit.message));
+        if last_page {
+            break;
+        }
+    }
+    Ok(messages)
 }
 
 /// Fetch file changes only when the viewer or local reviewer needs them.
@@ -1328,6 +1373,73 @@ pub fn format_mr_review_input(
         }
     }
 
+    (context, patch)
+}
+
+pub fn format_mr_explanation_input(
+    project: &GitLabProject,
+    detail: &GitLabMrDetail,
+    changes: &[GitLabMrChange],
+    commits: Option<&[String]>,
+) -> (String, String) {
+    use std::fmt::Write as _;
+
+    let (mut context, patch) = format_mr_review_input(&detail.mr, changes);
+    let _ = write!(
+        context,
+        "\n\nProject: {}\nProject description: {}\nMerge request state: {}",
+        project.path_with_namespace,
+        project.description.as_deref().unwrap_or("Unavailable"),
+        detail.mr.state,
+    );
+    context.push_str("\n\nChanged files (as returned by GitLab):");
+    if changes.is_empty() {
+        context.push_str(" None returned.");
+    }
+    for change in changes {
+        let action = if change.renamed_file {
+            "renamed"
+        } else if change.new_file {
+            "added"
+        } else if change.deleted_file {
+            "deleted"
+        } else {
+            "modified"
+        };
+        let _ = write!(context, "\n- {action}: {}", change.new_path);
+        if change.renamed_file || change.deleted_file {
+            let _ = write!(context, " (previous path: {})", change.old_path);
+        }
+        if change.diff.trim().is_empty() {
+            context.push_str(" (no patch supplied)");
+        }
+    }
+    context.push_str("\n\nCommit messages:");
+    match commits {
+        Some([]) => context.push_str(" None returned."),
+        Some(messages) => {
+            for message in messages {
+                let _ = write!(context, "\n\n- {}", message.trim());
+            }
+        }
+        None => context.push_str(" Unavailable."),
+    }
+    context.push_str("\n\nDiscussion:");
+    if !detail.notes_complete {
+        context.push_str(" Some or all comments could not be retrieved.");
+    }
+    let mut comments = detail.notes.iter().filter(|note| !note.system).peekable();
+    if comments.peek().is_none() {
+        context.push_str(" No comments available.");
+    }
+    for note in comments {
+        let status = match note.resolved {
+            Some(true) => " (resolved)",
+            Some(false) if note.resolvable => " (unresolved)",
+            _ => "",
+        };
+        let _ = write!(context, "\n\n- {status} {}", note.body.trim());
+    }
     (context, patch)
 }
 
