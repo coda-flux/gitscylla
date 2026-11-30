@@ -10,7 +10,7 @@ actions!(
         CloneRepository,
         InitializeRepository,
         RefreshRepository,
-        ShowLaunchpad,
+        ShowRepositoryManagement,
         ShowCommitGraph,
         CommandPalette,
         Minimize,
@@ -22,12 +22,7 @@ pub(super) fn install(cx: &mut gpui::App) {
     on_workspace_action::<CloneRepository>(cx, |app| app.dialog("Clone repository", ""));
     on_workspace_action::<InitializeRepository>(cx, App::pick_init);
     on_workspace_action::<RefreshRepository>(cx, |app| app.action("Refresh", &[]));
-    on_workspace_action::<ShowLaunchpad>(cx, |app| {
-        app.settings = false;
-        app.editing = None;
-        app.tab = "Launchpad".into();
-        app.refresh_repo_summaries();
-    });
+    on_workspace_action::<ShowRepositoryManagement>(cx, App::show_repository_management);
     on_workspace_action::<ShowCommitGraph>(cx, |app| {
         app.settings = false;
         app.editing = None;
@@ -81,7 +76,7 @@ pub(super) fn install(cx: &mut gpui::App) {
             items: vec![
                 MenuItem::action("Command Palette…", CommandPalette),
                 MenuItem::separator(),
-                MenuItem::action("Launchpad", ShowLaunchpad),
+                MenuItem::action("Repository Management", ShowRepositoryManagement),
                 MenuItem::action("Commit Graph", ShowCommitGraph),
             ],
         },

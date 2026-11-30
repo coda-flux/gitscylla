@@ -594,7 +594,7 @@ pub(crate) struct TabContextMenu {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HoveredTab {
-    Launchpad,
+    RepositoryManagement,
     Repo(String),
     NewTab,
     Toolbar(&'static str),
@@ -1604,7 +1604,7 @@ impl App {
             identity_email: String::new(),
             shot,
             shot_diff,
-            tab: "Launchpad".into(),
+            tab: if detached_window { "Graph" } else { "Repository Management" }.into(),
             commit_files: vec![],
             commit_file_statuses: HashMap::new(),
             commit_file_stats: HashMap::new(),
@@ -1850,8 +1850,7 @@ impl App {
         if !detached_window && !app.session.preferences.remember_tabs {
             app.session.open_tabs.clear();
             app.session.active.clear();
-            app.tab = "Launchpad".into();
-            app.refresh_repo_summaries();
+            app.show_repository_management();
         } else {
             if !app.session.active.is_empty() && !is_git_dir(&app.session.active) {
                 app.session.active.clear();
@@ -1868,8 +1867,7 @@ impl App {
                 let path = app.session.active.clone();
                 app.open(path);
             } else {
-                app.tab = "Launchpad".into();
-                app.refresh_repo_summaries();
+                app.show_repository_management();
             }
         }
         app
@@ -2380,6 +2378,27 @@ impl App {
         pty_dirty || console_dirty
     }
 
+    fn show_repository_management(&mut self) {
+        self.editing = None;
+        self.hovered_tab = None;
+        self.settings = false;
+        self.tab = "Repository Management".into();
+        self.refresh_repo_summaries();
+    }
+
+    fn leave_repository_management(&mut self) -> bool {
+        if self.real() {
+            self.tab = "Graph".into();
+        } else if let Some(tab) = self.open_doc_tabs().first() {
+            self.tab = tab.key().into();
+        } else {
+            return false;
+        }
+        self.editing = None;
+        self.hovered_tab = None;
+        true
+    }
+
     fn refresh_repo_summaries(&mut self) {
         if !self.session.preferences.show_wip_summary {
             return;
@@ -2449,8 +2468,9 @@ impl App {
                 self.gitlab_issues.clear();
                 self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
                 self.gitlab_repo_checked_root.clear();
-                self.tab = "Launchpad".into();
-                self.refresh_repo_summaries();
+                if self.in_repo_view() {
+                    self.show_repository_management();
+                }
             }
         }
         self.save();
@@ -4350,8 +4370,8 @@ impl App {
                     );
                     if label == "Opening repository" {
                         self.session.active = self.repo.root.clone();
-                        if !self.real() {
-                            self.tab = "Launchpad".into();
+                        if !self.real() && self.in_repo_view() {
+                            self.show_repository_management();
                         }
                     } else if matches!(label.as_str(), "Pop stash" | "Apply stash") {
                         self.dialog("Details", &e);
@@ -6545,10 +6565,10 @@ impl App {
         DocTab::from_key(&self.tab).filter(|t| self.doc_tab_is_open(*t))
     }
 
-    /// True while the repository graph view (not Launchpad, Preferences or a
+    /// True while the repository graph view (not Repository Management, Preferences or a
     /// document tab) is showing.
     pub(crate) fn in_repo_view(&self) -> bool {
-        self.tab != "Launchpad"
+        self.tab != "Repository Management"
             && DocTab::from_key(&self.tab)
                 .filter(|t| self.doc_tab_is_open(*t))
                 .is_none()
@@ -6613,7 +6633,7 @@ impl App {
             self.tab = match next {
                 Some(next) => next.key().into(),
                 None if self.real() => "Graph".into(),
-                None => "Launchpad".into(),
+                None => "Repository Management".into(),
             };
         }
     }

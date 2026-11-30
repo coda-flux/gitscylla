@@ -1106,12 +1106,12 @@ impl App {
             .py_2p5()
             .gap_1p5();
         match target {
-            crate::HoveredTab::Launchpad => card
+            crate::HoveredTab::RepositoryManagement => card
                 .child(
                     row()
                         .gap_1p5()
-                        .child(icons::icon("icons/launchpad.svg", 13., TEAL))
-                        .child(label("Launchpad", TEXT).text_size(crate::tpx(13.))),
+                        .child(icons::icon("icons/folder.svg", 13., TEAL))
+                        .child(label("Repository Management", TEXT).text_size(crate::tpx(13.))),
                 )
                 .child(
                     label(
@@ -1123,7 +1123,7 @@ impl App {
             crate::HoveredTab::NewTab => card
                 .child(label("New Tab", TEXT).text_size(crate::tpx(13.)))
                 .child(
-                    label("Open a repository or Launchpad (⌘T)", MUTED).text_size(crate::tpx(11.5)),
+                    label("Open Repository Management (⌘T)", MUTED).text_size(crate::tpx(11.5)),
                 ),
             crate::HoveredTab::Toolbar(id) => {
                 let (title, detail): (String, String) = match *id {

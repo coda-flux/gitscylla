@@ -10,7 +10,7 @@ impl App {
             ("Cmd + Shift + F", "Search in Repository Files (git grep)"),
             ("Cmd + Option + F", "Filter References in Left Panel"),
             ("Cmd + + / − / 0", "Zoom In / Out / Reset (50%–200%)"),
-            ("Cmd + T / Cmd + Option + O", "Open Launchpad / Repository Management"),
+            ("Cmd + T / Cmd + Option + O", "Open Repository Management"),
             ("Cmd + Shift + T", "Reopen Last Closed Tab"),
             ("Cmd + W", "Close Diff View or Active Tab"),
             ("Ctrl + Tab / Cmd + Shift + [ or ]", "Switch Between Repository Tabs"),
@@ -167,11 +167,7 @@ impl App {
             ("Customize UI Sizes (Live Sliders)", |app| {
                 app.ui_tuner_open = !app.ui_tuner_open;
             }),
-            ("Open Repository Management", |app| {
-                app.settings = false;
-                app.tab = "Launchpad".into();
-                app.refresh_repo_summaries();
-            }),
+            ("Open Repository Management", Self::show_repository_management),
             ("Initialize Repository from Existing Folder…", Self::pick_init),
             ("Keyboard Shortcuts", |app| {
                 app.shortcuts_open = true;

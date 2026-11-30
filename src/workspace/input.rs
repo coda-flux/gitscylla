@@ -919,7 +919,7 @@ impl App {
             self.file_filter.clear();
             return true;
         }
-        if self.tab == "Launchpad" && !self.repo_search.is_empty() {
+        if self.tab == "Repository Management" && !self.repo_search.is_empty() {
             self.repo_search.clear();
             return true;
         }
@@ -937,13 +937,7 @@ impl App {
             return true;
         }
 
-        // 10. Return from Launchpad to active repository tab.
-        if self.tab == "Launchpad" && self.real() {
-            self.tab = "Graph".into();
-            return true;
-        }
-
-        false
+        self.tab == "Repository Management" && self.leave_repository_management()
     }
 
     pub(super) fn keys(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1093,7 +1087,11 @@ impl App {
                     self.save_file_editor();
                 }
                 "w" | "W" if self.dialog.is_none() && !self.settings => {
-                    if !self.file.is_empty() {
+                    if self.tab == "Repository Management" {
+                        if !self.leave_repository_management() {
+                            break 'shortcut;
+                        }
+                    } else if !self.file.is_empty() {
                         self.file.clear();
                         self.file_editor = None;
                         self.file_history_state = None;
@@ -1115,7 +1113,8 @@ impl App {
                         }
                     } else if let Some(doc) = self.active_doc_tab() {
                         self.close_doc_tab(doc);
-                    } else if self.tab != "Launchpad" && self.real() {
+
+                    } else if self.real() {
                         let current = self.repo.root.clone();
                         self.close_repo_tab(&current);
                     } else {
@@ -1126,9 +1125,7 @@ impl App {
                     self.reopen_closed_tab();
                 }
                 "t" | "T" if self.dialog.is_none() => {
-                    self.settings = false;
-                    self.tab = "Launchpad".into();
-                    self.refresh_repo_summaries();
+                    self.show_repository_management();
                 }
                 "}" | "]" if key.key == "}" || key.modifiers.shift => {
                     self.switch_repo_tab_by_offset(1);
@@ -1181,11 +1178,7 @@ impl App {
                 "0" if self.editing.is_none() => {
                     self.set_zoom(100);
                 }
-                "o" | "O" if key.modifiers.alt => {
-                    self.settings = false;
-                    self.tab = "Launchpad".into();
-                    self.refresh_repo_summaries();
-                }
+                "o" | "O" if key.modifiers.alt => self.show_repository_management(),
                 "o" | "O" => self.pick_open(),
                 "b" | "B" => self.dialog("Create branch", ""),
                 "\\" if self.editing.is_none() => {

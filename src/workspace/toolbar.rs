@@ -68,7 +68,9 @@ impl App {
         let toolbar_h = self.session.preferences.ui_metrics.toolbar_h;
         let toolbar_font = self.session.preferences.ui_metrics.toolbar_font;
         let tab_bar_bg = 0x2b2d34;
-        let launchpad_active = self.tab == "Launchpad" && !self.settings;
+        let tab_start = if crate::platform::has_macos_traffic_lights() { 110. } else { 46. };
+        let folder_left = tab_start - 34.;
+        let repository_management_active = self.tab == "Repository Management" && !self.settings;
         let tab_midpoints = self.tab_midpoints.clone();
         let measured_tabs = tab_order.clone();
         let finish_tab_drag = std::rc::Rc::new(cx.listener(
@@ -105,19 +107,19 @@ impl App {
         let tabs = div()
             .relative()
             .on_children_prepainted(move |bounds, _, _| {
-                // The folder button and Launchpad precede the movable tabs.
                 let mut layout = measure_drop_layout.borrow_mut();
-                let after_tabs = 2 + measured_tabs.len();
-                let launchpad = bounds[1];
+                let after_tabs = 1 + measured_tabs.len();
+                let leading = bounds[0];
+                let plus = bounds[after_tabs];
                 layout.empty_marker = Some(gpui::Bounds::new(
-                    gpui::point(launchpad.right() - px(0.5), launchpad.top() + px(3.)),
-                    gpui::size(px(3.), launchpad.size.height - px(6.)),
+                    gpui::point(leading.right() - px(0.5), plus.top() + px(3.)),
+                    gpui::size(px(3.), plus.size.height - px(6.)),
                 ));
                 layout.tabs.clear();
-                layout.tabs.extend_from_slice(&bounds[2..after_tabs]);
+                layout.tabs.extend_from_slice(&bounds[1..after_tabs]);
                 layout.area = layout.tabs.first().map(|first| {
-                    let left = bounds[1].right();
-                    let right = bounds[after_tabs].right();
+                    let left = leading.right();
+                    let right = plus.right();
                     gpui::Bounds::new(
                         gpui::point(left, px(0.)),
                         gpui::size(right - left, first.bottom()),
@@ -159,61 +161,30 @@ impl App {
                     .pr_1()
                     .child(
                         div()
-                            .id("open-folder")
+                            .id("repository-management")
                             .flex()
                             .items_center()
                             .justify_center()
                             .size(px(28.))
                             .rounded_sm()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x2b303b)))
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.editing = None;
-                                app.pick_open();
+                            .bg(rgb(if repository_management_active { PANEL } else { tab_bar_bg }))
+                            .when(!repository_management_active, |button| {
+                                button.hover(|style| style.bg(rgb(0x2b303b)))
+                            })
+                            .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    app.hovered_tab = Some((HoveredTab::RepositoryManagement, folder_left));
+                                } else if matches!(app.hovered_tab, Some((HoveredTab::RepositoryManagement, _))) {
+                                    app.hovered_tab = None;
+                                }
                                 cx.notify();
                             }))
-                            .child(icons::icon("icons/folder.svg", 15., MUTED)),
-                    ),
-            )
-            .child(
-                div()
-                    .id("launchpad")
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .h(px(32.))
-                    .px_3()
-                    .rounded_t(px(6.))
-                    .cursor_pointer()
-                    .bg(rgb(if launchpad_active { PANEL } else { tab_bar_bg }))
-                    .when(!launchpad_active, |t| t.hover(|s| s.bg(rgb(0x262b35))))
-                    .on_hover(cx.listener(|app, hovered: &bool, _, cx| {
-                        if *hovered {
-                            app.hovered_tab = Some((HoveredTab::Launchpad, 108.));
-                        } else if matches!(
-                            app.hovered_tab,
-                            Some((HoveredTab::Launchpad, _))
-                        ) {
-                            app.hovered_tab = None;
-                        }
-                        cx.notify();
-                    }))
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.editing = None;
-                        app.hovered_tab = None;
-                        app.settings = false;
-                        app.tab = "Launchpad".into();
-                        app.refresh_repo_summaries();
-                        cx.notify();
-                    }))
-                    .child(icons::icon(
-                        "icons/launchpad.svg",
-                        13.,
-                        if launchpad_active { TEXT } else { MUTED },
-                    ))
-                    .child(
-                        label("Launchpad", if launchpad_active { TEXT } else { MUTED })
-                            .text_size(crate::tpx(12.5)),
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.show_repository_management();
+                                cx.notify();
+                            }))
+                            .child(icons::icon("icons/folder.svg", 15., if repository_management_active { TEXT } else { MUTED })),
                     ),
             )
             .children(tab_order.into_iter().enumerate().map(|(idx, tab)| {
@@ -225,7 +196,7 @@ impl App {
                         let close_path = path.clone();
                         let ctx_path = path.clone();
                         let hover_path = path.clone();
-                        let est_left = 214. + (idx as f32) * 116.;
+                        let est_left = tab_start + (idx as f32) * 116.;
                         let selected = is_active && self.in_repo_view() && !self.settings;
                         let tab_bg = if selected { HEADER } else { tab_bar_bg };
                         let element = div()
@@ -434,7 +405,7 @@ impl App {
                             .text_color(rgb(MUTED))
                             .hover(|s| s.bg(rgb(0x2b303b)).text_color(rgb(TEXT)))
                             .on_hover(cx.listener({
-                                let plus_left = 214. + (self.session.open_tabs.len() as f32) * 116.;
+                                let plus_left = tab_start + (self.session.open_tabs.len() as f32) * 116.;
                                 move |app, hovered: &bool, _, cx| {
                                     if *hovered {
                                         app.hovered_tab = Some((HoveredTab::NewTab, plus_left));
@@ -448,11 +419,7 @@ impl App {
                                 }
                             }))
                             .on_click(cx.listener(|app, _, _, cx| {
-                                app.editing = None;
-                                app.hovered_tab = None;
-                                app.settings = false;
-                                app.tab = "Launchpad".into();
-                                app.refresh_repo_summaries();
+                                app.show_repository_management();
                                 cx.notify();
                             }))
                             .child("+"),
