@@ -8586,15 +8586,26 @@ impl App {
     }
 
     pub(crate) fn explain_gitlab_mr_ai(&mut self, cx: &mut Context<Self>) {
-        if !self.real() || self.ai_busy {
+        if self.ai_busy {
             return;
         }
         let Some(viewer) = self.gitlab_mr_viewer.as_ref() else {
             return;
         };
-        let gitlab::GitLabRepoState::Connected { project, .. } = &self.gitlab_repo_state else {
+        let connected_project = match &self.gitlab_repo_state {
+            gitlab::GitLabRepoState::Connected { project, .. } => Some(project.clone()),
+            _ => None,
+        };
+        let project_id = if viewer.project_id != 0 {
+            viewer.project_id
+        } else if viewer.mr.project_id != 0 {
+            viewer.mr.project_id
+        } else if let Some(ref p) = connected_project {
+            p.id
+        } else {
             return;
         };
+        let cached_project = connected_project.filter(|p| p.id == project_id);
         let cfg = self.session.preferences.ai.clone();
         if !cfg.enabled || cfg.provider.is_agent() {
             self.settings = true;
@@ -8608,7 +8619,6 @@ impl App {
         }
 
         let iid = viewer.mr.iid;
-        let project = project.clone();
         let server_url = self.session.preferences.gitlab.server_url.clone();
         let target = format!("merge request !{iid}");
         let result_title = format!("Merge request explanation · !{iid}");
@@ -8618,6 +8628,10 @@ impl App {
                 let server_url = gitlab::normalize_server_url(&server_url)?;
                 let token = gitlab::load_token_keychain(&server_url)?
                     .ok_or_else(|| "No GitLab token saved in Keychain".to_string())?;
+                let project = match cached_project {
+                    Some(p) => p,
+                    None => gitlab::fetch_project_by_id(&server_url, &token, project_id)?,
+                };
                 let detail =
                     gitlab::fetch_merge_request_detail(&server_url, &token, project.id, iid)?;
                 let changes =
@@ -8659,9 +8673,15 @@ impl App {
         };
         let mr = viewer.mr.clone();
         let loaded_changes = viewer.changes.as_ref();
-        let project_id = match &self.gitlab_repo_state {
-            gitlab::GitLabRepoState::Connected { project, .. } => project.id,
-            _ => return,
+        let project_id = if viewer.project_id != 0 {
+            viewer.project_id
+        } else if mr.project_id != 0 {
+            mr.project_id
+        } else {
+            match &self.gitlab_repo_state {
+                gitlab::GitLabRepoState::Connected { project, .. } => project.id,
+                _ => return,
+            }
         };
         let server_url = self.session.preferences.gitlab.server_url.clone();
         let target = format!("Merge Request !{} ({})", mr.iid, mr.title);
