@@ -1598,6 +1598,14 @@ pub fn ensure_gitkeep_in_empty_dir(root: &str, rel_path: &str) -> Result<String,
 }
 
 pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<String> {
+    find_empty_untracked_dirs_inner(root, ignored_files, false)
+}
+
+fn find_empty_untracked_dirs_inner(
+    root: &str,
+    ignored_files: &[String],
+    silent: bool,
+) -> Vec<String> {
     const MAX_DIRS_VISITED: usize = 2500;
     const MAX_DEPTH: usize = 8;
     let root_path = Path::new(root);
@@ -1692,17 +1700,23 @@ pub fn find_empty_untracked_dirs(root: &str, ignored_files: &[String]) -> Vec<St
         }
     }
 
-    let Ok((output, _)) = git_output(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--others",
-            "--directory",
-            "--exclude-standard",
-        ],
-    ) else {
-        return candidates;
+    let ls_args = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--directory",
+        "--exclude-standard",
+    ];
+    let output = if silent {
+        let Some(bytes) = run_silent_bytes(root, &ls_args) else {
+            return candidates;
+        };
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        let Ok((output, _)) = git_output(root, &ls_args) else {
+            return candidates;
+        };
+        output
     };
     for relative in output
         .split_terminator('\0')
@@ -3105,22 +3119,71 @@ pub fn object_size(root: &str, revision: &str, path: &str) -> Option<u64> {
     stdout.trim().parse::<u64>().ok()
 }
 
+fn run_silent_bytes(root: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let mut cmd = git_command();
+    cmd.current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["-c", "core.quotepath=false"])
+        .args(args);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(out.stdout)
+}
+
+/// Paths Git ignores in the working tree (folders end with `/`), used to skip
+/// file events that cannot change what the app shows.
+pub fn ignored_paths(root: &str) -> Option<Vec<String>> {
+    let out = run_silent_bytes(
+        root,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+    )?;
+    Some(
+        out.split(|&byte| byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect(),
+    )
+}
+
+/// The repository's own Git directory and its common directory (they differ
+/// for linked worktrees), as absolute paths.
+pub fn git_dirs(root: &str) -> Option<Vec<std::path::PathBuf>> {
+    let bytes = run_silent_bytes(
+        root,
+        &["rev-parse", "--absolute-git-dir", "--git-common-dir"],
+    )?;
+    let out = String::from_utf8_lossy(&bytes);
+    let mut dirs = Vec::new();
+    for line in out.lines().filter(|line| !line.is_empty()) {
+        let path = std::path::PathBuf::from(line);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            Path::new(root).join(path)
+        };
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    Some(dirs)
+}
+
 /// Computes a fast, silent local fingerprint of a Git repository's working tree,
 /// index, HEAD, refs, stashes, pending operations, and (optionally) currently open file.
 /// Does not perform any network I/O and does not log to the live Git Console.
 pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
     let run_silent = |args: &[&str]| -> Option<String> {
-        let mut cmd = git_command();
-        cmd.current_dir(root)
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["-c", "core.quotepath=false"])
-            .args(args);
-        let out = cmd.output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        run_silent_bytes(root, args).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     };
     // A missing worktree must never be mistaken for its containing repository.
     let top = run_silent(&["rev-parse", "--show-toplevel"])?;
@@ -3179,7 +3242,7 @@ pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
             format!("{}:{secs}", m.len())
         })
         .unwrap_or_default();
-    let empty_dirs = find_empty_untracked_dirs(root, &[]).join("\0");
+    let empty_dirs = find_empty_untracked_dirs_inner(root, &[], true).join("\0");
     Some(format!(
         "{}\x1e{}\x1e{}\x1e{}\x1e{}\x1e{}\x1e{}",
         head.trim(),

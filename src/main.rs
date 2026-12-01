@@ -8,6 +8,7 @@ mod platform;
 mod review;
 mod syntax;
 mod terminal;
+mod watch;
 mod workspace;
 use gpui::{
     point, px, size, AppContext, Application, Bounds, Context, FocusHandle, ScrollHandle,
@@ -91,6 +92,13 @@ impl PullMode {
         }
     }
 }
+
+/// Delay before the first repository check after opening or an app action.
+const BASELINE_DELAY: Duration = Duration::from_millis(1500);
+/// Timed check interval used only when the OS cannot deliver file events.
+const FALLBACK_POLL: Duration = Duration::from_secs(5);
+const SYNC_RETRY_MIN: Duration = Duration::from_millis(1500);
+const SYNC_RETRY_MAX: Duration = Duration::from_secs(60);
 
 fn default_true() -> bool {
     true
@@ -1558,6 +1566,12 @@ struct App {
     last_repo_fingerprint: Option<(String, String)>,
     last_sync_check: std::time::Instant,
     bg_sync_rx: Option<mpsc::Receiver<(String, String, Option<git::Repo>)>>,
+    /// File-event watcher for the open repository; Git runs only after events.
+    repo_watcher: Option<watch::RepoWatcher>,
+    /// Root whose watcher could not start, so the app falls back to timed checks.
+    repo_watch_failed: Option<String>,
+    sync_retry_at: Option<std::time::Instant>,
+    sync_retry_delay: Duration,
 }
 fn session_file_path() -> std::path::PathBuf {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1831,6 +1845,10 @@ impl App {
             last_repo_fingerprint: None,
             last_sync_check: std::time::Instant::now(),
             bg_sync_rx: None,
+            repo_watcher: None,
+            repo_watch_failed: None,
+            sync_retry_at: None,
+            sync_retry_delay: SYNC_RETRY_MIN,
         };
         app.prefs_initial_commits_text = app.session.preferences.initial_commits.to_string();
         app.prefs_ai_timeout_text = app
@@ -2321,6 +2339,8 @@ impl App {
                         return false;
                     }
                     self.last_repo_fingerprint = Some((root, fp));
+                    self.sync_retry_at = None;
+                    self.sync_retry_delay = SYNC_RETRY_MIN;
                     if let Some(repo) = maybe_repo {
                         self.replace_repo_preserving_commit_selection(repo);
                         if !self.file.is_empty()
@@ -2336,17 +2356,22 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => return false,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.bg_sync_rx = None;
+                    // The check failed (repository missing or Git error). Retry
+                    // with a growing delay instead of spinning.
+                    self.sync_retry_at = Some(std::time::Instant::now() + self.sync_retry_delay);
+                    self.sync_retry_delay = (self.sync_retry_delay * 2).min(SYNC_RETRY_MAX);
                 }
             }
         }
         if !self.real() || self.task.is_some() || self.shot.is_some() {
             return false;
         }
-        if self.last_sync_check.elapsed() < Duration::from_millis(1500) {
+        let root = self.repo.root.clone();
+        if !self.sync_check_due(&root) {
             return false;
         }
         self.last_sync_check = std::time::Instant::now();
-        let root = self.repo.root.clone();
+        self.sync_retry_at = None;
         let prev_fp = self
             .last_repo_fingerprint
             .as_ref()
@@ -2375,6 +2400,65 @@ impl App {
             let _ = tx.send((root, fp, loaded));
         });
         false
+    }
+
+    /// Starts (or restarts) the file watcher for `root`. Returns false when
+    /// file events are unavailable and timed checks must be used instead.
+    fn ensure_repo_watcher(&mut self, root: &str) -> bool {
+        if self.repo_watcher.as_ref().is_some_and(|w| w.root == root) {
+            return true;
+        }
+        if self.repo_watch_failed.as_deref() == Some(root) {
+            return false;
+        }
+        self.repo_watcher = None;
+        match watch::RepoWatcher::start(root) {
+            Ok(watcher) => {
+                self.repo_watcher = Some(watcher);
+                self.repo_watch_failed = None;
+                self.sync_retry_at = None;
+                self.sync_retry_delay = SYNC_RETRY_MIN;
+                true
+            }
+            Err(err) => {
+                self.repo_watch_failed = Some(root.to_string());
+                self.notice = format!(
+                    "File watching is unavailable ({err}); checking for repository changes every {}s.",
+                    FALLBACK_POLL.as_secs()
+                );
+                false
+            }
+        }
+    }
+
+    /// Git is asked for the repository state only when file events say
+    /// something changed, once to set a baseline after opening or after the
+    /// app's own operations, on a backed-off retry after a failed check, or
+    /// on a slow timer when file events are unavailable.
+    fn sync_check_due(&mut self, root: &str) -> bool {
+        let watching = self.ensure_repo_watcher(root);
+        let mut due = false;
+        if let Some(watcher) = self.repo_watcher.as_mut().filter(|w| w.root == root) {
+            due |= watcher.take_due();
+        }
+        let since_last = self.last_sync_check.elapsed();
+        if !watching && since_last >= FALLBACK_POLL {
+            due = true;
+        }
+        let has_baseline = self
+            .last_repo_fingerprint
+            .as_ref()
+            .is_some_and(|(r, _)| r == root);
+        if !has_baseline && self.sync_retry_at.is_none() && since_last >= BASELINE_DELAY {
+            due = true;
+        }
+        if self
+            .sync_retry_at
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            due = true;
+        }
+        due
     }
 
     fn poll_terminal(&mut self) -> bool {
