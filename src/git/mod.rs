@@ -3742,7 +3742,7 @@ pub struct GitConsoleEntry {
     pub duration_ms: u64,
 }
 
-const MAX_CONSOLE_ENTRIES: usize = 400;
+const MAX_CONSOLE_ENTRIES: usize = 100;
 const MAX_CONSOLE_OUTPUT_BYTES: usize = 3072;
 
 static GIT_CONSOLE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<GitConsoleEntry>>> =
@@ -3799,6 +3799,20 @@ fn format_git_cmdline(args: &[&str]) -> String {
     out
 }
 
+/// Sample commands for the screenshot preview of the Git Console (never runs Git).
+pub fn record_sample_console() {
+    let samples: [(&[&str], &str, &str, i32, u64); 5] = [
+        (&["status", "--porcelain=v2"], "", "", 0, 12),
+        (&["fetch", "--all", "--prune"], "", "From origin\n   3f2a1c4..9b7e0d2  main -> origin/main", 0, 640),
+        (&["log", "--oneline", "-3"], "9b7e0d2 Update readme\n3f2a1c4 Add sample file\n1a0b9c8 Initial commit", "", 0, 18),
+        (&["push", "--", "origin", "main"], "", "error: failed to push some refs (sample)", 1, 410),
+        (&["pull", "--ff-only", "--no-rebase"], "Already up to date.", "", 0, 230),
+    ];
+    for (args, out, err, code, ms) in samples {
+        record_console("sample-repo", args, out.as_bytes(), err.as_bytes(), code, ms);
+    }
+}
+
 fn record_console(
     path: &str,
     args: &[&str],
@@ -3807,7 +3821,6 @@ fn record_console(
     exit_code: i32,
     duration_ms: u64,
 ) {
-    GIT_CONSOLE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let entry = GitConsoleEntry {
         timestamp: format_now_hms(),
         repo_name: name(path),
@@ -3822,6 +3835,7 @@ fn record_console(
             guard.pop_front();
         }
         guard.push_back(entry);
+        GIT_CONSOLE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -3830,6 +3844,20 @@ pub fn console_entries() -> Vec<GitConsoleEntry> {
         .lock()
         .map(|g| g.iter().cloned().collect())
         .unwrap_or_default()
+}
+
+/// Git Console filter: `query` is already lowercased; empty matches everything.
+/// "Errors only" keeps commands that exited with a non-zero code.
+pub fn console_entry_matches(entry: &GitConsoleEntry, query: &str, errors_only: bool) -> bool {
+    if errors_only && entry.exit_code == 0 {
+        return false;
+    }
+    if query.is_empty() {
+        return true;
+    }
+    [&entry.command, &entry.stdout, &entry.stderr, &entry.repo_name]
+        .iter()
+        .any(|text| text.to_lowercase().contains(query))
 }
 
 pub fn console_version() -> u64 {

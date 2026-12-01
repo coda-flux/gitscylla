@@ -1936,3 +1936,24 @@ index 1111111..2222222 160000
         assert!(repo.files.iter().any(|f| f.path == "keep.txt"));
         assert!(repo.ignored_files.iter().any(|p| p == "build output/"));
     }
+
+#[test]
+fn console_filter_matches_search_and_errors_only() {
+    let entry = |command: &str, stderr: &str, exit_code: i32| GitConsoleEntry {
+        timestamp: "00:00:00".into(),
+        repo_name: "repo".into(),
+        command: command.into(),
+        stdout: String::new(),
+        stderr: stderr.into(),
+        exit_code,
+        duration_ms: 1,
+    };
+    let ok = entry("git status", "", 0);
+    let failed = entry("git push", "error: rejected", 1);
+    assert!(console_entry_matches(&ok, "", false));
+    assert!(!console_entry_matches(&ok, "", true));
+    assert!(console_entry_matches(&failed, "", true));
+    assert!(console_entry_matches(&failed, "rejected", true));
+    assert!(!console_entry_matches(&failed, "status", false));
+    assert!(console_entry_matches(&ok, "status", false));
+}

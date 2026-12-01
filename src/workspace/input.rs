@@ -54,6 +54,7 @@ impl App {
             Field::CommitSearch => Some(self.commit_search.as_str()),
             Field::DiffSearch => Some(self.diff_search.as_str()),
             Field::RepoSearch => Some(self.repo_search.as_str()),
+            Field::ConsoleSearch => Some(self.console_search.as_str()),
             Field::Terminal => None,
             Field::DefaultBranch => Some(self.session.preferences.default_branch_name.as_str()),
             Field::InitialCommits => Some(self.prefs_initial_commits_text.as_str()),
@@ -873,6 +874,7 @@ impl App {
                 Field::Filter => self.ref_filter.clear(),
                 Field::FileFilter => self.file_filter.clear(),
                 Field::RepoSearch => self.repo_search.clear(),
+                Field::ConsoleSearch => self.console_search.clear(),
                 _ => {}
             }
             return true;
@@ -1555,6 +1557,7 @@ impl App {
                 Field::CommitSearch => Some(&mut self.commit_search),
                 Field::DiffSearch => Some(&mut self.diff_search),
                 Field::RepoSearch => Some(&mut self.repo_search),
+                Field::ConsoleSearch => Some(&mut self.console_search),
                 Field::Terminal => None,
                 Field::DefaultBranch => Some(&mut self.session.preferences.default_branch_name),
                 Field::InitialCommits => Some(&mut self.prefs_initial_commits_text),

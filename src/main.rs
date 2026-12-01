@@ -795,6 +795,8 @@ pub(crate) struct Preferences {
     pub(crate) inspector_width: f32,
     #[serde(default = "default_terminal_h")]
     pub(crate) terminal_height: f32,
+    #[serde(default = "default_true")]
+    pub(crate) git_console_autoscroll: bool,
     #[serde(default = "default_activity_h")]
     pub(crate) activity_height: f32,
     #[serde(default = "default_ref_col_w")]
@@ -865,6 +867,7 @@ impl Default for Preferences {
             sidebar_width: default_sidebar_w(),
             inspector_width: default_inspector_w(),
             terminal_height: default_terminal_h(),
+            git_console_autoscroll: true,
             activity_height: default_activity_h(),
             ref_col_width: default_ref_col_w(),
             graph_col_width: 0.0,
@@ -1379,6 +1382,8 @@ struct App {
     diff_search: String,
     diff_search_match: Option<usize>,
     repo_search: String,
+    console_search: String,
+    console_errors_only: bool,
     repo_summaries: HashMap<String, git::RepoSummary>,
     sidebar_collapsed: bool,
     inspector_collapsed: bool,
@@ -1397,6 +1402,7 @@ struct App {
     terminal_open: bool,
     git_console_active: bool,
     last_console_version: u64,
+    git_console_scroll: ScrollHandle,
     terminals: Vec<terminal::PtyTerminal>,
     active_terminal: usize,
     commit_options_open: bool,
@@ -1656,6 +1662,8 @@ impl App {
             diff_search: String::new(),
             diff_search_match: None,
             repo_search: String::new(),
+            console_search: String::new(),
+            console_errors_only: false,
             repo_summaries: HashMap::new(),
             sidebar_collapsed: false,
             inspector_collapsed: false,
@@ -1679,6 +1687,7 @@ impl App {
             terminal_open: false,
             git_console_active: false,
             last_console_version: 0,
+            git_console_scroll: ScrollHandle::new(),
             terminals: Vec::new(),
             active_terminal: 0,
             commit_options_open: false,
@@ -2295,6 +2304,9 @@ impl App {
     fn open_git_console(&mut self) {
         self.terminal_open = true;
         self.git_console_active = true;
+        // Newest command sits at the bottom, so opening the console starts there.
+        self.git_console_scroll.scroll_to_bottom();
+        self.last_console_version = git::console_version();
         if self.editing == Some(Field::Terminal) {
             self.editing = None;
         }
@@ -2374,6 +2386,9 @@ impl App {
         let console_dirty = self.git_console_active && ver != self.last_console_version;
         if console_dirty {
             self.last_console_version = ver;
+            if self.session.preferences.git_console_autoscroll {
+                self.git_console_scroll.scroll_to_bottom();
+            }
         }
         pty_dirty || console_dirty
     }
@@ -8974,6 +8989,7 @@ pub(crate) enum Field {
     CommitSearch,
     DiffSearch,
     RepoSearch,
+    ConsoleSearch,
     Terminal,
     DefaultBranch,
     InitialCommits,
@@ -9109,6 +9125,13 @@ fn open_workspace_window(
                 if screenshot && sample_doc_tab {
                     app.sample_mr_pending = true;
                     app.show_sample_mr_tab();
+                }
+                // Screenshot-only preview of the Git Console with sample commands.
+                if screenshot && std::env::args().any(|arg| arg == "--screenshot-git-console") {
+                    git::record_sample_console();
+                    app.open_git_console();
+                    app.console_errors_only =
+                        std::env::args().any(|arg| arg == "--screenshot-console-errors");
                 }
                 app.focus.focus(window);
                 if !screenshot {

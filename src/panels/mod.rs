@@ -251,12 +251,19 @@ impl App {
 
     pub(crate) fn terminal_panel(&self, cx: &Context<Self>) -> Div {
         let focused = self.editing == Some(Field::Terminal) && !self.git_console_active;
-        let console_entries = if self.git_console_active {
-            git::console_entries()
+        let all_console_entries = git::console_entries();
+        let console_count = all_console_entries.len();
+        let console_query = self.console_search.trim().to_lowercase();
+        let console_filtering = !console_query.is_empty() || self.console_errors_only;
+        let console_entries: Vec<_> = if self.git_console_active {
+            all_console_entries
+                .into_iter()
+                .filter(|entry| git::console_entry_matches(entry, &console_query, self.console_errors_only))
+                .collect()
         } else {
             Vec::new()
         };
-        let console_count = git::console_entries().len();
+        let console_shown = console_entries.len();
         let rows = if self.git_console_active {
             Vec::new()
         } else {
@@ -321,13 +328,7 @@ impl App {
                                     "term-git-console-tab",
                                     format!("Git Console ({console_count})"),
                                     cx,
-                                    |app| {
-                                        app.git_console_active = true;
-                                        app.last_console_version = git::console_version();
-                                        if app.editing == Some(Field::Terminal) {
-                                            app.editing = None;
-                                        }
-                                    },
+                                    Self::open_git_console,
                                 )
                                 .px_1()
                                 .text_size(crate::tpx(12.))
@@ -337,9 +338,85 @@ impl App {
                     .child(spacer())
                     .when(self.git_console_active, |bar| {
                         bar.child(
-                            label("Live Git commands · Newest first", MUTED)
+                            label(
+                                if console_filtering {
+                                    format!("{console_shown} of {console_count} · Newest at bottom")
+                                } else {
+                                    "Live Git commands · Newest at bottom".to_string()
+                                },
+                                MUTED,
+                            )
+                            .text_size(crate::tpx(11.))
+                            .pr_2(),
+                        )
+                        .child({
+                            let search_focused = self.editing == Some(Field::ConsoleSearch);
+                            row()
+                                .w(px(200.))
+                                .h(px(22.))
+                                .px_2()
+                                .gap_1()
+                                .rounded_sm()
+                                .bg(rgb(BACKGROUND))
+                                .border_1()
+                                .border_color(rgb(if search_focused { 0x5b82c4 } else { BORDER }))
                                 .text_size(crate::tpx(11.))
-                                .pr_2(),
+                                .child(
+                                    self.borderless_input(
+                                        Field::ConsoleSearch,
+                                        "Search commands and output…",
+                                        &self.console_search,
+                                        false,
+                                        cx,
+                                    )
+                                    .flex_1()
+                                    .h_full(),
+                                )
+                                .when(self.console_search.is_empty(), |r| {
+                                    r.child(icons::icon("icons/search.svg", 11., MUTED))
+                                })
+                                .when(!self.console_search.is_empty(), |r| {
+                                    r.child(
+                                        simple("clear-console-search", "×", cx, |app| {
+                                            app.console_search.clear();
+                                        })
+                                        .px_1()
+                                        .text_color(rgb(MUTED)),
+                                    )
+                                })
+                        })
+                        .child(
+                            checkbox(
+                                "git-console-errors-only",
+                                self.console_errors_only,
+                                "Errors only",
+                                cx,
+                                |app| {
+                                    app.console_errors_only = !app.console_errors_only;
+                                    if app.session.preferences.git_console_autoscroll {
+                                        app.git_console_scroll.scroll_to_bottom();
+                                    }
+                                },
+                            )
+                            .text_size(crate::tpx(11.)),
+                        )
+                        .child(
+                            checkbox(
+                                "git-console-autoscroll",
+                                self.session.preferences.git_console_autoscroll,
+                                "Auto-scroll",
+                                cx,
+                                |app| {
+                                    let on = !app.session.preferences.git_console_autoscroll;
+                                    app.session.preferences.git_console_autoscroll = on;
+                                    app.save();
+                                    if on {
+                                        app.git_console_scroll.scroll_to_bottom();
+                                    }
+                                },
+                            )
+                            .text_size(crate::tpx(11.))
+                            .mr_1(),
                         )
                     })
                     .when(self.real() && !self.git_console_active, |bar| {
@@ -386,6 +463,7 @@ impl App {
                 panel.child(
                     column()
                         .id("git-console-screen")
+                        .track_scroll(&self.git_console_scroll)
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
@@ -395,9 +473,17 @@ impl App {
                         .font_family(crate::platform::MONO_FONT)
                         .text_size(px(11.5 * z))
                         .when(console_entries.is_empty(), |c| {
-                            c.child(label("No Git commands recorded yet.", MUTED))
+                            c.child(label(
+                                if console_count > 0 && console_filtering {
+                                    "No Git commands match this search or filter."
+                                } else {
+                                    "No Git commands recorded yet."
+                                },
+                                MUTED,
+                            ))
                         })
-                        .children(console_entries.into_iter().rev().map(|entry| {
+                        // Chronological: oldest at the top, latest at the bottom.
+                        .children(console_entries.into_iter().map(|entry| {
                             let ok = entry.exit_code == 0;
                             let status_color = if ok { GREEN } else { 0xf28b82 };
                             let status_text = if ok {
