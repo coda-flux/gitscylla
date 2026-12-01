@@ -2079,19 +2079,16 @@ impl Render for App {
             self.editing = None;
             self.focus.focus(window);
         }
-        column()
-            .relative()
-            .size_full()
-            .bg(rgb(BACKGROUND))
-            .text_color(rgb(TEXT))
-            .text_size(px(base_font))
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|app, _: &crate::menu::Preferences, window, cx| {
-                if !app.modal_focus.is_focused(window) && !app.has_focused_popup() {
-                    app.open_preferences();
-                    cx.notify();
-                }
-            }))
+        crate::menu::attach_workspace_actions(
+            column()
+                .relative()
+                .size_full()
+                .bg(rgb(BACKGROUND))
+                .text_color(rgb(TEXT))
+                .text_size(px(base_font))
+                .track_focus(&self.focus),
+            cx,
+        )
             .on_key_down(cx.listener(Self::keys))
             .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, window, cx| {
                 if app.handle_tuner_mouse_move(event, window, cx) {

@@ -1,5 +1,5 @@
 use crate::App;
-use gpui::{actions, Action, KeyBinding, Menu, MenuItem};
+use gpui::{actions, Action, Context, Div, InteractiveElement, KeyBinding, Menu, MenuItem};
 
 actions!(
     git_scylla_menu,
@@ -18,21 +18,13 @@ actions!(
 );
 
 pub(super) fn install(cx: &mut gpui::App) {
-    on_workspace_action::<OpenRepository>(cx, App::pick_open);
-    on_workspace_action::<CloneRepository>(cx, |app| app.dialog("Clone repository", ""));
-    on_workspace_action::<InitializeRepository>(cx, App::pick_init);
-    on_workspace_action::<RefreshRepository>(cx, App::refresh_workspace_and_gitlab);
-    on_workspace_action::<ShowRepositoryManagement>(cx, App::show_repository_management);
-    on_workspace_action::<ShowCommitGraph>(cx, |app| {
-        app.settings = false;
-        app.editing = None;
-        app.working_tree();
-    });
-    on_workspace_action::<CommandPalette>(cx, App::toggle_command_palette);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &Minimize, cx| {
         if let Some(active) = cx.active_window() {
-            let _ = active.update(cx, |_, window, _| window.minimize_window());
+            // Defer so `active.update` does not re-enter the window currently dispatching this action.
+            cx.defer(move |cx| {
+                let _ = active.update(cx, |_, window, _| window.minimize_window());
+            });
         }
     });
 
@@ -87,19 +79,43 @@ pub(super) fn install(cx: &mut gpui::App) {
     ]);
 }
 
-fn on_workspace_action<A: Action>(
-    cx: &mut gpui::App,
-    run: fn(&mut App),
-) {
-    cx.on_action(move |_: &A, cx| {
-        let Some(window) = cx.active_window().and_then(|window| window.downcast::<App>()) else {
-            return;
-        };
-        let _ = window.update(cx, |app, window, cx| {
-            if window.is_window_active() && !app.modal_focus.is_focused(window) && !app.has_focused_popup() {
-                run(app);
-                cx.notify();
-            }
-        });
+/// Attaches workspace menu-bar and shortcut action handlers directly to the root element.
+/// Running inside element action dispatch avoids re-entrant `window.update` failures that
+/// silently dropped global `cx.on_action` handlers while a window was dispatching an action.
+pub(crate) fn attach_workspace_actions(root: Div, cx: &Context<App>) -> Div {
+    let root = attach_workspace_action::<Preferences>(root, cx, App::open_preferences);
+    let root = attach_workspace_action::<OpenRepository>(root, cx, App::pick_open);
+    let root = attach_workspace_action::<CloneRepository>(root, cx, |app| {
+        app.dialog("Clone repository", "");
     });
+    let root = attach_workspace_action::<InitializeRepository>(root, cx, App::pick_init);
+    let root = attach_workspace_action::<RefreshRepository>(
+        root,
+        cx,
+        App::refresh_workspace_and_gitlab,
+    );
+    let root = attach_workspace_action::<ShowRepositoryManagement>(
+        root,
+        cx,
+        App::show_repository_management,
+    );
+    let root = attach_workspace_action::<ShowCommitGraph>(root, cx, |app| {
+        app.settings = false;
+        app.editing = None;
+        app.working_tree();
+    });
+    attach_workspace_action::<CommandPalette>(root, cx, App::toggle_command_palette)
+}
+
+fn attach_workspace_action<A: Action>(
+    root: Div,
+    cx: &Context<App>,
+    run: fn(&mut App),
+) -> Div {
+    root.on_action(cx.listener(move |app, _: &A, window, cx| {
+        if !app.modal_focus.is_focused(window) && !app.has_focused_popup() {
+            run(app);
+            cx.notify();
+        }
+    }))
 }
