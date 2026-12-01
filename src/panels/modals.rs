@@ -74,7 +74,7 @@ impl App {
 
     pub(crate) fn palette_items(&self) -> Vec<PaletteEntry> {
         let q = self.palette_query.trim().to_lowercase();
-        let actions: [(&'static str, fn(&mut App)); 33] = [
+        let actions: [(&'static str, fn(&mut App)); 34] = [
             ("Fetch All", |app| {
                 let args = PullMode::FetchAll.args(app.session.preferences.auto_prune);
                 app.action("Fetch", &args);
@@ -154,6 +154,7 @@ impl App {
                 app.prefs_section = "Integrations";
                 app.load_gitlab_keychain_status();
             }),
+            ("Refresh Repository", Self::refresh_workspace_and_gitlab),
             ("GitLab: Refresh Project", |app| {
                 if !app.session.preferences.gitlab.enabled {
                     app.notice = "Enable GitLab in Preferences → Integrations first".into();

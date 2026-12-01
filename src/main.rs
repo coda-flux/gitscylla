@@ -3605,6 +3605,14 @@ impl App {
                     4_000,
                 );
             }
+            "Refresh" => {
+                self.show_toast(
+                    ToastVariant::Success,
+                    "Repository Refreshed",
+                    format!("{} ({branch})", git::name(&self.repo.root)),
+                    3_000,
+                );
+            }
             "Clone repository" => {
                 self.show_toast(
                     ToastVariant::Success,
@@ -3688,6 +3696,18 @@ impl App {
     }
 
     pub(crate) fn refresh_workspace_and_gitlab(&mut self) {
+        if self.tab == "Repository Management" {
+            self.refresh_repo_summaries();
+            if !self.real() {
+                self.notice = "Refreshed repository list".into();
+                self.error = false;
+                return;
+            }
+        }
+        self.repo_watch_failed = None;
+        if let Some(watcher) = &self.repo_watcher {
+            watcher.refresh_ignored();
+        }
         self.action("Refresh", &[]);
     }
 
@@ -4320,7 +4340,13 @@ impl App {
                             && self.file_history_state.is_none();
                         let remotes_unchanged = self.repo.root == repo.root
                             && self.repo.remotes == repo.remotes;
-                        self.repo = repo;
+                        let same_repo_refresh = label == "Refresh" && self.repo.root == repo.root;
+                        if same_repo_refresh {
+                            self.replace_repo_preserving_commit_selection(repo);
+                        } else {
+                            self.repo = repo;
+                            self.graph_cache = None;
+                        }
                         if label == "Refresh" && self.session.preferences.gitlab.enabled {
                             if remotes_unchanged
                                 && self.repo.root == self.gitlab_repo_checked_root
@@ -4368,7 +4394,7 @@ impl App {
                                     | "Stage Hunk"
                                     | "Unstage Hunk"
                                     | "Discard Hunk"
-                            ) || (label == "Refresh" && self.file_editor.is_some()));
+                            ) || label == "Refresh");
                         let keep_current_diff = preserve_diff
                             && ((label == "Refresh"
                                 && self.file_editor.as_ref().is_some_and(|e| e.path == self.file))
@@ -4380,11 +4406,13 @@ impl App {
                                             f.is_unstaged()
                                         }
                                 }));
-                        self.selected = None;
-                        self.selected_stash = None;
+                        if !same_repo_refresh {
+                            self.selected = None;
+                            self.selected_stash = None;
+                        }
                         if keep_current_diff {
                             self.reload_current_diff();
-                        } else if preserve_diff {
+                        } else if preserve_diff && label != "Refresh" {
                             if let Some(next_path) = next_diff_file_in_group(
                                 &prev_files,
                                 &self.repo.files,
@@ -4548,9 +4576,10 @@ impl App {
                                 && repo.pending_operation.is_some();
                             let conflicts_started = !self.repo.has_conflicts() && repo.has_conflicts();
                             self.repo = repo;
-                        self.last_repo_fingerprint = None;
-                        self.bg_sync_rx = None;
-                        self.last_sync_check = std::time::Instant::now();
+                            self.graph_cache = None;
+                            self.last_repo_fingerprint = None;
+                            self.bg_sync_rx = None;
+                            self.last_sync_check = std::time::Instant::now();
                             if operation_started || conflicts_started || self.selected.is_some() {
                                 self.working_tree();
                             }

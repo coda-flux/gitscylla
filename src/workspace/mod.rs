@@ -1169,7 +1169,7 @@ impl App {
                                         "Force push (with lease)",
                                         "Force push current branch using --force-with-lease?",
                                     ),
-                                    "Refresh" => app.action("Refresh", &[]),
+                                    "Refresh" => app.refresh_workspace_and_gitlab(),
                                     _ => app.dialog(name, ""),
                                 }
                             })

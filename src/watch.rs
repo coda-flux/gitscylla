@@ -178,6 +178,11 @@ impl RepoWatcher {
         Some(WORK_TREE_DEBOUNCE)
     }
 
+    /// Reloads the cached `.gitignore` list off the UI thread.
+    pub fn refresh_ignored(&self) {
+        reload_ignored(self.root.clone(), self.ignored.clone());
+    }
+
     /// Drains pending file events. Returns true once a batch of relevant
     /// changes has settled and the repository should be checked.
     pub fn take_due(&mut self) -> bool {
