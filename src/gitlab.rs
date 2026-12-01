@@ -750,7 +750,7 @@ pub enum GitLabRepoState {
     Detecting(DetectedRemote),
     Connected {
         remote: DetectedRemote,
-        project: GitLabProject,
+        project: Box<GitLabProject>,
     },
     Error {
         remote: DetectedRemote,

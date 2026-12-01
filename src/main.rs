@@ -3812,7 +3812,7 @@ impl App {
                                 }
                                 self.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
                                     remote,
-                                    project,
+                                    project: Box::new(project),
                                 };
                                 self.fetch_gitlab_merge_requests();
                                 self.fetch_gitlab_pipelines();
@@ -6441,7 +6441,7 @@ impl App {
                 self.clear_gitlab_repo_runtime();
                 self.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
                     remote: matched,
-                    project: cached,
+                    project: Box::new(cached),
                 };
                 self.fetch_gitlab_merge_requests();
                 self.fetch_gitlab_pipelines();
@@ -8276,7 +8276,7 @@ impl App {
             return;
         };
         let connected_project = match &self.gitlab_repo_state {
-            gitlab::GitLabRepoState::Connected { project, .. } => Some(project.clone()),
+            gitlab::GitLabRepoState::Connected { project, .. } => Some((**project).clone()),
             _ => None,
         };
         let project_id = if viewer.project_id != 0 {
