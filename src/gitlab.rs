@@ -320,6 +320,17 @@ impl GitLabMergeRequest {
         format!("mr:{}:{}", self.project_id, self.iid)
     }
 
+    /// Best-effort HTTPS clone URL derived from `web_url` (e.g. `https://host/group/repo.git`).
+    pub fn clone_url_fallback(&self) -> String {
+        if let Some((base, _)) = self.web_url.split_once("/-/") {
+            let trimmed = base.trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return format!("{trimmed}.git");
+            }
+        }
+        String::new()
+    }
+
     pub fn launchpad_bucket(&self, username: &str) -> LaunchpadMrBucket {
         if self.is_draft() {
             return LaunchpadMrBucket::Draft;
@@ -376,6 +387,90 @@ impl GitLabMergeRequest {
     }
 }
 
+/// Inline diff position metadata on a GitLab discussion note.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct GitLabDiscussionPosition {
+    #[serde(default)]
+    pub old_path: Option<String>,
+    #[serde(default)]
+    pub new_path: Option<String>,
+    #[serde(default)]
+    pub old_line: Option<u64>,
+    #[serde(default)]
+    pub new_line: Option<u64>,
+}
+
+impl GitLabDiscussionPosition {
+    pub fn location_label(&self) -> Option<String> {
+        let path = self
+            .new_path
+            .as_deref()
+            .or(self.old_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        match self.new_line.or(self.old_line) {
+            Some(line) => Some(format!("{path}:{line}")),
+            None => Some(path.to_string()),
+        }
+    }
+}
+
+/// A single note inside a threaded GitLab merge request discussion.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GitLabDiscussionNote {
+    pub id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub body: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub author: GitLabAuthor,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub system: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub resolvable: bool,
+    #[serde(default)]
+    pub resolved: Option<bool>,
+    #[serde(default)]
+    pub position: Option<GitLabDiscussionPosition>,
+}
+
+/// Threaded discussion returned by `GET /api/v4/projects/:id/merge_requests/:iid/discussions`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GitLabDiscussion {
+    pub id: String,
+    #[serde(default)]
+    pub individual_note: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub notes: Vec<GitLabDiscussionNote>,
+}
+
+impl GitLabDiscussion {
+    /// Non-system user notes in this discussion thread.
+    pub fn user_notes(&self) -> Vec<&GitLabDiscussionNote> {
+        self.notes.iter().filter(|n| !n.system).collect()
+    }
+
+    pub fn location_label(&self) -> Option<String> {
+        self.notes
+            .iter()
+            .find_map(|n| n.position.as_ref().and_then(GitLabDiscussionPosition::location_label))
+    }
+
+    pub fn is_resolvable(&self) -> bool {
+        self.notes.iter().any(|n| n.resolvable)
+    }
+
+    pub fn is_resolved(&self) -> bool {
+        let resolvable: Vec<_> = self.notes.iter().filter(|n| n.resolvable).collect();
+        !resolvable.is_empty() && resolvable.iter().all(|n| n.resolved == Some(true))
+    }
+
+    pub fn position(&self) -> Option<&GitLabDiscussionPosition> {
+        self.notes.iter().find_map(|n| n.position.as_ref())
+    }
+}
+
 /// Review discussion / comment returned by `GET /api/v4/projects/:id/merge_requests/:iid/notes`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitLabMrNote {
@@ -423,6 +518,7 @@ pub struct GitLabMrDetail {
     pub mr: GitLabMergeRequest,
     pub notes: Vec<GitLabMrNote>,
     pub notes_complete: bool,
+    pub discussions: Vec<GitLabDiscussion>,
 }
 
 /// Milestone summary embedded in GitLab issue responses.
@@ -1298,10 +1394,13 @@ pub fn fetch_merge_request_detail(
             break;
         }
     }
+    let discussions = fetch_merge_request_discussions(&base, token, project_id, mr_iid)
+        .unwrap_or_default();
     Ok(GitLabMrDetail {
         mr,
         notes,
         notes_complete,
+        discussions,
     })
 }
 
@@ -1463,6 +1562,108 @@ pub fn fetch_issue_detail(
         .and_then(|b| parse_mr_notes_json(&b))
         .unwrap_or_default();
     Ok(GitLabIssueDetail { issue, notes })
+}
+
+/// Fetch project metadata by numeric ID via read-only `GET /api/v4/projects/:id`.
+pub fn fetch_project_by_id(
+    server_url: &str,
+    token: &str,
+    project_id: u64,
+) -> Result<GitLabProject, String> {
+    let base = normalize_server_url(server_url)?;
+    let url = format!("{base}/api/v4/projects/{project_id}");
+    let body = gitlab_get_json(&url, token)?;
+    parse_project_json(&body)
+}
+
+/// Parse `/api/v4/projects/:id/merge_requests/:iid/discussions` JSON response.
+pub fn parse_discussions_json(body: &str) -> Result<Vec<GitLabDiscussion>, String> {
+    serde_json::from_str::<Vec<GitLabDiscussion>>(body)
+        .map_err(|e| format!("Unexpected GitLab discussions response: {e}"))
+}
+
+/// Fetch threaded discussions (including inline diff locations) for a Merge Request.
+pub fn fetch_merge_request_discussions(
+    server_url: &str,
+    token: &str,
+    project_id: u64,
+    mr_iid: u64,
+) -> Result<Vec<GitLabDiscussion>, String> {
+    let base = normalize_server_url(server_url)?;
+    let url = format!(
+        "{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/discussions?per_page=100"
+    );
+    let body = gitlab_get_json(&url, token)?;
+    let discussions = parse_discussions_json(&body)?;
+    Ok(discussions
+        .into_iter()
+        .filter(|d| !d.user_notes().is_empty())
+        .collect())
+}
+
+/// Sample MR discussions for the `--screenshot-launchpad` preview (never contacts a server).
+pub fn sample_mr_discussions(mr_iid: u64) -> Vec<GitLabDiscussion> {
+    if mr_iid != 142 {
+        return Vec::new();
+    }
+    vec![
+        GitLabDiscussion {
+            id: "d1".into(),
+            individual_note: false,
+            notes: vec![
+                GitLabDiscussionNote {
+                    id: 1,
+                    body: "Should we guard against empty hunks when the file only has mode changes?"
+                        .into(),
+                    author: GitLabAuthor {
+                        username: "alex".into(),
+                        name: "Alex Rivera".into(),
+                    },
+                    created_at: "2026-12-01T08:50:00Z".into(),
+                    system: false,
+                    resolvable: true,
+                    resolved: Some(false),
+                    position: Some(GitLabDiscussionPosition {
+                        old_path: Some("src/workspace/diff.rs".into()),
+                        new_path: Some("src/workspace/diff.rs".into()),
+                        old_line: None,
+                        new_line: Some(148),
+                    }),
+                },
+                GitLabDiscussionNote {
+                    id: 2,
+                    body: "Good catch — added an early return when the hunk list is empty.".into(),
+                    author: GitLabAuthor {
+                        username: "sam".into(),
+                        name: "Sam Patel".into(),
+                    },
+                    created_at: "2026-12-01T09:12:00Z".into(),
+                    system: false,
+                    resolvable: true,
+                    resolved: Some(false),
+                    position: None,
+                },
+            ],
+        },
+        GitLabDiscussion {
+            id: "d2".into(),
+            individual_note: true,
+            notes: vec![GitLabDiscussionNote {
+                id: 3,
+                body: "Benchmarked on a 12k-line diff: staging time dropped from 180ms to 14ms."
+                    .into(),
+                author: GitLabAuthor {
+                    username: "sam".into(),
+                    name: "Sam Patel".into(),
+                },
+                created_at: "2026-12-01T08:30:00Z".into(),
+                system: false,
+                resolvable: true,
+                resolved: Some(true),
+                position: None,
+            }],
+        },
+    ]
 }
 
 /// Aggregated open GitLab Merge Requests and Issues for Launchpad.
@@ -2437,5 +2638,18 @@ mod tests {
         assert_eq!(merged[0].iid, 142);
         assert_eq!(merged[1].iid, 89);
         assert_eq!(merged[2].iid, 138);
+
+        assert_eq!(
+            sample.merge_requests[0].clone_url_fallback(),
+            "https://gitlab.example.com/core/desktop-client.git"
+        );
+        let discussions = sample_mr_discussions(142);
+        assert_eq!(discussions.len(), 2);
+        assert_eq!(
+            discussions[0].location_label().as_deref(),
+            Some("src/workspace/diff.rs:148")
+        );
+        assert!(!discussions[0].is_resolved());
+        assert!(discussions[1].is_resolved());
     }
 }
