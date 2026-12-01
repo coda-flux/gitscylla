@@ -857,8 +857,8 @@ impl App {
                                 r.child(
                                     outlined(
                                         simple("lp-ctx-web", "Browser", cx, move |app| {
-                                            if let Err(err) = crate::platform::open_url(&web_url) {
-                                                app.notice = format!("Could not open link: {err}");
+                                            if let Err(err) = gitlab::open_web_url(&web_url) {
+                                                app.notice = err;
                                                 app.error = true;
                                             }
                                         }),
@@ -1206,8 +1206,8 @@ impl App {
                                 "Browser",
                                 cx,
                                 move |app| {
-                                    if let Err(err) = crate::platform::open_url(&web_url) {
-                                        app.notice = format!("Could not open link: {err}");
+                                    if let Err(err) = gitlab::open_web_url(&web_url) {
+                                        app.notice = err;
                                         app.error = true;
                                     }
                                 },
@@ -1348,8 +1348,8 @@ impl App {
                                 "Browser",
                                 cx,
                                 move |app| {
-                                    if let Err(err) = crate::platform::open_url(&web_url) {
-                                        app.notice = format!("Could not open link: {err}");
+                                    if let Err(err) = gitlab::open_web_url(&web_url) {
+                                        app.notice = err;
                                         app.error = true;
                                     }
                                 },
