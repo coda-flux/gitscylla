@@ -661,7 +661,7 @@ impl App {
                                         }
 
                                         // 2. Smooth equal-axis circular-arc incoming branch curves (top_y -> node).
-                                        const KAPPA: f32 = 0.55228475;
+                                        const KAPPA: f32 = 0.552_284_8;
                                         for &(x_from, color) in &incoming_curves {
                                             let dx = node_x - x_from;
                                             let adx = dx.abs();
@@ -732,7 +732,7 @@ impl App {
                                                 let col = if ref_line_dim {
                                                     rgba((node_color << 8) | 0x73)
                                                 } else {
-                                                    rgb(node_color).into()
+                                                    rgb(node_color)
                                                 };
                                                 window.paint_path(path, col);
                                             }
@@ -866,12 +866,11 @@ impl App {
                                                 app.hovered_ref_commit = Some((index, bx, by));
                                                 cx.notify();
                                             }
-                                        } else if !app.hovered_ref_popover && app.ref_menu.is_none() {
-                                            if matches!(app.hovered_ref_commit, Some((i, _, _)) if i == index) {
+                                        } else if !app.hovered_ref_popover && app.ref_menu.is_none()
+                                            && matches!(app.hovered_ref_commit, Some((i, _, _)) if i == index) {
                                                 app.hovered_ref_commit = None;
                                                 cx.notify();
                                             }
-                                        }
                                     }))
                                     .on_mouse_move(cx.listener(
                                         move |app, ev: &gpui::MouseMoveEvent, _, cx| {

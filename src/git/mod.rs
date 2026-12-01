@@ -980,7 +980,7 @@ pub(crate) fn edit_local_config_atomically<'a>(
     lock.push(".lock");
     let lock = Path::new(&lock);
     // Hold Git's config lock across the read, both edits, and publication.
-    let _lock_file = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock)
+    let _lock_file = std::fs::OpenOptions::new().write(true).create_new(true).open(lock)
         .map_err(|error| format!("Could not lock Git config: {error}"))?;
     let result = (|| {
         let edits = prepare_edits()?;
@@ -1009,7 +1009,7 @@ pub(crate) fn edit_local_config_atomically<'a>(
         }
         std::fs::rename(&replacement, &config).map_err(|error| error.to_string())
     })();
-    let unlock = std::fs::remove_file(&lock).map_err(|error| error.to_string());
+    let unlock = std::fs::remove_file(lock).map_err(|error| error.to_string());
     result.and(unlock)
 }
 
@@ -4210,7 +4210,7 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
     if fields.len() % 13 != 0 {
         return Err("Git returned an incomplete history record.".into());
     }
-    let mut commits: Vec<_> = fields.chunks_exact(13)
+    let mut commits: Vec<_> = fields.as_chunks::<13>().0.iter()
         .filter_map(|record| {
             let mut fields = record.iter().copied();
             Some(Commit {
@@ -5224,7 +5224,7 @@ fn unquote_git_path(raw: &str) -> String {
                 b'\\' => out.push(b'\\'),
                 b'"' => out.push(b'"'),
                 b'0'..=b'7' if i + 2 < bytes.len() => {
-                    let o0 = (bytes[i] - b'0') as u8;
+                    let o0 = bytes[i] - b'0';
                     let o1 = bytes[i + 1].wrapping_sub(b'0');
                     let o2 = bytes[i + 2].wrapping_sub(b'0');
                     if o1 < 8 && o2 < 8 {

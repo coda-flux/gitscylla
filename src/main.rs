@@ -3312,7 +3312,7 @@ impl App {
             } else {
                 "."
             };
-            vec!["rm", "--cached", "--ignore-unmatch", "-r", "--", path]
+            ["rm", "--cached", "--ignore-unmatch", "-r", "--", path]
                 .iter()
                 .map(|s| s.to_string())
                 .collect()
@@ -3590,7 +3590,7 @@ impl App {
                 self.show_toast(
                     ToastVariant::Success,
                     format!("{label} Successful"),
-                    format!("Updated remotes for repository"),
+                    "Updated remotes for repository".to_string(),
                     4_000,
                 );
             }

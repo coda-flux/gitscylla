@@ -604,7 +604,6 @@ pub fn parse_cli_models_output(raw: &str) -> Vec<String> {
         }
         let token = line_trimmed
             .trim_start_matches(['-', '*', '•'])
-            .trim()
             .split_whitespace()
             .next()
             .unwrap_or("");
@@ -1565,9 +1564,7 @@ pub fn parse_anthropic_response(body: &str) -> Result<String, String> {
     if parsed.get("stop_reason").and_then(|v| v.as_str()) == Some("max_tokens") {
         return Err("The AI reached its output limit before writing a message. Increase Max Output Tokens in Preferences → AI and try again.".into());
     }
-    Err(format!(
-        "Unexpected Anthropic response format (missing content[].text)."
-    ))
+    Err("Unexpected Anthropic response format (missing content[].text).".to_string())
 }
 
 pub fn parse_google_response(body: &str) -> Result<String, String> {
@@ -1592,9 +1589,7 @@ pub fn parse_google_response(body: &str) -> Result<String, String> {
             return Ok(combined);
         }
     }
-    Err(format!(
-        "Unexpected Google Gemini response format (missing candidates[0].content.parts[].text)."
-    ))
+    Err("Unexpected Google Gemini response format (missing candidates[0].content.parts[].text).".to_string())
 }
 
 /// Perform a user-initiated OpenAI-compatible Chat Completions request via macOS `curl`.

@@ -1898,7 +1898,7 @@ impl App {
                                 .char_indices()
                                 .find(|(_, ch)| !ch.is_whitespace())
                                 .map_or(line_start, |(rel, _)| line_start + rel);
-                            self.cursor = if cursor == first_non_ws || cursor < first_non_ws {
+                            self.cursor = if cursor <= first_non_ws {
                                 line_start
                             } else {
                                 first_non_ws
@@ -1980,7 +1980,7 @@ impl App {
                                         .char_indices()
                                         .find(|(_, ch)| !ch.is_whitespace())
                                         .map_or(line_start, |(rel, _)| line_start + rel);
-                                    if cursor == first_non_ws || cursor < first_non_ws {
+                                    if cursor <= first_non_ws {
                                         line_start
                                     } else {
                                         first_non_ws

@@ -4671,7 +4671,7 @@ impl FileTreeNode {
             }
         }
         let mut file_entries: Vec<&(String, String, usize)> = self.files.iter().collect();
-        file_entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        file_entries.sort_by_key(|a| a.0.to_lowercase());
         if reverse {
             file_entries.reverse();
         }
