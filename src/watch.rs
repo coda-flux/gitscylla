@@ -245,4 +245,29 @@ mod tests {
         assert_eq!(watcher.classify(&dir.path().join("target/debug/x")), None);
         assert_eq!(watcher.classify(&dir.path().join("src/lib.rs")), Some(WORK_TREE_DEBOUNCE));
     }
+
+    #[test]
+    fn refresh_ignored_reloads_gitignore_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().to_string();
+        assert!(crate::git::run(&root, &["init"]).is_ok());
+        std::fs::write(dir.path().join("gen.log"), "hello").unwrap();
+        let mut watcher = RepoWatcher::start(&root).unwrap();
+
+        // Initially gen.log is not ignored.
+        assert_eq!(watcher.classify(&dir.path().join("gen.log")), Some(WORK_TREE_DEBOUNCE));
+
+        // Add *.log to .gitignore and trigger manual refresh_ignored().
+        std::fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+        watcher.refresh_ignored();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if watcher.classify(&dir.path().join("gen.log")).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(watcher.classify(&dir.path().join("gen.log")), None);
+    }
 }

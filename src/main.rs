@@ -93,6 +93,92 @@ impl PullMode {
     }
 }
 
+/// Returns `(refresh_repo_summaries, refresh_open_repo)` for a manual Refresh request.
+fn refresh_plan(active_tab: &str, has_real_repo: bool) -> (bool, bool) {
+    let on_repo_mgmt = active_tab == "Repository Management";
+    (on_repo_mgmt, has_real_repo)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshDiffAction {
+    ReloadCurrent,
+    AdvanceNext,
+    Clear,
+}
+
+fn refresh_diff_action(
+    label: &str,
+    same_repo_refresh: bool,
+    was_wip_diff: bool,
+    editor_matches_file: bool,
+    file_still_in_group: bool,
+) -> RefreshDiffAction {
+    let is_staging_action = matches!(
+        label,
+        "Stage file"
+            | "Unstage file"
+            | "Discard file"
+            | "Stage this line"
+            | "Unstage this line"
+            | "Stage selected lines"
+            | "Unstage Selection"
+            | "Discard this line"
+            | "Discard Selection"
+            | "Stage Hunk"
+            | "Unstage Hunk"
+            | "Discard Hunk"
+    );
+    let preserve_diff = was_wip_diff && (is_staging_action || same_repo_refresh);
+    let keep_current_diff =
+        preserve_diff && ((same_repo_refresh && editor_matches_file) || file_still_in_group);
+    if keep_current_diff {
+        RefreshDiffAction::ReloadCurrent
+    } else if preserve_diff && !same_repo_refresh {
+        RefreshDiffAction::AdvanceNext
+    } else {
+        RefreshDiffAction::Clear
+    }
+}
+
+struct RemappedSelection {
+    selected: Option<usize>,
+    compared: Option<usize>,
+    selected_stash: Option<(String, git::Commit)>,
+    lost_selection: bool,
+    lost_comparison: bool,
+    lost_stash: bool,
+}
+
+fn remap_selection_for_refresh(
+    old_commits: &[git::Commit],
+    new_commits: &[git::Commit],
+    new_stash_ids: &[String],
+    old_selected: Option<usize>,
+    old_compared: Option<usize>,
+    old_stash: Option<&(String, git::Commit)>,
+) -> RemappedSelection {
+    let remap = |index: Option<usize>| {
+        let id = &old_commits.get(index?)?.id;
+        new_commits.iter().position(|commit| &commit.id == id)
+    };
+    let selected = remap(old_selected);
+    let compared = remap(old_compared);
+    let selected_stash = old_stash.and_then(|(_, commit)| {
+        new_stash_ids
+            .iter()
+            .position(|id| id == &commit.id)
+            .map(|idx| (format!("stash@{{{idx}}}"), commit.clone()))
+    });
+    RemappedSelection {
+        selected,
+        compared,
+        lost_selection: old_selected.is_some() && selected.is_none(),
+        lost_comparison: old_compared.is_some() && compared.is_none(),
+        lost_stash: old_stash.is_some() && selected_stash.is_none(),
+        selected_stash,
+    }
+}
+
 /// Delay before the first repository check after opening or an app action.
 const BASELINE_DELAY: Duration = Duration::from_millis(1500);
 /// Timed check interval used only when the OS cannot deliver file events.
@@ -1572,6 +1658,8 @@ struct App {
     repo_watch_failed: Option<String>,
     sync_retry_at: Option<std::time::Instant>,
     sync_retry_delay: Duration,
+    /// True only when the user explicitly invoked Refresh Repository (not internal refreshes).
+    manual_refresh_toast: bool,
 }
 fn session_file_path() -> std::path::PathBuf {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1849,6 +1937,7 @@ impl App {
             repo_watch_failed: None,
             sync_retry_at: None,
             sync_retry_delay: SYNC_RETRY_MIN,
+            manual_refresh_toast: false,
         };
         app.prefs_initial_commits_text = app.session.preferences.initial_commits.to_string();
         app.prefs_ai_timeout_text = app
@@ -2342,7 +2431,7 @@ impl App {
                     self.sync_retry_at = None;
                     self.sync_retry_delay = SYNC_RETRY_MIN;
                     if let Some(repo) = maybe_repo {
-                        self.replace_repo_preserving_commit_selection(repo);
+                        self.replace_repo_preserving_selection(repo);
                         if !self.file.is_empty()
                             && self.selected.is_none()
                             && self.selected_stash.is_none()
@@ -3605,7 +3694,7 @@ impl App {
                     4_000,
                 );
             }
-            "Refresh" => {
+            "Refresh" if std::mem::take(&mut self.manual_refresh_toast) => {
                 self.show_toast(
                     ToastVariant::Success,
                     "Repository Refreshed",
@@ -3696,18 +3785,22 @@ impl App {
     }
 
     pub(crate) fn refresh_workspace_and_gitlab(&mut self) {
-        if self.tab == "Repository Management" {
+        let (refresh_summaries, refresh_repo) = refresh_plan(&self.tab, self.real());
+        if refresh_summaries {
             self.refresh_repo_summaries();
-            if !self.real() {
+        }
+        if !refresh_repo {
+            if refresh_summaries {
                 self.notice = "Refreshed repository list".into();
                 self.error = false;
-                return;
             }
+            return;
         }
         self.repo_watch_failed = None;
         if let Some(watcher) = &self.repo_watcher {
             watcher.refresh_ignored();
         }
+        self.manual_refresh_toast = true;
         self.action("Refresh", &[]);
     }
 
@@ -4249,7 +4342,7 @@ impl App {
             if history_only {
                 match r {
                     Ok((_, Some(repo))) => {
-                        self.replace_repo_preserving_commit_selection(repo);
+                        self.replace_repo_preserving_selection(repo);
                         self.last_repo_fingerprint = None;
                         self.bg_sync_rx = None;
                         self.last_sync_check = std::time::Instant::now();
@@ -4342,11 +4435,11 @@ impl App {
                             && self.repo.remotes == repo.remotes;
                         let same_repo_refresh = label == "Refresh" && self.repo.root == repo.root;
                         if same_repo_refresh {
-                            self.replace_repo_preserving_commit_selection(repo);
+                            self.replace_repo_preserving_selection(repo);
                         } else {
                             self.repo = repo;
-                            self.graph_cache = None;
                         }
+                        self.graph_cache = None;
                         if label == "Refresh" && self.session.preferences.gitlab.enabled {
                             if remotes_unchanged
                                 && self.repo.root == self.gitlab_repo_checked_root
@@ -4379,59 +4472,54 @@ impl App {
                         if matches!(label.as_str(), "Pop stash" | "Apply stash" | "Drop stash") {
                             self.selected_stash = None;
                         }
-                        let preserve_diff = was_wip_diff
-                            && (matches!(
-                                label.as_str(),
-                                "Stage file"
-                                    | "Unstage file"
-                                    | "Discard file"
-                                    | "Stage this line"
-                                    | "Unstage this line"
-                                    | "Stage selected lines"
-                                    | "Unstage Selection"
-                                    | "Discard this line"
-                                    | "Discard Selection"
-                                    | "Stage Hunk"
-                                    | "Unstage Hunk"
-                                    | "Discard Hunk"
-                            ) || label == "Refresh");
-                        let keep_current_diff = preserve_diff
-                            && ((label == "Refresh"
-                                && self.file_editor.as_ref().is_some_and(|e| e.path == self.file))
-                                || self.repo.files.iter().any(|f| {
-                                    f.path == self.file
-                                        && if self.staged_diff {
-                                            f.is_staged()
-                                        } else {
-                                            f.is_unstaged()
-                                        }
-                                }));
+                        let editor_matches_file = self
+                            .file_editor
+                            .as_ref()
+                            .is_some_and(|e| e.path == self.file);
+                        let file_still_in_group = self.repo.files.iter().any(|f| {
+                            f.path == self.file
+                                && if self.staged_diff {
+                                    f.is_staged()
+                                } else {
+                                    f.is_unstaged()
+                                }
+                        });
                         if !same_repo_refresh {
                             self.selected = None;
                             self.selected_stash = None;
                         }
-                        if keep_current_diff {
-                            self.reload_current_diff();
-                        } else if preserve_diff && label != "Refresh" {
-                            if let Some(next_path) = next_diff_file_in_group(
-                                &prev_files,
-                                &self.repo.files,
-                                &self.file,
-                                self.staged_diff,
-                                &self.file_filter,
-                                self.reverse_file_order,
-                            ) {
-                                let staged = self.staged_diff;
-                                self.select_file(next_path, staged);
-                            } else {
+                        match refresh_diff_action(
+                            &label,
+                            same_repo_refresh,
+                            was_wip_diff,
+                            editor_matches_file,
+                            file_still_in_group,
+                        ) {
+                            RefreshDiffAction::ReloadCurrent => {
+                                self.reload_current_diff();
+                            }
+                            RefreshDiffAction::AdvanceNext => {
+                                if let Some(next_path) = next_diff_file_in_group(
+                                    &prev_files,
+                                    &self.repo.files,
+                                    &self.file,
+                                    self.staged_diff,
+                                    &self.file_filter,
+                                    self.reverse_file_order,
+                                ) {
+                                    let staged = self.staged_diff;
+                                    self.select_file(next_path, staged);
+                                } else {
+                                    self.file.clear();
+                                    self.diff.clear();
+                                    self.comparison_data = None;
+                                }
+                            }
+                            RefreshDiffAction::Clear => {
                                 self.file.clear();
                                 self.diff.clear();
                                 self.comparison_data = None;
                             }
-                        } else {
-                            self.file.clear();
-                            self.diff.clear();
-                            self.comparison_data = None;
                         }
                         if !self.session.paths.contains(&self.repo.root) {
                             self.session.paths.push(self.repo.root.clone())
@@ -4483,6 +4571,9 @@ impl App {
                     }
                 }
                 Err(e) => {
+                    if label == "Refresh" {
+                        self.manual_refresh_toast = false;
+                    }
                     let err_title = if reload_failed {
                         "Repository Refresh Failed".to_string()
                     } else if label.starts_with("Push") || label == "Force push (with lease)" {
@@ -4936,23 +5027,26 @@ impl App {
         self.pending_pick = Some(PendingPick::OpenRepo);
     }
 
-    fn replace_repo_preserving_commit_selection(&mut self, repo: git::Repo) {
-        let remap = |index: Option<usize>| {
-            let id = &self.repo.commits.get(index?)?.id;
-            repo.commits.iter().position(|commit| &commit.id == id)
-        };
-        let selected = remap(self.selected);
-        let compared = remap(self.compare_commit);
-        let lost_selection = self.selected.is_some() && selected.is_none();
-        let lost_comparison = self.compare_commit.is_some() && compared.is_none();
-
+    /// Replaces `self.repo` on a same-repo refresh, preserving commit selection
+    /// and revalidating `selected_stash` by commit ID (clearing it if removed).
+    /// Always invalidates `self.graph_cache`.
+    fn replace_repo_preserving_selection(&mut self, repo: git::Repo) {
+        let remapped = remap_selection_for_refresh(
+            &self.repo.commits,
+            &repo.commits,
+            &repo.stash_ids,
+            self.selected,
+            self.compare_commit,
+            self.selected_stash.as_ref(),
+        );
         self.repo = repo;
         self.graph_cache = None;
-        self.selected = selected;
-        self.compare_commit = compared;
-        if lost_selection {
+        self.selected = remapped.selected;
+        self.compare_commit = remapped.compared;
+        self.selected_stash = remapped.selected_stash;
+        if remapped.lost_selection || remapped.lost_stash {
             self.working_tree();
-        } else if let Some(index) = selected.filter(|_| lost_comparison) {
+        } else if let Some(index) = remapped.selected.filter(|_| remapped.lost_comparison) {
             self.select_commit(index);
         }
     }
@@ -9793,5 +9887,97 @@ mod app_tests {
         assert_eq!(cur0, 5);
         assert_eq!(ed.text, ed.original);
         assert_eq!(ed.redo_stack.len(), 2);
+    }
+
+    fn test_commit(id: &str) -> git::Commit {
+        git::Commit {
+            id: id.into(),
+            parents: Vec::new(),
+            refs: String::new(),
+            subject: id.into(),
+            author: "Test".into(),
+            author_email: "test@example.com".into(),
+            date: "now".into(),
+            date_time: String::new(),
+            body: String::new(),
+            committer: String::new(),
+            committed_date: String::new(),
+            sig_status: String::new(),
+            signer: String::new(),
+        }
+    }
+
+    #[test]
+    fn same_repo_refresh_preserves_commit_and_revalidates_or_clears_stash() {
+        let old_commits = vec![test_commit("aaa"), test_commit("bbb")];
+        let new_commits = vec![test_commit("ccc"), test_commit("aaa"), test_commit("bbb")];
+        let stash_commit = test_commit("stash1");
+        let old_stash = ("stash@{0}".to_string(), stash_commit.clone());
+
+        // Stash shifted from stash@{0} to stash@{1} after another stash was pushed.
+        let shifted = remap_selection_for_refresh(
+            &old_commits,
+            &new_commits,
+            &["stash2".into(), "stash1".into()],
+            Some(0),
+            None,
+            Some(&old_stash),
+        );
+        assert_eq!(shifted.selected, Some(1));
+        assert!(!shifted.lost_selection);
+        assert!(!shifted.lost_stash);
+        assert_eq!(
+            shifted.selected_stash.as_ref().map(|(sel, c)| (sel.as_str(), c.id.as_str())),
+            Some(("stash@{1}", "stash1"))
+        );
+
+        // Stash was dropped/popped externally -> cleared and flagged as lost.
+        let dropped = remap_selection_for_refresh(
+            &old_commits,
+            &new_commits,
+            &["stash2".into()],
+            Some(0),
+            None,
+            Some(&old_stash),
+        );
+        assert_eq!(dropped.selected, Some(1));
+        assert!(dropped.selected_stash.is_none());
+        assert!(dropped.lost_stash);
+    }
+
+    #[test]
+    fn refresh_diff_action_gates_preservation_on_same_repo_refresh() {
+        // Same-repo refresh with open editor preserves and reloads.
+        assert_eq!(
+            refresh_diff_action("Refresh", true, true, true, false),
+            RefreshDiffAction::ReloadCurrent
+        );
+        // Same-repo refresh with changed file still present reloads; gone file clears (doesn't advance).
+        assert_eq!(
+            refresh_diff_action("Refresh", true, true, false, true),
+            RefreshDiffAction::ReloadCurrent
+        );
+        assert_eq!(
+            refresh_diff_action("Refresh", true, true, false, false),
+            RefreshDiffAction::Clear
+        );
+        // Refresh that resolved to a DIFFERENT repo root must NOT preserve diff or editor state.
+        assert_eq!(
+            refresh_diff_action("Refresh", false, true, true, true),
+            RefreshDiffAction::Clear
+        );
+        // Staging a file still advances to the next file when the staged file leaves the group.
+        assert_eq!(
+            refresh_diff_action("Stage file", false, true, false, false),
+            RefreshDiffAction::AdvanceNext
+        );
+    }
+
+    #[test]
+    fn repository_management_refresh_plan_handles_no_open_repo() {
+        assert_eq!(refresh_plan("Repository Management", false), (true, false));
+        assert_eq!(refresh_plan("Repository Management", true), (true, true));
+        assert_eq!(refresh_plan("Graph", true), (false, true));
+        assert_eq!(refresh_plan("Graph", false), (false, false));
     }
 }
