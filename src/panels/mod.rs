@@ -1905,6 +1905,11 @@ impl App {
                     .child(outlined(
                         simple("ui-tuner-reset-all", "Reset All", cx, |app| {
                             app.session.preferences.ui_metrics = crate::UiMetrics::default();
+                            app.font_picker_open = None;
+                            app.font_search.clear();
+                            if app.editing == Some(Field::FontSearch) {
+                                app.editing = None;
+                            }
                             app.save();
                         })
                         .min_h(px(20.))
@@ -1917,6 +1922,11 @@ impl App {
                     .child(
                         simple("ui-tuner-close", "×", cx, |app| {
                             app.ui_tuner_open = false;
+                            app.font_picker_open = None;
+                            app.font_search.clear();
+                            if app.editing == Some(Field::FontSearch) {
+                                app.editing = None;
+                            }
                         })
                         .min_h(px(20.))
                         .h(px(20.))

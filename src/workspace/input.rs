@@ -839,6 +839,14 @@ impl App {
         }
 
         if self.ui_tuner_open {
+            if self.font_picker_open.is_some() {
+                self.font_picker_open = None;
+                self.font_search.clear();
+                if self.editing == Some(Field::FontSearch) {
+                    self.editing = None;
+                }
+                return true;
+            }
             self.ui_tuner_open = false;
             return true;
         }
