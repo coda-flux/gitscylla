@@ -9371,14 +9371,13 @@ impl App {
                     .clone_branch
                     .as_deref()
                     .map(str::trim)
-                    .filter(|b| !b.is_empty())
+                    .filter(|b| !b.is_empty() && !b.starts_with('-'))
                     .map(str::to_string);
                 let mut cmd_desc = String::from("git clone");
                 let mut args_owned: Vec<String> = vec!["clone".into()];
                 if let Some(branch) = &clone_branch {
-                    cmd_desc.push_str(&format!(" --branch {branch}"));
-                    args_owned.push("--branch".into());
-                    args_owned.push(branch.clone());
+                    cmd_desc.push_str(&format!(" --branch={branch}"));
+                    args_owned.push(format!("--branch={branch}"));
                 }
                 if shallow {
                     cmd_desc.push_str(" --depth 1");
