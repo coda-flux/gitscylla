@@ -41,6 +41,7 @@ impl App {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn tree_folder_row(
         &self,
         id_prefix: &'static str,

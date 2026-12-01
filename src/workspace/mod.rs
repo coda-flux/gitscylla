@@ -4046,12 +4046,12 @@ pub(super) fn paint_minimap_bars(
     let last_idx = (((layout.scroll_y + h) / MINIMAP_ROW_PITCH).ceil().max(0.0) as usize)
         .min(lines.len());
 
-    for idx in first_idx..last_idx {
+    for (offset, line) in lines[first_idx..last_idx].iter().enumerate() {
+        let idx = first_idx + offset;
         let y = top + (idx as f32) * MINIMAP_ROW_PITCH - layout.scroll_y;
         if y + MINIMAP_LINE_H < top || y >= top + h {
             continue;
         }
-        let line = &lines[idx];
         if line.kind == 4 {
             window.paint_quad(gpui::fill(
                 gpui::Bounds::new(

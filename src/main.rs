@@ -899,7 +899,7 @@ impl SavedWindowBounds {
         })
     }
 
-    fn to_window_bounds(&self, cx: &gpui::App) -> WindowBounds {
+    fn to_window_bounds(self, cx: &gpui::App) -> WindowBounds {
         let displays: Vec<Bounds<gpui::Pixels>> = cx.displays().into_iter().map(|d| d.bounds()).collect();
         let bounds = if self.intersects_any_display(&displays) {
             self.clamped_bounds()
@@ -1770,6 +1770,7 @@ impl App {
         self.start_git_task(label, path, args, reload, 0, None, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_git_task(
         &mut self,
         label: &str,
@@ -5291,9 +5292,10 @@ impl App {
     }
 
     fn build_binary_file_info(&self, bytes_hint: Option<&[u8]>) -> git::BinaryFileInfo {
+        type ImagePreviewInfo = (Option<std::path::PathBuf>, Option<(u32, u32)>, Option<Vec<u8>>);
         let full_path = std::path::Path::new(&self.repo.root).join(&self.file);
         let is_image = git::is_image_path(&self.file);
-        let load_rev_preview = |rev: &str, tag: &str| -> (Option<std::path::PathBuf>, Option<(u32, u32)>, Option<Vec<u8>>) {
+        let load_rev_preview = |rev: &str, tag: &str| -> ImagePreviewInfo {
             let max_read = if is_image { 20 * 1024 * 1024 } else { 0 };
             if max_read == 0 {
                 return (None, None, None);
@@ -5310,7 +5312,7 @@ impl App {
             let p = git::write_preview_temp(&format!("{tag}_{rev}_{}", self.file), &self.file, &bytes);
             (p, dims, Some(bytes))
         };
-        let load_disk_preview = || -> (Option<std::path::PathBuf>, Option<(u32, u32)>, Option<Vec<u8>>) {
+        let load_disk_preview = || -> ImagePreviewInfo {
             if !is_image || !full_path.exists() {
                 return (None, None, None);
             }

@@ -526,8 +526,7 @@ impl TerminalScreen {
                 last_non_empty
             };
             let mut spans: Vec<StyledSpan> = Vec::new();
-            for c in 0..len {
-                let cell = row[c];
+            for (c, &cell) in row.iter().enumerate().take(len) {
                 let (fg, bg) = if cursor_here && c == self.cursor_col {
                     (DEFAULT_BG, Some(0x48b8b1))
                 } else {

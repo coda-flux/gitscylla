@@ -74,7 +74,8 @@ impl App {
 
     pub(crate) fn palette_items(&self) -> Vec<PaletteEntry> {
         let q = self.palette_query.trim().to_lowercase();
-        let actions: [(&'static str, fn(&mut App)); 35] = [
+        type PaletteAction = (&'static str, fn(&mut App));
+        let actions: [PaletteAction; 35] = [
             ("Fetch All", |app| {
                 let args = PullMode::FetchAll.args(app.session.preferences.auto_prune);
                 app.action("Fetch", &args);

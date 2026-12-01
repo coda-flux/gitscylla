@@ -461,6 +461,7 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn code_editor_input(
         &self,
         field: Field,
@@ -719,6 +720,7 @@ impl App {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn input_field_with_id(
         &self,
         id: ElementId,
