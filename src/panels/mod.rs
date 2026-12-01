@@ -471,7 +471,7 @@ impl App {
                         .px_3()
                         .py_2()
                         .gap_2()
-                        .font_family(crate::platform::MONO_FONT)
+                        .font_family(crate::terminal_font())
                         .text_size(px(11.5 * z))
                         .when(console_entries.is_empty(), |c| {
                             c.child(label(
@@ -548,7 +548,7 @@ impl App {
                         .overflow_y_scroll()
                         .px_3()
                         .py_2()
-                        .font_family(crate::platform::MONO_FONT)
+                        .font_family(crate::terminal_font())
                         .text_size(crate::tpx(self.session.preferences.ui_metrics.terminal_font))
                         .cursor(gpui::CursorStyle::IBeam)
                         .on_mouse_down(
@@ -1356,6 +1356,17 @@ impl App {
         handled
     }
 
+    pub(crate) fn ui_tuner_contains(&self, pos: gpui::Point<gpui::Pixels>) -> bool {
+        if !self.ui_tuner_open {
+            return false;
+        }
+        let (x, y) = self.ui_tuner_pos;
+        let (w, h) = self.ui_tuner_size;
+        let px_x = f32::from(pos.x);
+        let px_y = f32::from(pos.y);
+        px_x >= x && px_x <= x + w && px_y >= y && px_y <= y + h
+    }
+
     pub(crate) fn ui_tuner_popup(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {
         let (x, y) = self.ui_tuner_pos;
         let (w, h) = self.ui_tuner_size;
@@ -1429,6 +1440,200 @@ impl App {
         ];
 
         let mut list = column().flex_1().min_h_0().id("ui-tuner-scroll").overflow_y_scroll().px_3().py_2().gap_3();
+
+        // Font selectors for each major part of the UI.
+        let mut fonts_sec = column().gap_2().child(
+            label("FONTS", TEAL)
+                .text_size(crate::tpx(10.5))
+                .font_weight(gpui::FontWeight::SEMIBOLD),
+        );
+        for (role_idx, role) in crate::UiFontRole::ALL.into_iter().enumerate() {
+            let current = role.get(metrics);
+            let is_custom = !current.trim().is_empty();
+            let display_name = if is_custom {
+                current.to_string()
+            } else {
+                role.default_label().to_string()
+            };
+            let is_open = self.font_picker_open == Some(role);
+            let mut role_col = column()
+                .gap(px(4.))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(label(role.label(), TEXT).text_size(crate::tpx(11.5)))
+                        .when(is_custom, |r| {
+                            r.child(
+                                simple(("tuner-font-reset", role_idx), "↺", cx, move |app| {
+                                    role.set(&mut app.session.preferences.ui_metrics, String::new());
+                                    app.save();
+                                })
+                                .min_h(px(16.))
+                                .h(px(16.))
+                                .px_1()
+                                .text_size(crate::tpx(10.5))
+                                .text_color(rgb(MUTED)),
+                            )
+                        }),
+                )
+                .child(
+                    row()
+                        .id(("tuner-font-trigger", role_idx))
+                        .h(px(26.))
+                        .px_2()
+                        .gap_2()
+                        .rounded_sm()
+                        .bg(rgb(BACKGROUND))
+                        .border_1()
+                        .border_color(rgb(if is_open { TEAL } else { BORDER }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(0x232833)))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            if app.font_picker_open == Some(role) {
+                                app.font_picker_open = None;
+                                if app.editing == Some(Field::FontSearch) {
+                                    app.editing = None;
+                                }
+                            } else {
+                                app.font_picker_open = Some(role);
+                                app.font_search.clear();
+                                app.font_list_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                                app.editing = Some(Field::FontSearch);
+                                app.cursor = 0;
+                                app.selection_anchor = 0;
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            label(display_name, if is_custom { TEAL } else { TEXT })
+                                .when(is_custom, |el| el.font_family(current.to_string()))
+                                .text_size(crate::tpx(11.5))
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .child(
+                            label(if is_open { "▴" } else { "▾" }, MUTED)
+                                .text_size(crate::tpx(11.)),
+                        ),
+                );
+
+            if is_open {
+                let q = self.font_search.trim().to_lowercase();
+                let search_focused = self.editing == Some(Field::FontSearch);
+                let matching: Vec<String> = self
+                    .available_fonts
+                    .iter()
+                    .filter(|f| q.is_empty() || f.to_lowercase().contains(&q))
+                    .cloned()
+                    .collect();
+                role_col = role_col.child(
+                    column()
+                        .p_1p5()
+                        .gap_1()
+                        .rounded_sm()
+                        .bg(rgb(0x161920))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        // Stop scroll wheel bubbling after the inner font list handles it
+                        // so scrolling the font list does not also scroll the popup body.
+                        .on_scroll_wheel(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            row()
+                                .h(px(24.))
+                                .px_2()
+                                .gap_1()
+                                .rounded_sm()
+                                .bg(rgb(BACKGROUND))
+                                .border_1()
+                                .border_color(rgb(if search_focused { 0x5b82c4 } else { BORDER }))
+                                .text_size(crate::tpx(11.))
+                                .child(
+                                    self.borderless_input(
+                                        Field::FontSearch,
+                                        "Filter fonts…",
+                                        &self.font_search,
+                                        false,
+                                        cx,
+                                    )
+                                    .flex_1()
+                                    .h_full(),
+                                )
+                                .when(!self.font_search.is_empty(), |r| {
+                                    r.child(
+                                        simple("tuner-font-clear", "×", cx, |app| {
+                                            app.font_search.clear();
+                                            app.font_list_scroll
+                                                .set_offset(gpui::point(px(0.), px(0.)));
+                                        })
+                                        .px_1()
+                                        .text_color(rgb(MUTED)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            column()
+                                .id(("tuner-font-list", role_idx))
+                                .track_scroll(&self.font_list_scroll)
+                                .h(px(180.))
+                                .flex_shrink_0()
+                                .overflow_y_scroll()
+                                .gap(px(1.))
+                                .child(
+                                    simple(
+                                        ("tuner-font-default", role_idx),
+                                        role.default_label(),
+                                        cx,
+                                        move |app| {
+                                            role.set(
+                                                &mut app.session.preferences.ui_metrics,
+                                                String::new(),
+                                            );
+                                            app.font_picker_open = None;
+                                            app.save();
+                                        },
+                                    )
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .text_size(crate::tpx(11.5))
+                                    .bg(rgb(if !is_custom { SELECTED } else { 0x161920 }))
+                                    .text_color(rgb(if !is_custom { TEAL } else { MUTED })),
+                                )
+                                .children(matching.into_iter().enumerate().map(|(fi, font_name)| {
+                                    let selected = current == font_name;
+                                    let pick = font_name.clone();
+                                    let preview_family = font_name.clone();
+                                    simple(
+                                        ("tuner-font-opt", role_idx * 1000 + fi),
+                                        font_name,
+                                        cx,
+                                        move |app| {
+                                            role.set(
+                                                &mut app.session.preferences.ui_metrics,
+                                                pick.clone(),
+                                            );
+                                            app.font_picker_open = None;
+                                            app.save();
+                                        },
+                                    )
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .font_family(preview_family)
+                                    .text_size(crate::tpx(11.5))
+                                    .bg(rgb(if selected { SELECTED } else { 0x161920 }))
+                                    .text_color(rgb(if selected { TEAL } else { TEXT }))
+                                })),
+                        ),
+                );
+            }
+            fonts_sec = fonts_sec.child(role_col);
+        }
+        list = list.child(fonts_sec);
         let mut slider_idx = 0usize;
         for (group_title, keys) in groups {
             let mut sec = column().gap_2().child(

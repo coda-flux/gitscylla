@@ -62,7 +62,7 @@ impl App {
                             .child(label(desc, TEXT).flex_1())
                             .child(
                                 label(k, TEAL)
-                                    .font_family(crate::platform::MONO_FONT)
+                                    .font_family(crate::code_font())
                                     .text_size(crate::tpx(12.))
                                     .px_2()
                                     .bg(rgb(BACKGROUND))
@@ -309,7 +309,7 @@ impl App {
                         )
                         .flex_1(),
                     )
-                    .child(label("⌘P", MUTED).font_family(crate::platform::MONO_FONT).text_size(crate::tpx(11.)))
+                    .child(label("⌘P", MUTED).font_family(crate::code_font()).text_size(crate::tpx(11.)))
                     .child(simple("close-palette", "×", cx, |app| {
                         app.palette_open = false;
                         app.palette_query.clear();
@@ -411,13 +411,13 @@ impl App {
                             .border_color(rgb(0x2d323c))
                             .child(
                                 label(sha.chars().take(7).collect::<String>(), TEAL)
-                                    .font_family(crate::platform::MONO_FONT)
+                                    .font_family(crate::code_font())
                                     .text_size(crate::tpx(12.))
                                     .w(px(64.)),
                             )
                             .child(
                                 label(selector.clone(), MUTED)
-                                    .font_family(crate::platform::MONO_FONT)
+                                    .font_family(crate::code_font())
                                     .text_size(crate::tpx(11.))
                                     .w(px(80.)),
                             )
@@ -529,7 +529,7 @@ impl App {
                                     ))
                                     .child(
                                         label(step.sha.chars().take(7).collect::<String>(), TEAL)
-                                            .font_family(crate::platform::MONO_FONT)
+                                            .font_family(crate::code_font())
                                             .text_size(crate::tpx(12.))
                                             .w(px(64.)),
                                     )
@@ -927,7 +927,7 @@ impl App {
                     .max_h(px(380.))
                     .overflow_y_scroll()
                     .gap_1()
-                    .font_family(crate::platform::MONO_FONT)
+                    .font_family(crate::code_font())
                     .text_size(crate::tpx(12.))
                     .children(entries.iter().enumerate().map(|(idx, (k, v))| {
                         let key_unset = k.clone();
@@ -1023,7 +1023,7 @@ impl App {
                     .max_h(px(370.))
                     .overflow_y_scroll()
                     .gap_1()
-                    .font_family(crate::platform::MONO_FONT)
+                    .font_family(crate::code_font())
                     .text_size(crate::tpx(12.))
                     .children(self.grep_results.iter().enumerate().map(|(idx, (path, line_no, snippet))| {
                         let target = path.clone();
@@ -1223,7 +1223,7 @@ impl App {
                             format!("{} → {}", mr.source_branch, mr.target_branch),
                             TEXT,
                         )
-                        .font_family(crate::platform::MONO_FONT)
+                        .font_family(crate::code_font())
                         .text_size(crate::tpx(11.5)),
                     )
                     .child(
@@ -1544,13 +1544,13 @@ impl App {
                     .items_center()
                     .child(
                         label(format!("Ref: {}", pipeline.ref_name), TEAL)
-                            .font_family(crate::platform::MONO_FONT)
+                            .font_family(crate::code_font())
                             .text_size(crate::tpx(11.5)),
                     )
                     .when(!short_sha.is_empty(), |r| {
                         r.child(
                             label(format!("Commit: {short_sha}"), MUTED)
-                                .font_family(crate::platform::MONO_FONT)
+                                .font_family(crate::code_font())
                                 .text_size(crate::tpx(11.5)),
                         )
                     })
@@ -1697,7 +1697,7 @@ impl App {
                                     .min_h_0()
                                     .overflow_y_scroll()
                                     .p_2p5()
-                                    .font_family(crate::platform::MONO_FONT)
+                                    .font_family(crate::code_font())
                                     .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_log_font))
                                     .child(if viewer.selected_job.is_none() {
                                         label(
@@ -2241,7 +2241,7 @@ impl App {
                                         column().gap_0p5().pt_1().children(c.files.iter().map(
                                             |f| {
                                                 label(format!("• {f}"), 0x9cd6ff)
-                                                    .font_family(crate::platform::MONO_FONT)
+                                                    .font_family(crate::code_font())
                                                     .text_size(crate::tpx(11.))
                                             },
                                         )),
@@ -2465,7 +2465,7 @@ fn render_inline_discussion_card(disc: &gitlab::GitLabDiscussion) -> Div {
                     .when_some(location.clone(), |r, loc| {
                         r.child(
                             label(loc, TEAL)
-                                .font_family(crate::platform::MONO_FONT)
+                                .font_family(crate::code_font())
                                 .text_size(crate::tpx(10.5))
                                 .flex_1()
                                 .truncate(),
@@ -2560,7 +2560,7 @@ fn render_mr_side_by_side_file_card(
                         .py_0p5()
                         .bg(rgb(0x1f2b3a))
                         .text_color(rgb(TEAL))
-                        .font_family(crate::platform::MONO_FONT)
+                        .font_family(crate::code_font())
                         .text_size(crate::tpx(10.5))
                         .child(header.clone())
                         .into_any_element(),
@@ -2596,7 +2596,7 @@ fn render_mr_side_by_side_file_card(
                     row()
                         .w_full()
                         .min_w_0()
-                        .font_family(crate::platform::MONO_FONT)
+                        .font_family(crate::code_font())
                         .text_size(crate::tpx(11.))
                         .child(
                             row()
@@ -2693,7 +2693,7 @@ fn render_mr_side_by_side_file_card(
                 .child(label(badge.0, badge.1).text_size(crate::tpx(10.5)))
                 .child(
                     label(path_label, TEXT)
-                        .font_family(crate::platform::MONO_FONT)
+                        .font_family(crate::code_font())
                         .text_size(crate::tpx(11.5))
                         .flex_1()
                         .truncate(),

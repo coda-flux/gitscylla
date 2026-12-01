@@ -457,6 +457,14 @@ pub(crate) struct UiMetrics {
     pub(crate) review_font: f32,
     #[serde(default = "default_terminal_font")]
     pub(crate) terminal_font: f32,
+    #[serde(default)]
+    pub(crate) ui_font_family: String,
+    #[serde(default)]
+    pub(crate) graph_font_family: String,
+    #[serde(default)]
+    pub(crate) code_font_family: String,
+    #[serde(default)]
+    pub(crate) terminal_font_family: String,
 }
 
 impl Default for UiMetrics {
@@ -492,6 +500,58 @@ impl Default for UiMetrics {
             merge_output_h: default_merge_output_h(),
             review_font: default_review_font(),
             terminal_font: default_terminal_font(),
+            ui_font_family: String::new(),
+            graph_font_family: String::new(),
+            code_font_family: String::new(),
+            terminal_font_family: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiFontRole {
+    Ui,
+    Graph,
+    Code,
+    Terminal,
+}
+
+impl UiFontRole {
+    pub(crate) const ALL: [Self; 4] = [Self::Ui, Self::Graph, Self::Code, Self::Terminal];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Ui => "UI / Interface",
+            Self::Graph => "Commit Graph",
+            Self::Code => "Code & Diffs",
+            Self::Terminal => "Terminal & Console",
+        }
+    }
+
+    pub(crate) fn default_label(self) -> &'static str {
+        match self {
+            Self::Ui => "System Default",
+            Self::Graph => "Inherit UI Font",
+            Self::Code => "System Monospace",
+            Self::Terminal => "Inherit Code Font",
+        }
+    }
+
+    pub(crate) fn get(self, m: &UiMetrics) -> &str {
+        match self {
+            Self::Ui => &m.ui_font_family,
+            Self::Graph => &m.graph_font_family,
+            Self::Code => &m.code_font_family,
+            Self::Terminal => &m.terminal_font_family,
+        }
+    }
+
+    pub(crate) fn set(self, m: &mut UiMetrics, family: String) {
+        match self {
+            Self::Ui => m.ui_font_family = family,
+            Self::Graph => m.graph_font_family = family,
+            Self::Code => m.code_font_family = family,
+            Self::Terminal => m.terminal_font_family = family,
         }
     }
 }
@@ -1591,6 +1651,10 @@ struct App {
     description_scroll: ScrollHandle,
     reveal_cursor: std::rc::Rc<std::cell::Cell<bool>>,
     ui_tuner_open: bool,
+    available_fonts: Vec<String>,
+    font_picker_open: Option<UiFontRole>,
+    font_search: String,
+    font_list_scroll: ScrollHandle,
     ui_tuner_pos: (f32, f32),
     ui_tuner_size: (f32, f32),
     dragging_tuner_move: Option<(f32, f32, f32, f32)>,
@@ -1898,6 +1962,10 @@ impl App {
             description_scroll: ScrollHandle::new(),
             reveal_cursor: std::rc::Rc::new(std::cell::Cell::new(false)),
             ui_tuner_open: false,
+            available_fonts: Vec::new(),
+            font_picker_open: None,
+            font_search: String::new(),
+            font_list_scroll: ScrollHandle::new(),
             ui_tuner_pos: (460.0, 96.0),
             ui_tuner_size: (360.0, 480.0),
             dragging_tuner_move: None,
@@ -9412,6 +9480,70 @@ pub(crate) fn tpx(size: f32) -> gpui::Pixels {
     px((size * current_render_zoom()).max(7.0))
 }
 
+thread_local! {
+    static RENDER_UI_FONT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static RENDER_GRAPH_FONT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static RENDER_CODE_FONT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static RENDER_TERMINAL_FONT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+pub(crate) fn set_render_fonts(m: &UiMetrics) {
+    RENDER_UI_FONT.with(|f| f.borrow_mut().clone_from(&m.ui_font_family));
+    RENDER_GRAPH_FONT.with(|f| f.borrow_mut().clone_from(&m.graph_font_family));
+    RENDER_CODE_FONT.with(|f| f.borrow_mut().clone_from(&m.code_font_family));
+    RENDER_TERMINAL_FONT.with(|f| f.borrow_mut().clone_from(&m.terminal_font_family));
+}
+
+pub(crate) fn ui_font() -> Option<String> {
+    RENDER_UI_FONT.with(|f| {
+        let s = f.borrow();
+        (!s.trim().is_empty()).then(|| s.clone())
+    })
+}
+
+pub(crate) fn graph_font() -> Option<String> {
+    RENDER_GRAPH_FONT.with(|f| {
+        let s = f.borrow();
+        if !s.trim().is_empty() {
+            Some(s.clone())
+        } else {
+            ui_font()
+        }
+    })
+}
+
+pub(crate) fn code_font() -> String {
+    RENDER_CODE_FONT.with(|f| {
+        let s = f.borrow();
+        if !s.trim().is_empty() {
+            s.clone()
+        } else {
+            crate::platform::MONO_FONT.to_string()
+        }
+    })
+}
+
+pub(crate) fn terminal_font() -> String {
+    RENDER_TERMINAL_FONT.with(|f| {
+        let s = f.borrow();
+        if !s.trim().is_empty() {
+            s.clone()
+        } else {
+            code_font()
+        }
+    })
+}
+
+pub(crate) fn collect_user_fonts(mut raw: Vec<String>) -> Vec<String> {
+    raw.retain(|name| {
+        let t = name.trim();
+        !t.is_empty() && !t.starts_with('.')
+    });
+    raw.sort_by_key(|name| name.to_lowercase());
+    raw.dedup();
+    raw
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct FileEditState {
     pub(crate) repo_root: String,
@@ -9538,6 +9670,7 @@ pub(crate) enum Field {
     RepoSearch,
     LaunchpadSearch,
     ConsoleSearch,
+    FontSearch,
     Terminal,
     DefaultBranch,
     InitialCommits,
@@ -9687,6 +9820,12 @@ fn open_workspace_window(
                     app.launchpad_section = "All";
                     app.launchpad_last_updated = Some("09:48".into());
                     app.tab = "Launchpad".into();
+                }
+                // Screenshot-only preview of the UI popup with font selector expanded.
+                if screenshot && std::env::args().any(|arg| arg == "--screenshot-ui-tuner") {
+                    app.available_fonts = collect_user_fonts(cx.text_system().all_font_names());
+                    app.ui_tuner_open = true;
+                    app.font_picker_open = Some(UiFontRole::Code);
                 }
                 // Screenshot-only preview of the Git Console with sample commands.
                 if screenshot && std::env::args().any(|arg| arg == "--screenshot-git-console") {
@@ -10334,5 +10473,36 @@ mod app_tests {
         assert_eq!(refresh_plan("Repository Management", true), (true, true));
         assert_eq!(refresh_plan("Graph", true), (false, true));
         assert_eq!(refresh_plan("Graph", false), (false, false));
+    }
+
+    #[test]
+    fn ui_font_roles_filter_hidden_fonts_and_inherit_defaults() {
+        let fonts = collect_user_fonts(vec![
+            ".SF NS".into(),
+            "Menlo".into(),
+            "Inter".into(),
+            "Menlo".into(),
+            "  ".into(),
+        ]);
+        assert_eq!(fonts, vec!["Inter", "Menlo"]);
+
+        let mut m = UiMetrics::default();
+        set_render_fonts(&m);
+        assert_eq!(ui_font(), None);
+        assert_eq!(graph_font(), None);
+        assert_eq!(code_font(), crate::platform::MONO_FONT);
+        assert_eq!(terminal_font(), crate::platform::MONO_FONT);
+
+        UiFontRole::Ui.set(&mut m, "Inter".into());
+        UiFontRole::Code.set(&mut m, "JetBrains Mono".into());
+        set_render_fonts(&m);
+        assert_eq!(ui_font().as_deref(), Some("Inter"));
+        assert_eq!(graph_font().as_deref(), Some("Inter"));
+        assert_eq!(code_font(), "JetBrains Mono");
+        assert_eq!(terminal_font(), "JetBrains Mono");
+
+        UiFontRole::Terminal.set(&mut m, "Menlo".into());
+        set_render_fonts(&m);
+        assert_eq!(terminal_font(), "Menlo");
     }
 }

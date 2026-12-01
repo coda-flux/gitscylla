@@ -586,7 +586,7 @@ impl App {
                                     r.child(
                                         row()
                                             .gap_1p5()
-                                            .font_family(crate::platform::MONO_FONT)
+                                            .font_family(crate::code_font())
                                             .text_size(crate::tpx(11.))
                                             .when(total_ins > 0, |s| {
                                                 s.child(label(format!("+{total_ins}"), GREEN))
@@ -781,7 +781,7 @@ impl App {
                                                             row()
                                                                 .flex_none()
                                                                 .gap_1()
-                                                                .font_family(crate::platform::MONO_FONT)
+                                                                .font_family(crate::code_font())
                                                                 .text_size(crate::tpx(10.5))
                                                                 .when(ins > 0, |s| {
                                                                     s.child(label(format!("+{ins}"), GREEN))
@@ -2119,7 +2119,7 @@ impl App {
                                     .child(
                                         label(remaining.to_string(), count_color)
                                             .text_size(crate::tpx(11.5))
-                                            .font_family(crate::platform::MONO_FONT),
+                                            .font_family(crate::code_font()),
                                     )
                                     .child(outlined(
                                         button(
@@ -2310,7 +2310,7 @@ impl App {
                                                 .bg(rgb(0x1f1910))
                                                 .border_1()
                                                 .border_color(rgb(0x523e18))
-                                                .font_family(crate::platform::MONO_FONT)
+                                                .font_family(crate::code_font())
                                                 .text_size(crate::tpx(10.5))
                                                 .text_color(rgb(0xf5d487))
                                                 .overflow_hidden()

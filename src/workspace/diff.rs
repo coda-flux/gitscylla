@@ -485,7 +485,7 @@ impl App {
             .min_h_0()
             .overflow_scroll()
             .track_scroll(&self.diff_scroll)
-            .font_family(crate::platform::MONO_FONT)
+            .font_family(crate::code_font())
             .text_size(crate::tpx(code_font));
         let inspection = self
             .file_inspection
@@ -660,7 +660,7 @@ impl App {
                     .flex_1()
                     .h_full()
                     .min_h_0()
-                    .font_family(crate::platform::MONO_FONT)
+                    .font_family(crate::code_font())
                     .text_size(crate::tpx(code_font));
                     if self.session.preferences.show_minimap && total_lines > 0 {
                         let tab_sz = self.session.preferences.tab_size;
@@ -906,7 +906,7 @@ impl App {
                 .flex_1()
                 .h_full()
                 .min_h_0()
-                .font_family(crate::platform::MONO_FONT)
+                .font_family(crate::code_font())
                 .text_size(crate::tpx(code_font));
                 if self.session.preferences.show_minimap && total_lines > 0 {
                     let tab_sz = self.session.preferences.tab_size;
@@ -1066,7 +1066,7 @@ impl App {
                         .child(label(bin.path.clone(), MUTED).text_size(crate::tpx(12.)))
                         .child(
                             label(size_summary, TEAL)
-                                .font_family(crate::platform::MONO_FONT)
+                                .font_family(crate::code_font())
                                 .text_size(crate::tpx(12.)),
                         )
                         .when_some(
@@ -1074,7 +1074,7 @@ impl App {
                             |card, (w, h)| {
                                 card.child(
                                     label(format!("{w} × {h} px"), MUTED)
-                                        .font_family(crate::platform::MONO_FONT)
+                                        .font_family(crate::code_font())
                                         .text_size(crate::tpx(11.)),
                                 )
                             },
@@ -1255,7 +1255,7 @@ impl App {
                         )
                         .child(
                             label(dir_display, TEAL)
-                                .font_family(crate::platform::MONO_FONT)
+                                .font_family(crate::code_font())
                                 .text_size(crate::tpx(12.5)),
                         )
                         .child(
@@ -1347,7 +1347,7 @@ impl App {
                     let diff_font = app.session.preferences.ui_metrics.diff_font;
                     app.comparison_row(&list_data, index, cx)
                         .w_full()
-                        .font_family(crate::platform::MONO_FONT)
+                        .font_family(crate::code_font())
                         .text_size(px(diff_font * z))
                         .into_any_element()
                 })
@@ -1692,7 +1692,7 @@ impl App {
                                         .child(
                                             label(entry.short_sha.clone(), MUTED)
                                                 .flex_none()
-                                                .font_family(crate::platform::MONO_FONT)
+                                                .font_family(crate::code_font())
                                                 .text_size(crate::tpx(11.)),
                                         ),
                                 )
@@ -2172,7 +2172,7 @@ impl App {
                                     .w_full()
                                     .min_h_full()
                                     .items_start()
-                                    .font_family(crate::platform::MONO_FONT)
+                                    .font_family(crate::code_font())
                                     .text_size(crate::tpx(editor_font))
                                     .child(
                                         div()
@@ -2441,7 +2441,10 @@ impl App {
                                                                 }
                                                                 let stop = entity.update(cx, |app, cx| {
                                                                     // Capture runs before the modal/popup receives the wheel event.
-                                                                    if app.modal_focus.is_focused(window) || app.has_focused_popup() {
+                                                                    if app.modal_focus.is_focused(window)
+                                                                        || app.has_focused_popup()
+                                                                        || app.ui_tuner_contains(ev.position)
+                                                                    {
                                                                         return false;
                                                                     }
                                                                     let is_diff_list = !app.file_view

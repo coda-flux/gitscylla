@@ -56,6 +56,7 @@ impl App {
             Field::RepoSearch => Some(self.repo_search.as_str()),
             Field::LaunchpadSearch => Some(self.launchpad_search.as_str()),
             Field::ConsoleSearch => Some(self.console_search.as_str()),
+            Field::FontSearch => Some(self.font_search.as_str()),
             Field::Terminal => None,
             Field::DefaultBranch => Some(self.session.preferences.default_branch_name.as_str()),
             Field::InitialCommits => Some(self.prefs_initial_commits_text.as_str()),
@@ -877,6 +878,7 @@ impl App {
                 Field::RepoSearch => self.repo_search.clear(),
                 Field::LaunchpadSearch => self.launchpad_search.clear(),
                 Field::ConsoleSearch => self.console_search.clear(),
+                Field::FontSearch => self.font_search.clear(),
                 _ => {}
             }
             return true;
@@ -1561,6 +1563,7 @@ impl App {
                 Field::RepoSearch => Some(&mut self.repo_search),
                 Field::LaunchpadSearch => Some(&mut self.launchpad_search),
                 Field::ConsoleSearch => Some(&mut self.console_search),
+                Field::FontSearch => Some(&mut self.font_search),
                 Field::Terminal => None,
                 Field::DefaultBranch => Some(&mut self.session.preferences.default_branch_name),
                 Field::InitialCommits => Some(&mut self.prefs_initial_commits_text),

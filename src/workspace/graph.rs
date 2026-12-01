@@ -274,7 +274,7 @@ impl App {
                                         .bg(rgb(0x202630))
                                         .border_1()
                                         .border_color(rgb(0x323a48))
-                                        .font_family(crate::platform::MONO_FONT)
+                                        .font_family(crate::code_font())
                                         .text_size(crate::tpx(11.)),
                                 )
                                 .when(app.repo.change_count() > 0, |r| {
@@ -1292,7 +1292,7 @@ impl App {
                                             .w(px(sha_w + 3.))
                                             .flex_shrink_0()
                                             .pl_2()
-                                            .font_family(crate::platform::MONO_FONT)
+                                            .font_family(crate::code_font())
                                             .text_size(px(meta_font * app.zoom_scale())),
                                     );
                                 }
@@ -1328,6 +1328,7 @@ impl App {
             .flex_1()
             .min_w_0()
             .h_full()
+            .when_some(crate::graph_font(), |el, f| el.font_family(f))
             .when(self.commit_search_open, |col| {
                 col.child(
                     row()

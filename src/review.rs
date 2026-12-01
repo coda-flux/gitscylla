@@ -1107,7 +1107,7 @@ fn render_markdown_block_with_selection(
                     column()
                         .w_full()
                         .py_2()
-                        .font_family(crate::platform::MONO_FONT)
+                        .font_family(crate::code_font())
                         .text_size(crate::tpx(12.))
                         .children(lines.into_iter().enumerate().map(|(li, line)| {
                             let (fg, bg) = if line.starts_with("@@") {
@@ -1144,7 +1144,7 @@ fn render_markdown_block_with_selection(
                 } else {
                     div()
                         .p_3()
-                        .font_family(crate::platform::MONO_FONT)
+                        .font_family(crate::code_font())
                         .text_size(crate::tpx(12.))
                         .text_color(rgb(0xdbe3ee))
                         .child(selectable_plain_text(code.clone(), "\n\n", sel_ctx))
