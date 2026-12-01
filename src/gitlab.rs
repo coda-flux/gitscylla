@@ -144,10 +144,101 @@ impl GitLabAuthor {
     }
 }
 
-/// Merge Request summary returned by `GET /api/v4/projects/:id/merge_requests`.
+/// Cross-project reference metadata returned on global GitLab MR/issue endpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct GitLabReferences {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub short: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub relative: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub full: String,
+}
+
+/// Minimal head pipeline summary embedded on GitLab MR responses.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct GitLabHeadPipeline {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: String,
+}
+
+/// Launchpad bucket for a Merge Request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LaunchpadMrBucket {
+    NeedsMyReview,
+    FailingCi,
+    ResolveConflicts,
+    ReadyToMerge,
+    WaitingForReview,
+    Draft,
+    Other,
+}
+
+impl LaunchpadMrBucket {
+    pub const ORDER: [Self; 7] = [
+        Self::NeedsMyReview,
+        Self::FailingCi,
+        Self::ResolveConflicts,
+        Self::ReadyToMerge,
+        Self::WaitingForReview,
+        Self::Draft,
+        Self::Other,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::NeedsMyReview => "Needs My Review",
+            Self::FailingCi => "Failing CI",
+            Self::ResolveConflicts => "Resolve Conflicts",
+            Self::ReadyToMerge => "Ready to Merge",
+            Self::WaitingForReview => "Waiting for Review",
+            Self::Draft => "Draft",
+            Self::Other => "Other",
+        }
+    }
+
+    pub fn accent(self) -> u32 {
+        match self {
+            Self::ReadyToMerge => 0x56c271,
+            Self::FailingCi | Self::ResolveConflicts => 0xf28b82,
+            Self::NeedsMyReview => 0xf0b866,
+            Self::WaitingForReview => 0x5fa8f5,
+            Self::Draft | Self::Other => 0x8f99ad,
+        }
+    }
+}
+
+fn project_path_from_ref_or_url(
+    references: Option<&GitLabReferences>,
+    web_url: &str,
+    marker: char,
+) -> String {
+    if let Some(full) = references.map(|r| r.full.trim()).filter(|s| !s.is_empty()) {
+        if let Some((path, _)) = full.rsplit_once(marker) {
+            if !path.is_empty() {
+                return path.to_string();
+            }
+        }
+    }
+    if let Some((_, rest)) = web_url.split_once("://") {
+        if let Some((_, after_host)) = rest.split_once('/') {
+            if let Some((proj, _)) = after_host.split_once("/-/") {
+                if !proj.is_empty() {
+                    return proj.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Merge Request summary returned by `GET /api/v4/projects/:id/merge_requests`
+/// or `GET /api/v4/merge_requests`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitLabMergeRequest {
     pub iid: u64,
+    #[serde(default)]
+    pub project_id: u64,
     pub title: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -168,6 +259,8 @@ pub struct GitLabMergeRequest {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub assignees: Vec<GitLabAuthor>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub reviewers: Vec<GitLabAuthor>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: Vec<String>,
     #[serde(default)]
     pub detailed_merge_status: Option<String>,
@@ -179,6 +272,10 @@ pub struct GitLabMergeRequest {
     pub updated_at: String,
     #[serde(default)]
     pub sha: Option<String>,
+    #[serde(default)]
+    pub references: Option<GitLabReferences>,
+    #[serde(default)]
+    pub head_pipeline: Option<GitLabHeadPipeline>,
 }
 
 impl GitLabMergeRequest {
@@ -190,6 +287,11 @@ impl GitLabMergeRequest {
             || self.detailed_merge_status.as_deref() == Some("draft_status")
     }
 
+    pub fn is_authored_by(&self, username: &str) -> bool {
+        let u = username.trim().trim_start_matches('@');
+        !u.is_empty() && self.author.username.eq_ignore_ascii_case(u)
+    }
+
     pub fn is_assigned_to(&self, username: &str) -> bool {
         let u = username.trim().trim_start_matches('@');
         if u.is_empty() {
@@ -198,6 +300,57 @@ impl GitLabMergeRequest {
         self.assignees
             .iter()
             .any(|a| a.username.eq_ignore_ascii_case(u))
+    }
+
+    pub fn is_reviewer(&self, username: &str) -> bool {
+        let u = username.trim().trim_start_matches('@');
+        if u.is_empty() {
+            return false;
+        }
+        self.reviewers
+            .iter()
+            .any(|r| r.username.eq_ignore_ascii_case(u))
+    }
+
+    pub fn project_path(&self) -> String {
+        project_path_from_ref_or_url(self.references.as_ref(), &self.web_url, '!')
+    }
+
+    pub fn launchpad_key(&self) -> String {
+        format!("mr:{}:{}", self.project_id, self.iid)
+    }
+
+    pub fn launchpad_bucket(&self, username: &str) -> LaunchpadMrBucket {
+        if self.is_draft() {
+            return LaunchpadMrBucket::Draft;
+        }
+        if self.is_reviewer(username) && !self.is_authored_by(username) {
+            return LaunchpadMrBucket::NeedsMyReview;
+        }
+        if self
+            .head_pipeline
+            .as_ref()
+            .is_some_and(|p| p.status.eq_ignore_ascii_case("failed"))
+            || self.detailed_merge_status.as_deref() == Some("ci_must_pass")
+        {
+            return LaunchpadMrBucket::FailingCi;
+        }
+        if self.detailed_merge_status.as_deref() == Some("conflict") {
+            return LaunchpadMrBucket::ResolveConflicts;
+        }
+        if self.detailed_merge_status.as_deref() == Some("mergeable")
+            || (self.detailed_merge_status.is_none()
+                && self.merge_status.as_deref() == Some("can_be_merged"))
+        {
+            return LaunchpadMrBucket::ReadyToMerge;
+        }
+        if matches!(
+            self.detailed_merge_status.as_deref(),
+            Some("not_approved" | "discussions_not_resolved" | "ci_still_running")
+        ) {
+            return LaunchpadMrBucket::WaitingForReview;
+        }
+        LaunchpadMrBucket::Other
     }
 
     pub fn status_label(&self) -> &'static str {
@@ -281,10 +434,13 @@ pub struct GitLabMilestone {
     pub state: String,
 }
 
-/// Issue summary returned by `GET /api/v4/projects/:id/issues`.
+/// Issue summary returned by `GET /api/v4/projects/:id/issues`
+/// or `GET /api/v4/issues`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitLabIssue {
     pub iid: u64,
+    #[serde(default)]
+    pub project_id: u64,
     pub title: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -304,11 +460,18 @@ pub struct GitLabIssue {
     pub user_notes_count: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub updated_at: String,
+    #[serde(default)]
+    pub references: Option<GitLabReferences>,
 }
 
 impl GitLabIssue {
     pub fn is_open(&self) -> bool {
         self.state.eq_ignore_ascii_case("opened")
+    }
+
+    pub fn is_authored_by(&self, username: &str) -> bool {
+        let u = username.trim().trim_start_matches('@');
+        !u.is_empty() && self.author.username.eq_ignore_ascii_case(u)
     }
 
     pub fn is_assigned_to(&self, username: &str) -> bool {
@@ -319,6 +482,14 @@ impl GitLabIssue {
         self.assignees
             .iter()
             .any(|a| a.username.eq_ignore_ascii_case(u))
+    }
+
+    pub fn project_path(&self) -> String {
+        project_path_from_ref_or_url(self.references.as_ref(), &self.web_url, '#')
+    }
+
+    pub fn launchpad_key(&self) -> String {
+        format!("issue:{}:{}", self.project_id, self.iid)
     }
 }
 
@@ -1294,6 +1465,249 @@ pub fn fetch_issue_detail(
     Ok(GitLabIssueDetail { issue, notes })
 }
 
+/// Aggregated open GitLab Merge Requests and Issues for Launchpad.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitLabLaunchpadData {
+    pub username: String,
+    pub merge_requests: Vec<GitLabMergeRequest>,
+    pub issues: Vec<GitLabIssue>,
+}
+
+fn merge_unique_mrs(batches: Vec<Vec<GitLabMergeRequest>>) -> Vec<GitLabMergeRequest> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for batch in batches {
+        for mr in batch {
+            let key = (mr.project_id, mr.iid, mr.web_url.clone());
+            if seen.insert(key) {
+                out.push(mr);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    out
+}
+
+fn merge_unique_issues(batches: Vec<Vec<GitLabIssue>>) -> Vec<GitLabIssue> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for batch in batches {
+        for issue in batch {
+            let key = (issue.project_id, issue.iid, issue.web_url.clone());
+            if seen.insert(key) {
+                out.push(issue);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    out
+}
+
+/// Fetch all open Merge Requests and Issues involving the authenticated GitLab user
+/// across accessible projects (strictly read-only HTTP `GET` requests).
+pub fn fetch_launchpad(
+    server_url: &str,
+    token: &str,
+    cached_username: Option<&str>,
+) -> Result<GitLabLaunchpadData, String> {
+    let base = normalize_server_url(server_url)?;
+    let username = match cached_username.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(u) => u.to_string(),
+        None => fetch_current_user(&base, token)?.username,
+    };
+
+    let mut mr_batches = Vec::new();
+    let mut first_error: Option<String> = None;
+    for scope in ["created_by_me", "assigned_to_me"] {
+        let url = format!(
+            "{base}/api/v4/merge_requests?state=opened&scope={scope}&per_page=50&order_by=updated_at&sort=desc"
+        );
+        match gitlab_get_json(&url, token).and_then(|b| parse_merge_requests_json(&b)) {
+            Ok(list) => mr_batches.push(list),
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+    }
+    if !username.is_empty() {
+        let encoded_user = percent_encode_project_path(&username);
+        let url = format!(
+            "{base}/api/v4/merge_requests?state=opened&scope=all&reviewer_username={encoded_user}&per_page=50&order_by=updated_at&sort=desc"
+        );
+        if let Ok(list) = gitlab_get_json(&url, token).and_then(|b| parse_merge_requests_json(&b)) {
+            mr_batches.push(list);
+        }
+    }
+
+    let mut issue_batches = Vec::new();
+    for scope in ["assigned_to_me", "created_by_me"] {
+        let url = format!(
+            "{base}/api/v4/issues?state=opened&scope={scope}&per_page=50&order_by=updated_at&sort=desc"
+        );
+        match gitlab_get_json(&url, token).and_then(|b| parse_issues_json(&b)) {
+            Ok(list) => issue_batches.push(list),
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+    }
+
+    if mr_batches.is_empty() && issue_batches.is_empty() {
+        return Err(first_error.unwrap_or_else(|| "Could not load GitLab Launchpad data".into()));
+    }
+
+    Ok(GitLabLaunchpadData {
+        username,
+        merge_requests: merge_unique_mrs(mr_batches),
+        issues: merge_unique_issues(issue_batches),
+    })
+}
+
+/// Sample Launchpad items for the `--screenshot-launchpad` preview (never contacts a server).
+pub fn sample_launchpad_data() -> GitLabLaunchpadData {
+    let me = GitLabAuthor {
+        username: "alex".into(),
+        name: "Alex Rivera".into(),
+    };
+    let teammate = GitLabAuthor {
+        username: "sam".into(),
+        name: "Sam Patel".into(),
+    };
+    GitLabLaunchpadData {
+        username: "alex".into(),
+        merge_requests: vec![
+            GitLabMergeRequest {
+                iid: 142,
+                project_id: 101,
+                title: "Streamline diff hunk staging for large files".into(),
+                description: Some("Avoids re-parsing unchanged hunks.".into()),
+                state: "opened".into(),
+                draft: false,
+                work_in_progress: false,
+                web_url: "https://gitlab.example.com/core/desktop-client/-/merge_requests/142".into(),
+                source_branch: "perf/diff-hunks".into(),
+                target_branch: "main".into(),
+                author: teammate.clone(),
+                assignees: vec![teammate.clone()],
+                reviewers: vec![me.clone()],
+                labels: vec!["performance".into(), "review".into()],
+                detailed_merge_status: Some("not_approved".into()),
+                merge_status: Some("can_be_merged".into()),
+                user_notes_count: 4,
+                updated_at: "2026-12-01T09:15:00Z".into(),
+                sha: None,
+                references: Some(GitLabReferences {
+                    short: "!142".into(),
+                    relative: "!142".into(),
+                    full: "core/desktop-client!142".into(),
+                }),
+                head_pipeline: Some(GitLabHeadPipeline { status: "success".into() }),
+            },
+            GitLabMergeRequest {
+                iid: 89,
+                project_id: 102,
+                title: "Add keyboard navigation for Git Console filters".into(),
+                description: None,
+                state: "opened".into(),
+                draft: false,
+                work_in_progress: false,
+                web_url: "https://gitlab.example.com/core/ui-kit/-/merge_requests/89".into(),
+                source_branch: "feat/console-keys".into(),
+                target_branch: "main".into(),
+                author: me.clone(),
+                assignees: vec![me.clone()],
+                reviewers: vec![teammate.clone()],
+                labels: vec!["ux".into()],
+                detailed_merge_status: Some("mergeable".into()),
+                merge_status: Some("can_be_merged".into()),
+                user_notes_count: 2,
+                updated_at: "2026-12-01T08:40:00Z".into(),
+                sha: None,
+                references: Some(GitLabReferences {
+                    short: "!89".into(),
+                    relative: "!89".into(),
+                    full: "core/ui-kit!89".into(),
+                }),
+                head_pipeline: Some(GitLabHeadPipeline { status: "success".into() }),
+            },
+            GitLabMergeRequest {
+                iid: 138,
+                project_id: 101,
+                title: "Draft: Migrate workspace layout persistence".into(),
+                description: None,
+                state: "opened".into(),
+                draft: true,
+                work_in_progress: false,
+                web_url: "https://gitlab.example.com/core/desktop-client/-/merge_requests/138".into(),
+                source_branch: "wip/layout-v2".into(),
+                target_branch: "main".into(),
+                author: me.clone(),
+                assignees: vec![me.clone()],
+                reviewers: vec![],
+                labels: vec!["refactor".into()],
+                detailed_merge_status: Some("draft_status".into()),
+                merge_status: Some("can_be_merged".into()),
+                user_notes_count: 1,
+                updated_at: "2026-11-30T17:20:00Z".into(),
+                sha: None,
+                references: Some(GitLabReferences {
+                    short: "!138".into(),
+                    relative: "!138".into(),
+                    full: "core/desktop-client!138".into(),
+                }),
+                head_pipeline: None,
+            },
+        ],
+        issues: vec![
+            GitLabIssue {
+                iid: 311,
+                project_id: 101,
+                title: "Remember collapsed sidebar sections per repository".into(),
+                description: None,
+                state: "opened".into(),
+                web_url: "https://gitlab.example.com/core/desktop-client/-/issues/311".into(),
+                author: teammate.clone(),
+                assignees: vec![me.clone()],
+                labels: vec!["enhancement".into(), "sidebar".into()],
+                milestone: Some(GitLabMilestone {
+                    title: "v1.4".into(),
+                    state: "active".into(),
+                }),
+                user_notes_count: 3,
+                updated_at: "2026-12-01T09:05:00Z".into(),
+                references: Some(GitLabReferences {
+                    short: "#311".into(),
+                    relative: "#311".into(),
+                    full: "core/desktop-client#311".into(),
+                }),
+            },
+            GitLabIssue {
+                iid: 74,
+                project_id: 102,
+                title: "High-DPI icon crispness on external monitors".into(),
+                description: None,
+                state: "opened".into(),
+                web_url: "https://gitlab.example.com/core/ui-kit/-/issues/74".into(),
+                author: me,
+                assignees: vec![],
+                labels: vec!["bug".into()],
+                milestone: None,
+                user_notes_count: 1,
+                updated_at: "2026-11-29T14:10:00Z".into(),
+                references: Some(GitLabReferences {
+                    short: "#74".into(),
+                    relative: "#74".into(),
+                    full: "core/ui-kit#74".into(),
+                }),
+            },
+        ],
+    }
+}
+
 /// Parse `/api/v4/projects` JSON list response.
 pub fn parse_projects_list_json(body: &str) -> Result<Vec<GitLabProject>, String> {
     serde_json::from_str::<Vec<GitLabProject>>(body)
@@ -1789,6 +2203,7 @@ mod tests {
     fn formats_mr_review_input_with_metadata_and_unified_diff() {
         let mr = GitLabMergeRequest {
             iid: 23,
+            project_id: 7,
             title: "Fix race condition".into(),
             description: Some("Prevents duplicate requests.".into()),
             state: "opened".into(),
@@ -1802,12 +2217,15 @@ mod tests {
                 name: "Codaflux Dev".into(),
             },
             assignees: vec![],
+            reviewers: vec![],
             labels: vec!["bug".into()],
             detailed_merge_status: Some("mergeable".into()),
             merge_status: None,
             user_notes_count: 0,
             updated_at: String::new(),
             sha: None,
+            references: None,
+            head_pipeline: None,
         };
         let changes = vec![GitLabMrChange {
             old_path: "src/app.rs".into(),
@@ -1996,5 +2414,28 @@ mod tests {
             strip_ansi_codes("\x1b(B\x1b=\x1b[32mPASS\x1b[0m\x1b]0;title\x07"),
             "PASS"
         );
+    }
+
+    #[test]
+    fn launchpad_buckets_dedup_and_project_paths() {
+        let sample = sample_launchpad_data();
+        assert_eq!(sample.merge_requests[0].project_path(), "core/desktop-client");
+        assert_eq!(sample.merge_requests[0].launchpad_bucket("alex"), LaunchpadMrBucket::NeedsMyReview);
+        assert_eq!(sample.merge_requests[1].launchpad_bucket("alex"), LaunchpadMrBucket::ReadyToMerge);
+        assert_eq!(sample.merge_requests[2].launchpad_bucket("alex"), LaunchpadMrBucket::Draft);
+        assert_eq!(sample.issues[0].project_path(), "core/desktop-client");
+        assert!(sample.issues[0].is_assigned_to("alex"));
+        assert!(sample.issues[1].is_authored_by("alex"));
+
+        // Deduplication removes duplicates across scopes and preserves newest-first order.
+        let dup = sample.merge_requests[0].clone();
+        let merged = merge_unique_mrs(vec![
+            vec![sample.merge_requests[2].clone(), dup.clone()],
+            vec![dup, sample.merge_requests[1].clone()],
+        ]);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].iid, 142);
+        assert_eq!(merged[1].iid, 89);
+        assert_eq!(merged[2].iid, 138);
     }
 }

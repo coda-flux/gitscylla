@@ -1,4 +1,5 @@
 mod context_menus;
+mod launchpad;
 mod modals;
 mod preferences;
 

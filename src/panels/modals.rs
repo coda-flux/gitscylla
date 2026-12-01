@@ -74,7 +74,7 @@ impl App {
 
     pub(crate) fn palette_items(&self) -> Vec<PaletteEntry> {
         let q = self.palette_query.trim().to_lowercase();
-        let actions: [(&'static str, fn(&mut App)); 34] = [
+        let actions: [(&'static str, fn(&mut App)); 35] = [
             ("Fetch All", |app| {
                 let args = PullMode::FetchAll.args(app.session.preferences.auto_prune);
                 app.action("Fetch", &args);
@@ -168,6 +168,7 @@ impl App {
             ("Customize UI Sizes (Live Sliders)", |app| {
                 app.ui_tuner_open = !app.ui_tuner_open;
             }),
+            ("Open Launchpad", Self::show_launchpad),
             ("Open Repository Management", Self::show_repository_management),
             ("Initialize Repository from Existing Folder…", Self::pick_init),
             ("Keyboard Shortcuts", |app| {

@@ -93,6 +93,15 @@ impl PullMode {
     }
 }
 
+fn format_local_hm() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mins = (secs / 60) % (24 * 60);
+    format!("{:02}:{:02} UTC", mins / 60, mins % 60)
+}
+
 /// Returns `(refresh_repo_summaries, refresh_open_repo)` for a manual Refresh request.
 fn refresh_plan(active_tab: &str, has_real_repo: bool) -> (bool, bool) {
     let on_repo_mgmt = active_tab == "Repository Management";
@@ -689,6 +698,7 @@ pub(crate) struct TabContextMenu {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HoveredTab {
     RepositoryManagement,
+    Launchpad,
     Repo(String),
     NewTab,
     Toolbar(&'static str),
@@ -1029,6 +1039,7 @@ pub(crate) struct AiResultTab {
 
 #[derive(Debug)]
 pub(crate) struct GitLabMrViewerState {
+    pub(crate) project_id: u64,
     pub(crate) mr: gitlab::GitLabMergeRequest,
     pub(crate) loading: bool,
     pub(crate) detail: Option<gitlab::GitLabMrDetail>,
@@ -1063,6 +1074,7 @@ struct GitLabRefreshProgress {
 
 #[derive(Clone, Debug)]
 pub(crate) struct GitLabIssueViewerState {
+    pub(crate) project_id: u64,
     pub(crate) issue: gitlab::GitLabIssue,
     pub(crate) loading: bool,
     pub(crate) detail: Option<gitlab::GitLabIssueDetail>,
@@ -1217,6 +1229,10 @@ struct Session {
     window_bounds: Option<SavedWindowBounds>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     additional_windows: Vec<SavedWorkspaceWindow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    launchpad_pinned: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    launchpad_snoozed: Vec<String>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -1644,6 +1660,14 @@ struct App {
     gitlab_browse_error: Option<String>,
     gitlab_browse_loaded: bool,
     gitlab_browse_rx: Option<mpsc::Receiver<Result<Vec<gitlab::GitLabProject>, String>>>,
+    launchpad_section: &'static str,
+    launchpad_involvement: &'static str,
+    launchpad_search: String,
+    launchpad_data: Option<gitlab::GitLabLaunchpadData>,
+    launchpad_loading: bool,
+    launchpad_error: Option<String>,
+    launchpad_last_updated: Option<String>,
+    launchpad_rx: Option<mpsc::Receiver<Result<gitlab::GitLabLaunchpadData, String>>>,
     gitlab_last_pipeline_poll: std::time::Instant,
     gitlab_last_jobs_poll: std::time::Instant,
     gitlab_push_pipeline_checks: Vec<std::time::Instant>,
@@ -1925,6 +1949,14 @@ impl App {
             gitlab_browse_error: None,
             gitlab_browse_loaded: false,
             gitlab_browse_rx: None,
+            launchpad_section: "Merge Requests",
+            launchpad_involvement: "Mine",
+            launchpad_search: String::new(),
+            launchpad_data: None,
+            launchpad_loading: false,
+            launchpad_error: None,
+            launchpad_last_updated: None,
+            launchpad_rx: None,
             gitlab_last_pipeline_poll: std::time::Instant::now(),
             gitlab_last_jobs_poll: std::time::Instant::now(),
             gitlab_push_pipeline_checks: Vec::new(),
@@ -2564,6 +2596,82 @@ impl App {
             }
         }
         pty_dirty || console_dirty
+    }
+
+    fn show_launchpad(&mut self) {
+        self.editing = None;
+        self.hovered_tab = None;
+        self.settings = false;
+        self.tab = "Launchpad".into();
+        if self.session.preferences.gitlab.enabled
+            && self.launchpad_data.is_none()
+            && !self.launchpad_loading
+        {
+            self.fetch_launchpad(false);
+        }
+        if matches!(self.launchpad_section, "All" | "WIPs") {
+            self.refresh_repo_summaries();
+        }
+    }
+
+    pub(crate) fn fetch_launchpad(&mut self, force: bool) {
+        if self.launchpad_rx.is_some() {
+            return;
+        }
+        if !force && self.launchpad_data.is_some() {
+            return;
+        }
+        let Ok(server_url) =
+            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
+        else {
+            self.launchpad_error = Some("Invalid GitLab server URL".into());
+            return;
+        };
+        let token = match gitlab::load_token_keychain(&server_url) {
+            Ok(Some(tok)) => {
+                self.gitlab_has_saved_token = true;
+                self.gitlab_keychain_checked_url = server_url.clone();
+                tok
+            }
+            Ok(None) => {
+                self.gitlab_has_saved_token = false;
+                self.launchpad_error = Some(
+                    "Connect your GitLab account in Preferences → Integrations first.".into(),
+                );
+                return;
+            }
+            Err(err) => {
+                self.launchpad_error = Some(err);
+                return;
+            }
+        };
+        self.launchpad_loading = true;
+        self.launchpad_error = None;
+        let cached_user = self.session.preferences.gitlab.connected_username.clone();
+        let (tx, rx) = mpsc::channel();
+        self.launchpad_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = gitlab::fetch_launchpad(&server_url, &token, cached_user.as_deref());
+            let _ = tx.send(res);
+        });
+    }
+
+    pub(crate) fn toggle_launchpad_pin(&mut self, key: String) {
+        if let Some(pos) = self.session.launchpad_pinned.iter().position(|k| k == &key) {
+            self.session.launchpad_pinned.remove(pos);
+        } else {
+            self.session.launchpad_pinned.push(key);
+        }
+        self.save();
+    }
+
+    pub(crate) fn toggle_launchpad_snooze(&mut self, key: String) {
+        if let Some(pos) = self.session.launchpad_snoozed.iter().position(|k| k == &key) {
+            self.session.launchpad_snoozed.remove(pos);
+        } else {
+            self.session.launchpad_snoozed.push(key);
+        }
+        self.save();
     }
 
     fn show_repository_management(&mut self) {
@@ -3785,6 +3893,13 @@ impl App {
     }
 
     pub(crate) fn refresh_workspace_and_gitlab(&mut self) {
+        if self.tab == "Launchpad" {
+            self.fetch_launchpad(true);
+            self.refresh_repo_summaries();
+            self.notice = "Refreshing Launchpad…".into();
+            self.error = false;
+            return;
+        }
         let (refresh_summaries, refresh_repo) = refresh_plan(&self.tab, self.real());
         if refresh_summaries {
             self.refresh_repo_summaries();
@@ -3871,6 +3986,7 @@ impl App {
             || self.gitlab_issues_bg_rx.is_some()
             || self.gitlab_issue_detail_rx.is_some()
             || self.gitlab_browse_rx.is_some()
+            || self.launchpad_rx.is_some()
             || (self.real() && self.repo.root != self.gitlab_repo_checked_root)
     }
 
@@ -3972,23 +4088,17 @@ impl App {
                 Ok((proj_id, iid, res)) => {
                     self.gitlab_mr_detail_rx = None;
                     gitlab_changed = true;
-                    let active_proj = match &self.gitlab_repo_state {
-                        gitlab::GitLabRepoState::Connected { project, .. } => Some(project.id),
-                        _ => None,
-                    };
-                    if active_proj == Some(proj_id) {
-                        if let Some(viewer) = self.gitlab_mr_viewer.as_mut() {
-                            if viewer.mr.iid == iid {
-                                viewer.loading = false;
-                                match res {
-                                    Ok(detail) => {
-                                        viewer.mr = detail.mr.clone();
-                                        viewer.detail = Some(detail);
-                                        viewer.error = None;
-                                    }
-                                    Err(err) => {
-                                        viewer.error = Some(err);
-                                    }
+                    if let Some(viewer) = self.gitlab_mr_viewer.as_mut() {
+                        if viewer.project_id == proj_id && viewer.mr.iid == iid {
+                            viewer.loading = false;
+                            match res {
+                                Ok(detail) => {
+                                    viewer.mr = detail.mr.clone();
+                                    viewer.detail = Some(detail);
+                                    viewer.error = None;
+                                }
+                                Err(err) => {
+                                    viewer.error = Some(err);
                                 }
                             }
                         }
@@ -4207,23 +4317,17 @@ impl App {
                 Ok((proj_id, iid, res)) => {
                     self.gitlab_issue_detail_rx = None;
                     gitlab_changed = true;
-                    let active_proj = match &self.gitlab_repo_state {
-                        gitlab::GitLabRepoState::Connected { project, .. } => Some(project.id),
-                        _ => None,
-                    };
-                    if active_proj == Some(proj_id) {
-                        if let Some(viewer) = self.gitlab_issue_viewer.as_mut() {
-                            if viewer.issue.iid == iid {
-                                viewer.loading = false;
-                                match res {
-                                    Ok(detail) => {
-                                        viewer.issue = detail.issue.clone();
-                                        viewer.detail = Some(detail);
-                                        viewer.error = None;
-                                    }
-                                    Err(err) => {
-                                        viewer.error = Some(err);
-                                    }
+                    if let Some(viewer) = self.gitlab_issue_viewer.as_mut() {
+                        if viewer.project_id == proj_id && viewer.issue.iid == iid {
+                            viewer.loading = false;
+                            match res {
+                                Ok(detail) => {
+                                    viewer.issue = detail.issue.clone();
+                                    viewer.detail = Some(detail);
+                                    viewer.error = None;
+                                }
+                                Err(err) => {
+                                    viewer.error = Some(err);
                                 }
                             }
                         }
@@ -4259,6 +4363,37 @@ impl App {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gitlab_browse_rx = None;
                     self.gitlab_browse_loading = false;
+                }
+            }
+        }
+        if let Some(rx) = self.launchpad_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.launchpad_rx = None;
+                    self.launchpad_loading = false;
+                    gitlab_changed = true;
+                    match res {
+                        Ok(data) => {
+                            if !data.username.is_empty()
+                                && self.session.preferences.gitlab.connected_username.is_none()
+                            {
+                                self.session.preferences.gitlab.connected_username =
+                                    Some(data.username.clone());
+                                self.save();
+                            }
+                            self.launchpad_data = Some(data);
+                            self.launchpad_error = None;
+                            self.launchpad_last_updated = Some(format_local_hm());
+                        }
+                        Err(err) => {
+                            self.launchpad_error = Some(err);
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.launchpad_rx = None;
+                    self.launchpad_loading = false;
                 }
             }
         }
@@ -4461,7 +4596,9 @@ impl App {
                             label.as_str(),
                             "Opening repository" | "Clone repository" | "Initialize repository"
                         ) {
-                            if !self.detached_window || self.active_doc_tab().is_none() {
+                            if self.tab != "Launchpad"
+                                && (!self.detached_window || self.active_doc_tab().is_none())
+                            {
                                 self.tab = "Graph".into();
                             }
                             self.settings = false;
@@ -6812,10 +6949,11 @@ impl App {
         DocTab::from_key(&self.tab).filter(|t| self.doc_tab_is_open(*t))
     }
 
-    /// True while the repository graph view (not Repository Management, Preferences or a
-    /// document tab) is showing.
+    /// True while the repository graph view (not Launchpad, Repository Management,
+    /// Preferences or a document tab) is showing.
     pub(crate) fn in_repo_view(&self) -> bool {
         self.tab != "Repository Management"
+            && self.tab != "Launchpad"
             && DocTab::from_key(&self.tab)
                 .filter(|t| self.doc_tab_is_open(*t))
                 .is_none()
@@ -6911,6 +7049,7 @@ impl App {
             return;
         };
         self.gitlab_mr_viewer = Some(GitLabMrViewerState {
+            project_id: 0,
             mr,
             loading: false,
             detail: None,
@@ -6936,9 +7075,18 @@ impl App {
             gitlab::GitLabRepoState::Connected { project, .. } => project.id,
             _ => return,
         };
+        self.open_gitlab_mr_in_project(project_id, mr);
+    }
+
+    pub(crate) fn open_gitlab_mr_in_project(
+        &mut self,
+        project_id: u64,
+        mr: gitlab::GitLabMergeRequest,
+    ) {
         let iid = mr.iid;
         self.activate_doc_tab(DocTab::GitLabMr);
         self.gitlab_mr_viewer = Some(GitLabMrViewerState {
+            project_id,
             mr,
             loading: true,
             detail: None,
@@ -6973,12 +7121,13 @@ impl App {
     }
 
     pub(crate) fn show_gitlab_mr_changes(&mut self) {
-        let gitlab::GitLabRepoState::Connected { project, .. } = &self.gitlab_repo_state else {
-            return;
-        };
         let Some(viewer) = self.gitlab_mr_viewer.as_mut() else {
             return;
         };
+        let project_id = viewer.project_id;
+        if project_id == 0 {
+            return;
+        }
         viewer.active_tab = "Changes";
         if viewer.changes.is_some() || viewer.changes_rx.is_some() {
             return;
@@ -6998,7 +7147,7 @@ impl App {
                 return;
             }
         };
-        let (project_id, iid) = (project.id, viewer.mr.iid);
+        let iid = viewer.mr.iid;
         let (tx, rx) = mpsc::channel();
         viewer.changes_rx = Some(rx);
         std::thread::spawn(move || {
@@ -7177,9 +7326,18 @@ impl App {
             gitlab::GitLabRepoState::Connected { project, .. } => project.id,
             _ => return,
         };
+        self.open_gitlab_issue_in_project(project_id, issue);
+    }
+
+    pub(crate) fn open_gitlab_issue_in_project(
+        &mut self,
+        project_id: u64,
+        issue: gitlab::GitLabIssue,
+    ) {
         let iid = issue.iid;
         self.activate_doc_tab(DocTab::GitLabIssue);
         self.gitlab_issue_viewer = Some(GitLabIssueViewerState {
+            project_id,
             issue,
             loading: true,
             detail: None,
@@ -9196,6 +9354,7 @@ pub(crate) enum Field {
     CommitSearch,
     DiffSearch,
     RepoSearch,
+    LaunchpadSearch,
     ConsoleSearch,
     Terminal,
     DefaultBranch,
@@ -9332,6 +9491,13 @@ fn open_workspace_window(
                 if screenshot && sample_doc_tab {
                     app.sample_mr_pending = true;
                     app.show_sample_mr_tab();
+                }
+                // Screenshot-only preview of Launchpad with sample GitLab MRs & issues.
+                if screenshot && std::env::args().any(|arg| arg == "--screenshot-launchpad") {
+                    app.launchpad_data = Some(gitlab::sample_launchpad_data());
+                    app.launchpad_section = "All";
+                    app.launchpad_last_updated = Some("09:48".into());
+                    app.tab = "Launchpad".into();
                 }
                 // Screenshot-only preview of the Git Console with sample commands.
                 if screenshot && std::env::args().any(|arg| arg == "--screenshot-git-console") {

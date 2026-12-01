@@ -71,6 +71,8 @@ impl App {
         let tab_start = if crate::platform::has_macos_traffic_lights() { 110. } else { 46. };
         let folder_left = tab_start - 34.;
         let repository_management_active = self.tab == "Repository Management" && !self.settings;
+        let launchpad_active = self.tab == "Launchpad" && !self.settings;
+        let launchpad_left = folder_left + 32.;
         let tab_midpoints = self.tab_midpoints.clone();
         let measured_tabs = tab_order.clone();
         let finish_tab_drag = std::rc::Rc::new(cx.listener(
@@ -158,6 +160,7 @@ impl App {
                     .h_full()
                     .flex()
                     .items_center()
+                    .gap(px(4.))
                     .pr_1()
                     .child(
                         div()
@@ -185,6 +188,37 @@ impl App {
                                 cx.notify();
                             }))
                             .child(icons::icon("icons/folder.svg", 15., if repository_management_active { TEXT } else { MUTED })),
+                    )
+                    .child(
+                        div()
+                            .id("launchpad-tab")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(rgb(if launchpad_active { PANEL } else { tab_bar_bg }))
+                            .when(!launchpad_active, |button| {
+                                button.hover(|style| style.bg(rgb(0x2b303b)))
+                            })
+                            .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    app.hovered_tab = Some((HoveredTab::Launchpad, launchpad_left));
+                                } else if matches!(app.hovered_tab, Some((HoveredTab::Launchpad, _))) {
+                                    app.hovered_tab = None;
+                                }
+                                cx.notify();
+                            }))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.show_launchpad();
+                                cx.notify();
+                            }))
+                            .child(icons::icon(
+                                "icons/cloud.svg",
+                                15.,
+                                if launchpad_active { TEAL } else { MUTED },
+                            )),
                     ),
             )
             .children(tab_order.into_iter().enumerate().map(|(idx, tab)| {

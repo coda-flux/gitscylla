@@ -1120,6 +1120,26 @@ impl App {
                     )
                     .text_size(crate::tpx(11.5)),
                 ),
+            crate::HoveredTab::Launchpad => {
+                let count = self.launchpad_open_count();
+                card.child(
+                    row()
+                        .gap_1p5()
+                        .child(icons::icon("icons/cloud.svg", 13., TEAL))
+                        .child(label("Launchpad", TEXT).text_size(crate::tpx(13.))),
+                )
+                .child(
+                    label(
+                        if count > 0 {
+                            format!("{count} open GitLab merge requests and issues")
+                        } else {
+                            "View open GitLab merge requests and issues".into()
+                        },
+                        MUTED,
+                    )
+                    .text_size(crate::tpx(11.5)),
+                )
+            }
             crate::HoveredTab::NewTab => card
                 .child(label("New Tab", TEXT).text_size(crate::tpx(13.)))
                 .child(

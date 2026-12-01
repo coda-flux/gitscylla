@@ -2000,6 +2000,8 @@ impl Render for App {
             self.preferences_view(cx)
         } else if let Some(doc) = self.active_doc_tab() {
             self.doc_tab_view(doc, cx)
+        } else if self.tab == "Launchpad" {
+            self.launchpad_view(cx)
         } else if self.tab == "Repository Management" || !self.real() {
             self.repo_management(cx)
         } else {

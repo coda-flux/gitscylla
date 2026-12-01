@@ -10,6 +10,7 @@ actions!(
         CloneRepository,
         InitializeRepository,
         RefreshRepository,
+        ShowLaunchpad,
         ShowRepositoryManagement,
         ShowCommitGraph,
         CommandPalette,
@@ -68,6 +69,7 @@ pub(super) fn install(cx: &mut gpui::App) {
             items: vec![
                 MenuItem::action("Command Palette…", CommandPalette),
                 MenuItem::separator(),
+                MenuItem::action("Launchpad", ShowLaunchpad),
                 MenuItem::action("Repository Management", ShowRepositoryManagement),
                 MenuItem::action("Commit Graph", ShowCommitGraph),
             ],
@@ -94,6 +96,7 @@ pub(crate) fn attach_workspace_actions(root: Div, cx: &Context<App>) -> Div {
         cx,
         App::refresh_workspace_and_gitlab,
     );
+    let root = attach_workspace_action::<ShowLaunchpad>(root, cx, App::show_launchpad);
     let root = attach_workspace_action::<ShowRepositoryManagement>(
         root,
         cx,
