@@ -1049,15 +1049,47 @@ impl App {
         let mr = &viewer.mr;
         let web_url = mr.web_url.clone();
         let active_tab = viewer.active_tab;
-        let changes_tab_label = viewer.changes.as_ref().map_or_else(
-            || "Changes".to_string(),
-            |changes| format!("Changes ({})", changes.len()),
-        );
-        let user_notes: Vec<gitlab::GitLabMrNote> = viewer
+        let all_discussions: Vec<gitlab::GitLabDiscussion> = viewer
             .detail
             .as_ref()
-            .map(|d| d.notes.iter().filter(|n| !n.system).cloned().collect())
+            .map(|d| d.discussions.clone())
+            .filter(|list| !list.is_empty())
+            .or_else(|| {
+                self.launchpad_mr_discussions
+                    .get(&mr.launchpad_key())
+                    .cloned()
+            })
             .unwrap_or_default();
+        let general_discussions: Vec<gitlab::GitLabDiscussion> = all_discussions
+            .iter()
+            .filter(|d| d.position().is_none())
+            .cloned()
+            .collect();
+        let inline_discussion_count = all_discussions
+            .iter()
+            .filter(|d| d.position().is_some())
+            .count();
+        // Fall back to flat `/notes` only when `/discussions` returned nothing (e.g. older GitLab).
+        let fallback_notes: Vec<gitlab::GitLabMrNote> = if all_discussions.is_empty() {
+            viewer
+                .detail
+                .as_ref()
+                .map(|d| d.notes.iter().filter(|n| !n.system).cloned().collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let overview_comment_count = if !all_discussions.is_empty() {
+            general_discussions.len()
+        } else {
+            fallback_notes.len()
+        };
+        let changes_tab_label = match (viewer.changes.as_ref(), inline_discussion_count) {
+            (Some(changes), 0) => format!("Changes ({})", changes.len()),
+            (Some(changes), n) => format!("Changes ({} · {n} inline)", changes.len()),
+            (None, 0) => "Changes".to_string(),
+            (None, n) => format!("Changes ({n} inline)"),
+        };
         let status_text = mr.status_label();
         let mr_pipeline = mr
             .sha
@@ -1116,19 +1148,16 @@ impl App {
                             .gap_2()
                             .flex_shrink_0()
                             .child(outlined(
-                                button(
-                                    "mr-review-ai",
-                                    if self.ai_busy {
-                                        "Reviewing…"
-                                    } else {
-                                        "Review with AI"
-                                    },
-                                    cx,
-                                    |app, _, cx| {
-                                        app.review_gitlab_mr_ai(cx);
-                                    },
-                                ),
-                                true,
+                                simple("mr-clone-repo", "Clone this repo", cx, move |app| {
+                                    if let Some(v) = app.gitlab_mr_viewer.as_ref() {
+                                        let mut target = v.mr.clone();
+                                        if target.project_id == 0 {
+                                            target.project_id = v.project_id;
+                                        }
+                                        app.clone_launchpad_mr_repo(&target);
+                                    }
+                                }),
+                                false,
                             ))
                             .when(!web_url.is_empty(), |r| {
                                 r.child(outlined(
@@ -1213,6 +1242,7 @@ impl App {
             .child(
                 row()
                     .gap_2()
+                    .items_center()
                     .flex_wrap()
                     .border_b_1()
                     .border_color(rgb(BORDER))
@@ -1220,7 +1250,7 @@ impl App {
                     .child(outlined(
                         simple(
                             "mr-tab-overview",
-                            format!("Overview & Discussions ({})", user_notes.len()),
+                            format!("Overview ({overview_comment_count})"),
                             cx,
                             |app| {
                                 if let Some(v) = app.gitlab_mr_viewer.as_mut() {
@@ -1240,32 +1270,51 @@ impl App {
                         )
                         .text_size(crate::tpx(12.)),
                         active_tab == "Changes",
-                    )),
-            )
-            .child(
-                row()
-                    .gap_2()
-                    .items_center()
-                    .flex_wrap()
+                    ))
+                    .child(spacer())
                     .child(outlined(
-                        button("mr-explain-ai", "Explain this MR with AI", cx, |app, _, cx| {
-                            app.explain_gitlab_mr_ai(cx);
-                        }),
+                        button(
+                            "mr-explain-ai",
+                            if self.ai_busy {
+                                "Working…"
+                            } else {
+                                "Explain with AI"
+                            },
+                            cx,
+                            |app, _, cx| {
+                                app.explain_gitlab_mr_ai(cx);
+                            },
+                        ),
                         !self.ai_busy,
                     ))
-                    .when(
-                        self.session.preferences.ai.enabled
-                            && !self.session.preferences.ai.provider.is_agent(),
-                        |r| {
-                            r.child(
-                                label(
-                                    "Sends project and merge request details, comments, commit messages, and file changes to your configured AI service.",
-                                    MUTED,
-                                )
-                                .text_size(crate::tpx(11.)),
-                            )
-                        },
-                    ),
+                    .child(outlined(
+                        button(
+                            "mr-review-ai",
+                            if self.ai_busy {
+                                "Reviewing…"
+                            } else {
+                                "Review with AI"
+                            },
+                            cx,
+                            |app, _, cx| {
+                                app.review_gitlab_mr_ai(cx);
+                            },
+                        ),
+                        !self.ai_busy,
+                    )),
+            )
+            .when(
+                self.session.preferences.ai.enabled
+                    && !self.session.preferences.ai.provider.is_agent(),
+                |col| {
+                    col.child(
+                        label(
+                            "AI tools send project and merge request details, comments, commit messages, and file changes to your configured AI service.",
+                            MUTED,
+                        )
+                        .text_size(crate::tpx(10.5)),
+                    )
+                },
             )
             .when_some(viewer.error.as_ref(), |col, err| {
                 col.child(label(err.clone(), 0xe88b8b).text_size(crate::tpx(12.)))
@@ -1308,20 +1357,34 @@ impl App {
                                 .child(
                                     label(
                                         if viewer.loading {
-                                            "Discussions (loading…)".to_string()
+                                            "General Comments (loading…)".to_string()
                                         } else {
-                                            format!("Discussions ({})", user_notes.len())
+                                            format!("General Comments ({overview_comment_count})")
                                         },
                                         MUTED,
                                     )
                                     .text_size(crate::tpx(11.5)),
                                 )
-                                .when(!viewer.loading && user_notes.is_empty(), |col| {
+                                .when(!viewer.loading && overview_comment_count == 0, |col| {
                                     col.child(
-                                        label("No review comments yet.", MUTED).text_size(crate::tpx(12.)),
+                                        label(
+                                            if inline_discussion_count > 0 {
+                                                format!(
+                                                    "No general comments ({inline_discussion_count} inline discussion{} shown in Changes).",
+                                                    if inline_discussion_count == 1 { "" } else { "s" }
+                                                )
+                                            } else {
+                                                "No general comments yet.".into()
+                                            },
+                                            MUTED,
+                                        )
+                                        .text_size(crate::tpx(12.)),
                                     )
                                 })
-                                .children(user_notes.into_iter().map(|note| {
+                                .children(general_discussions.into_iter().map(|disc| {
+                                    render_overview_discussion_card(&disc)
+                                }))
+                                .children(fallback_notes.into_iter().map(|note| {
                                     let resolved_tag = match (note.resolvable, note.resolved) {
                                         (true, Some(true)) => Some(("Resolved", GREEN)),
                                         (true, Some(false)) => Some(("Unresolved", 0xe0b25c)),
@@ -1369,86 +1432,7 @@ impl App {
                             )
                         })
                         .children(changes.into_iter().map(|ch| {
-                            let badge = if ch.new_file {
-                                ("Added", GREEN)
-                            } else if ch.deleted_file {
-                                ("Deleted", 0xe88b8b)
-                            } else if ch.renamed_file {
-                                ("Renamed", 0xe0b25c)
-                            } else {
-                                ("Modified", TEAL)
-                            };
-                            let path_label = if ch.renamed_file && ch.old_path != ch.new_path {
-                                format!("{} → {}", ch.old_path, ch.new_path)
-                            } else if !ch.new_path.is_empty() {
-                                ch.new_path.clone()
-                            } else {
-                                ch.old_path.clone()
-                            };
-                            let total_diff_lines = ch.diff.lines().count();
-                            let diff_lines: Vec<String> =
-                                ch.diff.lines().take(200).map(str::to_string).collect();
-                            let diff_truncated = total_diff_lines > 200;
-                            column()
-                                .rounded_md()
-                                .bg(rgb(0x1c1e24))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .child(
-                                    row()
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .gap_2()
-                                        .items_center()
-                                        .border_b_1()
-                                        .border_color(rgb(BORDER))
-                                        .child(label(badge.0, badge.1).text_size(crate::tpx(10.5)))
-                                        .child(
-                                            label(path_label, TEXT)
-                                                .font_family(crate::platform::MONO_FONT)
-                                                .text_size(crate::tpx(11.5))
-                                                .flex_1()
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(
-                                    column()
-                                        .p_2()
-                                        .font_family(crate::platform::MONO_FONT)
-                                        .text_size(crate::tpx(11.))
-                                        .children(diff_lines.into_iter().map(|line| {
-                                            let (fg, bg) = if line.starts_with('+')
-                                                && !line.starts_with("+++")
-                                            {
-                                                (0xd8f5dc, Some(0x1f3628))
-                                            } else if line.starts_with('-')
-                                                && !line.starts_with("---")
-                                            {
-                                                (0xffd2d2, Some(0x3a2226))
-                                            } else if line.starts_with("@@") {
-                                                (TEAL, Some(0x1f2b3a))
-                                            } else {
-                                                (TEXT, None)
-                                            };
-                                            let mut row_el = gpui::div().px_1().text_color(rgb(fg));
-                                            if let Some(bg_col) = bg {
-                                                row_el = row_el.bg(rgb(bg_col));
-                                            }
-                                            row_el.child(line)
-                                        }))
-                                        .when(diff_truncated, |col| {
-                                            col.child(
-                                                label(
-                                                    format!(
-                                                        "… diff truncated (showing first 200 of {total_diff_lines} lines — open in browser for full diff)"
-                                                    ),
-                                                    MUTED,
-                                                )
-                                                .pt_1()
-                                                .text_size(crate::tpx(10.5)),
-                                            )
-                                        }),
-                                )
+                            render_mr_side_by_side_file_card(&ch, &all_discussions)
                         }))
                     }),
             )
@@ -2310,4 +2294,441 @@ impl App {
                     ),
             )
     }
+}
+
+#[derive(Clone, Debug)]
+enum MrSideBySideRow {
+    Hunk(String),
+    Pair {
+        left_no: Option<u64>,
+        left_text: String,
+        left_removed: bool,
+        right_no: Option<u64>,
+        right_text: String,
+        right_added: bool,
+    },
+}
+
+fn parse_mr_side_by_side_rows(diff: &str) -> Vec<MrSideBySideRow> {
+    let mut rows = Vec::new();
+    let (mut old_no, mut new_no) = (1u64, 1u64);
+    let mut removed: Vec<(u64, String)> = Vec::new();
+    let mut added: Vec<(u64, String)> = Vec::new();
+    let flush = |rows: &mut Vec<MrSideBySideRow>,
+                 removed: &mut Vec<(u64, String)>,
+                 added: &mut Vec<(u64, String)>| {
+        let count = removed.len().max(added.len());
+        for idx in 0..count {
+            let l = removed.get(idx);
+            let r = added.get(idx);
+            rows.push(MrSideBySideRow::Pair {
+                left_no: l.map(|(n, _)| *n),
+                left_text: l.map(|(_, s)| s.clone()).unwrap_or_default(),
+                left_removed: l.is_some(),
+                right_no: r.map(|(n, _)| *n),
+                right_text: r.map(|(_, s)| s.clone()).unwrap_or_default(),
+                right_added: r.is_some(),
+            });
+        }
+        removed.clear();
+        added.clear();
+    };
+
+    for raw in diff.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        if raw.starts_with("@@ -") {
+            flush(&mut rows, &mut removed, &mut added);
+            let mut fields = raw.split_whitespace().skip(1);
+            old_no = fields
+                .next()
+                .and_then(|s| s.trim_start_matches('-').split(',').next()?.parse().ok())
+                .unwrap_or(1);
+            new_no = fields
+                .next()
+                .and_then(|s| s.trim_start_matches('+').split(',').next()?.parse().ok())
+                .unwrap_or(1);
+            rows.push(MrSideBySideRow::Hunk(raw.to_string()));
+        } else if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("\\ ") {
+            continue;
+        } else if let Some(text) = raw.strip_prefix('-') {
+            removed.push((old_no, text.to_string()));
+            old_no += 1;
+        } else if let Some(text) = raw.strip_prefix('+') {
+            added.push((new_no, text.to_string()));
+            new_no += 1;
+        } else {
+            flush(&mut rows, &mut removed, &mut added);
+            let text = raw.strip_prefix(' ').unwrap_or(raw).to_string();
+            rows.push(MrSideBySideRow::Pair {
+                left_no: Some(old_no),
+                left_text: text.clone(),
+                left_removed: false,
+                right_no: Some(new_no),
+                right_text: text,
+                right_added: false,
+            });
+            old_no += 1;
+            new_no += 1;
+        }
+    }
+    flush(&mut rows, &mut removed, &mut added);
+    rows
+}
+
+fn discussion_matches_file(disc: &gitlab::GitLabDiscussion, ch: &gitlab::GitLabMrChange) -> bool {
+    let Some(pos) = disc.position() else {
+        return false;
+    };
+    let matches_path = |p: Option<&str>| {
+        p.is_some_and(|path| {
+            !path.is_empty() && (path == ch.new_path || path == ch.old_path)
+        })
+    };
+    matches_path(pos.new_path.as_deref()) || matches_path(pos.old_path.as_deref())
+}
+
+fn render_overview_discussion_card(disc: &gitlab::GitLabDiscussion) -> Div {
+    let resolvable = disc.is_resolvable();
+    let resolved = disc.is_resolved();
+    let notes = disc.user_notes();
+    column()
+        .w_full()
+        .min_w_0()
+        .p_2p5()
+        .gap_2()
+        .rounded_md()
+        .bg(rgb(0x1c1e24))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .when(resolvable, |card| {
+            let badge_color = if resolved { GREEN } else { 0xf0b866 };
+            card.child(
+                row().justify_end().child(
+                    gpui::div()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded_sm()
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(badge_color))
+                        .text_size(crate::tpx(10.))
+                        .text_color(rgb(badge_color))
+                        .child(if resolved { "Resolved" } else { "Unresolved" }),
+                ),
+            )
+        })
+        .children(notes.into_iter().enumerate().map(|(idx, note)| {
+            let date = note.created_at.split('T').next().unwrap_or("");
+            column()
+                .gap_1()
+                .when(idx > 0, |reply| {
+                    reply
+                        .pl_2p5()
+                        .pt_1p5()
+                        .border_l_2()
+                        .border_color(rgb(BORDER))
+                })
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            label(note.author.display_name(), TEXT)
+                                .text_size(crate::tpx(11.5))
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .when(!date.is_empty(), |r| {
+                            r.child(label(date.to_string(), MUTED).text_size(crate::tpx(10.)))
+                        }),
+                )
+                .child(review::render_markdown(&note.body))
+        }))
+}
+
+fn render_inline_discussion_card(disc: &gitlab::GitLabDiscussion) -> Div {
+    let location = disc.location_label();
+    let resolvable = disc.is_resolvable();
+    let resolved = disc.is_resolved();
+    let notes = disc.user_notes();
+    column()
+        .mx_3()
+        .my_1p5()
+        .p_2p5()
+        .gap_2()
+        .rounded_sm()
+        .bg(rgb(0x212632))
+        .border_1()
+        .border_color(rgb(if resolvable && !resolved { 0x806636 } else { TEAL }))
+        .when(location.is_some() || resolvable, |card| {
+            card.child(
+                row()
+                    .gap_2()
+                    .when_some(location.clone(), |r, loc| {
+                        r.child(
+                            label(loc, TEAL)
+                                .font_family(crate::platform::MONO_FONT)
+                                .text_size(crate::tpx(10.5))
+                                .flex_1()
+                                .truncate(),
+                        )
+                    })
+                    .when(location.is_none(), |r| r.child(spacer()))
+                    .when(resolvable, |r| {
+                        let badge_color = if resolved { GREEN } else { 0xf0b866 };
+                        r.child(
+                            gpui::div()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded_sm()
+                                .bg(rgb(PANEL))
+                                .border_1()
+                                .border_color(rgb(badge_color))
+                                .text_size(crate::tpx(10.))
+                                .text_color(rgb(badge_color))
+                                .child(if resolved { "Resolved" } else { "Unresolved" }),
+                        )
+                    }),
+            )
+        })
+        .children(notes.into_iter().enumerate().map(|(idx, note)| {
+            let date = note.created_at.split('T').next().unwrap_or("");
+            column()
+                .gap_1()
+                .when(idx > 0, |reply| {
+                    reply
+                        .pl_2p5()
+                        .pt_1p5()
+                        .border_l_2()
+                        .border_color(rgb(BORDER))
+                })
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            label(note.author.display_name(), TEXT)
+                                .text_size(crate::tpx(11.))
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .when(!date.is_empty(), |r| {
+                            r.child(label(date.to_string(), MUTED).text_size(crate::tpx(10.)))
+                        }),
+                )
+                .child(review::render_markdown(&note.body))
+        }))
+}
+
+fn render_mr_side_by_side_file_card(
+    ch: &gitlab::GitLabMrChange,
+    all_discussions: &[gitlab::GitLabDiscussion],
+) -> Div {
+    let badge = if ch.new_file {
+        ("Added", GREEN)
+    } else if ch.deleted_file {
+        ("Deleted", 0xe88b8b)
+    } else if ch.renamed_file {
+        ("Renamed", 0xe0b25c)
+    } else {
+        ("Modified", TEAL)
+    };
+    let path_label = if ch.renamed_file && ch.old_path != ch.new_path {
+        format!("{} → {}", ch.old_path, ch.new_path)
+    } else if !ch.new_path.is_empty() {
+        ch.new_path.clone()
+    } else {
+        ch.old_path.clone()
+    };
+
+    let file_discussions: Vec<&gitlab::GitLabDiscussion> = all_discussions
+        .iter()
+        .filter(|d| discussion_matches_file(d, ch))
+        .collect();
+    let all_rows = parse_mr_side_by_side_rows(&ch.diff);
+    let total_rows = all_rows.len();
+    let visible_rows: Vec<MrSideBySideRow> = all_rows.into_iter().take(250).collect();
+    let diff_truncated = total_rows > 250;
+
+    // Track which discussions were anchored to a rendered line so unmatched ones still show at the top.
+    let mut placed_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut rendered_elements: Vec<gpui::AnyElement> = Vec::new();
+    for diff_row in &visible_rows {
+        match diff_row {
+            MrSideBySideRow::Hunk(header) => {
+                rendered_elements.push(
+                    gpui::div()
+                        .w_full()
+                        .px_2()
+                        .py_0p5()
+                        .bg(rgb(0x1f2b3a))
+                        .text_color(rgb(TEAL))
+                        .font_family(crate::platform::MONO_FONT)
+                        .text_size(crate::tpx(10.5))
+                        .child(header.clone())
+                        .into_any_element(),
+                );
+            }
+            MrSideBySideRow::Pair {
+                left_no,
+                left_text,
+                left_removed,
+                right_no,
+                right_text,
+                right_added,
+            } => {
+                let left_bg = if *left_removed {
+                    0x3a2226
+                } else if left_no.is_none() {
+                    0x17191f
+                } else {
+                    0x1c1e24
+                };
+                let right_bg = if *right_added {
+                    0x1f3628
+                } else if right_no.is_none() {
+                    0x17191f
+                } else {
+                    0x1c1e24
+                };
+                let left_fg = if *left_removed { 0xffd2d2 } else { TEXT };
+                let right_fg = if *right_added { 0xd8f5dc } else { TEXT };
+                let left_num = left_no.map(|n| n.to_string()).unwrap_or_default();
+                let right_num = right_no.map(|n| n.to_string()).unwrap_or_default();
+                rendered_elements.push(
+                    row()
+                        .w_full()
+                        .min_w_0()
+                        .font_family(crate::platform::MONO_FONT)
+                        .text_size(crate::tpx(11.))
+                        .child(
+                            row()
+                                .flex_1()
+                                .min_w_0()
+                                .bg(rgb(left_bg))
+                                .border_r_1()
+                                .border_color(rgb(BORDER))
+                                .child(
+                                    gpui::div()
+                                        .w(px(42.))
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .text_color(rgb(MUTED))
+                                        .child(left_num),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px_1()
+                                        .text_color(rgb(left_fg))
+                                        .truncate()
+                                        .child(left_text.clone()),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .flex_1()
+                                .min_w_0()
+                                .bg(rgb(right_bg))
+                                .child(
+                                    gpui::div()
+                                        .w(px(42.))
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .text_color(rgb(MUTED))
+                                        .child(right_num),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px_1()
+                                        .text_color(rgb(right_fg))
+                                        .truncate()
+                                        .child(right_text.clone()),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+
+                // Place any inline discussion anchored to this old or new line right below the row.
+                for disc in &file_discussions {
+                    if placed_ids.contains(disc.id.as_str()) {
+                        continue;
+                    }
+                    let Some(pos) = disc.position() else {
+                        continue;
+                    };
+                    let hit_right = pos.new_line.is_some() && pos.new_line == *right_no;
+                    let hit_left = pos.new_line.is_none()
+                        && pos.old_line.is_some()
+                        && pos.old_line == *left_no;
+                    if hit_right || hit_left {
+                        placed_ids.insert(disc.id.as_str());
+                        rendered_elements
+                            .push(render_inline_discussion_card(disc).into_any_element());
+                    }
+                }
+            }
+        }
+    }
+
+    let unplaced: Vec<&gitlab::GitLabDiscussion> = file_discussions
+        .iter()
+        .copied()
+        .filter(|d| !placed_ids.contains(d.id.as_str()))
+        .collect();
+
+    column()
+        .rounded_md()
+        .bg(rgb(0x1c1e24))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(
+            row()
+                .px_2p5()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .child(label(badge.0, badge.1).text_size(crate::tpx(10.5)))
+                .child(
+                    label(path_label, TEXT)
+                        .font_family(crate::platform::MONO_FONT)
+                        .text_size(crate::tpx(11.5))
+                        .flex_1()
+                        .truncate(),
+                )
+                .when(!file_discussions.is_empty(), |r| {
+                    r.child(
+                        label(
+                            format!(
+                                "{} discussion{}",
+                                file_discussions.len(),
+                                if file_discussions.len() == 1 { "" } else { "s" }
+                            ),
+                            TEAL,
+                        )
+                        .text_size(crate::tpx(10.5)),
+                    )
+                }),
+        )
+        .children(unplaced.into_iter().map(render_inline_discussion_card))
+        .child(
+            column()
+                .py_1()
+                .children(rendered_elements)
+                .when(diff_truncated, |col| {
+                    col.child(
+                        label(
+                            format!(
+                                "… diff truncated (showing first 250 of {total_rows} rows — open in browser for full diff)"
+                            ),
+                            MUTED,
+                        )
+                        .px_2()
+                        .pt_1()
+                        .text_size(crate::tpx(10.5)),
+                    )
+                }),
+        )
 }

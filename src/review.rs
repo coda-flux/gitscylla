@@ -204,11 +204,165 @@ fn is_table_separator(line: &str) -> bool {
         })
 }
 
+fn extract_html_attr(tag: &str, attr: &str) -> String {
+    let needle = format!("{attr}=");
+    let lower = tag.to_ascii_lowercase();
+    let Some(pos) = lower.find(&needle) else {
+        return String::new();
+    };
+    let rest = &tag[pos + needle.len()..];
+    let Some(first) = rest.chars().next() else {
+        return String::new();
+    };
+    if first == '"' || first == '\'' {
+        rest[1..].split(first).next().unwrap_or("").to_string()
+    } else {
+        rest.split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_string()
+    }
+}
+
+fn extract_markdown_image_label(raw_alt: &str, url_and_title: &str) -> String {
+    let alt = raw_alt.trim();
+    if !alt.is_empty() {
+        return alt.to_string();
+    }
+    let trimmed = url_and_title.trim();
+    for quote in ['\'', '"'] {
+        if let Some(end_q) = trimmed.rfind(quote) {
+            if let Some(start_q) = trimmed[..end_q].rfind(quote) {
+                let title = trimmed[start_q + 1..end_q].trim();
+                if !title.is_empty() {
+                    return title.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn find_matching_paren(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Some(idx);
+                }
+                depth -= 1;
+            }
+            '\n' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_matching_bracket(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                if depth == 0 {
+                    return Some(idx);
+                }
+                depth -= 1;
+            }
+            '\n' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strips markdown image syntax inside a link label (e.g. `![](icon) 0 New issues` -> `0 New issues`).
+fn clean_link_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if i + 1 < len && bytes[i] == b'!' && bytes[i + 1] == b'[' {
+            if let Some(close_bracket) = raw[i + 2..].find("](") {
+                let raw_alt = &raw[i + 2..i + 2 + close_bracket];
+                if !raw_alt.contains(']') && !raw_alt.contains('\n') {
+                    let after_open = i + 2 + close_bracket + 2;
+                    if let Some(close_paren) = find_matching_paren(&raw[after_open..]) {
+                        let label = extract_markdown_image_label(
+                            raw_alt,
+                            &raw[after_open..after_open + close_paren],
+                        );
+                        if !label.is_empty() {
+                            if !out.is_empty() && !out.ends_with(' ') {
+                                out.push(' ');
+                            }
+                            out.push_str(&label);
+                        }
+                        i = after_open + close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn normalize_gitlab_html(input: &str) -> String {
     let mut s = input.replace("\r\n", "\n").replace('\r', "\n");
-    for br in ["<br />", "<br/>", "<br>", "<BR />", "<BR/>", "<BR>"] {
-        s = s.replace(br, "\n\n");
+    // Strip HTML comments (e.g. SonarQube/bot markers)
+    while let Some(start) = s.find("<!--") {
+        if let Some(end_rel) = s[start + 4..].find("-->") {
+            s.replace_range(start..start + 4 + end_rel + 3, "");
+        } else {
+            break;
+        }
     }
+    // Convert `<img ...>` tags into markdown images `![alt](src)` so they are handled uniformly.
+    let mut search_from = 0usize;
+    while let Some(rel) = s[search_from..].to_ascii_lowercase().find("<img") {
+        let start = search_from + rel;
+        let Some(end_rel) = s[start..].find('>') else {
+            break;
+        };
+        let tag = &s[start..=start + end_rel];
+        let alt = extract_html_attr(tag, "alt");
+        let title = extract_html_attr(tag, "title");
+        let label = if !alt.is_empty() { alt } else { title };
+        let src = extract_html_attr(tag, "src");
+        let replacement = if label.is_empty() {
+            String::new()
+        } else if src.is_empty() {
+            label
+        } else {
+            format!("![{label}]({src})")
+        };
+        s.replace_range(start..=start + end_rel, &replacement);
+        search_from = start + replacement.len();
+    }
+    // Replace `<br>` tags: inside markdown table rows keep them inline so tables stay intact.
+    let mut fixed_lines = Vec::new();
+    for line in s.split('\n') {
+        let br_rep = if line.trim_start().starts_with('|') {
+            " · "
+        } else {
+            "\n\n"
+        };
+        let mut l = line.to_string();
+        for br in ["<br />", "<br/>", "<br>", "<BR />", "<BR/>", "<BR>"] {
+            l = l.replace(br, br_rep);
+        }
+        fixed_lines.push(l);
+    }
+    s = fixed_lines.join("\n");
     for (open, close, md) in [
         ("<strong>", "</strong>", "**"),
         ("<b>", "</b>", "**"),
@@ -561,62 +715,71 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
             }
         }
 
-        // Image: ![alt](url)
+        // Image: ![alt](url) or ![alt](url 'title')
         if i + 1 < len && bytes[i] == b'!' && bytes[i + 1] == b'[' {
             if let Some(close_bracket) = input[i + 2..].find("](") {
                 let raw_alt = &input[i + 2..i + 2 + close_bracket];
                 if !raw_alt.contains(']') && !raw_alt.contains('\n') {
                     let after_open = i + 2 + close_bracket + 2;
-                    if let Some(close_paren) = input[after_open..].find(')') {
-                        let alt_text = raw_alt.trim();
-                        let display = if alt_text.is_empty() {
-                            "[Image]".to_string()
-                        } else {
-                            format!("[Image: {alt_text}]")
-                        };
-                        let start = plain.len();
-                        plain.push_str(&display);
-                        let end = plain.len();
-                        highlights.push((
-                            start..end,
-                            HighlightStyle {
-                                color: Some(rgb(MUTED).into()),
-                                font_style: Some(FontStyle::Italic),
-                                ..Default::default()
-                            },
-                        ));
+                    if let Some(close_paren) = find_matching_paren(&input[after_open..]) {
+                        let url_and_title = &input[after_open..after_open + close_paren];
+                        let display = extract_markdown_image_label(raw_alt, url_and_title);
+                        if !display.is_empty() {
+                            let start = plain.len();
+                            plain.push_str(&display);
+                            let end = plain.len();
+                            highlights.push((
+                                start..end,
+                                HighlightStyle {
+                                    color: Some(rgb(TEAL).into()),
+                                    font_weight: Some(FontWeight::MEDIUM),
+                                    ..Default::default()
+                                },
+                            ));
+                        }
                         i = after_open + close_paren + 1;
+                        // Avoid leaving a double space after an omitted empty-alt icon.
+                        if display.is_empty() && i < len && bytes[i] == b' ' && (plain.is_empty() || plain.ends_with(' ')) {
+                            i += 1;
+                        }
                         continue;
                     }
                 }
             }
         }
 
-        // Link: [label](url)
+        // Link (including linked images like `[![Quality Gate Passed](img)](url)` or `[![](img) Text](url)`):
         if bytes[i] == b'[' {
-            if let Some(close_bracket) = input[i + 1..].find("](") {
-                let label_text = &input[i + 1..i + 1 + close_bracket];
-                if !label_text.contains(']') && !label_text.contains('\n') {
-                    let after_open = i + 1 + close_bracket + 2;
-                    if let Some(close_paren) = input[after_open..].find(')') {
-                        let start = plain.len();
-                        plain.push_str(label_text);
-                        let end = plain.len();
-                        if start < end {
-                            highlights.push((
-                                start..end,
-                                HighlightStyle {
-                                    color: Some(rgb(0x6cb6ff).into()),
-                                    underline: Some(UnderlineStyle {
-                                        thickness: px(1.),
+            if let Some(close_bracket) = find_matching_bracket(&input[i + 1..]) {
+                let raw_label = &input[i + 1..i + 1 + close_bracket];
+                let after_bracket = i + 1 + close_bracket + 1;
+                if after_bracket < len && bytes[after_bracket] == b'(' {
+                    let after_open = after_bracket + 1;
+                    if let Some(close_paren) = find_matching_paren(&input[after_open..]) {
+                        let label_text = clean_link_label(raw_label);
+                        if !label_text.is_empty() {
+                            let start = plain.len();
+                            plain.push_str(&label_text);
+                            let end = plain.len();
+                            if start < end {
+                                highlights.push((
+                                    start..end,
+                                    HighlightStyle {
                                         color: Some(rgb(0x6cb6ff).into()),
-                                        wavy: false,
-                                    }),
-                                    ..Default::default()
-                                },
-                            ));
+                                        underline: Some(UnderlineStyle {
+                                            thickness: px(1.),
+                                            color: Some(rgb(0x6cb6ff).into()),
+                                            wavy: false,
+                                        }),
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
                         }
                         i = after_open + close_paren + 1;
+                        if label_text.is_empty() && i < len && bytes[i] == b' ' && (plain.is_empty() || plain.ends_with(' ')) {
+                            i += 1;
+                        }
                         continue;
                     }
                 }
@@ -1468,7 +1631,7 @@ let x = 1;\r\n\
 
         let (plain, highlights) =
             parse_inline_markdown("Keep snake_case_var and _italic_ plus ![shot](a.png)");
-        assert_eq!(plain, "Keep snake_case_var and italic plus [Image: shot]");
+        assert_eq!(plain, "Keep snake_case_var and italic plus shot");
         assert_eq!(highlights.len(), 2);
     }
 
@@ -1526,5 +1689,24 @@ let x = 1;\r\n\
         assert_eq!(highlights.len(), 1);
         assert_eq!(highlights[0].1.font_weight, Some(FontWeight::BOLD));
         assert_eq!(highlights[0].1.font_style, Some(FontStyle::Italic));
+    }
+
+    #[test]
+    fn sonarqube_markdown_strips_empty_images_handles_linked_badges_and_crlf() {
+        let sonar = "<!-- sonar -->\r\n[![Quality Gate Passed](https://sonar.example.com/badge.png 'Quality Gate Passed')](https://sonar.example.com/dash)\r\n\r\n![](https://sonar.example.com/icon.png) [0 New issues](https://sonar.example.com/issues)\r\n\r\n| Metric | Value |\r\n| --- | --- |\r\n| Bugs | ![](https://sonar.example.com/ok.png) 0<br/>clean |\r\n";
+        let blocks = parse_markdown_blocks(sonar);
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Table { rows, .. } if rows.len() == 1)));
+
+        let (p1, _) = parse_inline_markdown(
+            "[![Quality Gate Passed](https://sonar.example.com/badge.png 'Quality Gate Passed')](https://sonar.example.com/dash)",
+        );
+        assert_eq!(p1, "Quality Gate Passed");
+        assert!(!p1.contains("]("));
+
+        let (p2, _) = parse_inline_markdown(
+            "![](https://sonar.example.com/icon.png) [0 New issues](https://sonar.example.com/issues)",
+        );
+        assert_eq!(p2, "0 New issues");
+        assert!(!p2.contains("!["));
     }
 }

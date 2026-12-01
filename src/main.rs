@@ -7181,14 +7181,52 @@ impl App {
         })) else {
             return;
         };
+        let sample_mr = mr.clone();
+        let sonar_discussion = gitlab::GitLabDiscussion {
+            id: "sonar-1".into(),
+            individual_note: true,
+            notes: vec![gitlab::GitLabDiscussionNote {
+                id: 99,
+                body: "<!-- sonar -->\r\n[![Quality Gate Passed](https://sonar.example.com/badge.png 'Quality Gate Passed')](https://sonar.example.com/dash)\r\n\r\n![](https://sonar.example.com/ok.png) [0 New issues](https://sonar.example.com/issues)\r\n\r\n| Metric | Value |\r\n| --- | --- |\r\n| Coverage | ![](https://sonar.example.com/cov.png) 94.2%<br/>on new code |\r\n".into(),
+                author: gitlab::GitLabAuthor {
+                    username: "sonarqube".into(),
+                    name: "SonarQube Bot".into(),
+                },
+                created_at: "2026-12-01T09:05:00Z".into(),
+                system: false,
+                resolvable: false,
+                resolved: None,
+                position: Some(gitlab::GitLabDiscussionPosition {
+                    old_path: Some("src/workspace/diff.rs".into()),
+                    new_path: Some("src/workspace/diff.rs".into()),
+                    old_line: None,
+                    new_line: Some(150),
+                }),
+            }],
+        };
+        let mut discussions = gitlab::sample_mr_discussions(142);
+        discussions.push(sonar_discussion);
+        let sample_changes = vec![gitlab::GitLabMrChange {
+            old_path: "src/workspace/diff.rs".into(),
+            new_path: "src/workspace/diff.rs".into(),
+            new_file: false,
+            renamed_file: false,
+            deleted_file: false,
+            diff: "@@ -145,6 +145,8 @@ fn stage_hunk(hunks: &[Hunk]) {\n     let mut out = Vec::new();\n-    for hunk in hunks {\n-        out.push(hunk.patch());\n+    if hunks.is_empty() {\n+        return;\n+    }\n+    for hunk in hunks {\n+        out.push(hunk.patch_cached());\n     }\n }\n".into(),
+        }];
         self.gitlab_mr_viewer = Some(GitLabMrViewerState {
-            project_id: 0,
-            mr,
+            project_id: 101,
+            mr: sample_mr.clone(),
             loading: false,
-            detail: None,
+            detail: Some(gitlab::GitLabMrDetail {
+                mr: sample_mr,
+                notes: Vec::new(),
+                notes_complete: true,
+                discussions,
+            }),
             error: None,
-            active_tab: "Overview",
-            changes: None,
+            active_tab: "Changes",
+            changes: Some(sample_changes),
             changes_error: None,
             changes_rx: None,
         });
