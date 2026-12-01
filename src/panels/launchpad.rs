@@ -717,6 +717,313 @@ impl App {
             .bg(rgb(BACKGROUND))
             .child(sidebar)
             .child(column().flex_1().min_w_0().h_full().child(top_bar).child(content))
+            .when_some(self.launchpad_selected_mr.as_ref(), |layout, selected_mr| {
+                layout.child(self.launchpad_mr_context_panel(selected_mr, username, cx))
+            })
+    }
+
+    fn launchpad_mr_context_panel(
+        &self,
+        mr: &GitLabMergeRequest,
+        username: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let key = mr.launchpad_key();
+        let project = mr.project_path();
+        let status = mr.status_label();
+        let status_color = mr.launchpad_bucket(username).accent();
+        let clone_mr = mr.clone();
+        let open_tab_mr = mr.clone();
+        let refresh_mr = mr.clone();
+        let web_url = mr.web_url.clone();
+        let loading = self.launchpad_mr_discussions_loading.as_deref() == Some(key.as_str());
+        let error = self
+            .launchpad_mr_discussions_error
+            .as_ref()
+            .filter(|(k, _)| k == &key)
+            .map(|(_, e)| e.as_str());
+        let discussions = self.launchpad_mr_discussions.get(&key);
+        let unresolved_count = discussions
+            .map(|list| {
+                list.iter()
+                    .filter(|d| d.is_resolvable() && !d.is_resolved())
+                    .count()
+            })
+            .unwrap_or(0);
+        let desc = mr
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        column()
+            .w(px(400.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(rgb(PANEL))
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .child(
+                column()
+                    .p_3()
+                    .gap_2()
+                    .bg(rgb(HEADER))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                label(
+                                    if project.is_empty() {
+                                        format!("!{}", mr.iid)
+                                    } else {
+                                        format!("{project}!{}", mr.iid)
+                                    },
+                                    TEAL,
+                                )
+                                .text_size(crate::tpx(11.5))
+                                .flex_1()
+                                .truncate(),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded_sm()
+                                    .bg(rgb(BACKGROUND))
+                                    .border_1()
+                                    .border_color(rgb(status_color))
+                                    .text_size(crate::tpx(10.5))
+                                    .text_color(rgb(status_color))
+                                    .child(status),
+                            )
+                            .child(
+                                simple("lp-ctx-close", "×", cx, |app| {
+                                    app.launchpad_selected_mr = None;
+                                })
+                                .px_1()
+                                .text_color(rgb(MUTED)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::tpx(13.5))
+                            .text_color(rgb(TEXT))
+                            .child(mr.title.clone()),
+                    )
+                    .child(
+                        label(
+                            format!(
+                                "{} → {} · {}",
+                                mr.source_branch,
+                                mr.target_branch,
+                                mr.author.display_name()
+                            ),
+                            MUTED,
+                        )
+                        .text_size(crate::tpx(11.))
+                        .truncate(),
+                    )
+                    .child(
+                        row()
+                            .gap_1p5()
+                            .pt_1()
+                            .child(
+                                button("lp-ctx-clone", "Clone this repo", cx, move |app, _, _| {
+                                    app.clone_launchpad_mr_repo(&clone_mr);
+                                })
+                                .h(px(26.))
+                                .px_2p5()
+                                .bg(rgb(0x285f6b))
+                                .border_color(rgb(TEAL))
+                                .text_color(rgb(TEXT))
+                                .text_size(crate::tpx(11.5)),
+                            )
+                            .child(
+                                outlined(
+                                    simple("lp-ctx-open-tab", "Open in Tab", cx, move |app| {
+                                        app.open_gitlab_mr_in_project(
+                                            open_tab_mr.project_id,
+                                            open_tab_mr.clone(),
+                                        );
+                                    }),
+                                    false,
+                                )
+                                .h(px(26.))
+                                .text_size(crate::tpx(11.5)),
+                            )
+                            .when(!web_url.is_empty(), |r| {
+                                r.child(
+                                    outlined(
+                                        simple("lp-ctx-web", "Browser", cx, move |app| {
+                                            if let Err(err) = crate::platform::open_url(&web_url) {
+                                                app.notice = format!("Could not open link: {err}");
+                                                app.error = true;
+                                            }
+                                        }),
+                                        false,
+                                    )
+                                    .h(px(26.))
+                                    .text_size(crate::tpx(11.5)),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                column()
+                    .id("lp-mr-context-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .gap_3()
+                    .child(
+                        column()
+                            .p_2p5()
+                            .gap_1()
+                            .rounded_sm()
+                            .bg(rgb(BACKGROUND))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .child(label("Context", MUTED).text_size(crate::tpx(11.)))
+                            .child(match desc {
+                                Some(md) => review::render_markdown(md).into_any_element(),
+                                None => label("No description provided.", MUTED)
+                                    .text_size(crate::tpx(12.))
+                                    .into_any_element(),
+                            }),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                label(
+                                    match discussions {
+                                        Some(list) if unresolved_count > 0 => format!(
+                                            "Discussions ({} · {} unresolved)",
+                                            list.len(),
+                                            unresolved_count
+                                        ),
+                                        Some(list) => format!("Discussions ({})", list.len()),
+                                        None => "Discussions".into(),
+                                    },
+                                    TEXT,
+                                )
+                                .text_size(crate::tpx(12.))
+                                .flex_1(),
+                            )
+                            .child(
+                                simple("lp-ctx-refresh-disc", "Refresh", cx, move |app| {
+                                    let k = refresh_mr.launchpad_key();
+                                    app.launchpad_mr_discussions.remove(&k);
+                                    app.select_launchpad_mr(refresh_mr.clone());
+                                })
+                                .text_size(crate::tpx(11.))
+                                .text_color(rgb(MUTED)),
+                            ),
+                    )
+                    .when(loading, |c| {
+                        c.child(
+                            label("Loading discussions…", MUTED).text_size(crate::tpx(11.5)),
+                        )
+                    })
+                    .when_some(error, |c, err| {
+                        c.child(
+                            label(err.to_string(), 0xf28b82).text_size(crate::tpx(11.5)),
+                        )
+                    })
+                    .when_some(discussions, |c, list| {
+                        if list.is_empty() {
+                            c.child(
+                                label("No discussions on this merge request yet.", MUTED)
+                                    .text_size(crate::tpx(11.5)),
+                            )
+                        } else {
+                            c.children(list.iter().map(|disc| {
+                                let location = disc.location_label();
+                                let resolvable = disc.is_resolvable();
+                                let resolved = disc.is_resolved();
+                                let notes = disc.user_notes();
+                                column()
+                                    .p_2p5()
+                                    .gap_2()
+                                    .rounded_sm()
+                                    .bg(rgb(BACKGROUND))
+                                    .border_1()
+                                    .border_color(rgb(if resolvable && !resolved {
+                                        0x6e5a32
+                                    } else {
+                                        BORDER
+                                    }))
+                                    .when(location.is_some() || resolvable, |card| {
+                                        card.child(
+                                            row()
+                                                .gap_2()
+                                                .when_some(location.clone(), |r, loc| {
+                                                    r.child(
+                                                        label(loc, TEAL)
+                                                            .text_size(crate::tpx(10.5))
+                                                            .flex_1()
+                                                            .truncate(),
+                                                    )
+                                                })
+                                                .when(location.is_none(), |r| r.child(spacer()))
+                                                .when(resolvable, |r| {
+                                                    let badge_color =
+                                                        if resolved { GREEN } else { 0xf0b866 };
+                                                    r.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(1.))
+                                                            .rounded_sm()
+                                                            .bg(rgb(PANEL))
+                                                            .border_1()
+                                                            .border_color(rgb(badge_color))
+                                                            .text_size(crate::tpx(10.))
+                                                            .text_color(rgb(badge_color))
+                                                            .child(if resolved {
+                                                                "Resolved"
+                                                            } else {
+                                                                "Unresolved"
+                                                            }),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .children(notes.into_iter().enumerate().map(|(idx, note)| {
+                                        let date = short_updated_date(&note.created_at);
+                                        column()
+                                            .gap_0p5()
+                                            .when(idx > 0, |reply| {
+                                                reply
+                                                    .pl_2p5()
+                                                    .pt_1p5()
+                                                    .border_l_2()
+                                                    .border_color(rgb(BORDER))
+                                            })
+                                            .child(
+                                                row()
+                                                    .gap_2()
+                                                    .child(
+                                                        label(note.author.display_name(), TEXT)
+                                                            .text_size(crate::tpx(11.))
+                                                            .flex_1()
+                                                            .truncate(),
+                                                    )
+                                                    .when(!date.is_empty(), |r| {
+                                                        r.child(
+                                                            label(date.to_string(), MUTED)
+                                                                .text_size(crate::tpx(10.)),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(review::render_markdown(&note.body))
+                                    }))
+                            }))
+                        }
+                    }),
+            )
     }
 
     fn launchpad_mr_row(
@@ -730,12 +1037,23 @@ impl App {
         let key = mr.launchpad_key();
         let pin_key = key.clone();
         let snooze_key = key.clone();
+        let select_mr = mr.clone();
+        let clone_mr = mr.clone();
         let open_mr = mr.clone();
         let web_url = mr.web_url.clone();
+        let is_selected = self
+            .launchpad_selected_mr
+            .as_ref()
+            .is_some_and(|sel| sel.launchpad_key() == key);
         let project = mr.project_path();
         let status = mr.status_label();
         let status_color = mr.launchpad_bucket(username).accent();
         let updated = short_updated_date(&mr.updated_at).to_string();
+        let snippet = mr
+            .description
+            .as_deref()
+            .and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
+            .map(|l| l.to_string());
         let meta = format!(
             "{} · {} → {}{}{}",
             mr.author.display_name(),
@@ -758,9 +1076,9 @@ impl App {
             .py_2()
             .gap_3()
             .rounded_sm()
-            .bg(rgb(PANEL))
+            .bg(rgb(if is_selected { 0x252c38 } else { PANEL }))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(if is_selected { TEAL } else { BORDER }))
             .hover(|s| s.bg(rgb(0x262b35)))
             .child(
                 column()
@@ -770,7 +1088,7 @@ impl App {
                     .gap_1()
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.open_gitlab_mr_in_project(open_mr.project_id, open_mr.clone());
+                        app.select_launchpad_mr(select_mr.clone());
                         cx.notify();
                     }))
                     .child(
@@ -807,6 +1125,13 @@ impl App {
                                     .child(status),
                             ),
                     )
+                    .when_some(snippet, |c, line| {
+                        c.child(
+                            label(line, 0xb6bfd0)
+                                .text_size(crate::tpx(11.))
+                                .truncate(),
+                        )
+                    })
                     .child(
                         row()
                             .gap_2()
@@ -832,6 +1157,28 @@ impl App {
                 row()
                     .gap_1()
                     .flex_none()
+                    .child(
+                        simple(
+                            SharedString::from(format!("lp-clone:{key}")),
+                            "Clone this repo",
+                            cx,
+                            move |app| app.clone_launchpad_mr_repo(&clone_mr),
+                        )
+                        .text_size(crate::tpx(11.))
+                        .text_color(rgb(TEAL)),
+                    )
+                    .child(
+                        simple(
+                            SharedString::from(format!("lp-tab:{key}")),
+                            "Tab",
+                            cx,
+                            move |app| {
+                                app.open_gitlab_mr_in_project(open_mr.project_id, open_mr.clone());
+                            },
+                        )
+                        .text_size(crate::tpx(11.))
+                        .text_color(rgb(MUTED)),
+                    )
                     .child(
                         simple(
                             SharedString::from(format!("lp-pin:{key}")),

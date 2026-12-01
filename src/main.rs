@@ -1398,6 +1398,7 @@ struct Dialog {
     merge_mode: u8, // 0 = default, 1 = --no-ff, 2 = --ff-only, 3 = --squash
     shallow_clone: bool,
     sparse_checkout: bool,
+    clone_branch: Option<String>,
     save_credentials: bool,
     show_password: bool,
 }
@@ -1668,6 +1669,13 @@ struct App {
     launchpad_error: Option<String>,
     launchpad_last_updated: Option<String>,
     launchpad_rx: Option<mpsc::Receiver<Result<gitlab::GitLabLaunchpadData, String>>>,
+    launchpad_selected_mr: Option<gitlab::GitLabMergeRequest>,
+    launchpad_mr_discussions: HashMap<String, Vec<gitlab::GitLabDiscussion>>,
+    launchpad_mr_discussions_loading: Option<String>,
+    launchpad_mr_discussions_error: Option<(String, String)>,
+    launchpad_mr_discussions_rx:
+        Option<mpsc::Receiver<(String, Result<Vec<gitlab::GitLabDiscussion>, String>)>>,
+    launchpad_clone_url_rx: Option<mpsc::Receiver<(String, Result<String, String>)>>,
     gitlab_last_pipeline_poll: std::time::Instant,
     gitlab_last_jobs_poll: std::time::Instant,
     gitlab_push_pipeline_checks: Vec<std::time::Instant>,
@@ -1957,6 +1965,12 @@ impl App {
             launchpad_error: None,
             launchpad_last_updated: None,
             launchpad_rx: None,
+            launchpad_selected_mr: None,
+            launchpad_mr_discussions: HashMap::new(),
+            launchpad_mr_discussions_loading: None,
+            launchpad_mr_discussions_error: None,
+            launchpad_mr_discussions_rx: None,
+            launchpad_clone_url_rx: None,
             gitlab_last_pipeline_poll: std::time::Instant::now(),
             gitlab_last_jobs_poll: std::time::Instant::now(),
             gitlab_push_pipeline_checks: Vec::new(),
@@ -2653,6 +2667,75 @@ impl App {
         std::thread::spawn(move || {
             let res = gitlab::fetch_launchpad(&server_url, &token, cached_user.as_deref());
             let _ = tx.send(res);
+        });
+    }
+
+    pub(crate) fn select_launchpad_mr(&mut self, mr: gitlab::GitLabMergeRequest) {
+        let key = mr.launchpad_key();
+        let project_id = mr.project_id;
+        let iid = mr.iid;
+        self.launchpad_selected_mr = Some(mr);
+        if self.launchpad_mr_discussions.contains_key(&key)
+            || self.launchpad_mr_discussions_loading.as_deref() == Some(key.as_str())
+        {
+            return;
+        }
+        if project_id == 0 {
+            return;
+        }
+        let Ok(server_url) =
+            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
+        else {
+            self.launchpad_mr_discussions_error =
+                Some((key, "Invalid GitLab server URL".into()));
+            return;
+        };
+        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
+            self.launchpad_mr_discussions_error =
+                Some((key, "No GitLab token saved in Keychain".into()));
+            return;
+        };
+        self.launchpad_mr_discussions_loading = Some(key.clone());
+        self.launchpad_mr_discussions_error = None;
+        let (tx, rx) = mpsc::channel();
+        self.launchpad_mr_discussions_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res =
+                gitlab::fetch_merge_request_discussions(&server_url, &token, project_id, iid);
+            let _ = tx.send((key, res));
+        });
+    }
+
+    pub(crate) fn clone_launchpad_mr_repo(&mut self, mr: &gitlab::GitLabMergeRequest) {
+        let fallback_url = mr.clone_url_fallback();
+        let source_branch = mr.source_branch.trim().to_string();
+        let project_id = mr.project_id;
+        self.dialog("Clone repository", &fallback_url);
+        if let Some(d) = self.dialog.as_mut() {
+            if !source_branch.is_empty() {
+                d.clone_branch = Some(source_branch);
+            }
+        }
+        // Upgrade the fallback HTTPS URL to the project's preferred clone URL (SSH/HTTP)
+        // in the background if the user has not edited the URL field.
+        if project_id == 0 {
+            return;
+        }
+        let Ok(server_url) =
+            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
+        else {
+            return;
+        };
+        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
+            return;
+        };
+        let expected_fallback = fallback_url;
+        let (tx, rx) = mpsc::channel();
+        self.launchpad_clone_url_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = gitlab::fetch_project_by_id(&server_url, &token, project_id)
+                .map(|project| project.preferred_clone_url().to_string());
+            let _ = tx.send((expected_fallback, res));
         });
     }
 
@@ -3987,6 +4070,8 @@ impl App {
             || self.gitlab_issue_detail_rx.is_some()
             || self.gitlab_browse_rx.is_some()
             || self.launchpad_rx.is_some()
+            || self.launchpad_mr_discussions_rx.is_some()
+            || self.launchpad_clone_url_rx.is_some()
             || (self.real() && self.repo.root != self.gitlab_repo_checked_root)
     }
 
@@ -4397,6 +4482,54 @@ impl App {
                 }
             }
         }
+        if let Some(rx) = self.launchpad_mr_discussions_rx.as_ref() {
+            match rx.try_recv() {
+                Ok((key, res)) => {
+                    self.launchpad_mr_discussions_rx = None;
+                    if self.launchpad_mr_discussions_loading.as_deref() == Some(key.as_str()) {
+                        self.launchpad_mr_discussions_loading = None;
+                    }
+                    gitlab_changed = true;
+                    match res {
+                        Ok(discussions) => {
+                            self.launchpad_mr_discussions.insert(key, discussions);
+                            self.launchpad_mr_discussions_error = None;
+                        }
+                        Err(err) => {
+                            self.launchpad_mr_discussions_error = Some((key, err));
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.launchpad_mr_discussions_rx = None;
+                    self.launchpad_mr_discussions_loading = None;
+                }
+            }
+        }
+        if let Some(rx) = self.launchpad_clone_url_rx.as_ref() {
+            match rx.try_recv() {
+                Ok((expected_fallback, Ok(url))) => {
+                    self.launchpad_clone_url_rx = None;
+                    if !url.is_empty() {
+                        if let Some(d) = self.dialog.as_mut() {
+                            if d.kind == "Clone repository" && d.value == expected_fallback {
+                                d.value = url;
+                                if self.editing == Some(Field::Value) {
+                                    self.cursor = d.value.len();
+                                    self.selection_anchor = d.value.len();
+                                }
+                                gitlab_changed = true;
+                            }
+                        }
+                    }
+                }
+                Ok((_, Err(_))) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.launchpad_clone_url_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if self.real() && self.repo.root != self.gitlab_repo_checked_root {
             self.detect_gitlab_project(false);
             gitlab_changed = true;
@@ -4596,7 +4729,7 @@ impl App {
                             label.as_str(),
                             "Opening repository" | "Clone repository" | "Initialize repository"
                         ) {
-                            if self.tab != "Launchpad"
+                            if (label != "Opening repository" || self.tab != "Launchpad")
                                 && (!self.detached_window || self.active_doc_tab().is_none())
                             {
                                 self.tab = "Graph".into();
@@ -9150,8 +9283,19 @@ impl App {
                 };
                 let shallow = d.shallow_clone;
                 let sparse = d.sparse_checkout;
+                let clone_branch = d
+                    .clone_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map(str::to_string);
                 let mut cmd_desc = String::from("git clone");
                 let mut args_owned: Vec<String> = vec!["clone".into()];
+                if let Some(branch) = &clone_branch {
+                    cmd_desc.push_str(&format!(" --branch {branch}"));
+                    args_owned.push("--branch".into());
+                    args_owned.push(branch.clone());
+                }
                 if shallow {
                     cmd_desc.push_str(" --depth 1");
                     args_owned.push("--depth".into());
@@ -9494,7 +9638,14 @@ fn open_workspace_window(
                 }
                 // Screenshot-only preview of Launchpad with sample GitLab MRs & issues.
                 if screenshot && std::env::args().any(|arg| arg == "--screenshot-launchpad") {
-                    app.launchpad_data = Some(gitlab::sample_launchpad_data());
+                    let sample = gitlab::sample_launchpad_data();
+                    if let Some(first_mr) = sample.merge_requests.first().cloned() {
+                        let key = first_mr.launchpad_key();
+                        app.launchpad_mr_discussions
+                            .insert(key, gitlab::sample_mr_discussions(first_mr.iid));
+                        app.launchpad_selected_mr = Some(first_mr);
+                    }
+                    app.launchpad_data = Some(sample);
                     app.launchpad_section = "All";
                     app.launchpad_last_updated = Some("09:48".into());
                     app.tab = "Launchpad".into();

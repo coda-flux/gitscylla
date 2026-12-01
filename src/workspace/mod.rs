@@ -1686,6 +1686,27 @@ impl App {
                 col.child(
                     column()
                         .gap_1p5()
+                        .when_some(dialog.clone_branch.as_ref(), |c, branch| {
+                            c.child(
+                                row()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .gap_2()
+                                    .rounded_sm()
+                                    .bg(rgb(BACKGROUND))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        label("Checkout branch:", MUTED)
+                                            .text_size(crate::tpx(11.5)),
+                                    )
+                                    .child(
+                                        label(branch.clone(), TEAL)
+                                            .text_size(crate::tpx(11.5))
+                                            .truncate(),
+                                    ),
+                            )
+                        })
                         .child(checkbox(
                             "clone-shallow",
                             dialog.shallow_clone,
