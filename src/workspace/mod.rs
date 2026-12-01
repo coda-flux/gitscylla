@@ -1703,7 +1703,17 @@ impl App {
                                     .child(
                                         label(branch.clone(), TEAL)
                                             .text_size(crate::tpx(11.5))
+                                            .flex_1()
                                             .truncate(),
+                                    )
+                                    .child(
+                                        simple("clone-clear-branch", "×", cx, |app| {
+                                            if let Some(d) = &mut app.dialog {
+                                                d.clone_branch = None;
+                                            }
+                                        })
+                                        .px_1()
+                                        .text_color(rgb(MUTED)),
                                     ),
                             )
                         })
