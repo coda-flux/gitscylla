@@ -21,6 +21,91 @@ pub(crate) enum PaletteEntry {
     Repo(String, String),
 }
 
+pub(super) fn render_discussion_thread_card(
+    disc: &gitlab::GitLabDiscussion,
+    show_location: bool,
+    inline_margins: bool,
+) -> Div {
+    let location = show_location.then(|| disc.location_label()).flatten();
+    let resolvable = disc.is_resolvable();
+    let resolved = disc.is_resolved();
+    let notes = disc.user_notes();
+    let border_col = if inline_margins {
+        if resolvable && !resolved { 0x806636 } else { TEAL }
+    } else if resolvable && !resolved {
+        0x6e5a32
+    } else {
+        BORDER
+    };
+    let bg_col = if inline_margins { 0x212632 } else { 0x1c1e24 };
+    column()
+        .when(!inline_margins, |c| c.w_full().min_w_0())
+        .when(inline_margins, |c| c.mx_3().my_1p5())
+        .p_2p5()
+        .gap_2()
+        .rounded_md()
+        .bg(rgb(bg_col))
+        .border_1()
+        .border_color(rgb(border_col))
+        .when(location.is_some() || resolvable, |card| {
+            card.child(
+                row()
+                    .gap_2()
+                    .when_some(location.clone(), |r, loc| {
+                        r.child(
+                            label(loc, TEAL)
+                                .font_family(crate::code_font())
+                                .text_size(crate::tpx(10.5))
+                                .flex_1()
+                                .truncate(),
+                        )
+                    })
+                    .when(location.is_none(), |r| r.child(spacer()))
+                    .when(resolvable, |r| {
+                        let badge_color = if resolved { GREEN } else { 0xf0b866 };
+                        r.child(
+                            gpui::div()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded_sm()
+                                .bg(rgb(PANEL))
+                                .border_1()
+                                .border_color(rgb(badge_color))
+                                .text_size(crate::tpx(10.))
+                                .text_color(rgb(badge_color))
+                                .child(if resolved { "Resolved" } else { "Unresolved" }),
+                        )
+                    }),
+            )
+        })
+        .children(notes.into_iter().enumerate().map(|(idx, note)| {
+            let date = note.created_at.split('T').next().unwrap_or("");
+            column()
+                .gap_1()
+                .when(idx > 0, |reply| {
+                    reply
+                        .pl_2p5()
+                        .pt_1p5()
+                        .border_l_2()
+                        .border_color(rgb(BORDER))
+                })
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            label(note.author.display_name(), TEXT)
+                                .text_size(crate::tpx(11.5))
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .when(!date.is_empty(), |r| {
+                            r.child(label(date.to_string(), MUTED).text_size(crate::tpx(10.)))
+                        }),
+                )
+                .child(review::render_markdown(&note.body))
+        }))
+}
+
 pub(crate) fn fuzzy_match_score(query: &str, candidate: &str) -> Option<usize> {
     if query.is_empty() {
         return Some(0);

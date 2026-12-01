@@ -940,87 +940,10 @@ impl App {
                                     .text_size(crate::tpx(11.5)),
                             )
                         } else {
-                            c.children(list.iter().map(|disc| {
-                                let location = disc.location_label();
-                                let resolvable = disc.is_resolvable();
-                                let resolved = disc.is_resolved();
-                                let notes = disc.user_notes();
-                                column()
-                                    .p_2p5()
-                                    .gap_2()
-                                    .rounded_sm()
-                                    .bg(rgb(BACKGROUND))
-                                    .border_1()
-                                    .border_color(rgb(if resolvable && !resolved {
-                                        0x6e5a32
-                                    } else {
-                                        BORDER
-                                    }))
-                                    .when(location.is_some() || resolvable, |card| {
-                                        card.child(
-                                            row()
-                                                .gap_2()
-                                                .when_some(location.clone(), |r, loc| {
-                                                    r.child(
-                                                        label(loc, TEAL)
-                                                            .text_size(crate::tpx(10.5))
-                                                            .flex_1()
-                                                            .truncate(),
-                                                    )
-                                                })
-                                                .when(location.is_none(), |r| r.child(spacer()))
-                                                .when(resolvable, |r| {
-                                                    let badge_color =
-                                                        if resolved { GREEN } else { 0xf0b866 };
-                                                    r.child(
-                                                        div()
-                                                            .px_1p5()
-                                                            .py(px(1.))
-                                                            .rounded_sm()
-                                                            .bg(rgb(PANEL))
-                                                            .border_1()
-                                                            .border_color(rgb(badge_color))
-                                                            .text_size(crate::tpx(10.))
-                                                            .text_color(rgb(badge_color))
-                                                            .child(if resolved {
-                                                                "Resolved"
-                                                            } else {
-                                                                "Unresolved"
-                                                            }),
-                                                    )
-                                                }),
-                                        )
-                                    })
-                                    .children(notes.into_iter().enumerate().map(|(idx, note)| {
-                                        let date = short_updated_date(&note.created_at);
-                                        column()
-                                            .gap_0p5()
-                                            .when(idx > 0, |reply| {
-                                                reply
-                                                    .pl_2p5()
-                                                    .pt_1p5()
-                                                    .border_l_2()
-                                                    .border_color(rgb(BORDER))
-                                            })
-                                            .child(
-                                                row()
-                                                    .gap_2()
-                                                    .child(
-                                                        label(note.author.display_name(), TEXT)
-                                                            .text_size(crate::tpx(11.))
-                                                            .flex_1()
-                                                            .truncate(),
-                                                    )
-                                                    .when(!date.is_empty(), |r| {
-                                                        r.child(
-                                                            label(date.to_string(), MUTED)
-                                                                .text_size(crate::tpx(10.)),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(review::render_markdown(&note.body))
-                                    }))
-                            }))
+                            c.children(
+                                list.iter()
+                                    .map(|disc| super::render_discussion_thread_card(disc, true, false)),
+                            )
                         }
                     }),
             )

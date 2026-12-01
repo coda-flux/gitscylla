@@ -1382,7 +1382,7 @@ impl App {
                                     )
                                 })
                                 .children(general_discussions.into_iter().map(|disc| {
-                                    render_overview_discussion_card(&disc)
+                                    super::render_discussion_thread_card(&disc, false, false)
                                 }))
                                 .children(fallback_notes.into_iter().map(|note| {
                                     let resolved_tag = match (note.resolvable, note.resolved) {
@@ -2386,135 +2386,8 @@ fn discussion_matches_file(disc: &gitlab::GitLabDiscussion, ch: &gitlab::GitLabM
     matches_path(pos.new_path.as_deref()) || matches_path(pos.old_path.as_deref())
 }
 
-fn render_overview_discussion_card(disc: &gitlab::GitLabDiscussion) -> Div {
-    let resolvable = disc.is_resolvable();
-    let resolved = disc.is_resolved();
-    let notes = disc.user_notes();
-    column()
-        .w_full()
-        .min_w_0()
-        .p_2p5()
-        .gap_2()
-        .rounded_md()
-        .bg(rgb(0x1c1e24))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .when(resolvable, |card| {
-            let badge_color = if resolved { GREEN } else { 0xf0b866 };
-            card.child(
-                row().justify_end().child(
-                    gpui::div()
-                        .px_1p5()
-                        .py(px(1.))
-                        .rounded_sm()
-                        .bg(rgb(PANEL))
-                        .border_1()
-                        .border_color(rgb(badge_color))
-                        .text_size(crate::tpx(10.))
-                        .text_color(rgb(badge_color))
-                        .child(if resolved { "Resolved" } else { "Unresolved" }),
-                ),
-            )
-        })
-        .children(notes.into_iter().enumerate().map(|(idx, note)| {
-            let date = note.created_at.split('T').next().unwrap_or("");
-            column()
-                .gap_1()
-                .when(idx > 0, |reply| {
-                    reply
-                        .pl_2p5()
-                        .pt_1p5()
-                        .border_l_2()
-                        .border_color(rgb(BORDER))
-                })
-                .child(
-                    row()
-                        .gap_2()
-                        .child(
-                            label(note.author.display_name(), TEXT)
-                                .text_size(crate::tpx(11.5))
-                                .flex_1()
-                                .truncate(),
-                        )
-                        .when(!date.is_empty(), |r| {
-                            r.child(label(date.to_string(), MUTED).text_size(crate::tpx(10.)))
-                        }),
-                )
-                .child(review::render_markdown(&note.body))
-        }))
-}
-
 fn render_inline_discussion_card(disc: &gitlab::GitLabDiscussion) -> Div {
-    let location = disc.location_label();
-    let resolvable = disc.is_resolvable();
-    let resolved = disc.is_resolved();
-    let notes = disc.user_notes();
-    column()
-        .mx_3()
-        .my_1p5()
-        .p_2p5()
-        .gap_2()
-        .rounded_sm()
-        .bg(rgb(0x212632))
-        .border_1()
-        .border_color(rgb(if resolvable && !resolved { 0x806636 } else { TEAL }))
-        .when(location.is_some() || resolvable, |card| {
-            card.child(
-                row()
-                    .gap_2()
-                    .when_some(location.clone(), |r, loc| {
-                        r.child(
-                            label(loc, TEAL)
-                                .font_family(crate::code_font())
-                                .text_size(crate::tpx(10.5))
-                                .flex_1()
-                                .truncate(),
-                        )
-                    })
-                    .when(location.is_none(), |r| r.child(spacer()))
-                    .when(resolvable, |r| {
-                        let badge_color = if resolved { GREEN } else { 0xf0b866 };
-                        r.child(
-                            gpui::div()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded_sm()
-                                .bg(rgb(PANEL))
-                                .border_1()
-                                .border_color(rgb(badge_color))
-                                .text_size(crate::tpx(10.))
-                                .text_color(rgb(badge_color))
-                                .child(if resolved { "Resolved" } else { "Unresolved" }),
-                        )
-                    }),
-            )
-        })
-        .children(notes.into_iter().enumerate().map(|(idx, note)| {
-            let date = note.created_at.split('T').next().unwrap_or("");
-            column()
-                .gap_1()
-                .when(idx > 0, |reply| {
-                    reply
-                        .pl_2p5()
-                        .pt_1p5()
-                        .border_l_2()
-                        .border_color(rgb(BORDER))
-                })
-                .child(
-                    row()
-                        .gap_2()
-                        .child(
-                            label(note.author.display_name(), TEXT)
-                                .text_size(crate::tpx(11.))
-                                .flex_1()
-                                .truncate(),
-                        )
-                        .when(!date.is_empty(), |r| {
-                            r.child(label(date.to_string(), MUTED).text_size(crate::tpx(10.)))
-                        }),
-                )
-                .child(review::render_markdown(&note.body))
-        }))
+    super::render_discussion_thread_card(disc, true, true)
 }
 
 fn render_mr_side_by_side_file_card(
