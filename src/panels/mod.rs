@@ -1,4 +1,5 @@
 mod context_menus;
+mod gitlab_views;
 mod launchpad;
 mod modals;
 mod preferences;
