@@ -728,33 +728,61 @@ impl App {
             .child(
                 row().gap_2().children(
                     [
-                        ("Start Feature", "feature/"),
-                        ("Start Release", "release/"),
-                        ("Start Hotfix", "hotfix/"),
+                        ("Start Feature", "feature", "feature/"),
+                        ("Start Release", "release", "release/"),
+                        ("Start Hotfix", "hotfix", "hotfix/"),
                     ]
                     .into_iter()
                     .enumerate()
-                    .map(|(idx, (btn, prefix))| {
-                        let full = format!("{prefix}{name}");
+                    .map(|(idx, (btn, kind_key, default_prefix))| {
                         let enabled = !name.is_empty();
+                        let name_owned = name.to_string();
                         outlined(
                             simple(("gf-start", idx), btn, cx, move |app| {
                                 if enabled && app.real() {
+                                    if !app.repo.has_head {
+                                        app.notice = "Create an initial commit before starting a Git Flow branch.".into();
+                                        app.error = true;
+                                        return;
+                                    }
                                     app.gitflow_open = false;
                                     app.gitflow_name.clear();
-                                    let base = if prefix == "hotfix/" {
-                                        app.repo
-                                            .branches
-                                            .iter()
-                                            .find(|b| b.as_str() == "main" || b.as_str() == "master")
-                                            .cloned()
+                                    let cfg_prefix = git::run(
+                                        &app.repo.root,
+                                        &["config", "--local", "--get", &format!("gitflow.prefix.{kind_key}")],
+                                    )
+                                    .ok()
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| default_prefix.to_string());
+                                    let full = format!("{cfg_prefix}{name_owned}");
+                                    let cfg_base_key = if kind_key == "hotfix" {
+                                        "gitflow.branch.master"
                                     } else {
-                                        app.repo
-                                            .branches
-                                            .iter()
-                                            .find(|b| b.as_str() == "develop")
-                                            .cloned()
+                                        "gitflow.branch.develop"
                                     };
+                                    let configured_base = git::run(
+                                        &app.repo.root,
+                                        &["config", "--local", "--get", cfg_base_key],
+                                    )
+                                    .ok()
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty() && app.repo.branches.iter().any(|b| b == s));
+                                    let base = configured_base.or_else(|| {
+                                        if kind_key == "hotfix" {
+                                            app.repo
+                                                .branches
+                                                .iter()
+                                                .find(|b| b.as_str() == "main" || b.as_str() == "master")
+                                                .cloned()
+                                        } else {
+                                            app.repo
+                                                .branches
+                                                .iter()
+                                                .find(|b| b.as_str() == "develop")
+                                                .cloned()
+                                        }
+                                    });
                                     if let Some(base_branch) = base {
                                         let base_ref = format!("refs/heads/{base_branch}");
                                         app.action(
@@ -946,17 +974,10 @@ impl App {
                                     if !app.real() {
                                         return;
                                     }
-                                    match git::run(
+                                    match git::unset_local_config_entry(
                                         &app.repo.root,
-                                        &[
-                                            "config",
-                                            "--local",
-                                            "--unset",
-                                            "--fixed-value",
-                                            "--",
-                                            &key_unset,
-                                            &val_unset,
-                                        ],
+                                        &key_unset,
+                                        &val_unset,
                                     ) {
                                         Ok(_) => {
                                             app.open_git_config();

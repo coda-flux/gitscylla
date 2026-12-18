@@ -54,6 +54,7 @@ impl App {
             Field::CommitSearch => Some(self.commit_search.as_str()),
             Field::DiffSearch => Some(self.diff_search.as_str()),
             Field::RepoSearch => Some(self.repo_search.as_str()),
+            Field::CloneRepoSearch => self.dialog.as_ref().map(|d| d.clone_repo_search.as_str()),
             Field::LaunchpadSearch => Some(self.launchpad_search.as_str()),
             Field::ConsoleSearch => Some(self.console_search.as_str()),
             Field::FontSearch => Some(self.font_search.as_str()),
@@ -805,8 +806,16 @@ impl App {
                 || self.git_config_entries.take().is_some()
                 || std::mem::take(&mut self.grep_open)
                 || std::mem::take(&mut self.actions_open)
-                || self.merge.take().is_some()
-                || self.dialog.take().is_some();
+                || {
+                    if self
+                        .dialog
+                        .as_ref()
+                        .is_some_and(|d| d.kind == "Commit without Git hooks")
+                    {
+                        self.push_after_commit = false;
+                    }
+                    self.dialog.take().is_some()
+                };
         }
         self.editing = None;
     }
@@ -886,6 +895,11 @@ impl App {
                 Field::Filter => self.ref_filter.clear(),
                 Field::FileFilter => self.file_filter.clear(),
                 Field::RepoSearch => self.repo_search.clear(),
+                Field::CloneRepoSearch => {
+                    if let Some(d) = self.dialog.as_mut() {
+                        d.clone_repo_search.clear();
+                    }
+                }
                 Field::LaunchpadSearch => self.launchpad_search.clear(),
                 Field::ConsoleSearch => self.console_search.clear(),
                 Field::FontSearch => self.font_search.clear(),
@@ -900,7 +914,10 @@ impl App {
             return true;
         }
 
-        // 6. In-app file editor, then Blame overlay, then File History / Diff View -> back to Commit Graph.
+        // 6. Three-way merge editor, in-app file editor, then Blame overlay, then File History / Diff View -> back to Commit Graph.
+        if self.merge.take().is_some() {
+            return true;
+        }
         if self.file_editor.is_some() {
             self.close_file_editor();
             return true;
@@ -974,14 +991,6 @@ impl App {
                 } else {
                     self.handle_escape();
                 }
-                cx.notify();
-                return;
-            }
-            if (key.modifiers.platform || key.modifiers.control)
-                && matches!(key.key.as_str(), "s" | "S")
-                && self.merge.is_some()
-            {
-                self.save_merge_conflict();
                 cx.notify();
                 return;
             }
@@ -1099,11 +1108,18 @@ impl App {
                 "k" | "K" if self.editing.is_none() && self.dialog.is_none() => {
                     self.inspector_collapsed = !self.inspector_collapsed;
                 }
+                "s" | "S" if self.dialog.is_none() && self.merge.is_some() => {
+                    self.save_merge_conflict();
+                }
                 "s" | "S" if self.dialog.is_none() && self.file_editor.is_some() => {
                     self.save_file_editor();
                 }
                 "w" | "W" if self.dialog.is_none() && !self.settings => {
-                    if self.tab == "Repository Management" {
+                    if self.merge.take().is_some() {
+                        if self.editing == Some(Field::Merge) {
+                            self.editing = None;
+                        }
+                    } else if self.tab == "Repository Management" {
                         if !self.leave_repository_management() {
                             break 'shortcut;
                         }
@@ -1476,6 +1492,15 @@ impl App {
                 cx.notify();
                 return;
             }
+            if field == Field::CloneRepoSearch
+                && key.key == "enter"
+                && !key.modifiers.platform
+                && !key.modifiers.control
+            {
+                self.fetch_gitlab_browse_projects();
+                cx.notify();
+                return;
+            }
             if field == Field::RepoSearch
                 && key.key == "enter"
                 && !key.modifiers.platform
@@ -1571,6 +1596,7 @@ impl App {
                 Field::CommitSearch => Some(&mut self.commit_search),
                 Field::DiffSearch => Some(&mut self.diff_search),
                 Field::RepoSearch => Some(&mut self.repo_search),
+                Field::CloneRepoSearch => self.dialog.as_mut().map(|d| &mut d.clone_repo_search),
                 Field::LaunchpadSearch => Some(&mut self.launchpad_search),
                 Field::ConsoleSearch => Some(&mut self.console_search),
                 Field::FontSearch => Some(&mut self.font_search),

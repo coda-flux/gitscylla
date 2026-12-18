@@ -199,6 +199,7 @@ impl HunkChoice {
 pub struct ConflictHunk {
     pub id: usize,
     pub ours_label: String,
+    pub base_label: Option<String>,
     pub theirs_label: String,
     pub ours: Vec<String>,
     pub base: Option<Vec<String>>,
@@ -241,6 +242,7 @@ pub fn parse_conflict_segments(text: &str) -> Vec<ConflictSegment> {
             i += 1;
             let mut ours: Vec<String> = Vec::new();
             let mut base: Option<Vec<String>> = None;
+            let mut base_label: Option<String> = None;
             let mut theirs: Vec<String> = Vec::new();
             let mut state = 0u8; // 0 = ours, 1 = base, 2 = theirs
             let mut theirs_label = String::new();
@@ -248,8 +250,9 @@ pub fn parse_conflict_segments(text: &str) -> Vec<ConflictSegment> {
 
             while i < lines.len() {
                 if state == 0 {
-                    if is_marker_line(lines[i], b'|').is_some() {
+                    if let Some(blbl) = is_marker_line(lines[i], b'|') {
                         base = Some(Vec::new());
+                        base_label = Some(blbl);
                         state = 1;
                         i += 1;
                         continue;
@@ -291,6 +294,7 @@ pub fn parse_conflict_segments(text: &str) -> Vec<ConflictSegment> {
                     } else {
                         ours_label
                     },
+                    base_label,
                     theirs_label: if theirs_label.is_empty() {
                         "Incoming (Theirs)".into()
                     } else {
@@ -342,7 +346,11 @@ pub fn render_conflict_segments(segments: &[ConflictSegment], trailing_newline: 
                     out.push(format!("<<<<<<< {}", hunk.ours_label));
                     out.extend(hunk.ours.iter().cloned());
                     if let Some(base) = &hunk.base {
-                        out.push("||||||| base".into());
+                        match hunk.base_label.as_deref() {
+                            Some("") => out.push("|||||||".into()),
+                            Some(lbl) => out.push(format!("||||||| {lbl}")),
+                            None => out.push("||||||| base".into()),
+                        }
                         out.extend(base.iter().cloned());
                     }
                     out.push("=======".into());
@@ -543,6 +551,110 @@ impl ConflictEdit {
             count >= 7
                 && (count == line.len() || (marker != b'=' && line.as_bytes()[count] == b' '))
         })
+    }
+
+    pub fn next_hunk(&mut self) {
+        let total = self.total_hunks();
+        if total > 0 {
+            self.active_hunk = (self.active_hunk + 1) % total;
+        }
+    }
+
+    pub fn prev_hunk(&mut self) {
+        let total = self.total_hunks();
+        if total > 0 {
+            self.active_hunk = (self.active_hunk + total - 1) % total;
+        }
+    }
+
+    pub fn has_base_lines(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|s| matches!(s, ConflictSegment::Conflict(h) if h.base.is_some()))
+    }
+
+    pub fn is_manually_edited(&self) -> bool {
+        if self.total_hunks() == 0 {
+            let orig_norm = if self.eol == "\r\n" {
+                self.original.replace("\r\n", "\n")
+            } else {
+                self.original.clone()
+            };
+            return self.text != orig_norm;
+        }
+        self.text != render_conflict_segments(&self.segments, self.trailing_newline)
+    }
+
+    pub fn is_preview(&self) -> bool {
+        self.root.is_empty() && self.stages.is_empty()
+    }
+
+    pub fn sample_for_preview() -> Self {
+        let sample = "\
+use crate::config::AppConfig;
+use crate::network::RetryPolicy;
+use std::time::Duration;
+
+pub struct SyncEngine {
+    pub config: AppConfig,
+    pub retry: RetryPolicy,
+}
+
+impl SyncEngine {
+    pub fn new(config: AppConfig) -> Self {
+        Self {
+            config,
+            retry: RetryPolicy::default(),
+        }
+    }
+
+<<<<<<< HEAD (main)
+    pub fn poll_interval(&self) -> Duration {
+        Duration::from_secs(self.config.refresh_seconds.max(10))
+    }
+||||||| base
+    pub fn poll_interval(&self) -> Duration {
+        Duration::from_secs(30)
+    }
+=======
+    pub fn poll_interval(&self) -> Duration {
+        // Use native file watcher with a gentle 60s fallback
+        Duration::from_secs(self.config.fallback_seconds.clamp(15, 300))
+    }
+>>>>>>> feature/native-fs-watch
+
+    pub fn max_concurrent_fetches(&self) -> usize {
+        self.config.worker_threads.clamp(1, 8)
+    }
+
+<<<<<<< HEAD (main)
+    pub fn telemetry_enabled(&self) -> bool {
+        false
+    }
+=======
+    pub fn telemetry_enabled(&self) -> bool {
+        // Telemetry is permanently disabled in this build
+        false
+    }
+>>>>>>> feature/native-fs-watch
+}
+";
+        let mut edit = Self {
+            root: String::new(),
+            path: "src/sync/engine.rs".into(),
+            original: sample.into(),
+            stages: Vec::new(),
+            text: sample.into(),
+            eol: "\n",
+            segments: parse_conflict_segments(sample),
+            trailing_newline: true,
+            ours_label: "HEAD (main)".into(),
+            theirs_label: "feature/native-fs-watch".into(),
+            active_hunk: 0,
+        };
+        edit.set_hunk_choice(1, HunkChoice::Theirs);
+        edit.active_hunk = 0;
+        edit
     }
 
     pub fn save(&self, root: &str) -> Result<(), String> {

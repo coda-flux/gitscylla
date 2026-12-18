@@ -656,7 +656,9 @@ impl App {
                 self.pinned_branch = None;
                             self.hidden_branches.clear();
                             self.compare_commit = None;
-                            self.merge = None;
+                            if self.merge.as_ref().is_some_and(|m| !m.is_preview()) {
+                                self.merge = None;
+                            }
                             self.file_history_state = None;
                             self.blame_lines = None;
                             self.file_contents = None;

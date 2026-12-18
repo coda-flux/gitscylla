@@ -241,11 +241,21 @@ impl App {
                             args.push("--tool".into());
                             args.push(tool.into());
                         }
-                        if let Some(rev) = app
-                            .active_file_revision()
-                            .filter(|_| app.selected_stash.is_none())
-                            .map(str::to_string)
-                        {
+                        if let Some((base, rev)) = app.compare_commit.and_then(|base_idx| {
+                            let base_id = app.repo.commits.get(base_idx)?.id.clone();
+                            let head_id = app.active_file_revision()?.to_string();
+                            Some((base_id, head_id))
+                        }) {
+                            args.push("--end-of-options".into());
+                            args.push(base);
+                            args.push(rev);
+                        } else if let Some((_, stash_commit)) = app.selected_stash.as_ref() {
+                            let stash_id = stash_commit.id.clone();
+                            let parent_spec = format!("{stash_id}^");
+                            args.push("--end-of-options".into());
+                            args.push(parent_spec);
+                            args.push(stash_id);
+                        } else if let Some(rev) = app.active_file_revision().map(str::to_string) {
                             let parent_spec = format!("{rev}^");
                             let base = if git::run(
                                 &app.repo.root,
@@ -265,8 +275,8 @@ impl App {
                         }
                         args.push("--".into());
                         args.push(app.file.clone());
-                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                        app.action("External diff", &arg_refs);
+                        let root = app.repo.root.clone();
+                        app.start("External diff", root, args, false);
                     }
                 }),
                 false,
@@ -1211,6 +1221,7 @@ impl App {
                 .into_any_element()
         } else if self.file.ends_with('/')
             || (self.real()
+                && !self.repo.submodules.iter().any(|s| s == &self.file)
                 && std::path::Path::new(&self.repo.root)
                     .join(self.file.trim_end_matches('/'))
                     .is_dir())
@@ -1866,7 +1877,7 @@ impl App {
                                                 &["reset", "HEAD", "--", &file_for_stage],
                                             );
                                         } else {
-                                            app.action("Stage file", &["add", "--", &file_for_stage]);
+                                            app.stage_file_or_empty_dir(&file_for_stage);
                                         }
                                     },
                                 )

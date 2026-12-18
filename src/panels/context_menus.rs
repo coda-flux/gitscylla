@@ -1,5 +1,34 @@
 use super::*;
 
+fn ref_context_display_label(command: &str, target: &str, current: &str) -> String {
+    match command {
+        "Checkout branch" | "Checkout remote branch" => format!("Checkout {target}"),
+        "Create branch here" | "Create branch from tag" => format!("Create branch at {target}"),
+        "Push" => format!("Push {target}"),
+        "Force push (with lease)" => format!("Force push {target} (with lease)"),
+        "Compare against current branch" => format!("Compare {target} against {current}"),
+        "Fast-forward current branch" => format!("Fast-forward {current} to {target}"),
+        "Merge branch" | "Merge remote branch" => format!("Merge {target} into {current}"),
+        "Rebase onto branch" | "Rebase onto remote branch" => {
+            format!("Rebase {current} onto {target}")
+        }
+        "Interactive rebase onto branch" | "Interactive rebase onto remote branch" => {
+            format!("Interactive rebase {current} onto {target}")
+        }
+        "Rename branch" => format!("Rename {target}…"),
+        "Delete branch" | "Delete remote branch" => format!("Delete {target}"),
+        "Force delete branch" => format!("Force delete {target}"),
+        "Checkout tag" => format!("Checkout {target} (detached HEAD)"),
+        "Push tag" => format!("Push tag {target}"),
+        "Delete tag" => format!("Delete local tag {target}"),
+        "Delete tag from remote" => format!("Delete {target} from remote"),
+        "Apply stash" => format!("Apply {target} to working tree"),
+        "Pop stash" => format!("Pop {target} to working tree"),
+        "Drop stash" => format!("Drop {target}"),
+        other => other.to_string(),
+    }
+}
+
 impl App {
     pub(crate) fn ref_context_menu(
         &self,
@@ -144,11 +173,32 @@ impl App {
             ],
             _ => vec![],
         };
+        let current = if self.repo.branch.is_empty() {
+            "HEAD"
+        } else {
+            self.repo.branch.as_str()
+        };
+        let is_current_local = kind == "Branch actions" && value == current;
         if already_maximized {
             commands.retain(|&c| c != "Maximize this section");
         }
+        if is_current_local {
+            commands.retain(|&c| {
+                !matches!(
+                    c,
+                    "Checkout branch"
+                        | "Compare against current branch"
+                        | "Fast-forward current branch"
+                        | "Merge branch"
+                        | "Rebase onto branch"
+                        | "Interactive rebase onto branch"
+                        | "Delete branch"
+                        | "Force delete branch"
+                )
+            });
+        }
         let mut col = column()
-            .w(px(236.))
+            .w(px(276.))
             .bg(rgb(0x22262e))
             .border_1()
             .border_color(rgb(0x3f4656))
@@ -156,15 +206,23 @@ impl App {
             .shadow_lg()
             .py_1p5()
             .child(
-                label(value.clone(), MUTED)
-                    .px_3()
-                    .py_1()
-                    .text_size(crate::tpx(11.))
-                    .truncate(),
+                label(
+                    if is_current_local {
+                        format!("{value} (current)")
+                    } else {
+                        value.clone()
+                    },
+                    MUTED,
+                )
+                .px_3()
+                .py_1()
+                .text_size(crate::tpx(11.))
+                .truncate(),
             )
             .child(gpui::div().h(px(1.)).my_1().mx_2().bg(rgb(0x343a46)));
         for (idx, &name) in commands.iter().enumerate() {
             let val = value.clone();
+            let display_label = ref_context_display_label(name, &value, current);
             let destructive = matches!(
                 name,
                 "Delete branch"
@@ -179,7 +237,7 @@ impl App {
                     | "Remove worktree"
             );
             col = col.child(
-                button(("rctx-item", idx), name, cx, move |app, _, cx| {
+                button(("rctx-item", idx), display_label, cx, move |app, _, cx| {
                     app.ref_menu = None;
                     match name {
                         "Checkout branch" => app.action("Checkout", &["switch", "--", &val]),
@@ -880,9 +938,14 @@ impl App {
                     .child(sep())
                 },
             )
-            .child(ctx_item("ctx-checkout", "Checkout this commit".into(), cx, move |app, _, _| {
-                app.dialog("Checkout commit", &id_co);
-            }))
+            .child(ctx_item(
+                "ctx-checkout",
+                "Checkout this commit (detached HEAD)".into(),
+                cx,
+                move |app, _, _| {
+                    app.dialog("Checkout commit", &id_co);
+                },
+            ))
             .child(ctx_item("ctx-branch", "Create branch from this commit".into(), cx, move |app, _, _| {
                 app.dialog("Create branch at commit", "");
                 if let Some(d) = &mut app.dialog {
@@ -902,9 +965,14 @@ impl App {
                 },
             ))
             .child(sep())
-            .child(ctx_item("ctx-cherry", "Cherry pick commit".into(), cx, move |app, _, _| {
-                app.dialog("Cherry-pick commit", &id_cp);
-            }))
+            .child(ctx_item(
+                "ctx-cherry",
+                format!("Cherry-pick commit onto {branch}"),
+                cx,
+                move |app, _, _| {
+                    app.dialog("Cherry-pick commit", &id_cp);
+                },
+            ))
             .child(ctx_item(
                 "ctx-rebase",
                 format!("Rebase {branch} onto this commit"),
@@ -915,7 +983,7 @@ impl App {
             ))
             .child(ctx_item(
                 "ctx-irebase",
-                "Interactive rebase from here".into(),
+                format!("Interactive rebase {branch} from here"),
                 cx,
                 move |app, _, _| {
                     app.open_interactive_rebase(&id_ir);
@@ -963,9 +1031,14 @@ impl App {
                         })),
                 )
             })
-            .child(ctx_item("ctx-revert", "Revert commit".into(), cx, move |app, _, _| {
-                app.dialog("Revert commit", &id_rv);
-            }))
+            .child(ctx_item(
+                "ctx-revert",
+                format!("Revert commit on {branch}"),
+                cx,
+                move |app, _, _| {
+                    app.dialog("Revert commit", &id_rv);
+                },
+            ))
             .when(first_parent.is_some(), |col| {
                 col.child(
                     button("ctx-drop", "", cx, move |app, _, _| {
@@ -1474,4 +1547,33 @@ impl App {
             ))
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ref_context_display_label;
+
+    #[test]
+    fn ref_context_labels_state_merge_and_rebase_direction_explicitly() {
+        assert_eq!(
+            ref_context_display_label("Merge branch", "feature/ui", "main"),
+            "Merge feature/ui into main"
+        );
+        assert_eq!(
+            ref_context_display_label("Merge remote branch", "origin/dev", "main"),
+            "Merge origin/dev into main"
+        );
+        assert_eq!(
+            ref_context_display_label("Fast-forward current branch", "feature/ui", "main"),
+            "Fast-forward main to feature/ui"
+        );
+        assert_eq!(
+            ref_context_display_label("Rebase onto branch", "develop", "feature/ui"),
+            "Rebase feature/ui onto develop"
+        );
+        assert_eq!(
+            ref_context_display_label("Interactive rebase onto remote branch", "origin/main", "feature/ui"),
+            "Interactive rebase feature/ui onto origin/main"
+        );
+    }
 }
