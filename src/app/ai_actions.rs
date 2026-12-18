@@ -330,11 +330,11 @@ impl App {
         if self.ai_busy {
             return;
         }
-        let Some(commit) = self
-            .selected
-            .and_then(|i| self.repo.commits.get(i))
-            .or_else(|| self.selected_stash.as_ref().map(|(_, c)| c))
-        else {
+        if self.selected.is_none() && self.selected_stash.is_some() {
+            self.explain_stash_ai(cx);
+            return;
+        }
+        let Some(commit) = self.selected.and_then(|i| self.repo.commits.get(i)) else {
             return;
         };
         let sha = commit.id.clone();
@@ -351,8 +351,11 @@ impl App {
                 "--format=",
                 "--diff-merges=first-parent",
                 "--no-ext-diff",
+                "--no-textconv",
                 "--no-color",
+                "--end-of-options",
                 &sha,
+                "--",
             ],
         )
         .unwrap_or_default();

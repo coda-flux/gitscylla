@@ -2441,8 +2441,10 @@ mod tests {
         assert_eq!(legacy.effective_max_tokens(), 4096);
         assert_eq!(legacy.effective_max_prompt_chars(), 100_000);
 
-        let mut cfg = AiConfig::default();
-        cfg.max_tokens = 0;
+        let mut cfg = AiConfig {
+            max_tokens: 0,
+            ..AiConfig::default()
+        };
         assert_eq!(cfg.effective_max_tokens(), 4096);
         cfg.max_tokens = 50;
         assert_eq!(cfg.effective_max_tokens(), 256);
