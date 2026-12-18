@@ -491,6 +491,17 @@ impl App {
         });
     }
 
+    pub(crate) fn has_active_gitlab_pipelines(&self) -> bool {
+        self.gitlab_pipelines_by_sha
+            .values()
+            .flatten()
+            .any(|p| !gitlab::ci_status_is_finished(&p.status))
+            || self
+                .gitlab_pipeline_viewer
+                .as_ref()
+                .is_some_and(|v| !gitlab::ci_status_is_finished(&v.pipeline.status))
+    }
+
     pub(crate) fn fetch_gitlab_pipelines(&mut self) {
         if self.gitlab_pipelines_bg_rx.is_some() {
             return;
@@ -508,14 +519,19 @@ impl App {
         let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
             return;
         };
-        let updated_after = self
-            .gitlab_pipelines_by_sha
-            .values()
-            .flatten()
-            .map(|pipeline| pipeline.updated_at.as_str())
-            .filter(|timestamp| !timestamp.is_empty())
-            .max()
-            .map(str::to_owned);
+        // When any pipeline is actively running/pending, fetch a fresh full page 1
+        // so GitLab's `updated_after` filter can never miss an intermediate status change.
+        let updated_after = if self.has_active_gitlab_pipelines() {
+            None
+        } else {
+            self.gitlab_pipelines_by_sha
+                .values()
+                .flatten()
+                .map(|pipeline| pipeline.updated_at.as_str())
+                .filter(|timestamp| !timestamp.is_empty())
+                .max()
+                .map(str::to_owned)
+        };
         let root = self.repo.root.clone();
         let (tx, rx) = mpsc::channel();
         self.gitlab_pipelines_bg_rx = Some(rx);

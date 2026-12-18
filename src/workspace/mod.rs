@@ -972,7 +972,6 @@ impl App {
             || self.git_config_entries.is_some()
             || self.grep_open
             || self.actions_open
-            || self.merge.is_some()
             || self.dialog.is_some()
     }
 
@@ -997,8 +996,7 @@ impl App {
             Some(Field::GitFlowName) => self.gitflow_open,
             Some(Field::ConfigKey | Field::ConfigVal) => self.git_config_entries.is_some(),
             Some(Field::GrepQuery) => self.grep_open,
-            Some(Field::Merge) => self.merge.is_some(),
-            Some(Field::Value | Field::Extra) => self.dialog.is_some(),
+            Some(Field::Value | Field::Extra | Field::CloneRepoSearch) => self.dialog.is_some(),
             Some(Field::BranchSearch) => self.branch_menu_open && !self.settings,
             _ => false,
         }
@@ -1176,9 +1174,6 @@ impl App {
                         }),
                     ),
             );
-        }
-        if let Some(edit) = &self.merge {
-            return Some(self.merge_conflict_modal(edit, cx));
         }
         let dialog = self.dialog.as_ref()?;
         let kind = dialog.kind.as_str();
@@ -1427,10 +1422,11 @@ impl App {
         };
         let modal_w = if commit_failed {
             px(700.)
+        } else if kind == "Clone repository" {
+            px(600.)
         } else if matches!(
             kind,
-            "Clone repository"
-                | "Git Credentials"
+            "Git Credentials"
                 | "Add remote"
                 | "Edit remote URL"
                 | "Add worktree"
@@ -1467,21 +1463,28 @@ impl App {
             .overflow_hidden()
             .child(header);
         let value_field_label = match kind {
-            "Clone repository" => "Repository URL",
-            "Add submodule" => "Submodule repository URL",
-            "Git Credentials" => "Username",
-            "Add worktree" => "Worktree folder path",
-            "Add to .gitignore" => "Ignore pattern",
-            "Save stash" => "Stash message (optional)",
-            "Edit stash message" => "Stash message",
-            "Merge branch" => "Branch to merge",
-            "Add remote" | "Edit remote URL" => "Remote name",
-            "Create tag" | "Create tag at commit" => "Tag name",
+            "Clone repository" => "Repository URL".to_string(),
+            "Add submodule" => "Submodule repository URL".to_string(),
+            "Git Credentials" => "Username".to_string(),
+            "Add worktree" => "Worktree folder path".to_string(),
+            "Add to .gitignore" => "Ignore pattern".to_string(),
+            "Save stash" => "Stash message (optional)".to_string(),
+            "Edit stash message" => "Stash message".to_string(),
+            "Merge branch" => {
+                let target_branch = if self.repo.branch.is_empty() {
+                    "HEAD"
+                } else {
+                    self.repo.branch.as_str()
+                };
+                format!("Branch to merge into {target_branch}")
+            }
+            "Add remote" | "Edit remote URL" => "Remote name".to_string(),
+            "Create tag" | "Create tag at commit" => "Tag name".to_string(),
             "Create branch"
             | "Create branch at commit"
             | "Create branch from stash"
-            | "Rename branch" => "Branch name",
-            _ => "Name",
+            | "Rename branch" => "Branch name".to_string(),
+            _ => "Name".to_string(),
         };
         let extra_field_label = match kind {
             "Clone repository" => "Where to clone to",
@@ -1496,10 +1499,320 @@ impl App {
             .as_ref()
             .map(|c| c.url_hint.clone())
             .filter(|u| !u.is_empty());
+        let is_clone_gitlab_tab = kind == "Clone repository" && dialog.clone_source_tab == "GitLab";
         let body = column()
             .px_5()
             .py_4()
             .gap_3p5()
+            .when(kind == "Clone repository", |col| {
+                col.child(
+                    row()
+                        .gap_1p5()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .child(outlined(
+                            simple("clone-tab-url", "Clone with URL", cx, |app| {
+                                if let Some(d) = app.dialog.as_mut() {
+                                    d.clone_source_tab = "URL";
+                                }
+                                app.editing = Some(Field::Value);
+                            })
+                            .text_size(crate::tpx(12.)),
+                            !is_clone_gitlab_tab,
+                        ))
+                        .child(outlined(
+                            simple("clone-tab-gitlab", "", cx, |app| {
+                                if let Some(d) = app.dialog.as_mut() {
+                                    d.clone_source_tab = "GitLab";
+                                }
+                                app.load_gitlab_keychain_status();
+                                if app.gitlab_has_saved_token
+                                    && !app.gitlab_browse_loaded
+                                    && !app.gitlab_browse_loading
+                                {
+                                    app.fetch_gitlab_browse_projects();
+                                }
+                                app.editing = Some(Field::CloneRepoSearch);
+                            })
+                            .gap_1p5()
+                            .text_size(crate::tpx(12.))
+                            .child(icons::icon("icons/cloud.svg", 12., TEAL))
+                            .child(label("GitLab", TEXT)),
+                            is_clone_gitlab_tab,
+                        )),
+                )
+            })
+            .when(is_clone_gitlab_tab, |col| {
+                let gl_connected = self.gitlab_has_saved_token;
+                let gl_query = dialog.clone_repo_search.trim().to_lowercase();
+                let filtered: Vec<gitlab::GitLabProject> = self
+                    .gitlab_browse_projects
+                    .iter()
+                    .filter(|p| {
+                        gl_query.is_empty()
+                            || p.path_with_namespace.to_lowercase().contains(&gl_query)
+                            || p.name.to_lowercase().contains(&gl_query)
+                            || p.description
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_lowercase()
+                                .contains(&gl_query)
+                    })
+                    .cloned()
+                    .collect();
+                let selected_id = dialog.clone_selected_project.as_ref().map(|p| p.id);
+                let search_focused = self.editing == Some(Field::CloneRepoSearch);
+                col.child(
+                    column()
+                        .gap_2()
+                        .child(
+                            row()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    label("Repository to clone", MUTED)
+                                        .text_size(crate::tpx(12.))
+                                        .flex_1(),
+                                )
+                                .when(gl_connected, |r| {
+                                    r.child(
+                                        simple(
+                                            "clone-gitlab-refresh",
+                                            if self.gitlab_browse_loading {
+                                                "Loading…"
+                                            } else {
+                                                "Refresh"
+                                            },
+                                            cx,
+                                            |app| {
+                                                app.fetch_gitlab_browse_projects();
+                                            },
+                                        )
+                                        .text_size(crate::tpx(11.))
+                                        .text_color(rgb(TEAL)),
+                                    )
+                                }),
+                        )
+                        .when(!gl_connected, |c| {
+                            c.child(
+                                column()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded_sm()
+                                    .bg(rgb(BACKGROUND))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        label(
+                                            "Connect your GitLab account in Preferences → Integrations to browse and clone your known repositories.",
+                                            MUTED,
+                                        )
+                                        .text_size(crate::tpx(12.)),
+                                    )
+                                    .child(
+                                        row().child(outlined(
+                                            simple(
+                                                "clone-gitlab-open-settings",
+                                                "Open GitLab Settings…",
+                                                cx,
+                                                |app| {
+                                                    app.dialog = None;
+                                                    app.open_preferences();
+                                                    app.prefs_section = "Integrations";
+                                                    app.load_gitlab_keychain_status();
+                                                },
+                                            )
+                                            .text_size(crate::tpx(11.5)),
+                                            true,
+                                        )),
+                                    ),
+                            )
+                        })
+                        .when(gl_connected, |c| {
+                            c.child(
+                                row()
+                                    .h(px(30.))
+                                    .px_2p5()
+                                    .gap_1p5()
+                                    .rounded_sm()
+                                    .bg(rgb(BACKGROUND))
+                                    .border_1()
+                                    .border_color(rgb(if search_focused {
+                                        0x5b82c4
+                                    } else {
+                                        BORDER
+                                    }))
+                                    .child(
+                                        self.borderless_input(
+                                            Field::CloneRepoSearch,
+                                            "Filter GitLab repositories…",
+                                            &dialog.clone_repo_search,
+                                            false,
+                                            cx,
+                                        )
+                                        .flex_1()
+                                        .h_full(),
+                                    )
+                                    .when(!dialog.clone_repo_search.is_empty(), |r| {
+                                        r.child(
+                                            simple("clone-gitlab-clear", "×", cx, |app| {
+                                                if let Some(d) = app.dialog.as_mut() {
+                                                    d.clone_repo_search.clear();
+                                                }
+                                            })
+                                            .px_1()
+                                            .text_color(rgb(MUTED)),
+                                        )
+                                    }),
+                            )
+                            .when_some(self.gitlab_browse_error.as_ref(), |c, err| {
+                                c.child(label(err.clone(), 0xe88b8b).text_size(crate::tpx(11.5)))
+                            })
+                            .child(
+                                column()
+                                    .id("clone-gitlab-repos-scroll")
+                                    .h(px(176.))
+                                    .overflow_y_scroll()
+                                    .p_1()
+                                    .gap_1()
+                                    .rounded_sm()
+                                    .bg(rgb(BACKGROUND))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
+                                    .when(
+                                        !self.gitlab_browse_loading
+                                            && filtered.is_empty()
+                                            && self.gitlab_browse_error.is_none(),
+                                        |list| {
+                                            list.child(
+                                                label(
+                                                    "No GitLab repositories match your filter.",
+                                                    MUTED,
+                                                )
+                                                .p_2()
+                                                .text_size(crate::tpx(11.5)),
+                                            )
+                                        },
+                                    )
+                                    .when(
+                                        self.gitlab_browse_loading && filtered.is_empty(),
+                                        |list| {
+                                            list.child(
+                                                label("Loading GitLab repositories…", MUTED)
+                                                    .p_2()
+                                                    .text_size(crate::tpx(11.5)),
+                                            )
+                                        },
+                                    )
+                                    .children(filtered.into_iter().enumerate().map(|(idx, proj)| {
+                                        let is_sel = selected_id == Some(proj.id);
+                                        let mut meta = Vec::new();
+                                        if !proj.visibility.is_empty() {
+                                            meta.push(proj.visibility.clone());
+                                        }
+                                        if let Some(ref b) = proj.default_branch {
+                                            meta.push(b.clone());
+                                        }
+                                        let updated = proj.last_activity_date();
+                                        if !updated.is_empty() {
+                                            meta.push(updated.to_string());
+                                        }
+                                        let pick_proj = proj.clone();
+                                        row()
+                                            .id(("clone-gl-item", idx))
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .gap_2()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(rgb(if is_sel { SELECTED } else { BACKGROUND }))
+                                            .when(!is_sel, |r| r.hover(|s| s.bg(rgb(0x232833))))
+                                            .on_click(cx.listener(move |app, _, _, cx| {
+                                                if let Some(d) = app.dialog.as_mut() {
+                                                    let url =
+                                                        pick_proj.preferred_clone_url().to_string();
+                                                    let folder =
+                                                        crate::clone_repo_folder_name(&url);
+                                                    let trimmed_extra = d.extra.trim();
+                                                    if !trimmed_extra.is_empty() {
+                                                        let cur_path =
+                                                            std::path::Path::new(trimmed_extra);
+                                                        if let Some(parent) = cur_path.parent() {
+                                                            if parent.is_absolute()
+                                                                && parent.is_dir()
+                                                            {
+                                                                d.extra = parent
+                                                                    .join(&folder)
+                                                                    .to_string_lossy()
+                                                                    .into();
+                                                            }
+                                                        }
+                                                    }
+                                                    d.value = url;
+                                                    d.clone_selected_project =
+                                                        Some(pick_proj.clone());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                label(
+                                                    proj.path_with_namespace,
+                                                    if is_sel { TEAL } else { TEXT },
+                                                )
+                                                .text_size(crate::tpx(12.))
+                                                .flex_1()
+                                                .truncate(),
+                                            )
+                                            .child(
+                                                label(meta.join(" · "), MUTED)
+                                                    .text_size(crate::tpx(10.5))
+                                                    .flex_shrink_0(),
+                                            )
+                                    })),
+                            )
+                            .when_some(dialog.clone_selected_project.as_ref(), |c, proj| {
+                                let ssh = proj.ssh_url_to_repo.clone();
+                                let http = proj.http_url_to_repo.clone();
+                                c.when(!ssh.is_empty() && !http.is_empty(), |c| {
+                                    let is_ssh = dialog.value == ssh;
+                                    c.child(
+                                        row()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                label("Clone via:", MUTED)
+                                                    .text_size(crate::tpx(11.)),
+                                            )
+                                            .child(outlined(
+                                                simple("clone-gl-use-ssh", "SSH", cx, move |app| {
+                                                    if let Some(d) = app.dialog.as_mut() {
+                                                        d.value = ssh.clone();
+                                                    }
+                                                })
+                                                .text_size(crate::tpx(11.)),
+                                                is_ssh,
+                                            ))
+                                            .child(outlined(
+                                                simple(
+                                                    "clone-gl-use-https",
+                                                    "HTTPS",
+                                                    cx,
+                                                    move |app| {
+                                                        if let Some(d) = app.dialog.as_mut() {
+                                                            d.value = http.clone();
+                                                        }
+                                                    },
+                                                )
+                                                .text_size(crate::tpx(11.)),
+                                                !is_ssh,
+                                            )),
+                                    )
+                                })
+                            })
+                        }),
+                )
+            })
             .when(kind == "Git Credentials", |col| {
                 col.when_some(auth_url_hint, |col, url| {
                     col.child(label(format!("Sign in to {url}"), MUTED).text_size(crate::tpx(12.)))
@@ -1518,7 +1831,7 @@ impl App {
                 };
                 col.child(label(target_label, MUTED).text_size(crate::tpx(12.)))
             })
-            .when(input, |col| {
+            .when(input && !is_clone_gitlab_tab, |col| {
                 col.child(
                     column()
                         .gap_1p5()
@@ -1683,9 +1996,28 @@ impl App {
                 ))
             })
             .when(kind == "Clone repository", |col| {
+                let full_path_preview = (!dialog.value.trim().is_empty()
+                    && !dialog.extra.trim().is_empty())
+                .then(|| dialog.extra.trim().to_string());
                 col.child(
                     column()
                         .gap_1p5()
+                        .when_some(full_path_preview, |c, full_path| {
+                            c.child(
+                                row()
+                                    .gap_2()
+                                    .child(
+                                        label("Full path:", MUTED).text_size(crate::tpx(11.5)),
+                                    )
+                                    .child(
+                                        label(full_path, TEXT)
+                                            .font_family(crate::code_font())
+                                            .text_size(crate::tpx(11.))
+                                            .flex_1()
+                                            .truncate(),
+                                    ),
+                            )
+                        })
                         .when_some(dialog.clone_branch.as_ref(), |c, branch| {
                             c.child(
                                 row()
@@ -1875,6 +2207,13 @@ impl App {
                     if details { "Close" } else { "Cancel" },
                     cx,
                     |app| {
+                        if app
+                            .dialog
+                            .as_ref()
+                            .is_some_and(|d| d.kind == "Commit without Git hooks")
+                        {
+                            app.push_after_commit = false;
+                        }
                         app.dialog = None;
                         app.editing = None;
                     },
@@ -1946,11 +2285,14 @@ impl Render for App {
             ));
         }
         if !self.file.is_empty() && self.comparison_data.is_none() {
-            let comparison = self
-                .whitespace_diff
-                .as_ref()
-                .and_then(|result| result.as_ref().ok())
-                .unwrap_or(&self.diff);
+            let comparison = if self.session.ignore_whitespace {
+                self.whitespace_diff
+                    .as_ref()
+                    .and_then(|result| result.as_ref().ok())
+                    .unwrap_or(&self.diff)
+            } else {
+                &self.diff
+            };
             let (rows, hunks) = comparison_rows(comparison, self.session.diff_layout);
             let hunk_headers: Vec<String> = comparison
                 .lines()
@@ -2033,6 +2375,8 @@ impl Render for App {
             .clamp(260., (win_w * 0.55).max(320.));
         let body = if self.settings {
             self.preferences_view(cx)
+        } else if self.merge.is_some() {
+            self.merge_conflict_view(window, cx)
         } else if let Some(doc) = self.active_doc_tab() {
             self.doc_tab_view(doc, cx)
         } else if self.tab == "Launchpad" {
@@ -2335,6 +2679,13 @@ impl Render for App {
                         };
                         app.session.preferences.staged_height =
                             (initial + delta).clamp(MIN_PANE_H, max_h);
+                    }
+                    ResizeTarget::MergeOutput => {
+                        let delta = start - f32::from(event.position.y);
+                        let win_h = f32::from(window.viewport_size().height);
+                        let max_h = (win_h - 260.0).max(180.0);
+                        app.session.preferences.ui_metrics.merge_output_h =
+                            (initial + delta).clamp(120.0, max_h);
                     }
                     ResizeTarget::SidebarSection(sec_key, next_key) => {
                         const MIN_H: f32 = 138.0;

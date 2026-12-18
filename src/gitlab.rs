@@ -23,6 +23,13 @@ fn default_server_url() -> String {
     DEFAULT_SERVER_URL.to_string()
 }
 
+pub const DEFAULT_PIPELINE_POLL_SECS: u64 = 30;
+pub const ACTIVE_PIPELINE_POLL_SECS: u64 = 15;
+
+fn default_pipeline_poll_secs() -> u64 {
+    DEFAULT_PIPELINE_POLL_SECS
+}
+
 /// Persisted GitLab preferences (stored in `session.json`).
 /// Deliberately omits the Personal Access Token, which lives only in macOS Keychain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,15 +42,39 @@ pub struct GitLabConfig {
     pub connected_username: Option<String>,
     #[serde(default)]
     pub connected_name: Option<String>,
-    /// Auto-refresh interval in seconds for CI/CD pipelines (`0` = manual only).
-    #[serde(default)]
+    /// Auto-refresh interval in seconds for CI/CD pipelines (`0` = manual only when explicitly configured).
+    #[serde(default = "default_pipeline_poll_secs")]
     pub pipeline_poll_secs: u64,
+    /// True once the user explicitly chooses a pipeline poll interval (so legacy saved `0` upgrades to 30s).
+    #[serde(default)]
+    pub pipeline_poll_configured: bool,
     /// Auto-refresh interval in seconds for Merge Requests (`0` = manual only).
     #[serde(default)]
     pub mr_poll_secs: u64,
     /// Auto-refresh interval in seconds for Issues (`0` = manual only).
     #[serde(default)]
     pub issue_poll_secs: u64,
+}
+
+impl GitLabConfig {
+    /// Effective pipeline polling interval in seconds.
+    /// Legacy sessions with untouched `pipeline_poll_secs == 0` default to 30s,
+    /// and while any pipeline is still running/pending we poll at most every 15s
+    /// (unless the user explicitly selected `Off`).
+    pub fn effective_pipeline_poll_secs(&self, has_active_pipelines: bool) -> u64 {
+        let base = if self.pipeline_poll_secs == 0 && !self.pipeline_poll_configured {
+            DEFAULT_PIPELINE_POLL_SECS
+        } else {
+            self.pipeline_poll_secs
+        };
+        if base == 0 {
+            0
+        } else if has_active_pipelines {
+            base.min(ACTIVE_PIPELINE_POLL_SECS)
+        } else {
+            base
+        }
+    }
 }
 
 impl Default for GitLabConfig {
@@ -53,7 +84,8 @@ impl Default for GitLabConfig {
             server_url: default_server_url(),
             connected_username: None,
             connected_name: None,
-            pipeline_poll_secs: 0,
+            pipeline_poll_secs: DEFAULT_PIPELINE_POLL_SECS,
+            pipeline_poll_configured: false,
             mr_poll_secs: 0,
             issue_poll_secs: 0,
         }
@@ -1768,6 +1800,51 @@ pub fn fetch_launchpad(
     })
 }
 
+/// Sample accessible GitLab projects for the `--screenshot-clone-dialog` preview (never contacts a server).
+pub fn sample_browse_projects() -> Vec<GitLabProject> {
+    vec![
+        GitLabProject {
+            id: 101,
+            name: "desktop-client".into(),
+            path_with_namespace: "core/desktop-client".into(),
+            web_url: "https://gitlab.example.com/core/desktop-client".into(),
+            ssh_url_to_repo: "git@gitlab.example.com:core/desktop-client.git".into(),
+            http_url_to_repo: "https://gitlab.example.com/core/desktop-client.git".into(),
+            default_branch: Some("main".into()),
+            visibility: "private".into(),
+            description: Some("Cross-platform desktop Git client".into()),
+            open_issues_count: Some(12),
+            last_activity_at: "2026-12-18T14:22:00Z".into(),
+        },
+        GitLabProject {
+            id: 102,
+            name: "ui-kit".into(),
+            path_with_namespace: "core/ui-kit".into(),
+            web_url: "https://gitlab.example.com/core/ui-kit".into(),
+            ssh_url_to_repo: "git@gitlab.example.com:core/ui-kit.git".into(),
+            http_url_to_repo: "https://gitlab.example.com/core/ui-kit.git".into(),
+            default_branch: Some("main".into()),
+            visibility: "internal".into(),
+            description: Some("Shared UI components and icons".into()),
+            open_issues_count: Some(4),
+            last_activity_at: "2026-12-16T09:10:00Z".into(),
+        },
+        GitLabProject {
+            id: 103,
+            name: "sync-service".into(),
+            path_with_namespace: "platform/sync-service".into(),
+            web_url: "https://gitlab.example.com/platform/sync-service".into(),
+            ssh_url_to_repo: "git@gitlab.example.com:platform/sync-service.git".into(),
+            http_url_to_repo: "https://gitlab.example.com/platform/sync-service.git".into(),
+            default_branch: Some("develop".into()),
+            visibility: "private".into(),
+            description: Some("Background repository sync daemon".into()),
+            open_issues_count: Some(2),
+            last_activity_at: "2026-12-12T18:45:00Z".into(),
+        },
+    ]
+}
+
 /// Sample Launchpad items for the `--screenshot-launchpad` preview (never contacts a server).
 pub fn sample_launchpad_data() -> GitLabLaunchpadData {
     let me = GitLabAuthor {
@@ -2445,18 +2522,35 @@ mod tests {
     }
 
     #[test]
-    fn gitlab_config_polling_intervals_default_off_and_roundtrip() {
-        let legacy: GitLabConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
-        assert_eq!(legacy.pipeline_poll_secs, 0);
-        assert_eq!(legacy.mr_poll_secs, 0);
-        assert_eq!(legacy.issue_poll_secs, 0);
+    fn gitlab_config_polling_intervals_default_and_roundtrip() {
+        let legacy_missing: GitLabConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert_eq!(legacy_missing.effective_pipeline_poll_secs(false), 30);
+        assert_eq!(legacy_missing.effective_pipeline_poll_secs(true), 15);
+        assert_eq!(legacy_missing.mr_poll_secs, 0);
+        assert_eq!(legacy_missing.issue_poll_secs, 0);
+
+        let legacy_zero: GitLabConfig =
+            serde_json::from_str(r#"{"enabled":true,"pipeline_poll_secs":0}"#).unwrap();
+        assert_eq!(legacy_zero.effective_pipeline_poll_secs(false), 30);
+        assert_eq!(legacy_zero.effective_pipeline_poll_secs(true), 15);
+
+        let explicit_off = GitLabConfig {
+            pipeline_poll_secs: 0,
+            pipeline_poll_configured: true,
+            ..GitLabConfig::default()
+        };
+        assert_eq!(explicit_off.effective_pipeline_poll_secs(false), 0);
+        assert_eq!(explicit_off.effective_pipeline_poll_secs(true), 0);
 
         let custom = GitLabConfig {
-            pipeline_poll_secs: 30,
+            pipeline_poll_secs: 300,
+            pipeline_poll_configured: true,
             mr_poll_secs: 60,
             issue_poll_secs: 300,
             ..GitLabConfig::default()
         };
+        assert_eq!(custom.effective_pipeline_poll_secs(false), 300);
+        assert_eq!(custom.effective_pipeline_poll_secs(true), 15);
         let encoded = serde_json::to_string(&custom).unwrap();
         let decoded: GitLabConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);

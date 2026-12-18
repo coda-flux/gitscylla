@@ -453,6 +453,7 @@ pub(crate) enum ResizeTarget {
     CommitBox,
     UnstagedFiles,
     StagedFiles,
+    MergeOutput,
     SidebarSection(&'static str, Option<&'static str>),
 }
 
@@ -1113,6 +1114,9 @@ struct Dialog {
     shallow_clone: bool,
     sparse_checkout: bool,
     clone_branch: Option<String>,
+    clone_source_tab: &'static str,
+    clone_repo_search: String,
+    clone_selected_project: Option<gitlab::GitLabProject>,
     save_credentials: bool,
     show_password: bool,
 }
@@ -1189,6 +1193,9 @@ struct App {
     editor_reveal_cursor: std::rc::Rc<std::cell::Cell<bool>>,
     whitespace_diff: Option<Result<String, String>>,
     merge: Option<git::ConflictEdit>,
+    merge_expand_context: bool,
+    merge_wrap_lines: bool,
+    merge_show_base: bool,
     file_editor: Option<FileEditState>,
     focus: FocusHandle,
     modal_focus: FocusHandle,
@@ -1484,6 +1491,9 @@ impl App {
             editor_reveal_cursor: std::rc::Rc::new(std::cell::Cell::new(false)),
             whitespace_diff: None,
             merge: None,
+            merge_expand_context: false,
+            merge_wrap_lines: false,
+            merge_show_base: true,
             file_editor: None,
             focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
@@ -1887,7 +1897,10 @@ impl App {
             _ => None,
         };
         let is_network_action = matches!(args.first().map(String::as_str), Some("fetch" | "pull" | "push" | "submodule"))
-            || matches!((args.first().map(String::as_str), args.get(1).map(String::as_str)), (Some("remote"), Some("prune")));
+            || matches!(
+                (args.first().map(String::as_str), args.get(1).map(String::as_str)),
+                (Some("remote"), Some("prune")) | (Some("lfs"), Some("fetch" | "pull" | "push"))
+            );
         let retry_ctx = is_network_action.then(|| RetryContext {
             label: label.into(),
             path: path.clone(),
@@ -1982,7 +1995,11 @@ impl App {
                         git::guard_staging_conflicts(&path, paths)?;
                     }
                     if matches!(args.first(), Some(&("fetch" | "pull" | "push" | "submodule")))
-                        || matches!((args.first(), args.get(1)), (Some(&"remote"), Some(&"prune")))
+                        || matches!(
+                            (args.first(), args.get(1)),
+                            (Some(&"remote"), Some(&"prune"))
+                                | (Some(&"lfs"), Some(&("fetch" | "pull" | "push")))
+                        )
                     {
                         git::run_network_action(&path, &args)?
                     } else if history_action {
@@ -3719,24 +3736,41 @@ impl App {
         } else {
             value
         };
-        let auto_focus = matches!(
-            kind,
-            "Create branch"
-                | "Create branch at commit"
-                | "Create branch from stash"
-                | "Rename branch"
-                | "Create tag"
-                | "Create tag at commit"
-                | "Add remote"
-                | "Edit remote URL"
-                | "Add worktree"
-                | "Add submodule"
-                | "Add to .gitignore"
-                | "Save stash"
-                | "Clone repository"
-                | "Merge branch"
-                | "Git Credentials"
-        );
+        let clone_source_tab = if kind == "Clone repository" {
+            self.load_gitlab_keychain_status();
+            if value.trim().is_empty() && self.gitlab_has_saved_token {
+                if !self.gitlab_browse_loaded && !self.gitlab_browse_loading {
+                    self.fetch_gitlab_browse_projects();
+                }
+                "GitLab"
+            } else {
+                "URL"
+            }
+        } else {
+            "URL"
+        };
+        let auto_focus = if kind == "Clone repository" && clone_source_tab == "GitLab" {
+            false
+        } else {
+            matches!(
+                kind,
+                "Create branch"
+                    | "Create branch at commit"
+                    | "Create branch from stash"
+                    | "Rename branch"
+                    | "Create tag"
+                    | "Create tag at commit"
+                    | "Add remote"
+                    | "Edit remote URL"
+                    | "Add worktree"
+                    | "Add submodule"
+                    | "Add to .gitignore"
+                    | "Save stash"
+                    | "Clone repository"
+                    | "Merge branch"
+                    | "Git Credentials"
+            )
+        };
         let history_target = matches!(
             kind,
             "Reset Hard" | "Reset Mixed" | "Reset Soft" | "Drop commit" | "Discard all changes"
@@ -3780,9 +3814,14 @@ impl App {
             repository: Some(self.repo.root.clone()),
             kind: kind.into(),
             value: value.into(),
+            clone_source_tab,
             ..Dialog::default()
         });
-        if auto_focus {
+        if kind == "Clone repository" && clone_source_tab == "GitLab" {
+            self.editing = Some(Field::CloneRepoSearch);
+            self.cursor = 0;
+            self.selection_anchor = 0;
+        } else if auto_focus {
             self.editing = Some(Field::Value);
             self.cursor = value.len();
             self.selection_anchor = value.len();
@@ -3804,9 +3843,11 @@ impl App {
             return;
         }
         let tracking = format!("refs/remotes/{remote_ref}");
+        let local_exists =
+            git::head_of_ref(&self.repo.root, &format!("refs/heads/{branch}")).is_some();
         match git::branch_upstream(&self.repo.root, branch) {
             Some((upstream_remote, upstream_branch))
-                if upstream_remote == remote && upstream_branch == branch =>
+                if local_exists && upstream_remote == remote && upstream_branch == branch =>
             {
                 self.action("Checkout branch", &["switch", "--", branch]);
             }
@@ -4034,8 +4075,64 @@ impl App {
         self.push_branch(&branch, false);
     }
 
-    pub(crate) fn force_push_branch_overwrite(&mut self, branch: &str) {
+    pub(crate) fn push_branch_to_target(
+        &mut self,
+        branch: &str,
+        remote: &str,
+        remote_branch: &str,
+        force_with_lease: bool,
+    ) {
         if !self.real() {
+            return;
+        }
+        if !self.repo.has_head {
+            self.notice = "Make a commit before pushing.".into();
+            self.error = true;
+            return;
+        }
+        let branch = branch.trim();
+        let remote = remote.trim();
+        let remote_branch = remote_branch.trim();
+        if branch.is_empty() || branch == "HEAD" || branch == "Detached HEAD" {
+            self.notice = "Switch to a local branch before pushing.".into();
+            self.error = true;
+            return;
+        }
+        if remote.is_empty() || remote_branch.is_empty() {
+            self.push_branch(branch, force_with_lease);
+            return;
+        }
+        let refspec = format!("refs/heads/{branch}:refs/heads/{remote_branch}");
+        if force_with_lease {
+            self.action(
+                "Force push (with lease)",
+                &[
+                    "push",
+                    "--force-with-lease",
+                    "--force-if-includes",
+                    "--set-upstream",
+                    "--",
+                    remote,
+                    &refspec,
+                ],
+            );
+        } else {
+            self.action("Push", &["push", "--set-upstream", "--", remote, &refspec]);
+        }
+    }
+
+    pub(crate) fn force_push_branch_overwrite(
+        &mut self,
+        branch: &str,
+        remote_override: Option<&str>,
+        remote_branch_override: Option<&str>,
+    ) {
+        if !self.real() {
+            return;
+        }
+        if !self.repo.has_head {
+            self.notice = "Make a commit before pushing.".into();
+            self.error = true;
             return;
         }
         let branch = branch.trim().to_string();
@@ -4044,8 +4141,24 @@ impl App {
             self.error = true;
             return;
         }
-        let (remote, remote_branch) = git::branch_upstream(&self.repo.root, &branch)
-            .unwrap_or_else(|| (self.primary_remote(), branch.clone()));
+        let (remote, remote_branch) = match (
+            remote_override.map(str::trim).filter(|s| !s.is_empty()),
+            remote_branch_override.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(r), Some(rb)) => (r.to_string(), rb.to_string()),
+            _ => {
+                if let Some(up) = git::branch_upstream(&self.repo.root, &branch) {
+                    up
+                } else {
+                    if self.remote_names().is_empty() {
+                        self.notice = "Add a remote before pushing.".into();
+                        self.error = true;
+                        return;
+                    }
+                    (self.primary_remote(), branch.clone())
+                }
+            }
+        };
         let refspec = format!("refs/heads/{branch}:refs/heads/{remote_branch}");
         self.action(
             "Force push",
@@ -4254,12 +4367,19 @@ impl App {
         if !self.real() || self.file.is_empty() {
             return;
         }
-        let rev = self
-            .selected
-            .and_then(|index| self.repo.commits.get(index))
-            .map(|commit| commit.id.as_str())
-            .unwrap_or("HEAD");
-        match git::file_history_entries(&self.repo.root, rev, &self.file) {
+        let rev: String = if let Some((_, stash_commit)) = &self.selected_stash {
+            format!("{}^1", stash_commit.id)
+        } else if let Some(commit) = self.selected.and_then(|index| self.repo.commits.get(index)) {
+            commit.id.clone()
+        } else {
+            if !self.repo.has_head {
+                self.notice = "No commit history yet in this repository.".into();
+                self.error = false;
+                return;
+            }
+            "HEAD".into()
+        };
+        match git::file_history_entries(&self.repo.root, &rev, &self.file) {
             Ok(entries) if !entries.is_empty() => {
                 self.file_inspection = None;
                 self.file_history_state = Some(FileHistoryState {
@@ -4337,7 +4457,27 @@ impl App {
             self.blame_lines = Some(Err("Blame is not available for binary files.".into()));
             return;
         }
-        let rev = self.active_file_revision().unwrap_or("HEAD").to_string();
+        let rev = if let Some(r) = self.active_file_revision() {
+            if let Some((_, stash_commit)) = &self.selected_stash {
+                if r == stash_commit.id
+                    && git::show_file_bytes(&self.repo.root, &stash_commit.id, &self.file).is_err()
+                {
+                    self.blame_lines = Some(Err(
+                        "Blame is not available for untracked files in a stash.".into(),
+                    ));
+                    return;
+                }
+            }
+            r.to_string()
+        } else {
+            if !self.repo.has_head {
+                self.blame_lines = Some(Err(
+                    "Blame is not available before the first commit.".into(),
+                ));
+                return;
+            }
+            "HEAD".to_string()
+        };
         self.blame_lines = Some(git::file_blame_lines(&self.repo.root, &rev, &self.file));
     }
 
@@ -4506,10 +4646,15 @@ impl App {
         if !self.real() || self.task.is_some() {
             return;
         }
-        if path.ends_with('/') {
-            match git::ensure_gitkeep_in_empty_dir(&self.repo.root, path) {
+        if path.ends_with('/') || git::is_empty_dir_path(&self.repo.root, path) {
+            let dir_path = if path.ends_with('/') {
+                path.to_string()
+            } else {
+                format!("{path}/")
+            };
+            match git::ensure_gitkeep_in_empty_dir(&self.repo.root, &dir_path) {
                 Ok(keep_rel) => {
-                    if self.file == path {
+                    if self.file == path || self.file == dir_path {
                         self.file = keep_rel.clone();
                     }
                     self.show_toast(
@@ -5048,6 +5193,7 @@ pub(crate) enum Field {
     CommitSearch,
     DiffSearch,
     RepoSearch,
+    CloneRepoSearch,
     LaunchpadSearch,
     ConsoleSearch,
     FontSearch,
@@ -5201,6 +5347,26 @@ fn open_workspace_window(
                     app.launchpad_last_updated = Some("09:48".into());
                     app.tab = "Launchpad".into();
                 }
+                // Screenshot-only preview of the Clone repository dialog with sample GitLab repos.
+                if screenshot && std::env::args().any(|arg| arg == "--screenshot-clone-dialog") {
+                    let projects = gitlab::sample_browse_projects();
+                    let first = projects.first().cloned();
+                    app.dialog("Clone repository", "");
+                    app.gitlab_has_saved_token = true;
+                    app.gitlab_browse_loaded = true;
+                    app.gitlab_browse_projects = projects;
+                    if let Some(d) = app.dialog.as_mut() {
+                        d.clone_source_tab = "GitLab";
+                        if let Some(proj) = first {
+                            d.value = proj.preferred_clone_url().to_string();
+                            d.extra = format!(
+                                "/Users/example/Code/{}",
+                                clone_repo_folder_name(&d.value)
+                            );
+                            d.clone_selected_project = Some(proj);
+                        }
+                    }
+                }
                 // Screenshot-only preview of the UI popup with font selector expanded.
                 if screenshot && std::env::args().any(|arg| arg == "--screenshot-ui-tuner") {
                     app.available_fonts = collect_user_fonts(cx.text_system().all_font_names());
@@ -5213,6 +5379,11 @@ fn open_workspace_window(
                     app.open_git_console();
                     app.console_errors_only =
                         std::env::args().any(|arg| arg == "--screenshot-console-errors");
+                }
+                // Screenshot-only preview of the full-window 3-Way Merge Editor.
+                if screenshot && std::env::args().any(|arg| arg == "--screenshot-merge") {
+                    app.merge = Some(git::ConflictEdit::sample_for_preview());
+                    app.merge_show_base = true;
                 }
                 app.focus.focus(window);
                 if !screenshot {

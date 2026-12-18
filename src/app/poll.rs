@@ -13,8 +13,9 @@ impl App {
         {
             return false;
         }
+        let has_active_pipelines = self.has_active_gitlab_pipelines();
         let cfg = &self.session.preferences.gitlab;
-        let pipe_secs = cfg.pipeline_poll_secs;
+        let pipe_secs = cfg.effective_pipeline_poll_secs(has_active_pipelines);
         let mr_secs = cfg.mr_poll_secs;
         let issue_secs = cfg.issue_poll_secs;
         let mut started = false;
@@ -239,6 +240,7 @@ impl App {
                                     }
                                     entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                                 }
+                                let mut refresh_open_jobs = false;
                                 if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
                                     if let Some(updated) = by_sha
                                         .get(&viewer.pipeline.sha)
@@ -246,11 +248,20 @@ impl App {
                                             pipelines.iter().find(|p| p.id == viewer.pipeline.id)
                                         })
                                     {
-                                        if !gitlab::ci_status_is_finished(&updated.status) {
+                                        let status_changed = viewer.pipeline.status != updated.status;
+                                        if status_changed
+                                            || !gitlab::ci_status_is_finished(&updated.status)
+                                        {
                                             viewer.final_jobs_loaded = false;
                                         }
                                         viewer.pipeline = updated.clone();
+                                        if status_changed {
+                                            refresh_open_jobs = true;
+                                        }
                                     }
+                                }
+                                if refresh_open_jobs {
+                                    self.fetch_open_gitlab_pipeline_jobs();
                                 }
                             }
                             Err(err) => {

@@ -1563,8 +1563,13 @@ impl App {
                 .children(self.ssh_keys.iter().enumerate().map(|(idx, (name, pubkey))| {
                     let key_copy = pubkey.clone();
                     let preview: String = pubkey.chars().take(54).collect();
-                    let priv_path = std::env::var("HOME")
-                        .map(|h| format!("{h}/.ssh/{}", name.trim_end_matches(".pub")))
+                    let priv_path = crate::platform::home_dir()
+                        .map(|h| {
+                            h.join(".ssh")
+                                .join(name.trim_end_matches(".pub"))
+                                .to_string_lossy()
+                                .into_owned()
+                        })
                         .unwrap_or_default();
                     let is_active = !priv_path.is_empty() && prefs.ssh_key_path == priv_path;
                     let priv_for_btn = priv_path.clone();
@@ -1661,14 +1666,14 @@ impl App {
                             let res = git::edit_local_config_atomically(&app.repo.root, || {
                                 let enabled = if app.gpg_sign { "true" } else { "false" };
                                 let mut edits = vec![
-                                    ["", "commit.gpgsign", enabled],
-                                    ["", "gpg.format", app.gpg_format.as_str()],
+                                    ["--replace-all", "commit.gpgsign", enabled],
+                                    ["--replace-all", "gpg.format", app.gpg_format.as_str()],
                                 ];
                                 let key = app.gpg_signing_key.trim();
                                 if key.is_empty() {
                                     edits.push(["--unset-all", "user.signingkey", ""]);
                                 } else {
-                                    edits.push(["", "user.signingkey", key]);
+                                    edits.push(["--replace-all", "user.signingkey", key]);
                                 }
                                 Ok(edits)
                             });

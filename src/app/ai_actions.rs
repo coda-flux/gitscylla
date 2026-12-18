@@ -1099,11 +1099,12 @@ impl App {
             (ctx, None)
         };
         let mr_iid = mr.iid;
-        self.review_changes_ai(
+        self.review_changes_ai_impl(
             "Merge Request Review (Local)",
             target,
             "this GitLab Merge Request (strictly local review; nothing is posted to GitLab)",
             context,
+            false,
             move |_root| {
                 if let Some(patch) = preloaded_patch {
                     return Ok(git::ReviewDiff {
@@ -1134,7 +1135,21 @@ impl App {
         load_diff: impl FnOnce(&str) -> Result<git::ReviewDiff, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if !self.real() || self.ai_busy {
+        self.review_changes_ai_impl(title, target, subject, context, true, load_diff, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn review_changes_ai_impl(
+        &mut self,
+        title: &'static str,
+        target: String,
+        subject: &'static str,
+        context: String,
+        require_repo: bool,
+        load_diff: impl FnOnce(&str) -> Result<git::ReviewDiff, String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if (require_repo && !self.real()) || self.ai_busy {
             return;
         }
         if !self.session.preferences.ai.enabled {
