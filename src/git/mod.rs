@@ -687,7 +687,7 @@ impl SyncEngine {
             return Err("The file changed. Reopen the merge editor before saving.".into());
         }
         let out_text = if self.eol == "\r\n" {
-            self.text.replace('\n', "\r\n")
+            self.text.replace("\r\n", "\n").replace('\n', "\r\n")
         } else {
             self.text.clone()
         };
@@ -803,7 +803,7 @@ pub fn save_working_tree_file(
         .filter(|m| m.is_file())
         .map(|m| m.permissions());
     let content = if eol == "\r\n" {
-        text_lf.replace('\n', "\r\n")
+        text_lf.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {
         text_lf.to_string()
     };
