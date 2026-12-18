@@ -304,6 +304,10 @@ impl App {
                                                                 .preferences
                                                                 .gitlab
                                                                 .pipeline_poll_secs = secs;
+                                                            app.session
+                                                                .preferences
+                                                                .gitlab
+                                                                .pipeline_poll_configured = true;
                                                             app.gitlab_last_pipeline_poll =
                                                                 std::time::Instant::now();
                                                             app.gitlab_last_jobs_poll =
@@ -312,7 +316,7 @@ impl App {
                                                         },
                                                     )
                                                     .text_size(crate::tpx(11.)),
-                                                    gl.pipeline_poll_secs == secs,
+                                                    gl.effective_pipeline_poll_secs(false) == secs,
                                                 )
                                             }),
                                     )),
@@ -573,12 +577,12 @@ impl App {
                                     if name.is_empty() {
                                         ["--unset-all", "user.name", ""]
                                     } else {
-                                        ["", "user.name", name.as_str()]
+                                        ["--replace-all", "user.name", name.as_str()]
                                     },
                                     if email.is_empty() {
                                         ["--unset-all", "user.email", ""]
                                     } else {
-                                        ["", "user.email", email.as_str()]
+                                        ["--replace-all", "user.email", email.as_str()]
                                     },
                                 ])
                             }) {
@@ -649,7 +653,12 @@ impl App {
                             cx,
                             |app| {
                                 app.session.ignore_whitespace = !app.session.ignore_whitespace;
-                                app.reload_current_diff();
+                                app.comparison_data = None;
+                                app.comparison_hunk = None;
+                                app.whitespace_diff = app
+                                    .session
+                                    .ignore_whitespace
+                                    .then(|| app.load_whitespace_diff());
                                 app.save();
                             },
                         )),

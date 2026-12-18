@@ -2725,6 +2725,27 @@ pub fn list_local_config(root: &str) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
+pub fn unset_local_config_entry(root: &str, key: &str, value: &str) -> Result<String, String> {
+    match run(
+        root,
+        &[
+            "config",
+            "--local",
+            "--unset-all",
+            "--fixed-value",
+            "--",
+            key,
+            value,
+        ],
+    ) {
+        Ok(out) => Ok(out),
+        Err(err) if value.is_empty() => {
+            run(root, &["config", "--local", "--unset-all", "--", key]).or(Err(err))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub fn contributors(root: &str) -> Result<Vec<(usize, String)>, String> {
     let out = run(root, &["shortlog", "-sn", "--all"])?;
     Ok(out
