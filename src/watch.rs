@@ -157,13 +157,16 @@ impl RepoWatcher {
             if rel.ends_with(".lock") || rel.starts_with("lfs/tmp") {
                 return None;
             }
+            if rel == "info/exclude" {
+                reload_ignored(self.root.clone(), self.ignored.clone());
+            }
             return Some(GIT_DIR_DEBOUNCE);
         }
         let rel = relative_to(path, &self.root_paths)?;
         if rel.is_empty() {
             return Some(WORK_TREE_DEBOUNCE);
         }
-        if rel == ".gitignore" || rel.ends_with("/.gitignore") || rel == ".git/info/exclude" {
+        if rel == ".gitignore" || rel.ends_with("/.gitignore") {
             reload_ignored(self.root.clone(), self.ignored.clone());
             return Some(WORK_TREE_DEBOUNCE);
         }

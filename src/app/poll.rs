@@ -689,7 +689,7 @@ impl App {
                             ) {
                                 self.editing = None;
                             }
-                        } else if undo_direction == 0 {
+                        } else if undo_direction == 0 && label != "Rename branch" {
                             if let Some((prev_head, prev_branch)) = undo_before {
                                 if let Some(after_head) = git::head_sha(&repo.root) {
                                     if after_head != prev_head || repo.branch != prev_branch {
@@ -801,6 +801,7 @@ impl App {
                             }
                             RefreshDiffAction::Clear => {
                                 self.file.clear();
+                                self.file_history_state = None;
                                 self.diff.clear();
                                 self.comparison_data = None;
                             }
