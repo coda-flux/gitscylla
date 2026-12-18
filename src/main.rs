@@ -520,6 +520,8 @@ pub(crate) enum ToolbarPrompt {
     },
     PushRejected {
         branch: String,
+        remote: Option<String>,
+        remote_branch: Option<String>,
         stale_lease: bool,
     },
 }
@@ -4829,9 +4831,10 @@ impl App {
         if !self.real() || self.file.is_empty() {
             return;
         }
+        let is_submodule = self.repo.submodules.iter().any(|s| s == &self.file);
         let dir_check =
             std::path::Path::new(&self.repo.root).join(self.file.trim_end_matches('/'));
-        if self.file.ends_with('/') || dir_check.is_dir() {
+        if self.file.ends_with('/') || (!is_submodule && dir_check.is_dir()) {
             self.binary_file = None;
             self.comparison_data = None;
             self.comparison_hunk = None;
@@ -4841,9 +4844,15 @@ impl App {
         }
         let had_data = self.comparison_data.is_some();
         let prev_scroll = had_data.then(|| self.comparison_list.logical_scroll_top());
+        let is_untracked = self
+            .repo
+            .files
+            .iter()
+            .any(|f| f.path == self.file && f.index == '?');
         let mut diff = self.load_file_diff(false);
         if self.active_file_revision().is_none()
             && !self.staged_diff
+            && is_untracked
             && diff.as_ref().is_ok_and(String::is_empty)
         {
             let full_path = std::path::Path::new(&self.repo.root).join(&self.file);
@@ -4877,7 +4886,12 @@ impl App {
         let unchanged = self.active_file_revision().is_some()
             && diff.as_ref().is_ok_and(String::is_empty);
         let new_diff = diff.unwrap_or_else(|error| error);
-        if had_data && self.binary_file.is_none() && !unchanged && new_diff == self.diff {
+        if had_data
+            && self.binary_file.is_none()
+            && !unchanged
+            && new_diff == self.diff
+            && self.whitespace_diff.is_some() == self.session.ignore_whitespace
+        {
             return;
         }
         self.binary_file = None;
@@ -4913,8 +4927,14 @@ impl App {
     }
     pub(crate) fn load_whitespace_diff(&self) -> Result<String, String> {
         let res = self.load_file_diff(true);
+        let is_untracked = self
+            .repo
+            .files
+            .iter()
+            .any(|f| f.path == self.file && f.index == '?');
         if self.active_file_revision().is_none()
             && !self.staged_diff
+            && is_untracked
             && res.as_ref().is_ok_and(String::is_empty)
             && !self.diff.is_empty()
         {
@@ -4924,8 +4944,14 @@ impl App {
     }
     fn current_action_diff(&self) -> Result<String, String> {
         let mut current = self.load_file_diff(false)?;
+        let is_untracked = self
+            .repo
+            .files
+            .iter()
+            .any(|f| f.path == self.file && f.index == '?');
         if self.active_file_revision().is_none()
             && !self.staged_diff
+            && is_untracked
             && current.is_empty()
             && !self.diff.is_empty()
         {

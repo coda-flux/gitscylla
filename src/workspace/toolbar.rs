@@ -1035,8 +1035,11 @@ impl App {
             }
             crate::ToolbarPrompt::PushRejected {
                 branch,
+                remote,
+                remote_branch,
                 stale_lease,
             } => {
+                let is_current_branch = !self.is_detached_head() && self.repo.branch == branch;
                 let msg = if stale_lease {
                     format!(
                         "Force push rejected because remote \"{branch}\" has unfetched commits. Pull to integrate, or Force Push to overwrite remote."
@@ -1046,7 +1049,10 @@ impl App {
                         "Push rejected (non-fast-forward): \"{branch}\" diverged from remote. Pull to integrate, or Force Push (with lease) to overwrite."
                     )
                 };
+                let branch_for_switch = branch.clone();
                 let branch_for_force = branch.clone();
+                let remote_for_force = remote.clone();
+                let remote_branch_for_force = remote_branch.clone();
                 column().w_full().child(
                     row()
                         .id("toolbar-prompt-push-rejected")
@@ -1061,7 +1067,7 @@ impl App {
                         .border_b_1()
                         .border_color(rgb(0x7d3b42))
                         .child(label(msg, TEXT).text_size(crate::tpx(12.)))
-                        .child(
+                        .child(if is_current_branch {
                             row()
                                 .id("push-rejected-pull")
                                 .h(px(26.))
@@ -1081,8 +1087,26 @@ impl App {
                                     };
                                     app.execute_specific_pull_mode(mode);
                                     cx.notify();
-                                })),
-                        )
+                                }))
+                        } else {
+                            let switch_lbl = format!("Switch to {branch}");
+                            row()
+                                .id("push-rejected-switch")
+                                .h(px(26.))
+                                .px_3()
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .bg(rgb(0x2d6cdf))
+                                .hover(|s| s.bg(rgb(0x3b7bf0)))
+                                .text_size(crate::tpx(12.))
+                                .text_color(rgb(0xffffff))
+                                .child(switch_lbl)
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.toolbar_prompt = None;
+                                    app.action("Checkout branch", &["switch", "--", &branch_for_switch]);
+                                    cx.notify();
+                                }))
+                        })
                         .child(
                             row()
                                 .id("push-rejected-force")
@@ -1104,7 +1128,16 @@ impl App {
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     app.toolbar_prompt = None;
                                     if stale_lease {
-                                        app.force_push_branch_overwrite(&branch_for_force);
+                                        app.force_push_branch_overwrite(
+                                            &branch_for_force,
+                                            remote_for_force.as_deref(),
+                                            remote_branch_for_force.as_deref(),
+                                        );
+                                    } else if let (Some(r), Some(rb)) = (
+                                        remote_for_force.as_deref(),
+                                        remote_branch_for_force.as_deref(),
+                                    ) {
+                                        app.push_branch_to_target(&branch_for_force, r, rb, true);
                                     } else {
                                         app.push_branch(&branch_for_force, true);
                                     }

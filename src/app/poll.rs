@@ -908,12 +908,18 @@ impl App {
                         && !git::needs_http_auth(&e)
                         && is_non_fast_forward_push_error(&e)
                     {
-                        let branch = self.repo.branch.trim().to_string();
+                        let (remote, branch, remote_branch) =
+                            match extract_push_target_from_command(&cmd_copy) {
+                                Some((r, b, rb)) => (r, b, rb),
+                                None => (None, self.repo.branch.trim().to_string(), None),
+                            };
                         if !branch.is_empty() && branch != "HEAD" && branch != "Detached HEAD" {
                             let stale_lease = label == "Force push (with lease)"
                                 || e.to_ascii_lowercase().contains("stale info");
                             self.toolbar_prompt = Some(ToolbarPrompt::PushRejected {
                                 branch,
+                                remote,
+                                remote_branch,
                                 stale_lease,
                             });
                         }
@@ -964,5 +970,61 @@ impl App {
         } else {
             changed
         }
+    }
+}
+
+pub(crate) fn extract_push_target_from_command(
+    command: &str,
+) -> Option<(Option<String>, String, Option<String>)> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let idx = tokens
+        .iter()
+        .rposition(|token| token.starts_with("refs/heads/"))?;
+    let rest = tokens[idx].strip_prefix("refs/heads/")?;
+    let (local, remote_branch) = match rest.split_once(':') {
+        Some((l, r)) => {
+            let rb = r.strip_prefix("refs/heads/").unwrap_or(r).trim();
+            (l.trim(), (!rb.is_empty()).then(|| rb.to_string()))
+        }
+        None => (rest.trim(), None),
+    };
+    if local.is_empty() {
+        return None;
+    }
+    let remote = idx
+        .checked_sub(1)
+        .map(|i| tokens[i])
+        .filter(|t| !t.is_empty() && !t.starts_with('-'))
+        .map(str::to_string);
+    Some((remote, local.to_string(), remote_branch))
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::extract_push_target_from_command;
+
+    #[test]
+    fn extracts_pushed_branch_and_remote_from_refspec_for_non_current_branch() {
+        assert_eq!(
+            extract_push_target_from_command(
+                "git push --set-upstream -- origin refs/heads/feature/ui:refs/heads/feature/ui"
+            ),
+            Some((
+                Some("origin".into()),
+                "feature/ui".into(),
+                Some("feature/ui".into())
+            ))
+        );
+        assert_eq!(
+            extract_push_target_from_command(
+                "git push --force-with-lease --force-if-includes --set-upstream -- upstream refs/heads/fix-1:refs/heads/main"
+            ),
+            Some((
+                Some("upstream".into()),
+                "fix-1".into(),
+                Some("main".into())
+            ))
+        );
+        assert_eq!(extract_push_target_from_command("git push --tags -- origin"), None);
     }
 }
