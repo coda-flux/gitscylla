@@ -266,6 +266,9 @@ impl App {
             Ok(_) => {
                 if self.merge.as_ref().is_some_and(|edit| edit.path == path) {
                     self.merge = None;
+                    if self.editing == Some(Field::Merge) {
+                        self.editing = None;
+                    }
                 }
                 self.action("Resolve conflict", &[]);
             }
@@ -300,6 +303,9 @@ impl App {
         match edit.save(&self.repo.root) {
             Ok(()) => {
                 self.merge = None;
+                if self.editing == Some(Field::Merge) {
+                    self.editing = None;
+                }
                 self.show_toast(
                     ToastVariant::Success,
                     "Conflict Resolved",

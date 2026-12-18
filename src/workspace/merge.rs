@@ -805,6 +805,9 @@ impl App {
                                 app.external_merge(&path);
                                 if app.task.is_some() {
                                     app.merge = None;
+                                    if app.editing == Some(Field::Merge) {
+                                        app.editing = None;
+                                    }
                                 }
                             }
                         })

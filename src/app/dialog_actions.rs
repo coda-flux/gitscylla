@@ -180,7 +180,7 @@ impl App {
                 match d.merge_mode {
                     1 => args.push("--no-ff"),
                     2 => args.push("--ff-only"),
-                    3 => args.push("--squash"),
+                    3 => args.extend(["--ff", "--squash"]),
                     _ => {}
                 }
                 let local_ref = format!("refs/heads/{v}");
@@ -462,7 +462,7 @@ impl App {
                 let parent = format!("{v}^");
                 self.action(
                     "Drop commit",
-                    &["-c", "core.editor=true", "rebase", "--no-update-refs", "--no-autostash", "--no-rebase-merges", "--reapply-cherry-picks", "--empty=keep", "--onto", &parent, "--", v],
+                    &["-c", "core.editor=true", "-c", "submodule.recurse=false", "rebase", "--no-update-refs", "--no-autostash", "--no-rebase-merges", "--reapply-cherry-picks", "--empty=keep", "--onto", &parent, "--", v],
                 );
             }
             "Reset Soft" if !v.is_empty() && !v.starts_with('-') => {

@@ -1797,7 +1797,17 @@ impl App {
         if self.task.is_some() {
             return;
         }
-        let undo_before = if self.real() && self.repo.root == path && (!args.is_empty() || interactive_rebase.is_some()) {
+        let is_operation_recovery = self.repo.pending_operation.is_some()
+            || matches!(
+                label,
+                "Abort operation" | "Skip commit"
+            )
+            || label.starts_with("Continue ");
+        let undo_before = if !is_operation_recovery
+            && self.real()
+            && self.repo.root == path
+            && (!args.is_empty() || interactive_rebase.is_some())
+        {
             git::head_sha(&path).map(|sha| (sha, git::current_branch(&path).unwrap_or_else(|| "Detached HEAD".into())))
         } else {
             None
@@ -2117,6 +2127,21 @@ impl App {
                 return;
             }
             vec!["switch".into(), "--".into(), target_branch.clone()]
+        } else if matches!(
+            entry.label.as_str(),
+            "Merge"
+                | "Merge branch"
+                | "Fast-forward"
+                | "Continue Merge"
+                | "Rebase"
+                | "Rebase branch"
+                | "Interactive rebase"
+                | "Drop commit"
+                | "Pull"
+                | "Pull (ff-only)"
+                | "Pull (rebase)"
+        ) {
+            vec!["reset".into(), "--keep".into(), "--no-recurse-submodules".into(), target_head.clone()]
         } else {
             vec!["reset".into(), "--mixed".into(), "--no-recurse-submodules".into(), target_head.clone()]
         };
@@ -2921,6 +2946,9 @@ impl App {
         let Some(state) = self.interactive_rebase.take() else {
             return;
         };
+        if matches!(self.editing, Some(Field::RebaseReword(_))) {
+            self.editing = None;
+        }
         if state.root != self.repo.root {
             self.notice = "The active repository changed. Reopen the rebase editor.".into();
             self.error = true;

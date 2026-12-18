@@ -198,6 +198,7 @@ impl HunkChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictHunk {
     pub id: usize,
+    pub marker_len: usize,
     pub ours_label: String,
     pub base_label: Option<String>,
     pub theirs_label: String,
@@ -213,23 +214,32 @@ pub enum ConflictSegment {
     Conflict(ConflictHunk),
 }
 
-fn is_marker_line(line: &str, ch: u8) -> Option<String> {
+fn match_marker_line(line: &str, ch: u8, min_len: usize, exact_len: Option<usize>) -> Option<(usize, String)> {
     let trimmed = line.trim_end_matches('\r');
     let count = trimmed.bytes().take_while(|&b| b == ch).count();
-    if count < 7 {
+    if let Some(exact) = exact_len {
+        if count != exact {
+            return None;
+        }
+    } else if count < min_len {
         return None;
     }
     let rest = &trimmed[count..];
     if rest.is_empty() {
-        Some(String::new())
+        Some((count, String::new()))
     } else if ch != b'=' && rest.starts_with(' ') {
-        Some(rest[1..].trim().to_string())
+        Some((count, rest[1..].trim().to_string()))
     } else {
         None
     }
 }
 
 pub fn parse_conflict_segments(text: &str) -> Vec<ConflictSegment> {
+    parse_conflict_segments_with_size(text, 7)
+}
+
+pub fn parse_conflict_segments_with_size(text: &str, min_marker_len: usize) -> Vec<ConflictSegment> {
+    let min_len = min_marker_len.max(1);
     let mut segments: Vec<ConflictSegment> = Vec::new();
     let mut common: Vec<String> = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -237,7 +247,7 @@ pub fn parse_conflict_segments(text: &str) -> Vec<ConflictSegment> {
     let mut next_id = 0usize;
 
     while i < lines.len() {
-        if let Some(ours_label) = is_marker_line(lines[i], b'<') {
+        if let Some((open_count, ours_label)) = match_marker_line(lines[i], b'<', min_len, None) {
             let start_i = i;
             i += 1;
             let mut ours: Vec<String> = Vec::new();
@@ -250,21 +260,21 @@ pub fn parse_conflict_segments(text: &str) -> Vec<ConflictSegment> {
 
             while i < lines.len() {
                 if state == 0 {
-                    if let Some(blbl) = is_marker_line(lines[i], b'|') {
+                    if let Some((_, blbl)) = match_marker_line(lines[i], b'|', min_len, Some(open_count)) {
                         base = Some(Vec::new());
                         base_label = Some(blbl);
                         state = 1;
                         i += 1;
                         continue;
                     }
-                    if is_marker_line(lines[i], b'=').is_some() {
+                    if match_marker_line(lines[i], b'=', min_len, Some(open_count)).is_some() {
                         state = 2;
                         i += 1;
                         continue;
                     }
                     ours.push(lines[i].trim_end_matches('\r').to_string());
                 } else if state == 1 {
-                    if is_marker_line(lines[i], b'=').is_some() {
+                    if match_marker_line(lines[i], b'=', min_len, Some(open_count)).is_some() {
                         state = 2;
                         i += 1;
                         continue;
@@ -272,7 +282,7 @@ pub fn parse_conflict_segments(text: &str) -> Vec<ConflictSegment> {
                     if let Some(b) = base.as_mut() {
                         b.push(lines[i].trim_end_matches('\r').to_string());
                     }
-                } else if let Some(lbl) = is_marker_line(lines[i], b'>') {
+                } else if let Some((_, lbl)) = match_marker_line(lines[i], b'>', min_len, Some(open_count)) {
                     theirs_label = lbl;
                     closed = true;
                     i += 1;
@@ -289,6 +299,7 @@ pub fn parse_conflict_segments(text: &str) -> Vec<ConflictSegment> {
                 }
                 segments.push(ConflictSegment::Conflict(ConflictHunk {
                     id: next_id,
+                    marker_len: open_count,
                     ours_label: if ours_label.is_empty() {
                         "Current (Ours)".into()
                     } else {
@@ -343,19 +354,24 @@ pub fn render_conflict_segments(segments: &[ConflictSegment], trailing_newline: 
                 }
                 HunkChoice::Neither => {}
                 HunkChoice::Unresolved => {
-                    out.push(format!("<<<<<<< {}", hunk.ours_label));
+                    let m = hunk.marker_len.max(1);
+                    let lt = "<".repeat(m);
+                    let bar = "|".repeat(m);
+                    let eq = "=".repeat(m);
+                    let gt = ">".repeat(m);
+                    out.push(format!("{lt} {}", hunk.ours_label));
                     out.extend(hunk.ours.iter().cloned());
                     if let Some(base) = &hunk.base {
                         match hunk.base_label.as_deref() {
-                            Some("") => out.push("|||||||".into()),
-                            Some(lbl) => out.push(format!("||||||| {lbl}")),
-                            None => out.push("||||||| base".into()),
+                            Some("") => out.push(bar),
+                            Some(lbl) => out.push(format!("{bar} {lbl}")),
+                            None => out.push(format!("{bar} base")),
                         }
                         out.extend(base.iter().cloned());
                     }
-                    out.push("=======".into());
+                    out.push(eq);
                     out.extend(hunk.theirs.iter().cloned());
-                    out.push(format!(">>>>>>> {}", hunk.theirs_label));
+                    out.push(format!("{gt} {}", hunk.theirs_label));
                 }
             },
         }
@@ -380,9 +396,23 @@ pub struct ConflictEdit {
     pub ours_label: String,
     pub theirs_label: String,
     pub active_hunk: usize,
+    pub marker_size: usize,
 }
 
 impl ConflictEdit {
+    fn marker_size_for(root: &str, path: &str) -> Result<usize, String> {
+        let (attribute, _) = git_bytes(
+            root,
+            &["check-attr", "-z", "conflict-marker-size", "--", path],
+        )?;
+        Ok(attribute
+            .split(|&byte| byte == 0)
+            .nth(2)
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&size| size > 0)
+            .unwrap_or(7))
+    }
     fn stages(root: &str, path: &str) -> Result<Vec<u8>, String> {
         let (stages, _) = git_bytes(root, &["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--", path])?;
         if stages.is_empty() {
@@ -430,6 +460,7 @@ impl ConflictEdit {
 
     pub fn open(root: &str, path: String) -> Result<Self, String> {
         let stages = Self::stages(root, &path)?;
+        let marker_size = Self::marker_size_for(root, &path)?;
         let (original, _) = Self::read(root, &path)?;
         let eol = if original.contains("\r\n") { "\r\n" } else { "\n" };
         let normalized = if eol == "\r\n" {
@@ -438,7 +469,7 @@ impl ConflictEdit {
             original.clone()
         };
         let trailing_newline = normalized.ends_with('\n');
-        let segments = parse_conflict_segments(&normalized);
+        let segments = parse_conflict_segments_with_size(&normalized, marker_size);
         let (ours_label, theirs_label) = segments
             .iter()
             .find_map(|s| match s {
@@ -458,6 +489,7 @@ impl ConflictEdit {
             ours_label,
             theirs_label,
             active_hunk: 0,
+            marker_size,
         })
     }
 
@@ -542,13 +574,14 @@ impl ConflictEdit {
     }
 
     pub fn has_conflict_markers(&self) -> bool {
+        let size = self.marker_size.max(1);
         self.text.lines().any(|line| {
             let line = line.trim_end();
             let Some(marker @ (b'<' | b'=' | b'>' | b'|')) = line.bytes().next() else {
                 return false;
             };
             let count = line.bytes().take_while(|&byte| byte == marker).count();
-            count >= 7
+            count == size
                 && (count == line.len() || (marker != b'=' && line.as_bytes()[count] == b' '))
         })
     }
@@ -651,6 +684,7 @@ impl SyncEngine {
             ours_label: "HEAD (main)".into(),
             theirs_label: "feature/native-fs-watch".into(),
             active_hunk: 0,
+            marker_size: 7,
         };
         edit.set_hunk_choice(1, HunkChoice::Theirs);
         edit.active_hunk = 0;
@@ -662,21 +696,14 @@ impl SyncEngine {
         if root != self.root || Self::stages(root, &self.path)? != self.stages {
             return Err("The conflict changed. Reopen the merge editor.".into());
         }
-        let (attribute, _) = git_bytes(root, &[
-            "check-attr", "-z", "conflict-marker-size", "--", &self.path,
-        ])?;
-        let size = attribute.split(|&byte| byte == 0).nth(2)
-            .and_then(|value| std::str::from_utf8(value).ok())
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|&size| size > 0)
-            .unwrap_or(7);
+        let size = Self::marker_size_for(root, &self.path)?;
         if self.text.lines().any(|line| {
             let line = line.trim_end();
             let Some(marker @ (b'<' | b'=' | b'>' | b'|')) = line.bytes().next() else {
                 return false;
             };
             let count = line.bytes().take_while(|&byte| byte == marker).count();
-            (count == size || count == 7)
+            (count == size || count == self.marker_size)
                 && (count == line.len() || (marker != b'=' && line.as_bytes()[count] == b' '))
         }) {
             return Err("Conflict markers remain in the result".into());
@@ -1609,6 +1636,38 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+const REBASE_MSG_EDITOR: &str = r##"sh -c '
+    set -eu
+    done_file=$(git rev-parse --git-path rebase-merge/done)
+    last_cmd=""
+    if [ -f "$done_file" ]; then
+        last_cmd=$(grep -v -e "^[[:space:]]*$" -e "^[[:space:]]*#" "$done_file" | tail -n 1 || true)
+    fi
+    case "$last_cmd" in
+        "reword "*|"r "*)
+            idx=$(cat "$GITSCYLLA_REWORD_IDX")
+            msg_file="$GITSCYLLA_REWORD_DIR/$idx.txt"
+            if [ -f "$msg_file" ]; then
+                cat "$msg_file" > "$1"
+                echo $((idx + 1)) > "$GITSCYLLA_REWORD_IDX"
+            fi
+            ;;
+        *)
+            grep -v "^#" "$1" > "$1.tmp" && mv "$1.tmp" "$1" || true
+            ;;
+    esac
+' msg_editor"##;
+
+fn rebase_reword_state_dir(root: &str) -> Option<std::path::PathBuf> {
+    let (raw, _) = git_bytes(root, &["rev-parse", "--path-format=absolute", "--git-path", "rebase-merge"]).ok()?;
+    let mut trimmed = raw;
+    if trimmed.last() == Some(&b'\n') {
+        trimmed.pop();
+    }
+    let dir = std::path::PathBuf::from(os_string_from_git_path(trimmed).ok()?);
+    dir.is_dir().then(|| dir.join("gitscylla-rewords"))
+}
+
 pub fn run_operation_control(
     root: &str,
     operation: PendingOperation,
@@ -1622,6 +1681,73 @@ pub fn run_operation_control(
     }
     if flag == "--continue" {
         guard_staging_conflicts(root, &[])?;
+    }
+    if operation == PendingOperation::Rebase {
+        if let Some(state_dir) = rebase_reword_state_dir(root).filter(|d| d.is_dir()) {
+            let reword_dir = state_dir.join("rewords");
+            let idx_path = state_dir.join("reword_idx");
+            if flag == "--skip" && idx_path.is_file() {
+                if let Some(rebase_dir) = state_dir.parent() {
+                    let done_path = rebase_dir.join("done");
+                    if let Ok(done) = std::fs::read_to_string(done_path) {
+                        let last_cmd = done
+                            .lines()
+                            .rev()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty() && !l.starts_with('#'))
+                            .unwrap_or("");
+                        if last_cmd.starts_with("reword ") || last_cmd.starts_with("r ") {
+                            if let Ok(cur) = std::fs::read_to_string(&idx_path)
+                                .ok()
+                                .and_then(|s| s.trim().parse::<usize>().ok())
+                                .ok_or(())
+                            {
+                                let _ = std::fs::write(&idx_path, format!("{}\n", cur + 1));
+                            }
+                        }
+                    }
+                }
+            }
+            if matches!(flag, "--continue" | "--skip") && reword_dir.is_dir() && idx_path.is_file() {
+                let started = std::time::Instant::now();
+                let mut cmd = git_command();
+                cmd.arg("-C")
+                    .arg(root)
+                    .args([
+                        "-c",
+                        "submodule.recurse=false",
+                        "-c",
+                        "core.commentChar=#",
+                        "-c",
+                        "commit.cleanup=whitespace",
+                        "rebase",
+                        flag,
+                    ])
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("GIT_PAGER", "cat")
+                    .env("GIT_EDITOR", REBASE_MSG_EDITOR)
+                    .env("GITSCYLLA_REWORD_DIR", &reword_dir)
+                    .env("GITSCYLLA_REWORD_IDX", &idx_path);
+                let out = cmd.output().map_err(|e| e.to_string())?;
+                let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                let exit_code = out.status.code().unwrap_or(if out.status.success() { 0 } else { 1 });
+                record_console(
+                    root,
+                    &["rebase", flag],
+                    stdout.as_bytes(),
+                    stderr.as_bytes(),
+                    exit_code,
+                    started.elapsed().as_millis() as u64,
+                );
+                return if out.status.success() {
+                    Ok(stdout.trim().to_string())
+                } else {
+                    let combined = format!("{stdout}{stderr}");
+                    Err(combined.trim().to_string())
+                };
+            }
+        }
     }
     run(
         root,
@@ -2176,7 +2302,7 @@ pub fn guard_drop_commit(root: &str, commit: &str) -> Result<(), String> {
     if !merges.is_empty() {
         return Err("Dropping this commit would rewrite a merge. Choose a commit after the merge.".into());
     }
-    guard_reset_obstructions(root, &parent, false)
+    guard_history_obstructions(root, &parent, false, "Drop commit", true)
 }
 
 fn private_git_tempdir() -> Result<tempfile::TempDir, String> {
@@ -2266,30 +2392,32 @@ pub fn run_interactive_rebase(
     let msg_editor = if reword_messages.is_empty() {
         "true"
     } else {
-        r##"sh -c '
-            set -eu
-            done_file=$(git rev-parse --git-path rebase-merge/done)
-            last_cmd=""
-            if [ -f "$done_file" ]; then
-                last_cmd=$(grep -v -e "^[[:space:]]*$" -e "^[[:space:]]*#" "$done_file" | tail -n 1 || true)
-            fi
-            case "$last_cmd" in
-                "reword "*|"r "*)
-                    idx=$(cat "$GITSCYLLA_REWORD_IDX")
-                    msg_file="$GITSCYLLA_REWORD_DIR/$idx.txt"
-                    if [ -f "$msg_file" ]; then
-                        cat "$msg_file" > "$1"
-                        echo $((idx + 1)) > "$GITSCYLLA_REWORD_IDX"
-                    fi
-                    ;;
-            esac
-        ' msg_editor"##
+        REBASE_MSG_EDITOR
     };
     let started = std::time::Instant::now();
     let mut cmd = git_command();
     cmd.arg("-C")
         .arg(root)
-        .args(["-c", "submodule.recurse=false", "-c", "core.quotepath=false", "-c", "rebase.abbreviateCommands=false", "-c", "core.commentChar=#", "rebase", "-i", "--no-autosquash", "--no-update-refs", "--no-autostash", "--no-rebase-merges", "--", base])
+        .args([
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "rebase.abbreviateCommands=false",
+            "-c",
+            "core.commentChar=#",
+            "-c",
+            "commit.cleanup=whitespace",
+            "rebase",
+            "-i",
+            "--no-autosquash",
+            "--no-update-refs",
+            "--no-autostash",
+            "--no-rebase-merges",
+            "--",
+            base,
+        ])
         .env("GIT_SEQUENCE_EDITOR", editor)
         .env("GITSCYLLA_TODO", todo_path)
         .env("GITSCYLLA_EXPECTED", expected_path)
@@ -2315,6 +2443,21 @@ pub fn run_interactive_rebase(
     if out.status.success() {
         Ok(stdout.trim().to_string())
     } else {
+        // Persist remaining reword messages inside rebase-merge/ so `rebase --continue`
+        // applies them after the user resolves a conflict.
+        if !reword_messages.is_empty() && pending_operation(root) == Some(PendingOperation::Rebase) {
+            if let Some(persist_root) = rebase_reword_state_dir(root) {
+                let persist_rewords = persist_root.join("rewords");
+                if std::fs::create_dir_all(&persist_rewords).is_ok() {
+                    if let Ok(entries) = std::fs::read_dir(&reword_dir) {
+                        for entry in entries.flatten() {
+                            let _ = std::fs::copy(entry.path(), persist_rewords.join(entry.file_name()));
+                        }
+                    }
+                    let _ = std::fs::copy(&reword_idx_path, persist_root.join("reword_idx"));
+                }
+            }
+        }
         let combined = format!("{stdout}{stderr}");
         Err(combined.trim().to_string())
     }

@@ -1752,3 +1752,440 @@ fn edge_atomic_config_replace_all_handles_duplicate_single_valued_keys() {
     let vals = run(&root, &["config", "--local", "--get-all", "user.name"]).unwrap();
     assert_eq!(vals.trim(), "Clean User");
 }
+
+// ============================================================================
+// 10. Dedicated Merge & Conflict Resolution Tests
+// ============================================================================
+
+#[test]
+fn merge_custom_marker_size_gt_7_preserves_markdown_underlines_and_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, ".gitattributes", "*.md conflict-marker-size=9\n", "attrs");
+    commit_file(&root, "README.md", "Title\n=======\nbase body\n", "base");
+
+    run(&root, &["switch", "-c", "side"]).unwrap();
+    commit_file(&root, "README.md", "Side Title\n=======\nside body\n", "side");
+
+    run(&root, &["switch", "--", "main"]).unwrap();
+    commit_file(&root, "README.md", "Main Title\n=======\nmain body\n", "main");
+
+    assert!(run(&root, &["merge", "--no-edit", "--", "refs/heads/side"]).is_err());
+
+    let mut edit = ConflictEdit::open(&root, "README.md".into()).unwrap();
+    assert_eq!(edit.marker_size, 9);
+    assert_eq!(edit.total_hunks(), 1);
+    assert!(edit.has_conflict_markers());
+
+    edit.set_hunk_choice(0, HunkChoice::Ours);
+    assert!(!edit.has_conflict_markers(), "legitimate 7-char underline must not trigger marker warning");
+    edit.save(&root).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "Main Title\n=======\nmain body\n"
+    );
+}
+
+#[test]
+fn merge_custom_marker_size_lt_7_parses_and_guards_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, ".gitattributes", "*.txt conflict-marker-size=5\n", "attrs");
+    commit_file(&root, "short.txt", "base\n", "base");
+
+    run(&root, &["switch", "-c", "side"]).unwrap();
+    commit_file(&root, "short.txt", "side\n", "side");
+
+    run(&root, &["switch", "--", "main"]).unwrap();
+    commit_file(&root, "short.txt", "main\n", "main");
+
+    assert!(run(&root, &["merge", "--no-edit", "--", "refs/heads/side"]).is_err());
+
+    let mut edit = ConflictEdit::open(&root, "short.txt".into()).unwrap();
+    assert_eq!(edit.marker_size, 5);
+    assert_eq!(edit.total_hunks(), 1);
+    assert!(edit.has_conflict_markers());
+    assert!(edit.save(&root).is_err());
+
+    edit.set_hunk_choice(0, HunkChoice::Theirs);
+    assert!(!edit.has_conflict_markers());
+    edit.save(&root).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.path().join("short.txt")).unwrap(), "side\n");
+}
+
+#[test]
+fn merge_nested_markers_do_not_split_outer_hunk_prematurely() {
+    let text = "\
+<<<<<<<<< HEAD
+outer ours line 1
+=======
+outer ours line 2
+=========
+outer theirs line 1
+>>>>>>>>> branch
+";
+    let segments = parse_conflict_segments_with_size(text, 9);
+    assert_eq!(segments.len(), 1);
+    let ConflictSegment::Conflict(hunk) = &segments[0] else {
+        panic!("expected conflict hunk");
+    };
+    assert_eq!(hunk.marker_len, 9);
+    assert_eq!(hunk.ours, vec!["outer ours line 1", "=======", "outer ours line 2"]);
+    assert_eq!(hunk.theirs, vec!["outer theirs line 1"]);
+}
+
+#[test]
+fn merge_unresolved_hunk_preserves_custom_marker_length_when_other_hunk_resolved() {
+    let text = "\
+<<<<<<<<< HEAD
+a1
+=========
+b1
+>>>>>>>>> side
+common
+<<<<<<<<< HEAD
+a2
+=========
+b2
+>>>>>>>>> side
+";
+    let mut segments = parse_conflict_segments_with_size(text, 9);
+    if let ConflictSegment::Conflict(h) = &mut segments[0] {
+        h.choice = HunkChoice::Ours;
+    }
+    let rendered = render_conflict_segments(&segments, true);
+    assert!(rendered.contains("<<<<<<<<< HEAD\na2\n=========\nb2\n>>>>>>>>> side\n"));
+}
+
+#[test]
+fn merge_squash_succeeds_even_when_merge_ff_only_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    run(&root, &["config", "merge.ff", "only"]).unwrap();
+    commit_file(&root, "a.txt", "base\n", "base");
+
+    run(&root, &["switch", "-c", "side"]).unwrap();
+    commit_file(&root, "b.txt", "1\n", "s1");
+    commit_file(&root, "b.txt", "2\n", "s2");
+
+    run(&root, &["switch", "--", "main"]).unwrap();
+    run_history_action(&root, &["merge", "--no-edit", "--ff", "--squash", "--", "refs/heads/side"]).unwrap();
+    assert!(load(&root).unwrap().files.iter().any(|f| f.path == "b.txt" && f.is_staged()));
+    run(&root, &["commit", "-m", "squashed under ff=only"]).unwrap();
+    assert_eq!(load(&root).unwrap().commits[0].parents.len(), 1);
+}
+
+#[test]
+fn merge_undo_with_reset_keep_leaves_clean_tree_for_immediate_remerge() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "a.txt", "base\n", "base");
+    run(&root, &["switch", "-c", "side"]).unwrap();
+    commit_file(&root, "added.txt", "new\n", "side add");
+    run(&root, &["switch", "--", "main"]).unwrap();
+    let pre_merge = commit_file(&root, "main.txt", "m\n", "main diverge");
+
+    run_history_action(&root, &["merge", "--no-edit", "--", "refs/heads/side"]).unwrap();
+    assert!(dir.path().join("added.txt").exists());
+
+    // Undo merge with --keep leaves working tree clean so immediate re-merge succeeds
+    run(&root, &["reset", "--keep", "--no-recurse-submodules", &pre_merge]).unwrap();
+    assert!(!dir.path().join("added.txt").exists());
+    assert!(load(&root).unwrap().files.is_empty());
+
+    run_history_action(&root, &["merge", "--no-edit", "--no-ff", "--", "refs/heads/side"]).unwrap();
+    assert_eq!(load(&root).unwrap().commits[0].parents.len(), 2);
+}
+
+#[test]
+fn merge_run_history_action_blocks_dirty_tracked_tree_but_allows_ff_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "a.txt", "base\n", "base");
+    run(&root, &["switch", "-c", "side"]).unwrap();
+    commit_file(&root, "b.txt", "side\n", "side");
+    run(&root, &["switch", "--", "main"]).unwrap();
+
+    // Dirty tracked file blocks regular merge
+    std::fs::write(dir.path().join("a.txt"), "dirty\n").unwrap();
+    assert!(run_history_action(&root, &["merge", "--no-edit", "--", "refs/heads/side"]).is_err());
+
+    // Non-overlapping --ff-only is allowed
+    run_history_action(&root, &["merge", "--no-edit", "--ff-only", "--", "refs/heads/side"]).unwrap();
+    assert!(dir.path().join("b.txt").exists());
+}
+
+#[test]
+fn merge_continue_via_run_operation_control_completes_resolved_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "f.txt", "base\n", "base");
+    run(&root, &["switch", "-c", "side"]).unwrap();
+    commit_file(&root, "f.txt", "side\n", "side");
+    run(&root, &["switch", "--", "main"]).unwrap();
+    commit_file(&root, "f.txt", "main\n", "main");
+
+    assert!(run_history_action(&root, &["merge", "--no-edit", "--", "refs/heads/side"]).is_err());
+    assert_eq!(load(&root).unwrap().pending_operation, Some(PendingOperation::Merge));
+    // --continue must fail while still conflicted
+    assert!(run_operation_control(&root, PendingOperation::Merge, "--continue").is_err());
+
+    let mut edit = ConflictEdit::open(&root, "f.txt".into()).unwrap();
+    edit.set_hunk_choice(0, HunkChoice::BothOursFirst);
+    edit.save(&root).unwrap();
+    run(&root, &["add", "--", "f.txt"]).unwrap();
+
+    run_operation_control(&root, PendingOperation::Merge, "--continue").unwrap();
+    let repo = load(&root).unwrap();
+    assert_eq!(repo.pending_operation, None);
+    assert_eq!(repo.commits[0].parents.len(), 2);
+}
+
+#[test]
+fn merge_add_add_and_both_deleted_conflicts_resolve_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "drop.txt", "will be dropped\n", "base");
+
+    run(&root, &["switch", "-c", "side"]).unwrap();
+    run(&root, &["rm", "--", "drop.txt"]).unwrap();
+    commit_file(&root, "both.txt", "side added\n", "side");
+
+    run(&root, &["switch", "--", "main"]).unwrap();
+    run(&root, &["rm", "--", "drop.txt"]).unwrap();
+    commit_file(&root, "both.txt", "main added\n", "main");
+
+    assert!(run(&root, &["merge", "--no-edit", "--", "refs/heads/side"]).is_err());
+    let mut edit = ConflictEdit::open(&root, "both.txt".into()).unwrap();
+    assert_eq!(edit.total_hunks(), 1);
+    edit.set_hunk_choice(0, HunkChoice::BothOursFirst);
+    edit.save(&root).unwrap();
+    run(&root, &["add", "--", "both.txt"]).unwrap();
+    run_operation_control(&root, PendingOperation::Merge, "--continue").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("both.txt")).unwrap(),
+        "main added\nside added\n"
+    );
+}
+
+#[test]
+fn merge_commit_first_parent_inspection_and_cherry_pick_m1() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let base = commit_file(&root, "base.txt", "base\n", "base");
+
+    run(&root, &["switch", "-c", "side"]).unwrap();
+    commit_file(&root, "feat.txt", "feature line\n", "feat");
+
+    run(&root, &["switch", "--", "main"]).unwrap();
+    commit_file(&root, "main.txt", "main line\n", "main");
+    run(&root, &["merge", "--no-ff", "--no-edit", "--", "refs/heads/side"]).unwrap();
+    let merge_sha = head_sha(&root).unwrap();
+
+    let paths = commit_paths(&root, &merge_sha, false).unwrap();
+    assert!(paths.iter().any(|p| p == "feat.txt"));
+    let statuses = commit_file_statuses(&root, &merge_sha).unwrap();
+    assert_eq!(statuses.get("feat.txt"), Some(&'A'));
+    let stats = commit_file_numstat(&root, &merge_sha).unwrap();
+    assert_eq!(stats.get("feat.txt"), Some(&(1, 0)));
+
+    // Cherry-pick the merge commit onto a fresh branch with -m 1
+    run(&root, &["switch", "-c", "backport", "--", &base]).unwrap();
+    run_history_action(&root, &["cherry-pick", "-m", "1", "--end-of-options", &merge_sha]).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.path().join("feat.txt")).unwrap(), "feature line\n");
+}
+
+// ============================================================================
+// 11. Dedicated Rebase & Interactive Rebase Tests
+// ============================================================================
+
+#[test]
+fn rebase_interactive_reword_persists_across_conflict_and_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let base = commit_file(&root, "x.txt", "v0\n", "base");
+    let c1 = commit_file(&root, "x.txt", "v1\n", "c1");
+    let c2 = commit_file(&root, "x.txt", "v2\n", "c2 conflict");
+    let c3 = commit_file(&root, "y.txt", "y\n", "old c3 msg");
+
+    // Dropping c1 makes c2 conflict with base; c3 is a subsequent reword
+    let todo = vec![
+        format!("drop {c1} c1"),
+        format!("pick {c2} c2 conflict"),
+        format!("reword {c3} old c3 msg"),
+    ];
+    assert!(run_interactive_rebase(&root, &base, &todo, &["custom c3 after conflict".into()]).is_err());
+    assert_eq!(load(&root).unwrap().pending_operation, Some(PendingOperation::Rebase));
+
+    let mut edit = ConflictEdit::open(&root, "x.txt".into()).unwrap();
+    edit.set_hunk_choice(0, HunkChoice::Theirs);
+    edit.save(&root).unwrap();
+    run(&root, &["add", "--", "x.txt"]).unwrap();
+
+    run_operation_control(&root, PendingOperation::Rebase, "--continue").unwrap();
+    assert_eq!(load(&root).unwrap().pending_operation, None);
+    let subjects = run(&root, &["log", "--format=%s", &format!("{base}..HEAD")]).unwrap();
+    assert_eq!(subjects.lines().collect::<Vec<_>>(), vec!["custom c3 after conflict", "c2 conflict"]);
+}
+
+#[test]
+fn rebase_interactive_reword_preserves_hash_prefixed_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let base = commit_file(&root, "a.txt", "base\n", "base");
+    let c1 = commit_file(&root, "a.txt", "v1\n", "old msg");
+
+    let todo = vec![format!("reword {c1} old msg")];
+    run_interactive_rebase(&root, &base, &todo, &["#123 Fix login flow".into()]).unwrap();
+    let msg = run(&root, &["show", "-s", "--format=%s", "HEAD"]).unwrap();
+    assert_eq!(msg.trim(), "#123 Fix login flow");
+}
+
+#[test]
+fn rebase_interactive_skip_conflicting_reword_preserves_next_reword_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let base = commit_file(&root, "x.txt", "v0\n", "base");
+    let c1 = commit_file(&root, "x.txt", "v1\n", "c1");
+    let c2 = commit_file(&root, "x.txt", "v2\n", "c2 conflicting reword");
+    let c3 = commit_file(&root, "y.txt", "y\n", "c3 reword");
+
+    let todo = vec![
+        format!("drop {c1} c1"),
+        format!("reword {c2} c2 conflicting reword"),
+        format!("reword {c3} c3 reword"),
+    ];
+    assert!(
+        run_interactive_rebase(
+            &root,
+            &base,
+            &todo,
+            &["skipped c2 message".into(), "kept c3 message".into()],
+        )
+        .is_err()
+    );
+    assert_eq!(load(&root).unwrap().pending_operation, Some(PendingOperation::Rebase));
+
+    // Skip the conflicting c2 reword -> c3 must still receive "kept c3 message"
+    run_operation_control(&root, PendingOperation::Rebase, "--skip").unwrap();
+    // After skip, git may finish directly or pause if needed; ensure reword applied
+    if load(&root).unwrap().pending_operation == Some(PendingOperation::Rebase) {
+        run_operation_control(&root, PendingOperation::Rebase, "--continue").unwrap();
+    }
+    assert_eq!(load(&root).unwrap().pending_operation, None);
+    let subjects = run(&root, &["log", "--format=%s", &format!("{base}..HEAD")]).unwrap();
+    assert_eq!(subjects.lines().collect::<Vec<_>>(), vec!["kept c3 message"]);
+}
+
+#[test]
+fn rebase_interactive_reorder_commits_changes_history_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let base = commit_file(&root, "base.txt", "0\n", "base");
+    let c1 = commit_file(&root, "one.txt", "1\n", "first");
+    let c2 = commit_file(&root, "two.txt", "2\n", "second");
+
+    let todo = vec![format!("pick {c2} second"), format!("pick {c1} first")];
+    run_interactive_rebase(&root, &base, &todo, &[]).unwrap();
+    let subjects = run(&root, &["log", "--format=%s", &format!("{base}..HEAD")]).unwrap();
+    assert_eq!(subjects.lines().collect::<Vec<_>>(), vec!["first", "second"]);
+}
+
+#[test]
+fn rebase_standard_via_run_history_action_replays_commits_linearly() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "base.txt", "base\n", "base");
+    run(&root, &["switch", "-c", "feature"]).unwrap();
+    commit_file(&root, "feat.txt", "f\n", "feat commit");
+    run(&root, &["switch", "--", "main"]).unwrap();
+    let main_tip = commit_file(&root, "main.txt", "m\n", "main commit");
+
+    run(&root, &["switch", "--", "feature"]).unwrap();
+    run_history_action(
+        &root,
+        &["rebase", "--no-update-refs", "--no-autostash", "--", "refs/heads/main"],
+    )
+    .unwrap();
+    let parent = run(&root, &["rev-parse", "HEAD^"]).unwrap().trim().to_string();
+    assert_eq!(parent, main_tip);
+    assert!(dir.path().join("feat.txt").exists() && dir.path().join("main.txt").exists());
+}
+
+#[test]
+fn rebase_conflict_resolve_and_continue_completes_rebase() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "shared.txt", "base\n", "base");
+    run(&root, &["switch", "-c", "feature"]).unwrap();
+    commit_file(&root, "shared.txt", "feature\n", "feat edit");
+    run(&root, &["switch", "--", "main"]).unwrap();
+    commit_file(&root, "shared.txt", "main\n", "main edit");
+
+    run(&root, &["switch", "--", "feature"]).unwrap();
+    assert!(
+        run_history_action(
+            &root,
+            &["rebase", "--no-update-refs", "--no-autostash", "--", "refs/heads/main"],
+        )
+        .is_err()
+    );
+    assert_eq!(load(&root).unwrap().pending_operation, Some(PendingOperation::Rebase));
+
+    let mut edit = ConflictEdit::open(&root, "shared.txt".into()).unwrap();
+    edit.set_hunk_choice(0, HunkChoice::BothOursFirst);
+    edit.save(&root).unwrap();
+    run(&root, &["add", "--", "shared.txt"]).unwrap();
+
+    run_operation_control(&root, PendingOperation::Rebase, "--continue").unwrap();
+    assert_eq!(load(&root).unwrap().pending_operation, None);
+    assert_eq!(current_branch(&root).as_deref(), Some("feature"));
+    assert_eq!(std::fs::read_to_string(dir.path().join("shared.txt")).unwrap(), "main\nfeature\n");
+}
+
+#[test]
+fn rebase_undo_with_reset_keep_leaves_clean_tree_for_immediate_rerebase() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "base.txt", "base\n", "base");
+    run(&root, &["switch", "-c", "feature"]).unwrap();
+    let pre_rebase = commit_file(&root, "feat.txt", "f\n", "feat");
+    run(&root, &["switch", "--", "main"]).unwrap();
+    commit_file(&root, "main.txt", "m\n", "main");
+
+    run(&root, &["switch", "--", "feature"]).unwrap();
+    run_history_action(
+        &root,
+        &["rebase", "--no-update-refs", "--no-autostash", "--", "refs/heads/main"],
+    )
+    .unwrap();
+    assert!(dir.path().join("main.txt").exists());
+
+    run(&root, &["reset", "--keep", "--no-recurse-submodules", &pre_rebase]).unwrap();
+    assert!(!dir.path().join("main.txt").exists());
+    assert!(load(&root).unwrap().files.is_empty());
+
+    run_history_action(
+        &root,
+        &["rebase", "--no-update-refs", "--no-autostash", "--", "refs/heads/main"],
+    )
+    .unwrap();
+    assert!(dir.path().join("main.txt").exists());
+}
+
+#[test]
+fn rebase_drop_commit_guard_catches_replayed_obstruction_with_clear_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "base.txt", "base\n", "base");
+    let drop_target = commit_file(&root, "mid.txt", "mid\n", "drop me");
+    commit_file(&root, "replayed.txt", "from later commit\n", "later");
+    // Delete replayed.txt in a later commit? No, even simpler: create untracked file matching
+    // a path added by a commit AFTER drop_target, then remove it in HEAD so it's untracked in worktree.
+    run(&root, &["rm", "--", "replayed.txt"]).unwrap();
+    run(&root, &["commit", "-m", "remove replayed"]).unwrap();
+    std::fs::write(dir.path().join("replayed.txt"), "local untracked file\n").unwrap();
+
+    let err = guard_drop_commit(&root, &drop_target).unwrap_err();
+    assert!(err.starts_with("Drop commit would overwrite"), "unexpected error: {err}");
+}

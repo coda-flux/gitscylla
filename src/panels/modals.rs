@@ -470,6 +470,9 @@ impl App {
                     .child(spacer())
                     .child(simple("close-irebase", "×", cx, |app| {
                         app.interactive_rebase = None;
+                        if matches!(app.editing, Some(Field::RebaseReword(_))) {
+                            app.editing = None;
+                        }
                     })),
             )
             .child(
@@ -540,6 +543,11 @@ impl App {
                                             if let Some(st) = &mut app.interactive_rebase {
                                                 if idx < st.steps.len() {
                                                     st.steps.swap(idx, idx - 1);
+                                                    if app.editing == Some(Field::RebaseReword(idx)) {
+                                                        app.editing = Some(Field::RebaseReword(idx - 1));
+                                                    } else if app.editing == Some(Field::RebaseReword(idx - 1)) {
+                                                        app.editing = Some(Field::RebaseReword(idx));
+                                                    }
                                                 }
                                             }
                                         }))
@@ -549,6 +557,11 @@ impl App {
                                             if let Some(st) = &mut app.interactive_rebase {
                                                 if idx + 1 < st.steps.len() {
                                                     st.steps.swap(idx, idx + 1);
+                                                    if app.editing == Some(Field::RebaseReword(idx)) {
+                                                        app.editing = Some(Field::RebaseReword(idx + 1));
+                                                    } else if app.editing == Some(Field::RebaseReword(idx + 1)) {
+                                                        app.editing = Some(Field::RebaseReword(idx));
+                                                    }
                                                 }
                                             }
                                         }))
@@ -593,6 +606,9 @@ impl App {
                     ))
                     .child(simple("cancel-irebase", "Cancel", cx, |app| {
                         app.interactive_rebase = None;
+                        if matches!(app.editing, Some(Field::RebaseReword(_))) {
+                            app.editing = None;
+                        }
                     })),
             )
     }
