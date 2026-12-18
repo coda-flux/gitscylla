@@ -1260,7 +1260,7 @@ fn guard_history_obstructions(
         let range = format!("{target}..HEAD");
         let (paths, _) = git_bytes(root, &[
             "log", "--format=", "--name-only", "-z", "--no-renames",
-            "--diff-filter=AMT", "--no-merges", &range, "--",
+            "--diff-filter=AMT", "--no-merges", "--end-of-options", &range, "--",
         ])?;
         tracked.extend(paths);
     }
@@ -1342,7 +1342,7 @@ fn guard_history_obstructions(
         let range = format!("{target}..HEAD");
         let (paths, _) = git_bytes(root, &[
             "log", "--format=", "--name-only", "-z", "--no-renames",
-            "--diff-filter=AMT", "--no-merges", &range, "--",
+            "--diff-filter=AMT", "--no-merges", "--end-of-options", &range, "--",
         ])?;
         tracked.extend(paths);
     }
@@ -1507,13 +1507,16 @@ fn discard_unborn_changes(root: &str) -> Result<(), String> {
 fn discard_unborn_changes(root: &str) -> Result<(), String> {
     let (entries, _) = git_bytes(root, &["ls-files", "--stage", "-z"])?;
     let root_path = Path::new(root);
+    let mut to_remove: Vec<(String, std::path::PathBuf)> = Vec::new();
     for entry in entries.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
         let tab = entry.iter().position(|byte| *byte == b'\t').ok_or("Invalid staged file entry.")?;
         let rel = std::str::from_utf8(&entry[tab + 1..]).map_err(|_| "Invalid staged UTF-8 path.".to_string())?;
         if entry.starts_with(b"160000 ") {
             return Err(format!("Cannot discard the staged submodule or embedded repository {rel}."));
         }
-        let full = root_path.join(rel);
+        to_remove.push((rel.to_string(), root_path.join(rel)));
+    }
+    for (rel, full) in to_remove {
         if let Ok(meta) = std::fs::symlink_metadata(&full) {
             if meta.is_file() || meta.file_type().is_symlink() {
                 std::fs::remove_file(&full).map_err(|e| format!("{rel}: {e}"))?;
@@ -2136,8 +2139,21 @@ pub fn reflog(root: &str) -> Result<Vec<(String, String, String)>, String> {
 }
 
 pub fn rebase_commits(root: &str, base: &str) -> Result<Vec<(String, String)>, String> {
-    let range = format!("{base}..HEAD");
-    let out = run(root, &["log", "--reverse", "--format=%H%x1f%s", &range, "--"])?;
+    let range = format!("{base}...HEAD");
+    let out = run(
+        root,
+        &[
+            "log",
+            "--reverse",
+            "--no-merges",
+            "--right-only",
+            "--cherry-pick",
+            "--format=%H%x1f%s",
+            "--end-of-options",
+            &range,
+            "--",
+        ],
+    )?;
     Ok(out
         .lines()
         .filter_map(|line| {
@@ -2252,12 +2268,21 @@ pub fn run_interactive_rebase(
     } else {
         r##"sh -c '
             set -eu
-            idx=$(cat "$GITSCYLLA_REWORD_IDX")
-            msg_file="$GITSCYLLA_REWORD_DIR/$idx.txt"
-            if [ -f "$msg_file" ]; then
-                cat "$msg_file" > "$1"
-                echo $((idx + 1)) > "$GITSCYLLA_REWORD_IDX"
+            done_file=$(git rev-parse --git-path rebase-merge/done)
+            last_cmd=""
+            if [ -f "$done_file" ]; then
+                last_cmd=$(grep -v -e "^[[:space:]]*$" -e "^[[:space:]]*#" "$done_file" | tail -n 1 || true)
             fi
+            case "$last_cmd" in
+                "reword "*|"r "*)
+                    idx=$(cat "$GITSCYLLA_REWORD_IDX")
+                    msg_file="$GITSCYLLA_REWORD_DIR/$idx.txt"
+                    if [ -f "$msg_file" ]; then
+                        cat "$msg_file" > "$1"
+                        echo $((idx + 1)) > "$GITSCYLLA_REWORD_IDX"
+                    fi
+                    ;;
+            esac
         ' msg_editor"##
     };
     let started = std::time::Instant::now();
@@ -2419,17 +2444,31 @@ pub fn compare_revisions(root: &str, from: &str, to: &str) -> Result<String, Str
 pub fn remote_web_url(remote_url: &str) -> Option<String> {
     let trimmed = remote_url.trim().trim_end_matches('/');
     let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let parse_url_rest = |scheme: &str, rest: &str, strip_port: bool| -> Option<String> {
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+        let host = if strip_port {
+            host_port
+                .rsplit_once(':')
+                .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+                .map(|(h, _)| h)
+                .unwrap_or(host_port)
+        } else {
+            host_port
+        };
+        if host.is_empty() || path.is_empty() {
+            return None;
+        }
+        Some(format!("{scheme}://{host}/{path}"))
+    };
     let base = if let Some(rest) = trimmed.strip_prefix("https://") {
-        let host_path = rest.split('@').next_back().unwrap_or(rest);
-        format!("https://{host_path}")
+        parse_url_rest("https", rest, false)?
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        let host_path = rest.split('@').next_back().unwrap_or(rest);
-        format!("http://{host_path}")
+        parse_url_rest("http", rest, false)?
     } else if let Some(rest) = trimmed.strip_prefix("ssh://") {
-        let host_path = rest.split('@').next_back().unwrap_or(rest);
-        format!("https://{host_path}")
+        parse_url_rest("https", rest, true)?
     } else if let Some((left, path)) = trimmed.split_once(':') {
-        let host = left.split('@').next_back().unwrap_or(left);
+        let host = left.rsplit_once('@').map(|(_, h)| h).unwrap_or(left);
         if host.is_empty() || path.is_empty() || host.contains('/') {
             return None;
         }
@@ -2550,12 +2589,13 @@ pub fn amend_stash_message(
     commit_cmd
         .arg("-C")
         .arg(root)
-        .args(["commit-tree", &tree]);
+        .args(["-c", "commit.gpgSign=false", "commit-tree", "--no-gpg-sign", &tree]);
     for parent in &parents {
         commit_cmd.args(["-p", parent]);
     }
     commit_cmd
         .args(["-m", trimmed])
+        .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_AUTHOR_NAME", parts[1])
         .env("GIT_AUTHOR_EMAIL", parts[2])
         .env("GIT_AUTHOR_DATE", parts[3])
@@ -2862,7 +2902,18 @@ fn staged_review_head(root: &str) -> Result<Option<String>, String> {
 fn staged_review_base(root: &str, head: Option<&str>) -> Result<String, String> {
     match head {
         Some(head) => run(root, &["rev-parse", "--verify", &format!("{head}^{{tree}}")]),
-        None => run(root, &["hash-object", "-t", "tree", "/dev/null"]),
+        None => {
+            let output = git_in_directory(root)
+                .args(["hash-object", "-t", "tree", "--stdin"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| e.to_string())?;
+            if output.status.success() {
+                Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            } else {
+                Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+            }
+        }
     }
 }
 
@@ -3680,19 +3731,28 @@ pub fn needs_http_auth(error: &str) -> bool {
 }
 
 pub fn extract_auth_url(error: &str) -> Option<String> {
-    for prefix in ["http://", "https://"] {
-        if let Some(start) = error.find(prefix) {
-            let rest = &error[start..];
-            let end = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'))
-                .unwrap_or(rest.len());
-            let url = rest[..end].trim_end_matches(['.', ':', ';']);
-            if !url.is_empty() {
-                return Some(url.to_string());
+    let extract_at = |slice: &str| -> Option<String> {
+        let end = slice
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'))
+            .unwrap_or(slice.len());
+        let url = slice[..end].trim_end_matches(['.', ':', ';']);
+        (!url.is_empty()).then(|| url.to_string())
+    };
+    let mut rest = error;
+    while let Some(idx) = rest.find("for '") {
+        let after = &rest[idx + 5..];
+        if after.starts_with("https://") || after.starts_with("http://") {
+            if let Some(url) = extract_at(after) {
+                return Some(url);
             }
         }
+        rest = after;
     }
-    None
+    let earliest = ["https://", "http://"]
+        .into_iter()
+        .filter_map(|prefix| error.find(prefix))
+        .min()?;
+    extract_at(&error[earliest..])
 }
 
 fn http_credential_origin(url: &str) -> Option<String> {
@@ -4061,7 +4121,7 @@ fn merge_unmerged_index_entries(
     if seen_non_utf8.len() > *non_utf8_conflicts {
         let extra = seen_non_utf8.len() - *non_utf8_conflicts;
         *non_utf8_conflicts += extra;
-        *non_utf8_changes = (*non_utf8_changes).max(*non_utf8_conflicts);
+        *non_utf8_changes += extra;
     }
 }
 
@@ -4129,7 +4189,8 @@ pub fn detect_missing_git_hooks(root: &str) -> Option<MissingHooksWarning> {
         .filter(|s| !s.is_empty());
 
     let hooks_dir = if let Some(ref cfg) = configured_hooks_path {
-        let p = Path::new(cfg);
+        let expanded = crate::platform::expand_tilde(cfg);
+        let p = Path::new(&expanded);
         if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -4828,9 +4889,26 @@ fn apply_lines_patch(
         offset += target_count - source_count;
     }
     let partial_on_both_sides = total_before > 0 && total_after > 0;
-    let file_path = patch_target_paths(&lines[..header].join("\n"))
-        .into_iter()
-        .next();
+    let counterpart_old_hdr = lines[..header]
+        .iter()
+        .find_map(|l| l.strip_prefix("+++ "))
+        .and_then(|rhs| {
+            if let Some(rest) = rhs.strip_prefix("\"b/") {
+                Some(format!("--- \"a/{rest}"))
+            } else {
+                rhs.strip_prefix("b/").map(|rest| format!("--- a/{rest}"))
+            }
+        });
+    let counterpart_new_hdr = lines[..header]
+        .iter()
+        .find_map(|l| l.strip_prefix("--- "))
+        .and_then(|rhs| {
+            if let Some(rest) = rhs.strip_prefix("\"a/") {
+                Some(format!("+++ \"b/{rest}"))
+            } else {
+                rhs.strip_prefix("a/").map(|rest| format!("+++ b/{rest}"))
+            }
+        });
     let mut patch = String::new();
     for &hdr_line in &lines[..header] {
         if partial_on_both_sides
@@ -4839,14 +4917,16 @@ fn apply_lines_patch(
             continue;
         }
         if partial_on_both_sides && hdr_line == "--- /dev/null" {
-            if let Some(ref p) = file_path {
-                patch.push_str(&format!("--- a/{p}\n"));
+            if let Some(ref replacement) = counterpart_old_hdr {
+                patch.push_str(replacement);
+                patch.push('\n');
                 continue;
             }
         }
         if partial_on_both_sides && hdr_line == "+++ /dev/null" {
-            if let Some(ref p) = file_path {
-                patch.push_str(&format!("+++ b/{p}\n"));
+            if let Some(ref replacement) = counterpart_new_hdr {
+                patch.push_str(replacement);
+                patch.push('\n');
                 continue;
             }
         }
@@ -4882,6 +4962,19 @@ fn apply_hunk_target(
         .enumerate()
         .filter_map(|(i, line)| line.starts_with("@@ -").then_some(i));
     let first = hunks.next().ok_or("No text hunks")?;
+    if lines
+        .iter()
+        .filter(|line| line.starts_with("diff --git "))
+        .count()
+        != 1
+        || lines[..first].iter().any(|line| {
+            ["old mode ", "new mode ", "rename from ", "copy from "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+    {
+        return Err("Apply this change as a whole file.".into());
+    }
     let start = if index == 0 {
         first
     } else {
@@ -4955,7 +5048,7 @@ fn unquote_git_path(raw: &str) -> String {
                 b'v' => out.push(0x0b),
                 b'\\' => out.push(b'\\'),
                 b'"' => out.push(b'"'),
-                b'0'..=b'7' if i + 2 < bytes.len() => {
+                b'0'..=b'3' if i + 2 < bytes.len() => {
                     let o0 = bytes[i] - b'0';
                     let o1 = bytes[i + 1].wrapping_sub(b'0');
                     let o2 = bytes[i + 2].wrapping_sub(b'0');
@@ -5057,11 +5150,40 @@ fn apply_patch(root: &str, patch: &str, cached: bool, reverse: bool) -> Result<(
 }
 
 
+fn quote_git_diff_path(prefix: &str, path: &str) -> String {
+    let needs_quote = path
+        .bytes()
+        .any(|b| b == b'"' || b == b'\\' || b < 0x20 || b == 0x7f);
+    if !needs_quote {
+        return format!("{prefix}{path}");
+    }
+    let mut out = String::with_capacity(prefix.len() + path.len() + 4);
+    out.push('"');
+    out.push_str(prefix);
+    for ch in path.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\{:03o}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Format an untracked (newly added) working-tree file as a standard unified diff
 /// so Split, Inline, and Hunks views display every line as an addition against `/dev/null`.
 pub fn format_untracked_file_diff(path: &str, text: &str) -> String {
+    let a_path = quote_git_diff_path("a/", path);
+    let b_path = quote_git_diff_path("b/", path);
     let mut out = format!(
-        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+        "diff --git {a_path} {b_path}\nnew file mode 100644\n--- /dev/null\n+++ {b_path}\n"
     );
     if text.is_empty() {
         return out;
@@ -5137,13 +5259,48 @@ pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit>
         let header_text = header_slice.join("\n");
         let rename_from = header_slice
             .iter()
-            .find_map(|l| l.strip_prefix("rename from ").map(str::to_string));
-        let rename_to = header_slice
-            .iter()
-            .find_map(|l| l.strip_prefix("rename to ").map(str::to_string));
-        let path = rename_to
-            .or_else(|| patch_target_paths(&header_text).into_iter().next())
+            .find_map(|l| l.strip_prefix("rename from ").map(unquote_git_path));
+        let rename_or_copy_to = header_slice.iter().find_map(|l| {
+            l.strip_prefix("rename to ")
+                .or_else(|| l.strip_prefix("copy to "))
+                .map(unquote_git_path)
+        });
+        let path = rename_or_copy_to
             .or_else(|| {
+                header_slice
+                    .iter()
+                    .find_map(|l| {
+                        let rhs = l.strip_prefix("+++ ")?;
+                        if rhs == "/dev/null" {
+                            return None;
+                        }
+                        let unq = unquote_git_path(rhs);
+                        unq.strip_prefix("b/").map(str::to_string)
+                    })
+                    .or_else(|| patch_target_paths(&header_text).into_iter().next())
+            })
+            .or_else(|| {
+                if let Some(rest) = section[0].strip_prefix("diff --git \"") {
+                    let bytes = rest.as_bytes();
+                    let mut i = 0;
+                    let mut escaped = false;
+                    while i < bytes.len() {
+                        if escaped {
+                            escaped = false;
+                        } else if bytes[i] == b'\\' {
+                            escaped = true;
+                        } else if bytes[i] == b'"' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let after_first = rest.get(i + 1..)?.trim_start();
+                    if after_first.starts_with('"') {
+                        let unquoted = unquote_git_path(after_first);
+                        return unquoted.strip_prefix("b/").map(str::to_string);
+                    }
+                    return after_first.strip_prefix("b/").map(str::to_string);
+                }
                 let rest = section[0].strip_prefix("diff --git a/")?;
                 if rest.len() >= 3 && (rest.len() - 3) % 2 == 0 {
                     let mid = (rest.len() - 3) / 2;
@@ -5362,7 +5519,10 @@ pub fn apply_composed_hunk_commits_with_state(
             )
             .unwrap_or_default();
             let entry = out.split('\0').find_map(|rec| {
-                let (meta, _) = rec.split_once('\t')?;
+                let (meta, rec_path) = rec.split_once('\t')?;
+                if rec_path != p {
+                    return None;
+                }
                 let mut parts = meta.split_whitespace();
                 let mode = parts.next()?;
                 let sha = parts.next()?;
@@ -5601,3 +5761,5 @@ pub fn apply_composed_commits(
 
 #[cfg(test)]
 mod line_tests;
+#[cfg(test)]
+mod ops_tests;

@@ -30,7 +30,7 @@
             files.iter().filter(|f| f.is_conflicted()).map(|f| f.path.as_str()).collect::<Vec<_>>(),
             ["hidden_conflict.txt", "omitted_conflict.txt"]
         );
-        assert!(files.iter().filter(|f| f.is_staged()).next().is_none());
+        assert!(!files.iter().any(|f| f.is_staged()));
         assert_eq!(
             files.iter().filter(|f| f.is_unstaged()).map(|f| f.path.as_str()).collect::<Vec<_>>(),
             ["normal.txt"]
@@ -1030,7 +1030,28 @@
         edit.accept_all(HunkChoice::Ours);
         assert_eq!(edit.resolved_hunks(), 2);
         assert!(!edit.has_conflict_markers());
+        assert!(!edit.is_manually_edited());
         assert_eq!(edit.text, "top\na-ours\nmid1\nmid2\nmid3\nmid4\nb-ours\nend\n");
+
+        // Hunk navigation wraps around cleanly
+        edit.active_hunk = 0;
+        edit.next_hunk();
+        assert_eq!(edit.active_hunk, 1);
+        edit.next_hunk();
+        assert_eq!(edit.active_hunk, 0);
+        edit.prev_hunk();
+        assert_eq!(edit.active_hunk, 1);
+
+        // Manual edit detection
+        edit.text.push_str("// custom note\n");
+        assert!(edit.is_manually_edited());
+
+        // Preview sample has diff3 base lines and mixed resolved/unresolved hunks
+        let sample = ConflictEdit::sample_for_preview();
+        assert_eq!(sample.total_hunks(), 2);
+        assert_eq!(sample.resolved_hunks(), 1);
+        assert!(sample.has_base_lines());
+        assert!(sample.has_conflict_markers());
 
         edit.reset_choices();
         assert_eq!(edit.resolved_hunks(), 0);
@@ -1956,4 +1977,220 @@ fn console_filter_matches_search_and_errors_only() {
     assert!(console_entry_matches(&failed, "rejected", true));
     assert!(!console_entry_matches(&failed, "status", false));
     assert!(console_entry_matches(&ok, "status", false));
+}
+
+#[test]
+fn interactive_rebase_squash_and_reword_preserve_both_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    run(root, &["init", "-b", "main"]).unwrap();
+    run(root, &["config", "user.name", "Test"]).unwrap();
+    run(root, &["config", "user.email", "test@example.com"]).unwrap();
+
+    let f = dir.path().join("f.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    run(root, &["add", "f.txt"]).unwrap();
+    run(root, &["commit", "-m", "base commit"]).unwrap();
+    let base = run(root, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+    std::fs::write(&f, "base\none\n").unwrap();
+    run(root, &["add", "f.txt"]).unwrap();
+    run(root, &["commit", "-m", "first change"]).unwrap();
+    let c1 = run(root, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+    std::fs::write(&f, "base\none\ntwo\n").unwrap();
+    run(root, &["add", "f.txt"]).unwrap();
+    run(root, &["commit", "-m", "second change"]).unwrap();
+    let c2 = run(root, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+    std::fs::write(&f, "base\none\ntwo\nthree\n").unwrap();
+    run(root, &["add", "f.txt"]).unwrap();
+    run(root, &["commit", "-m", "old third msg"]).unwrap();
+    let c3 = run(root, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+    let todo = vec![
+        format!("pick {c1} first change"),
+        format!("squash {c2} second change"),
+        format!("reword {c3} old third msg"),
+    ];
+    run_interactive_rebase(root, &base, &todo, &["custom reworded third".into()]).unwrap();
+
+    let msgs = run(root, &["log", "--format=%B%x1e", &format!("{base}..HEAD")]).unwrap();
+    let commits: Vec<&str> = msgs
+        .split('\x1e')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0], "custom reworded third");
+    assert!(commits[1].contains("first change"), "squash commit lost first msg: {}", commits[1]);
+    assert!(commits[1].contains("second change"), "squash commit lost second msg: {}", commits[1]);
+}
+
+#[test]
+fn remote_web_url_handles_at_in_path_and_ssh_port() {
+    assert_eq!(
+        remote_web_url("https://gitlab.example.com/team/repo@v2.git").as_deref(),
+        Some("https://gitlab.example.com/team/repo@v2")
+    );
+    assert_eq!(
+        remote_web_url("https://user@gitlab.example.com/team/repo@v2.git").as_deref(),
+        Some("https://gitlab.example.com/team/repo@v2")
+    );
+    assert_eq!(
+        remote_web_url("ssh://git@gitlab.example.com:2222/team/repo.git").as_deref(),
+        Some("https://gitlab.example.com/team/repo")
+    );
+}
+
+#[test]
+fn conflict_edit_is_not_manually_edited_on_open_for_diff3_and_crlf() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    run(root, &["init", "-b", "main"]).unwrap();
+    run(root, &["config", "user.name", "Test"]).unwrap();
+    run(root, &["config", "user.email", "test@example.com"]).unwrap();
+    run(root, &["config", "merge.conflictStyle", "diff3"]).unwrap();
+
+    let p = dir.path().join("d.txt");
+    std::fs::write(&p, "a\r\norig\r\nb\r\n").unwrap();
+    run(root, &["add", "d.txt"]).unwrap();
+    run(root, &["commit", "-m", "base"]).unwrap();
+
+    run(root, &["checkout", "-b", "side"]).unwrap();
+    std::fs::write(&p, "a\r\nside\r\nb\r\n").unwrap();
+    run(root, &["add", "d.txt"]).unwrap();
+    run(root, &["commit", "-m", "side"]).unwrap();
+
+    run(root, &["switch", "main"]).unwrap();
+    std::fs::write(&p, "a\r\nmain\r\nb\r\n").unwrap();
+    run(root, &["add", "d.txt"]).unwrap();
+    run(root, &["commit", "-m", "main"]).unwrap();
+    assert!(run(root, &["merge", "side"]).is_err());
+
+    let edit = ConflictEdit::open(root, "d.txt".into()).unwrap();
+    assert!(edit.has_base_lines());
+    assert!(!edit.is_manually_edited());
+}
+
+#[test]
+fn extract_diff_hunks_unquotes_rename_paths() {
+    let diff = "\
+diff --git \"a/old\\\"name.txt\" \"b/new\\\"name.txt\"
+similarity index 100%
+rename from \"old\\\"name.txt\"
+rename to \"new\\\"name.txt\"
+";
+    let hunks = extract_diff_hunks(diff, &[]);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].path, "new\"name.txt");
+    assert_eq!(hunks[0].old_path.as_deref(), Some("old\"name.txt"));
+}
+
+#[test]
+fn extract_diff_hunks_handles_quoted_binary_headers_and_octal_overflow() {
+    let diff = "\
+diff --git \"a/bin\\\"file.dat\" \"b/bin\\\"file.dat\"
+index 1111111..2222222 100644
+Binary files \"a/bin\\\"file.dat\" and \"b/bin\\\"file.dat\" differ
+";
+    let hunks = extract_diff_hunks(diff, &[]);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].path, "bin\"file.dat");
+    assert!(hunks[0].whole_file);
+
+    // Out-of-range octal (\400) must not panic in debug mode
+    let safe = unquote_git_path("\"a\\400b\"");
+    assert!(!safe.is_empty());
+
+    // Untracked diff C-quotes filenames with quotes/backslashes
+    let udiff = format_untracked_file_diff("a\"b.txt", "hello\n");
+    assert!(udiff.starts_with("diff --git \"a/a\\\"b.txt\" \"b/a\\\"b.txt\"\n"));
+    assert!(udiff.contains("+++ \"b/a\\\"b.txt\"\n"));
+}
+
+#[test]
+fn extract_auth_url_prefers_git_for_clause_over_earlier_http_hint() {
+    let stderr = "\
+remote: See http://docs.internal/git-auth for help.
+fatal: Authentication failed for 'https://git.corp.example/org/repo.git/'
+";
+    assert_eq!(
+        extract_auth_url(stderr).as_deref(),
+        Some("https://git.corp.example/org/repo.git/")
+    );
+}
+
+#[test]
+fn apply_hunk_rejects_multi_file_and_renamed_diffs() {
+    let multi = "\
+diff --git a/one.txt b/one.txt
+--- a/one.txt
++++ b/one.txt
+@@ -1 +1 @@
+-a
++b
+diff --git a/two.txt b/two.txt
+--- a/two.txt
++++ b/two.txt
+@@ -1 +1 @@
+-c
++d
+";
+    assert!(apply_hunk("/tmp", multi, 0, false).is_err());
+
+    let renamed = "\
+diff --git a/old.txt b/new.txt
+rename from old.txt
+rename to new.txt
+--- a/old.txt
++++ b/new.txt
+@@ -1 +1 @@
+-a
++b
+";
+    assert!(apply_hunk("/tmp", renamed, 0, false).is_err());
+}
+
+#[test]
+fn save_working_tree_file_does_not_double_crlf() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    run(root, &["init", "-b", "main"]).unwrap();
+    let p = dir.path().join("crlf.txt");
+    std::fs::write(&p, "a\r\nb\r\n").unwrap();
+
+    save_working_tree_file(root, "crlf.txt", "a\r\npasted\nb\r\n", "\r\n").unwrap();
+    let raw = std::fs::read(&p).unwrap();
+    assert_eq!(raw, b"a\r\npasted\r\nb\r\n");
+}
+
+#[test]
+fn rebase_commits_excludes_merge_commits_matching_git_rebase_todo() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    run(root, &["init", "-b", "main"]).unwrap();
+    run(root, &["config", "user.name", "Test"]).unwrap();
+    run(root, &["config", "user.email", "test@example.com"]).unwrap();
+
+    let f = dir.path().join("f.txt");
+    std::fs::write(&f, "base\n").unwrap();
+    run(root, &["add", "f.txt"]).unwrap();
+    run(root, &["commit", "-m", "base"]).unwrap();
+    let base = run(root, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+    run(root, &["switch", "-c", "side"]).unwrap();
+    std::fs::write(dir.path().join("s.txt"), "side\n").unwrap();
+    run(root, &["add", "s.txt"]).unwrap();
+    run(root, &["commit", "-m", "side commit"]).unwrap();
+
+    run(root, &["switch", "main"]).unwrap();
+    std::fs::write(&f, "base\nmain\n").unwrap();
+    run(root, &["add", "f.txt"]).unwrap();
+    run(root, &["commit", "-m", "main commit"]).unwrap();
+    run(root, &["merge", "--no-ff", "-m", "merge side", "side"]).unwrap();
+
+    let commits = rebase_commits(root, &base).unwrap();
+    assert_eq!(commits.len(), 2);
+    assert!(!commits.iter().any(|(_, subj)| subj == "merge side"));
 }
