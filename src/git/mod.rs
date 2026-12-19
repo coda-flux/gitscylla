@@ -4701,7 +4701,7 @@ pub fn unstage_line(root: &str, diff: &str, selected: usize) -> Result<(), Strin
 
 /// Expand discard targets so discarding modified lines/sections restores their paired
 /// original `-` lines (and removes paired `+` lines) instead of leaving holes.
-fn expand_discard_targets(diff: &str, selected: &[usize]) -> Vec<usize> {
+pub(crate) fn expand_discard_targets(diff: &str, selected: &[usize]) -> Vec<usize> {
     let lines: Vec<&str> = diff.split_terminator('\n').collect();
     let mut out: std::collections::BTreeSet<usize> = selected
         .iter()
@@ -5957,3 +5957,6 @@ pub fn apply_composed_commits(
 mod line_tests;
 #[cfg(test)]
 mod ops_tests;
+
+mod preview;
+pub(crate) use preview::impact;

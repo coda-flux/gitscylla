@@ -2682,22 +2682,7 @@ impl App {
                             if app.task.is_some() {
                                 return;
                             }
-                            match app.current_action_diff()
-                                .and_then(|current| git::discard_hunk(&app.repo.root, &current, hunk))
-                            {
-                                Ok(()) => {
-                                    app.start(
-                                        "Revert Hunk",
-                                        app.repo.root.clone(),
-                                        Vec::new(),
-                                        true,
-                                    );
-                                }
-                                Err(error) => {
-                                    app.notice = error;
-                                    app.error = true;
-                                }
-                            }
+                            app.review_patch("Revert Hunk", Some(hunk), Vec::new());
                         })
                         .text_size(px(11. * z)),
                         false,
@@ -2721,21 +2706,7 @@ impl App {
                                     if app.task.is_some() {
                                         return;
                                     }
-                                    let result = app.current_action_diff().and_then(|current| {
-                                        git::discard_hunk(&app.repo.root, &current, hunk)
-                                    });
-                                    match result {
-                                        Ok(()) => app.start(
-                                            "Discard Hunk",
-                                            app.repo.root.clone(),
-                                            Vec::new(),
-                                            true,
-                                        ),
-                                        Err(error) => {
-                                            app.notice = error;
-                                            app.error = true;
-                                        }
-                                    }
+                                    app.review_patch("Discard Hunk", Some(hunk), Vec::new());
                                     cx.notify();
                                 })),
                         )

@@ -86,10 +86,7 @@ impl App {
                 app.dialog("Push all tags", "Push all local tags to the remote repository?")
             }),
             ("Force Push (with lease)", |app| {
-                app.dialog(
-                    "Force push (with lease)",
-                    "Force push current branch using --force-with-lease?",
-                )
+                app.push_branch(&app.repo.branch.clone(), true)
             }),
             ("Jump to HEAD Commit", |app| {
                 if let Some(idx) = app.repo.commits.iter().position(|c| {
@@ -112,7 +109,7 @@ impl App {
             ("Create Tag…", |app| app.dialog("Create tag", "")),
             ("Save Stash…", |app| app.dialog("Save stash", "")),
             ("Pop Latest Stash", |app| {
-                app.action("Pop stash", &["stash", "pop"])
+                app.dialog("Pop stash", "stash@{0}")
             }),
             ("Clear All Stashes…", |app| {
                 app.dialog(

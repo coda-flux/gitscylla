@@ -531,10 +531,7 @@ impl App {
                                             .args(app.session.preferences.auto_prune);
                                         app.action("Fetch", &args);
                                     }
-                                    "Force push (with lease)" => app.dialog(
-                                        "Force push (with lease)",
-                                        "Force push current branch using --force-with-lease?",
-                                    ),
+                                    "Force push (with lease)" => app.push_branch(&app.repo.branch.clone(), true),
                                     "Refresh" => app.refresh_workspace_and_gitlab(),
                                     _ => app.dialog(name, ""),
                                 }
@@ -601,7 +598,7 @@ impl App {
         } else {
             Vec::new()
         };
-        let valid = (!input || !dialog.value.trim().is_empty() || kind == "Save stash")
+        let valid = !matches!(&dialog.preview, Some(Err(_))) && (!input || !dialog.value.trim().is_empty() || kind == "Save stash")
             && (!extra_required || !dialog.extra.trim().is_empty());
         let form = form.child(label(dialog.kind.clone(), TEXT).text_size(crate::tpx(18.)));
         if branch_actions
@@ -752,7 +749,7 @@ impl App {
                 .child(simple("cancel", "Cancel", cx, |app| app.dialog = None)),
             );
         }
-        let is_destructive = matches!(
+        let is_destructive = dialog.preview.is_some() || matches!(
             kind,
             "Reset Hard"
                 | "Discard all changes"
@@ -788,7 +785,7 @@ impl App {
             "Reset Hard" => "Reset Hard",
             _ => "Continue",
         };
-        let modal_w = if commit_failed {
+        let modal_w = if dialog.preview.is_some() { px(580.) } else if commit_failed {
             px(700.)
         } else if kind == "Clone repository" {
             px(600.)
@@ -1490,6 +1487,7 @@ impl App {
                                 "Apply {} and remove it from the stash list if successful?",
                                 dialog.value
                             ),
+                            "Review force push" => "Replace the remote branch history? This preview uses the last fetched state.".into(),
                             "Drop stash" => format!(
                                 "Remove {} from the stash list without applying it?",
                                 dialog.value
@@ -1507,7 +1505,7 @@ impl App {
                                 dialog.value.chars().take(7).collect::<String>()
                             ),
                             "Reset Hard" => format!(
-                                "Hard reset current branch to {}? All uncommitted changes will be permanently discarded.",
+                                "Hard reset current branch to {}? Tracked edits will be lost. Unrelated untracked files stay in place.",
                                 dialog.value.chars().take(7).collect::<String>()
                             ),
                             "Discard file changes" if dialog.extra == "untracked" => format!(
@@ -1539,7 +1537,19 @@ impl App {
                         })),
                 )
             });
-        let copy_text = if commit_failed {
+        let body = body.when_some(dialog.preview.as_ref(), |body, result| {
+            let (title, message) = match result {
+                Ok(s) => ("What will change", s.clone()),
+                Err(e) => ("Preview unavailable · action blocked", e.clone()),
+            };
+            body.child(column().mx_5().mb_3().p_3().gap_1().bg(rgb(0x191d24)).rounded_md()
+                .child(label(title, if result.is_ok() { TEAL } else { 0xff8888 }).text_size(crate::tpx(12.)))
+                .child(column().id("impact-scroll").max_h(px(200.)).overflow_y_scroll()
+                    .child(div().text_size(crate::tpx(12.)).text_color(rgb(TEXT)).whitespace_normal().child(message))))
+        });
+        let copy_text = if let Some(Ok(preview)) = &dialog.preview {
+            Some(preview.clone())
+        } else if commit_failed {
             Some(output_rows.iter().map(|row| {
                 row.spans.iter().map(|span| span.text.as_str()).collect::<String>()
             }).collect::<Vec<_>>().join("\n"))
@@ -2921,28 +2931,7 @@ impl Render for App {
                                                         if app.task.is_some() {
                                                             return;
                                                         }
-                                                        let res = app.current_action_diff().and_then(|current| {
-                                                            if let [single] = targets_discard.as_slice() {
-                                                                git::discard_line(&app.repo.root, &current, *single)
-                                                            } else {
-                                                                git::discard_lines(&app.repo.root, &current, &targets_discard)
-                                                            }
-                                                        });
-                                                        match res {
-                                                            Ok(()) => {
-                                                                app.diff_line_selection = None;
-                                                                app.start(
-                                                                    discard_label,
-                                                                    app.repo.root.clone(),
-                                                                    Vec::new(),
-                                                                    true,
-                                                                );
-                                                            }
-                                                            Err(error) => {
-                                                                app.notice = error;
-                                                                app.error = true;
-                                                            }
-                                                        }
+                                                        app.review_patch(discard_label, None, targets_discard.clone());
                                                         cx.notify();
                                                     },
                                                 )

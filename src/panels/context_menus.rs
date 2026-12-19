@@ -446,7 +446,7 @@ impl App {
                         }
                         "Inspect stash" => app.select_stash(&val),
                         "Apply stash" => app.action("Apply stash", &["stash", "apply", &val]),
-                        "Pop stash" => app.action("Pop stash", &["stash", "pop", &val]),
+                        "Pop stash" => app.dialog("Pop stash", &val),
                         "Create branch from stash" => {
                             app.dialog("Create branch from stash", "");
                             if let Some(d) = &mut app.dialog {
@@ -514,7 +514,7 @@ impl App {
                             app.error = false;
                         }
                         "Save stash" => app.dialog("Save stash", ""),
-                        "Pop latest stash" => app.action("Pop stash", &["stash", "pop"]),
+                        "Pop latest stash" => app.dialog("Pop stash", "stash@{0}"),
                         "Hide all stashes in graph" => {
                             app.hide_stashes_in_graph = true;
                             app.notice = "Hid stashes in commit graph".into();

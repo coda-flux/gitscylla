@@ -1099,6 +1099,9 @@ struct Task {
 }
 #[derive(Default)]
 struct Dialog {
+    preview: Option<Result<String,String>>,
+    patch: Option<preview::PatchReview>,
+    push_args: Vec<String>,
     remote_branch_target: Option<Result<(String, String, String), String>>,
     ref_snapshot: Option<(String, Option<String>)>,
     discard_file_snapshot: Option<Result<git::DiscardFileSnapshot, String>>,
@@ -3348,6 +3351,19 @@ impl App {
     }
 
     fn action(&mut self, label: &str, args: &[&str]) {
+        if label == "Force push (with lease)" {
+            if let [.., "--", remote, spec] = args {
+                self.dialog("Review force push", &format!("{remote}\n{spec}"));
+                if let Some(d) = self.dialog.as_mut() {
+                    d.push_args = args.iter().map(|s| s.to_string()).collect();
+                }
+            }
+            return;
+        }
+        self.run_reviewed_action(label, args);
+    }
+
+    fn run_reviewed_action(&mut self, label: &str, args: &[&str]) {
         if self.task.is_some() {
             return;
         }
@@ -3835,6 +3851,7 @@ impl App {
         let discard_file_snapshot = (kind == "Discard file changes")
             .then(|| git::DiscardFileSnapshot::read(&self.repo.root, value));
         self.dialog = Some(Dialog {
+            preview: git::impact(&self.repo.root, kind, value),
             history_target,
             pending_operation,
             ref_snapshot,
@@ -6035,3 +6052,5 @@ mod app_tests {
         assert_eq!(refresh_plan("Graph", false), (false, false));
     }
 }
+
+mod preview;

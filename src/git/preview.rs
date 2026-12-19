@@ -1,0 +1,236 @@
+use super::*;
+
+pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<String, String>> {
+    let read = |args: &[&str]| {
+        git_output(root, args).map(|(out, _)| out.trim_end_matches('\n').to_owned())
+    };
+    let log = |range: &str| {
+        read(&[
+            "log",
+            "--no-color",
+            "--no-show-signature",
+            "--format=%h  %s",
+            "--end-of-options",
+            range,
+            "--",
+        ])
+    };
+    let status = |dir: &str, path: Option<&str>| {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--no-renames",
+            "--",
+        ];
+        args.extend(path);
+        let (s, _) = git_output(dir, &args)?;
+        Ok::<_, String>(
+            s.lines()
+                .map(|line| {
+                    let (xy, file) = line.split_at(2);
+                    let state = match xy {
+                        "??" => "Untracked",
+                        _ if xy.starts_with(' ') => "Unstaged",
+                        _ if xy.ends_with(' ') => "Staged",
+                        _ => "Staged and unstaged",
+                    };
+                    format!("{state}   {file}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+    let section = |name: &str, list: String| format!("{name}  ·  {}\n{list}", list.lines().count());
+    let calculate = || -> Result<String, String> {
+        Ok(match kind {
+            "Abort operation" | "Skip commit" => section("Local changes at risk", status(root, None)?),
+            "Discard all changes" => {
+                let files = status(root, None)?;
+                let clean = read(&["clean", "-nd"])?;
+                format!("{}\n{clean}", section("Local changes to discard", files))
+            }
+            "Restore file version" | "Discard file changes" => {
+                let files = status(root, Some(value))?;
+                format!(
+                    "{}\n{files}",
+                    if kind == "Restore file version" {
+                        "Replace index and working copy"
+                    } else {
+                        "Keep staged changes"
+                    }
+                )
+            }
+            "Reset Hard" | "Reset Soft" | "Reset Mixed" => {
+                let target = read(&[
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{value}^{{commit}}"),
+                ])?;
+                let mut text = format!(
+                    "{} → {}\n{}",
+                    current_branch(root).unwrap_or("Detached HEAD".into()),
+                    target,
+                    section(
+                        "Commits leaving this branch",
+                        log(&format!("{target}..HEAD"))?
+                    )
+                );
+                if kind != "Reset Soft" {
+                    let mut args = vec![
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--name-status",
+                        "--no-renames",
+                    ];
+                    if kind == "Reset Mixed" {
+                        args.push("--cached");
+                    }
+                    args.extend([&target, "--"]);
+                    text.push_str(&format!(
+                        "\n{}\n{}",
+                        section(
+                            if kind == "Reset Hard" {
+                                "Working files different from target"
+                            } else {
+                                "Index entries different from target"
+                            },
+                            read(&args)?
+                        ),
+                        section("Current local changes", status(root, None)?)
+                    ));
+                }
+                text
+            }
+            "Drop commit" => format!(
+                "Remove  {}\n{}",
+                read(&[
+                    "show",
+                    "-s",
+                    "--format=%h  %s",
+                    "--end-of-options",
+                    value,
+                    "--"
+                ])?,
+                section(
+                    "Later commits subject to rewrite",
+                    log(&format!("{value}..HEAD"))?
+                )
+            ),
+            "Delete branch" | "Force delete branch" | "Delete remote branch" => {
+                let prefix = if kind == "Delete remote branch" {
+                    "remotes"
+                } else {
+                    "heads"
+                };
+                let reference = format!("refs/{prefix}/{value}");
+                let tip = read(&["rev-parse", "--verify", &reference])?;
+                let commits = if staged_review_head(root)?.is_some() {
+                    log(&format!("HEAD..{tip}"))?
+                } else {
+                    log(&tip)?
+                };
+                format!(
+                    "{reference}  ·  {tip}\n{}",
+                    section("Commits absent from current HEAD", commits)
+                )
+            }
+            "Delete tag" | "Delete tag from remote" => format!(
+                "Remove tag {value}\nLocal target  {}",
+                read(&["rev-parse", "--verify", &format!("refs/tags/{value}")])?
+            ),
+            "Clear all stashes" => {
+                section("Stashes to remove", read(&["stash", "list", "--no-color"])?)
+            }
+            "Drop stash" | "Pop stash" => section(
+                "Saved files",
+                read(&[
+                    "stash",
+                    "show",
+                    "--include-untracked",
+                    "--name-status",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    value,
+                ])?,
+            ),
+            "Remove worktree" => format!(
+                "Remove folder  {value}\n{}",
+                section("Local changes", status(value, None)?)
+            ),
+            "Remove remote" => section(
+                "Remove local tracking references only",
+                read(&[
+                    "for-each-ref",
+                    "--format=%(refname:short)",
+                    &format!("refs/remotes/{value}/"),
+                ])?,
+            ),
+            "Review force push" => {
+                let (remote, spec) = value.split_once('\n').ok_or("Missing remote")?;
+                let (src, dst) = spec
+                    .split_once(":refs/heads/")
+                    .ok_or("Missing destination")?;
+                let tip = read(&["rev-parse", "--verify", src])?;
+                let tracking = format!("refs/remotes/{remote}/{dst}");
+                let mut text = format!("{src} → {remote}/{dst}\nLocal tip  {tip}");
+                if let Some(old) = head_of_ref(root, &tracking) {
+                    text.push_str(&format!(
+                        "\nLast fetched  {old}\n{}\n{}",
+                        section(
+                            "Remote commits being replaced",
+                            log(&format!("{tip}..{old}"))?
+                        ),
+                        section("Commits to send", log(&format!("{old}..{tip}"))?)
+                    ));
+                } else {
+                    text.push_str("\nNo local tracking tip. Remote history unknown. Git will check the lease.");
+                }
+                text
+            }
+            _ => return Ok(String::new()),
+        })
+    };
+    match calculate() {
+        Ok(s) if s.is_empty() => None,
+        result => Some(result),
+    }
+}
+
+#[test]
+fn preview_lists_real_changes_without_modifying_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path().to_str().unwrap();
+    run(r, &["init"]).unwrap();
+    std::fs::write(dir.path().join("a"), "base").unwrap();
+    run(r, &["add", "a"]).unwrap();
+    run(
+        r,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "base",
+        ],
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("a"), "draft").unwrap();
+    std::fs::write(dir.path().join("b"), "new").unwrap();
+    let before = impact(r, "Discard all changes", "").unwrap().unwrap();
+    assert!(before.contains("Unstaged") && before.contains("Untracked") && before.contains("b"));
+    assert!(impact(r, "Reset Hard", "HEAD")
+        .unwrap()
+        .unwrap()
+        .contains("a"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a")).unwrap(),
+        "draft"
+    );
+    assert!(impact(r, "Reset Hard", "missing").unwrap().is_err());
+}

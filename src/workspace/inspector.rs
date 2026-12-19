@@ -291,7 +291,7 @@ impl App {
                                 app.action("Apply stash", &["stash", "apply", &s_apply]);
                             }))
                             .child(simple("insp-stash-pop", "Pop", cx, move |app| {
-                                app.action("Pop stash", &["stash", "pop", &s_pop]);
+                                app.dialog("Pop stash", &s_pop);
                             }))
                             .child(
                                 simple("insp-stash-drop", "Drop", cx, move |app| {

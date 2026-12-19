@@ -758,7 +758,7 @@ impl App {
                                 app.error = true;
                                 return;
                             }
-                            app.action("Pop stash", &["stash", "pop", "stash@{0}"]);
+                            app.dialog("Pop stash", "stash@{0}");
                         },
                     ))
                     .child(div().w(px(1.)).h(px(26.)).mx_1().bg(rgb(0x454d5e)))

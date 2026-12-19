@@ -126,6 +126,22 @@ impl App {
             self.error = true;
             return;
         }
+        if let Some(patch) = d.patch {
+            self.confirm_patch(&d.kind, patch);
+            return;
+        }
+        if let Some(before) = &d.preview {
+            if before.is_err() || git::impact(&self.repo.root, &d.kind, &d.value).as_ref() != Some(before) {
+                self.notice = "The preview changed or could not be verified. Reopen this action.".into();
+                self.error = true;
+                return;
+            }
+        }
+        if d.kind == "Review force push" {
+            let args: Vec<_> = d.push_args.iter().map(String::as_str).collect();
+            self.run_reviewed_action("Force push (with lease)", &args);
+            return;
+        }
         if let Some((branch, head)) = &d.history_target {
             if (head.is_none() && !matches!(d.kind.as_str(), "Discard all changes" | "Merge branch")) || git::head_sha(&self.repo.root) != *head ||
                 git::current_branch(&self.repo.root).as_deref().unwrap_or("Detached HEAD") != branch {
