@@ -1843,6 +1843,31 @@ impl App {
                 .gap_4()
                 .child(label("General", TEXT).text_size(crate::tpx(20.)))
                 .child(
+                    row().gap_4()
+                        .child(label("Ask before", TEXT).w(px(220.)))
+                        .child(column().gap_2()
+                            .children(crate::preview::OPTIONAL_CONFIRMATIONS.into_iter().enumerate().map(
+                                |(i, (key, title))| checkbox(
+                                    ("confirm-operation", i),
+                                    !prefs.skip_confirmations.contains(key),
+                                    title,
+                                    cx,
+                                    move |app| {
+                                        let skipped = &mut app.session.preferences.skip_confirmations;
+                                        if !skipped.remove(key) {
+                                            skipped.insert(key.to_owned());
+                                        }
+                                        app.save();
+                                    },
+                                ),
+                            ))
+                            .child(label("Unchecked actions run immediately. Git safety checks still apply.", MUTED)
+                                .text_size(crate::tpx(11.)))
+                            .child(label("Discarding all changes, hard resets and force pushes always ask.", MUTED)
+                                .text_size(crate::tpx(11.)))
+                        ),
+                )
+                .child(
                     row()
                         .gap_4()
                         .child(label("Auto-Fetch Interval", TEXT).w(px(220.)))

@@ -554,6 +554,8 @@ pub(crate) struct ToastNotification {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Preferences {
+    #[serde(default)]
+    skip_confirmations: std::collections::BTreeSet<String>,
     #[serde(default = "default_true")]
     pub(crate) auto_prune: bool,
     #[serde(default = "default_true")]
@@ -657,6 +659,7 @@ pub(crate) struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            skip_confirmations: Default::default(),
             auto_prune: true,
             auto_update_submodules: true,
             default_branch_name: default_branch(),
@@ -3864,6 +3867,9 @@ impl App {
             clone_source_tab,
             ..Dialog::default()
         });
+        if matches!(kind, "Pop stash" | "Delete branch") {
+            self.apply_confirmation_preference(kind);
+        }
         if kind == "Clone repository" && clone_source_tab == "GitLab" {
             self.editing = Some(Field::CloneRepoSearch);
             self.cursor = 0;

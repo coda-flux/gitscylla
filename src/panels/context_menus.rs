@@ -723,6 +723,9 @@ impl App {
                                         d.extra =
                                             if untracked || is_dir { "untracked" } else { "tracked" }.into();
                                     }
+                                    if !untracked && !is_dir {
+                                        app.apply_confirmation_preference("tracked");
+                                    }
                                 },
                             )
                             .text_color(rgb(0xe87b7b)),

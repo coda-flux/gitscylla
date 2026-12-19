@@ -7,7 +7,36 @@ pub(crate) struct PatchReview {
     lines: Vec<usize>,
 }
 
+pub(crate) const OPTIONAL_CONFIRMATIONS: [(&str, &str); 6] = [
+    ("lines", "Discard selected lines"),
+    ("Discard Hunk", "Discard a block of changes"),
+    ("Revert Hunk", "Revert a block from a commit"),
+    ("tracked", "Discard unstaged edits in one tracked file"),
+    ("Pop stash", "Apply and remove a stash"),
+    ("Delete branch", "Delete a local branch without forcing"),
+];
+
+impl Preferences {
+    fn skip_confirmation(&self, key: &str) -> bool {
+        OPTIONAL_CONFIRMATIONS.iter().any(|(id, _)| *id == key)
+            && self.skip_confirmations.contains(key)
+    }
+}
+
 impl App {
+    // Only run after the target and all action-specific fields are set.
+    // Use the normal confirmation path so the same guards still run.
+    pub(crate) fn apply_confirmation_preference(&mut self, key: &str) {
+        if self.session.preferences.skip_confirmation(key)
+            && self
+                .dialog
+                .as_ref()
+                .is_some_and(|d| matches!(d.preview, Some(Ok(_))))
+        {
+            self.confirm_dialog();
+        }
+    }
+
     pub(crate) fn review_patch(&mut self, kind: &str, hunk: Option<usize>, lines: Vec<usize>) {
         let diff = match self.current_action_diff() {
             Ok(diff) => diff,
@@ -48,6 +77,7 @@ impl App {
                 lines,
             });
         }
+        self.apply_confirmation_preference(if hunk.is_none() { "lines" } else { kind });
     }
 
     pub(crate) fn confirm_patch(&mut self, kind: &str, p: PatchReview) {
@@ -72,4 +102,22 @@ impl App {
             }
         }
     }
+}
+
+#[test]
+fn optional_confirmations_are_independent_and_persisted() {
+    let mut prefs = Preferences::default();
+    assert!(OPTIONAL_CONFIRMATIONS
+        .iter()
+        .all(|(key, _)| !prefs.skip_confirmation(key)));
+    prefs.skip_confirmations.insert("lines".into());
+    prefs.skip_confirmations.insert("Reset Hard".into());
+    let mut data = serde_json::to_value(&prefs).unwrap();
+    let loaded: Preferences = serde_json::from_value(data.clone()).unwrap();
+    assert!(loaded.skip_confirmation("lines"));
+    assert!(!loaded.skip_confirmation("Discard Hunk"));
+    assert!(!loaded.skip_confirmation("Reset Hard"));
+    data.as_object_mut().unwrap().remove("skip_confirmations");
+    let legacy: Preferences = serde_json::from_value(data).unwrap();
+    assert!(!legacy.skip_confirmation("lines"));
 }
