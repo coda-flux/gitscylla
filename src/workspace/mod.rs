@@ -141,17 +141,23 @@ pub(crate) fn outlined(button: Stateful<Div>, active: bool) -> Stateful<Div> {
 
 impl App {
     pub(super) fn run_updates(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut frames_left = if self.shot.is_some() { 120 } else { 0 };
         window
             .spawn(cx, async move |cx| loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(40))
+                    .timer(Duration::from_millis(if frames_left > 0 { 16 } else { 40 }))
                     .await;
                 let done = cx.update(|window, cx| {
                     let Some(root) = window.root::<App>().flatten() else {
                         return true;
                     };
                     let path = root.update(cx, |app, cx| {
-                        if app.poll_gitlab_timers() {
+                        if frames_left > 0 {
+                            frames_left -= 1;
+                            cx.notify();
+                            return None;
+                        }
+                        if app.shot.is_none() && app.poll_gitlab_timers() {
                             cx.notify();
                         }
                         if (app.task.is_some()
