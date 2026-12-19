@@ -538,7 +538,7 @@ impl App {
                         .child(label("Privacy Guarantee", GREEN).text_size(crate::tpx(13.)))
                         .child(
                             label(
-                                "GitScylla collects zero telemetry, zero crash reports, and makes zero automatic background network requests. All settings stay locally on this device.",
+                                "No usage tracking or crash uploads. Settings stay on this device. Connected GitLab accounts can refresh automatically. AI requests send selected context to your chosen provider.",
                                 MUTED,
                             )
                             .text_size(crate::tpx(12.)),
@@ -1849,7 +1849,7 @@ impl App {
                         .child(
                             column().gap_1().child(label("0 (Disabled for privacy)", MUTED)).child(
                                 label(
-                                    "Automatic background fetching is disabled so no network requests happen without your action.",
+                                    "Automatic Git fetching is off. Connected GitLab accounts have separate refresh settings.",
                                     MUTED,
                                 )
                                 .text_size(crate::tpx(11.)),
