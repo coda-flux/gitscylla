@@ -2693,7 +2693,7 @@ pub fn amend_stash_message(
         .and_then(|num| num.parse().ok())
         .ok_or_else(|| format!("Invalid stash reference: {stash_ref}"))?;
 
-    let list_raw = run(root, &["stash", "list", "--format=%H%x1f%gs"])?;
+    let (list_raw, _) = git_output(root, &["stash", "list", "--no-color", "--format=%H%x1f%gs"])?;
     let mut entries: Vec<(String, String)> = list_raw
         .lines()
         .filter_map(|line| {
@@ -2750,16 +2750,26 @@ pub fn amend_stash_message(
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     let new_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut expected: Vec<_> = entries.iter().map(|(oid, _)| oid.clone()).collect();
+    if new_oid == target_oid && entries[idx].1 == trimmed {
+        return Ok("Stash message is unchanged.".into());
+    }
     entries[idx] = (new_oid, trimmed.to_string());
 
-    // Drop entries 0..=idx from the top of the stash stack and re-store them in
-    // reverse order so the stack order and messages of all stashes stay intact.
-    for _ in 0..=idx {
-        run(root, &["stash", "drop", "stash@{0}"])?;
-    }
+    // Build and verify the replacement prefix before removing any originals.
+    // An interruption can leave duplicates, but every stash stays reachable.
     for (oid, msg) in entries[..=idx].iter().rev() {
+        guard_stash_snapshot(root, &expected)?;
         run(root, &["stash", "store", "-m", msg, oid])?;
+        expected.insert(0, oid.clone());
     }
+    let original = format!("stash@{{{}}}", idx + 1);
+    for _ in 0..=idx {
+        guard_stash_snapshot(root, &expected)?;
+        run(root, &["stash", "drop", &original])?;
+        expected.remove(idx + 1);
+    }
+    guard_stash_snapshot(root, &expected)?;
     Ok(format!("Updated message for {stash_ref}"))
 }
 
@@ -5662,12 +5672,23 @@ pub fn apply_composed_hunk_commits_with_state(
         return Err("No commits to apply.".into());
     }
     guard_history_operation(root)?;
-    let orig_head = head_sha(root);
+    let orig_head = staged_review_head(root)?;
+    if recompose_head && orig_head.is_none() {
+        return Err("No commit to recompose.".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (summary, _, ids) in commits {
+        if summary.trim().is_empty() || ids.is_empty()
+            || ids.iter().any(|id| !seen.insert(id) || !all_hunks.iter().any(|h| h.id == *id))
+        {
+            return Err("Invalid or duplicate commit group. Generate a fresh plan.".into());
+        }
+    }
 
     // Snapshot the original staged index tree so we can restore it intact on failure
     // (or preserve remaining staged commits when committing one group individually).
     let orig_index_tree = if !recompose_head {
-        run(root, &["write-tree"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        Some(git_output(root, &["write-tree"])?.0.trim().to_owned())
     } else {
         None
     };
@@ -5678,15 +5699,14 @@ pub fn apply_composed_hunk_commits_with_state(
     let mut staged_whole_entries: std::collections::HashMap<String, Option<(String, String)>> =
         std::collections::HashMap::new();
     if !recompose_head {
-        let mut snapshot_path = |p: &str| {
+        let mut snapshot_path = |p: &str| -> Result<(), String> {
             if staged_whole_entries.contains_key(p) {
-                return;
+                return Ok(());
             }
-            let out = run(
+            let (out, _) = git_output(
                 root,
                 &["--literal-pathspecs", "ls-files", "--stage", "-z", "--", p],
-            )
-            .unwrap_or_default();
+            )?;
             let entry = out.split('\0').find_map(|rec| {
                 let (meta, rec_path) = rec.split_once('\t')?;
                 if rec_path != p {
@@ -5699,11 +5719,12 @@ pub fn apply_composed_hunk_commits_with_state(
                 (stage == "0").then(|| (mode.to_string(), sha.to_string()))
             });
             staged_whole_entries.insert(p.to_string(), entry);
+            Ok(())
         };
         for unit in all_hunks.iter().filter(|u| u.whole_file) {
-            snapshot_path(&unit.path);
+            snapshot_path(&unit.path)?;
             if let Some(ref old) = unit.old_path {
-                snapshot_path(old);
+                snapshot_path(old)?;
             }
         }
     }
@@ -5737,18 +5758,22 @@ pub fn apply_composed_hunk_commits_with_state(
         all_hunks.iter().map(|h| (h.id.as_str(), h)).collect();
     let mut created = 0usize;
 
-    let rollback_if_needed = |created: usize| {
+    let rollback_if_needed = |created: usize| -> Result<(), String> {
         if recompose_head {
             if created == 0 {
                 if let Some(ref sha) = orig_head {
-                    let _ = run(root, &["reset", "--hard", sha]);
+                    // A failed hook or editor may have changed files after preflight.
+                    run(root, &["reset", "--mixed", "--no-recurse-submodules", sha])
+                        .map_err(|e| format!("Could not restore commit {sha}. Working files preserved. {e}"))?;
                 }
             }
         } else if let Some(ref tree) = orig_index_tree {
             // Always restore the original index tree on failure so remaining staged hunks
             // (for commits 1..N or 2..N) are never wiped after an earlier commit succeeded.
-            let _ = run(root, &["read-tree", tree]);
+            run(root, &["read-tree", tree])
+                .map_err(|e| format!("Could not restore staged tree {tree} after {created} commits. {e}"))?;
         }
+        Ok(())
     };
 
     let format_partial_err = |created: usize, summary: &str, err: String| -> String {
@@ -5793,7 +5818,7 @@ pub fn apply_composed_hunk_commits_with_state(
                 let mut add_args = vec!["--literal-pathspecs", "add", "-A", "--"];
                 add_args.extend_from_slice(&whole_paths);
                 if let Err(err) = run(root, &add_args) {
-                    rollback_if_needed(created);
+                    rollback_if_needed(created)?;
                     return Err(format_partial_err(created, summary, err));
                 }
             } else {
@@ -5809,7 +5834,7 @@ pub fn apply_composed_hunk_commits_with_state(
                         ),
                     };
                     if let Err(err) = res {
-                        rollback_if_needed(created);
+                        rollback_if_needed(created)?;
                         return Err(format_partial_err(created, summary, err));
                     }
                 }
@@ -5849,7 +5874,7 @@ pub fn apply_composed_hunk_commits_with_state(
                 applied_this_commit.push((path.to_string(), h.old_start, delta));
             }
             if let Err(err) = apply_patch(root, &patch, true, false) {
-                rollback_if_needed(created);
+                rollback_if_needed(created)?;
                 return Err(format_partial_err(created, summary, err));
             }
         }
@@ -5857,7 +5882,7 @@ pub fn apply_composed_hunk_commits_with_state(
         let staged = match run(root, &["diff", "--cached", "--name-only"]) {
             Ok(s) => s,
             Err(err) => {
-                rollback_if_needed(created);
+                rollback_if_needed(created)?;
                 return Err(format_partial_err(created, summary, err));
             }
         };
@@ -5874,7 +5899,7 @@ pub fn apply_composed_hunk_commits_with_state(
             commit_args.extend(["-m", body_trimmed]);
         }
         if let Err(err) = run(root, &commit_args) {
-            rollback_if_needed(created);
+            rollback_if_needed(created)?;
             return Err(format_partial_err(created, summary, err));
         }
         for (path, os, delta) in applied_this_commit {
@@ -5883,7 +5908,7 @@ pub fn apply_composed_hunk_commits_with_state(
         created += 1;
     }
     if created == 0 {
-        rollback_if_needed(created);
+        rollback_if_needed(created)?;
         return Err("No changes were staged for the selected commit groups.".into());
     }
     if restore_remaining_index && !recompose_head {

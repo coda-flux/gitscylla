@@ -524,6 +524,11 @@ impl App {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        if expected_index_tree.is_none() {
+            self.notice = "Cannot snapshot staged changes. Resolve conflicts before composing.".into();
+            self.error = true;
+            return;
+        }
         let diff = git::run(
             &self.repo.root,
             &[

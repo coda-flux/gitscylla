@@ -2194,3 +2194,44 @@ fn rebase_drop_commit_guard_catches_replayed_obstruction_with_clear_error() {
     let err = guard_drop_commit(&root, &drop_target).unwrap_err();
     assert!(err.starts_with("Drop commit would overwrite"), "unexpected error: {err}");
 }
+
+#[test]
+fn stash_rename_preserves_both_neighbors_and_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "file", "base", "base");
+    for value in ["old", "middle", "top"] {
+        std::fs::write(dir.path().join("file"), value).unwrap();
+        run(&root, &["stash", "push", "-m", value]).unwrap();
+    }
+    let before = stash_entries(&root).unwrap().1;
+    amend_stash_message(&root, "stash@{1}", "new name").unwrap();
+    let (messages, ids) = stash_entries(&root).unwrap();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], before[0]);
+    assert_eq!(ids[2], before[2]);
+    assert!(messages[1].contains("new name"));
+    assert_eq!(run(&root, &["show", "stash@{1}:file"]).unwrap(), "middle");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_recompose_preserves_edits_from_hook() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "file", "base\n", "base");
+    let tip = commit_file(&root, "file", "next\n", "next");
+    let diff = run(&root, &["show", "--format=", "HEAD", "--"]).unwrap();
+    let units = extract_diff_hunks(&diff, &["file".into()]);
+    let hook = dir.path().join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho edited > file\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    run(&root, &["config", "core.hooksPath", ".git/hooks"]).unwrap();
+    let plan = vec![("replacement".into(), String::new(), vec![units[0].id.clone()])];
+    assert!(apply_composed_hunk_commits(&root, &units, &plan, true, false).is_err());
+    assert_eq!(head_sha(&root), Some(tip));
+    assert_eq!(std::fs::read_to_string(dir.path().join("file")).unwrap(), "edited\n");
+    assert_eq!(run(&root, &["diff", "--cached"]).unwrap(), "");
+}
