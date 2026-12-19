@@ -3,12 +3,20 @@
 use crate::*;
 
 impl App {
+    pub(crate) fn guard_draft(&mut self) -> bool {
+        let Some(editor) = self.file_editor.as_ref().filter(|ed| ed.dirty) else { return false };
+        let message = format!("{} has unsaved edits. Cancel to keep editing, or discard the draft. Then retry your action.", editor.path);
+        self.dialog("Discard unsaved edits", &message);
+        true
+    }
+
     pub(crate) fn open_file_editor(&mut self, path: String) {
         if !self.real() || path.is_empty() {
             return;
         }
-        match git::read_working_tree_file(&self.repo.root, &path) {
-            Ok((text, eol)) => {
+        if self.guard_draft() { return; }
+        match git::editor_snapshot(&self.repo.root, &path) {
+            Ok((text, eol, disk_original)) => {
                 self.selected = None;
                 self.selected_stash = None;
                 self.file_history_state = None;
@@ -19,6 +27,7 @@ impl App {
                 self.file_editor = Some(FileEditState {
                     repo_root: self.repo.root.clone(),
                     path,
+                    disk_original,
                     original: text.clone(),
                     text,
                     eol,
@@ -67,8 +76,10 @@ impl App {
         let path = editor.path.clone();
         let text = editor.text.clone();
         let eol = editor.eol;
-        match git::save_working_tree_file(&self.repo.root, &path, &text, eol) {
-            Ok(()) => {
+        if !editor.dirty { return; }
+        match git::save_editor_snapshot(&self.repo.root, &path, &text, eol, &editor.disk_original) {
+            Ok(saved) => {
+                editor.disk_original = saved;
                 editor.original = text;
                 editor.dirty = false;
                 self.notice = format!("Saved {path}");
@@ -108,6 +119,7 @@ impl App {
     }
 
     pub(crate) fn close_file_editor(&mut self) {
+        if self.guard_draft() { return; }
         if let Some(editor) = self.file_editor.take() {
             if matches!(
                 self.editing,

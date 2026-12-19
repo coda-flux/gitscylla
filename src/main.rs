@@ -1803,6 +1803,7 @@ impl App {
         if self.task.is_some() {
             return;
         }
+        if path != self.repo.root && self.guard_draft() { return; }
         let is_operation_recovery = self.repo.pending_operation.is_some()
             || matches!(
                 label,
@@ -2558,6 +2559,7 @@ impl App {
     }
 
     fn close_repo_tab(&mut self, path: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.repo.root == path && self.guard_draft() { return; }
         let closed_pos = self.session.open_tabs.iter().position(|p| p == path);
         if !path.is_empty() && closed_pos.is_some() {
             self.closed_tabs.retain(|p| p != path);
@@ -2642,6 +2644,7 @@ impl App {
     }
 
     pub(crate) fn close_other_repo_tabs(&mut self, keep_path: &str) {
+        if self.repo.root != keep_path && self.guard_draft() { return; }
         let to_close: Vec<String> = self
             .session
             .open_tabs
@@ -2669,6 +2672,7 @@ impl App {
         if pos + 1 >= self.session.open_tabs.len() {
             return;
         }
+        if self.session.open_tabs[pos + 1..].contains(&self.repo.root) && self.guard_draft() { return; }
         let closed: Vec<String> = self.session.open_tabs.drain((pos + 1)..).collect();
         self.tab_order.retain(|tab| !matches!(tab, WorkspaceTab::Repo(path) if closed.contains(path)));
         let active_was_closed = closed
@@ -5105,6 +5109,7 @@ pub(crate) fn tpx(size: f32) -> gpui::Pixels {
 pub(crate) struct FileEditState {
     pub(crate) repo_root: String,
     pub(crate) path: String,
+    pub(crate) disk_original: String,
     pub(crate) original: String,
     pub(crate) text: String,
     pub(crate) eol: &'static str,
@@ -5435,10 +5440,11 @@ fn open_workspace_window(
                         .iter()
                         .filter(|handle| handle.downcast::<App>().is_some())
                         .count() == 1;
-                    close_entity.update(cx, |app, _| {
+                    close_entity.update(cx, |app, cx| {
+                        if app.guard_draft() { cx.notify(); return false; }
                         app.save_closing_workspace(window, last_workspace);
-                    });
-                    true
+                        true
+                    })
                 });
             }
             entity
@@ -5785,6 +5791,7 @@ mod app_tests {
         let mut ed = FileEditState {
             repo_root: String::new(),
             path: "demo.rs".into(),
+            disk_original: String::new(),
             original: "Alpha beta\nALPHA café\nalpha\n".into(),
             text: "Alpha beta\nALPHA café\nalpha\n".into(),
             eol: "\n",
@@ -5926,6 +5933,7 @@ mod app_tests {
         let mut ed = FileEditState {
             repo_root: String::new(),
             path: "demo.txt".into(),
+            disk_original: String::new(),
             original: "hello".into(),
             text: "hello".into(),
             eol: "\n",

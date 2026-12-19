@@ -646,6 +646,11 @@ impl App {
                     self.error = false;
                     if let Some(repo) = repo {
                         if self.repo.root != repo.root {
+                            // A draft may have been started while this task was running.
+                            if self.guard_draft() {
+                                self.session.active = self.repo.root.clone();
+                                return true;
+                            }
                             self.cancel_amend();
                             self.undo_stack.clear();
                             self.redo_stack.clear();

@@ -2495,7 +2495,7 @@ impl App {
                             if patch.is_empty() {
                                 return Err("This commit has no changes to export".into());
                             }
-                            std::fs::write(&path, patch).map_err(|error| error.to_string())?;
+                            git::export_patch(&path, &patch)?;
                             Ok(format!("Patch saved to {}", path.display()))
                         })
                         .await
@@ -2528,7 +2528,7 @@ impl App {
                             if patch.is_empty() {
                                 return Err("There are no tracked changes to export as a patch.".into());
                             }
-                            std::fs::write(&path, patch).map_err(|error| error.to_string())?;
+                            git::export_patch(&path, &patch)?;
                             Ok(format!("Patch saved to {}", path.display()))
                         })
                         .await

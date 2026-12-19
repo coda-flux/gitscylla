@@ -2235,3 +2235,41 @@ fn failed_recompose_preserves_edits_from_hook() {
     assert_eq!(std::fs::read_to_string(dir.path().join("file")).unwrap(), "edited\n");
     assert_eq!(run(&root, &["diff", "--cached"]).unwrap(), "");
 }
+
+#[test]
+fn draft_save_rechecks_disk_including_line_endings_and_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let file = dir.path().join("draft.txt");
+    std::fs::write(&file, "a\r\nb\n").unwrap();
+    let (_, eol, original) = editor_snapshot(&root, "draft.txt").unwrap();
+    let save = || save_editor_snapshot(&root, "draft.txt", "new\n", eol, &original);
+    for other in ["outside edit", "a\r\nb\r\n"] {
+        std::fs::write(&file, other).unwrap();
+        assert!(save().is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+    }
+    std::fs::remove_file(&file).unwrap();
+    assert!(save().is_err());
+    assert!(!file.exists());
+    std::fs::write(&file, &original).unwrap();
+    let saved = save().unwrap();
+    assert_eq!(saved, "new\r\n");
+    save_editor_snapshot(&root, "draft.txt", "again\n", eol, &saved).unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "again\r\n");
+}
+
+#[test]
+fn exports_leave_existing_files_intact_and_failed_archives_unpublished() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let tip = commit_file(&root, "tracked", "hello", "initial");
+    let file = dir.path().join("saved.zip");
+    let name = file.to_str().unwrap();
+    assert!(export_commit_archive(&root, "missing", name).is_err());
+    assert!(!file.exists());
+    export_patch(&file, b"keep this").unwrap();
+    assert!(export_patch(&file, b"new").is_err());
+    assert!(export_commit_archive(&root, &tip, name).is_err());
+    assert_eq!(std::fs::read(file).unwrap(), b"keep this");
+}

@@ -167,6 +167,10 @@ impl App {
             _ => d.value.trim(),
         };
         match d.kind.as_str() {
+            "Discard unsaved edits" => {
+                self.revert_file_editor();
+                self.close_file_editor();
+            }
             "Commit without Git hooks" => {
                 self.hooks_warning_dismissed.insert(self.repo.root.clone());
                 self.execute_commit();

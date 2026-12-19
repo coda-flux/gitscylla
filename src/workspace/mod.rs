@@ -752,6 +752,7 @@ impl App {
         let is_destructive = dialog.preview.is_some() || matches!(
             kind,
             "Reset Hard"
+                | "Discard unsaved edits"
                 | "Discard all changes"
                 | "Discard file changes"
                 | "Delete branch"
@@ -779,6 +780,7 @@ impl App {
             "Add worktree" => "Add Worktree",
             "Add submodule" => "Add Submodule",
             "Add to .gitignore" => "Add Pattern",
+            "Discard unsaved edits" => "Discard Draft",
             "Discard all changes" => "Discard All",
             "Discard file changes" => "Discard Changes",
             "Drop commit" => "Drop Commit",

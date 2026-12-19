@@ -751,7 +751,12 @@ impl SyncEngine {
     }
 }
 
+#[cfg(test)]
 pub fn read_working_tree_file(root: &str, path: &str) -> Result<(String, &'static str), String> {
+    editor_snapshot(root, path).map(|(text, eol, _)| (text, eol))
+}
+
+pub fn editor_snapshot(root: &str, path: &str) -> Result<(String, &'static str, String), String> {
     use std::io::Read;
     if !is_own_git_repo_root(root) {
         return Err("Reopen the repository before editing files.".into());
@@ -800,17 +805,29 @@ pub fn read_working_tree_file(root: &str, path: &str) -> Result<(String, &'stati
     let normalized = if eol == "\r\n" {
         raw.replace("\r\n", "\n")
     } else {
-        raw
+        raw.clone()
     };
-    Ok((normalized, eol))
+    Ok((normalized, eol, raw))
 }
 
+#[cfg(test)]
 pub fn save_working_tree_file(
     root: &str,
     path: &str,
     text_lf: &str,
     eol: &str,
 ) -> Result<(), String> {
+    let (_, _, original) = editor_snapshot(root, path)?;
+    save_editor_snapshot(root, path, text_lf, eol, &original).map(|_| ())
+}
+
+pub fn save_editor_snapshot(root: &str, path: &str, text_lf: &str, eol: &str, original: &str) -> Result<String, String> {
+    let verify = || -> Result<(), String> {
+        if editor_snapshot(root, path)?.2 != original {
+            return Err("The file changed on disk. Your draft is still open. Copy it before reopening the file.".into());
+        }
+        Ok(())
+    };
     use std::io::Write;
     if !is_own_git_repo_root(root) {
         return Err("Reopen the repository before saving files.".into());
@@ -864,6 +881,7 @@ pub fn save_working_tree_file(
                 .as_bytes(),
         )
         .map_err(|e| e.to_string())?;
+        verify()?;
         if unsafe {
             libc::renameat(
                 libc::AT_FDCWD,
@@ -886,9 +904,10 @@ pub fn save_working_tree_file(
         if let Some(perms) = permissions {
             let _ = replacement.as_file().set_permissions(perms);
         }
+        verify()?;
         replacement.persist(&full).map_err(|e| e.error.to_string())?;
     }
-    Ok(())
+    Ok(content)
 }
 
 pub fn resolve_conflict_side(root: &str, path: &str, use_theirs: bool) -> Result<String, String> {
@@ -3857,18 +3876,36 @@ pub fn file_blame(root: &str, revision: &str, path: &str) -> Result<String, Stri
     git_output(root, &["blame", "--date=short", revision, "--", path]).map(|(stdout, _)| stdout)
 }
 
+fn export_temp(dest: &Path) -> Result<tempfile::NamedTempFile, String> {
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())
+}
+
+fn publish_export(file: tempfile::NamedTempFile, dest: &Path) -> Result<(), String> {
+    file.as_file().sync_all().map_err(|e| e.to_string())?;
+    file.persist_noclobber(dest).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            "A file already exists there. Choose a different export name.".to_string()
+        } else { e.error.to_string() }
+    })?;
+    Ok(())
+}
+
+pub fn export_patch(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = export_temp(dest)?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    publish_export(file, dest)
+}
+
 pub fn export_commit_archive(root: &str, revision: &str, dest: &str) -> Result<String, String> {
-    run(
-        root,
-        &[
-            "archive",
-            "--format=zip",
-            "--output",
-            dest,
-            "--end-of-options",
-            revision,
-        ],
-    )
+    let dest = Path::new(dest);
+    let file = export_temp(dest)?;
+    let output = file.path().canonicalize().map_err(|e| e.to_string())?;
+    let result = run(root, &["archive", "--format=zip", "--output",
+        output.to_str().ok_or("Invalid export location")?, "--end-of-options", revision])?;
+    publish_export(file, dest)?;
+    Ok(result)
 }
 
 pub fn commit_patch(root: &str, revision: &str) -> Result<Vec<u8>, String> {

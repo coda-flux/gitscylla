@@ -1124,6 +1124,7 @@ impl App {
                             break 'shortcut;
                         }
                     } else if !self.file.is_empty() {
+                        if self.guard_draft() { break 'shortcut; }
                         self.file.clear();
                         self.file_editor = None;
                         self.file_history_state = None;
@@ -1563,7 +1564,7 @@ impl App {
                         }
                         let valid = (!dialog.value.trim().is_empty() || dialog.kind == "Save stash")
                             && (!extra_required || !dialog.extra.trim().is_empty());
-                        if valid {
+                        if valid && dialog.kind != "Discard unsaved edits" {
                             self.confirm_dialog();
                             cx.notify();
                             return;

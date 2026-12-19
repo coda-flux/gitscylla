@@ -19,7 +19,17 @@ actions!(
 );
 
 pub(super) fn install(cx: &mut gpui::App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| cx.defer(|cx| {
+        for handle in cx.windows().into_iter().filter_map(|w| w.downcast::<App>()) {
+            if handle.update(cx, |app, window, cx| {
+                if !app.guard_draft() { return false; }
+                window.activate_window();
+                cx.notify();
+                true
+            }).unwrap_or(true) { return; }
+        }
+        cx.quit();
+    }));
     cx.on_action(|_: &Minimize, cx| {
         if let Some(active) = cx.active_window() {
             // Defer so `active.update` does not re-enter the window currently dispatching this action.

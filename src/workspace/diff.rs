@@ -1946,6 +1946,7 @@ impl App {
                 if app.file_history_state.is_some() {
                     app.open_file_history();
                 } else {
+                    if app.guard_draft() { return; }
                     app.file.clear();
                     app.file_editor = None;
                     app.blame_lines = None;
