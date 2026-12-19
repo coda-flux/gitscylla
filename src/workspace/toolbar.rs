@@ -1040,14 +1040,11 @@ impl App {
                 stale_lease,
             } => {
                 let is_current_branch = !self.is_detached_head() && self.repo.branch == branch;
+                let destination = remote_branch.as_deref().unwrap_or(&branch);
                 let msg = if stale_lease {
-                    format!(
-                        "Force push rejected because remote \"{branch}\" has unfetched commits. Pull to integrate, or Force Push to overwrite remote."
-                    )
+                    format!("Remote branch {destination} changed. Fetch and review its commits before pushing again.")
                 } else {
-                    format!(
-                        "Push rejected (non-fast-forward): \"{branch}\" diverged from remote. Pull to integrate, or Force Push (with lease) to overwrite."
-                    )
+                    format!("Push rejected. Review {destination} before replacing its history with {branch}.")
                 };
                 let branch_for_switch = branch.clone();
                 let branch_for_force = branch.clone();
@@ -1114,25 +1111,25 @@ impl App {
                                 .px_3()
                                 .rounded(px(3.))
                                 .cursor_pointer()
-                                .bg(rgb(if stale_lease { 0xd9413d } else { 0xb4690e }))
+                                .bg(rgb(if stale_lease { 0x2d6cdf } else { 0xb4690e }))
                                 .hover(move |s| {
-                                    s.bg(rgb(if stale_lease { 0xe6534f } else { 0xcf7c17 }))
+                                    s.bg(rgb(if stale_lease { 0x3b7bf0 } else { 0xcf7c17 }))
                                 })
                                 .text_size(crate::tpx(12.))
                                 .text_color(rgb(0xffffff))
                                 .child(if stale_lease {
-                                    "Force Push"
+                                    "Fetch"
                                 } else {
                                     "Force Push (with lease)"
                                 })
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     app.toolbar_prompt = None;
                                     if stale_lease {
-                                        app.force_push_branch_overwrite(
-                                            &branch_for_force,
-                                            remote_for_force.as_deref(),
-                                            remote_branch_for_force.as_deref(),
-                                        );
+                                        if let Some(remote) = remote_for_force.as_deref() {
+                                            app.action("Fetch", &["fetch", "--no-prune", "--", remote]);
+                                        } else {
+                                            app.action("Fetch", &["fetch", "--all", "--no-prune"]);
+                                        }
                                     } else if let (Some(r), Some(rb)) = (
                                         remote_for_force.as_deref(),
                                         remote_branch_for_force.as_deref(),

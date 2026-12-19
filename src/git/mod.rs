@@ -2942,6 +2942,11 @@ fn network_command(path: &str, args: &[&str], config: &[&str]) -> Result<Command
             return Err(format!("The remote {remote} is no longer configured."));
         }
         if operation == "push" {
+            if args.iter().take_while(|a| **a != "--").any(|a| matches!(*a, "--force" | "-f" | "--mirror"))
+                || args.iter().skip_while(|a| **a != "--").skip(2).any(|spec| spec.starts_with('+'))
+            {
+                return Err("Unconditional force push blocked. Fetch and review remote changes first.".into());
+            }
             cmd.args(["-c", &format!("remote.{remote}.mirror=false")]);
         }
     }

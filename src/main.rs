@@ -4151,51 +4151,6 @@ impl App {
         }
     }
 
-    pub(crate) fn force_push_branch_overwrite(
-        &mut self,
-        branch: &str,
-        remote_override: Option<&str>,
-        remote_branch_override: Option<&str>,
-    ) {
-        if !self.real() {
-            return;
-        }
-        if !self.repo.has_head {
-            self.notice = "Make a commit before pushing.".into();
-            self.error = true;
-            return;
-        }
-        let branch = branch.trim().to_string();
-        if branch.is_empty() || branch == "HEAD" || branch == "Detached HEAD" {
-            self.notice = "Switch to a local branch before pushing.".into();
-            self.error = true;
-            return;
-        }
-        let (remote, remote_branch) = match (
-            remote_override.map(str::trim).filter(|s| !s.is_empty()),
-            remote_branch_override.map(str::trim).filter(|s| !s.is_empty()),
-        ) {
-            (Some(r), Some(rb)) => (r.to_string(), rb.to_string()),
-            _ => {
-                if let Some(up) = git::branch_upstream(&self.repo.root, &branch) {
-                    up
-                } else {
-                    if self.remote_names().is_empty() {
-                        self.notice = "Add a remote before pushing.".into();
-                        self.error = true;
-                        return;
-                    }
-                    (self.primary_remote(), branch.clone())
-                }
-            }
-        };
-        let refspec = format!("refs/heads/{branch}:refs/heads/{remote_branch}");
-        self.action(
-            "Force push",
-            &["push", "--force", "--set-upstream", "--", &remote, &refspec],
-        );
-    }
-
     fn pick_open(&mut self) {
         self.pending_pick = Some(PendingPick::OpenRepo);
     }

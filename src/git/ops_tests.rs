@@ -822,7 +822,7 @@ fn op_push_non_current_branch_without_checkout() {
 }
 
 #[test]
-fn op_push_rejected_non_fast_forward_and_stale_lease_then_force_overwrite() {
+fn op_push_rejected_non_fast_forward_and_stale_lease_cannot_force_overwrite() {
     let (base, bare_str, _seed, seed_root) = seed_bare_remote();
     let b_path = base.path().join("b");
     run_network_action(base.path().to_str().unwrap(), &["clone", "--", &bare_str, b_path.to_str().unwrap()]).unwrap();
@@ -833,7 +833,7 @@ fn op_push_rejected_non_fast_forward_and_stale_lease_then_force_overwrite() {
     commit_file(b, "b.txt", "b\n", "b push");
     run_network_action(b, &["push", "--", "origin", "refs/heads/main:refs/heads/main"]).unwrap();
 
-    let local_sha = commit_file(&seed_root, "a.txt", "a\n", "a local");
+    commit_file(&seed_root, "a.txt", "a\n", "a local");
     assert!(run_network_action(&seed_root, &["push", "--", "origin", "refs/heads/main:refs/heads/main"]).is_err());
     assert!(
         run_network_action(
@@ -842,8 +842,13 @@ fn op_push_rejected_non_fast_forward_and_stale_lease_then_force_overwrite() {
         )
         .is_err()
     );
-    run_network_action(&seed_root, &["push", "--force", "--", "origin", "refs/heads/main:refs/heads/main"]).unwrap();
-    assert_eq!(head_of_ref(&seed_root, "refs/remotes/origin/main").as_deref(), Some(local_sha.as_str()));
+    for flags in [
+        vec!["push", "--force", "--", "origin", "refs/heads/main:refs/heads/main"],
+        vec!["push", "--", "origin", "+refs/heads/main:refs/heads/main"],
+    ] {
+        assert!(run_network_action(&seed_root, &flags).unwrap_err().contains("blocked"));
+    }
+    assert_eq!(head_sha(&bare_str), head_sha(b));
 }
 
 #[test]
