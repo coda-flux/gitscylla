@@ -95,9 +95,9 @@ impl RepoWatcher {
             return Err(format!("{root} is not a folder"));
         }
         let (tx, rx) = mpsc::channel();
-        let mut watcher = notify::recommended_watcher(tx).map_err(|err| err.to_string())?;
-        watcher
-            .watch(&root_path, RecursiveMode::Recursive)
+        let watcher = notify::recommended_watcher(tx).map_err(|err| err.to_string())?;
+        let mut state = Self::new(root, watcher, rx);
+        state.watcher.watch(&root_path, RecursiveMode::Recursive)
             .map_err(|err| err.to_string())?;
         // Resolve the real Git directories (linked worktrees keep refs
         // elsewhere) and the ignore list off the UI thread.
@@ -107,19 +107,24 @@ impl RepoWatcher {
             let git_dirs = crate::git::git_dirs(&setup_root).unwrap_or_default();
             let _ = setup_tx.send(Setup { git_dirs });
         });
-        let ignored = Arc::new(Mutex::new(None));
-        reload_ignored(root.to_string(), ignored.clone());
-        Ok(Self {
+        state.setup_rx = Some(setup_rx);
+        state.refresh_ignored();
+        Ok(state)
+    }
+
+    fn new(root: &str, watcher: RecommendedWatcher, rx: mpsc::Receiver<notify::Result<Event>>) -> Self {
+        let root_path = Path::new(root);
+        Self {
             root: root.to_string(),
             watcher,
             rx,
-            root_paths: variants(&root_path),
+            root_paths: variants(root_path),
             git_dirs: variants(&root_path.join(".git")),
-            setup_rx: Some(setup_rx),
-            ignored,
+            setup_rx: None,
+            ignored: Arc::new(Mutex::new(None)),
             due: None,
             error: None,
-        })
+        }
     }
 
     fn finish_setup(&mut self) {
@@ -226,6 +231,13 @@ impl RepoWatcher {
 mod tests {
     use super::*;
 
+    // Inject paths directly, without subscribing to unrelated OS events or
+    // racing the initial asynchronous ignore scan against the test fixture.
+    fn classifier(root: &str) -> RepoWatcher {
+        let (tx, rx) = mpsc::channel();
+        RepoWatcher::new(root, notify::recommended_watcher(tx).unwrap(), rx)
+    }
+
     #[test]
     fn ignored_list_matches_files_and_folders() {
         let ignored = Ignored::from_git_list(vec!["target/".into(), "notes.log".into()]);
@@ -241,7 +253,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_str().unwrap().to_string();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
-        let mut watcher = RepoWatcher::start(&root).unwrap();
+        let mut watcher = classifier(&root);
         *watcher.ignored.lock().unwrap() = Some(Ignored::from_git_list(vec!["target/".into()]));
         assert_eq!(watcher.classify(&dir.path().join(".git/index.lock")), None);
         assert_eq!(watcher.classify(&dir.path().join(".git/refs/heads/main")), Some(GIT_DIR_DEBOUNCE));
@@ -255,7 +267,7 @@ mod tests {
         let root = dir.path().to_str().unwrap().to_string();
         assert!(crate::git::run(&root, &["init"]).is_ok());
         std::fs::write(dir.path().join("gen.log"), "hello").unwrap();
-        let mut watcher = RepoWatcher::start(&root).unwrap();
+        let mut watcher = classifier(&root);
 
         // Initially gen.log is not ignored.
         assert_eq!(watcher.classify(&dir.path().join("gen.log")), Some(WORK_TREE_DEBOUNCE));
