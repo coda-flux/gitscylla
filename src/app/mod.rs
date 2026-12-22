@@ -6,3 +6,6 @@ mod file_editor;
 mod gitlab_actions;
 mod poll;
 mod tabs;
+
+#[cfg(test)]
+mod state_tests;

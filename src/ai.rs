@@ -2679,6 +2679,14 @@ mod tests {
                         assert!(read > 0);
                         request.extend_from_slice(&chunk[..read]);
                     }
+                    // curl is still running here, so its arguments can be inspected.
+                    #[cfg(unix)]
+                    {
+                        let processes = Command::new("ps").args(["-axww", "-o", "command="]).output().unwrap();
+                        let processes = String::from_utf8_lossy(&processes.stdout);
+                        assert!(processes.contains("curl"), "curl should be listed");
+                        assert!(!processes.contains("process-list-secret"));
+                    }
                     stream
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                         .unwrap();
@@ -2686,12 +2694,12 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         });
-        let headers = [("x-test-key", "se\"cr\\et".to_string())];
+        let headers = [("x-test-key", "process-list-secret\"\\x".to_string())];
         let payload = "{\"text\":\"line one \\n \u{e9}\"}";
         assert_eq!(post_json_curl(&url, &headers, payload, 10).unwrap(), "{}");
         assert_eq!(get_json_curl(&url, &headers, 10).unwrap(), "{}");
         let requests = server.join().unwrap();
-        assert!(requests.iter().all(|request| request.contains("x-test-key: se\"cr\\et\r\n")));
+        assert!(requests.iter().all(|request| request.contains("x-test-key: process-list-secret\"\\x\r\n")));
         assert!(requests[0].starts_with("POST /v1") && requests[0].ends_with(payload));
         assert!(requests[1].starts_with("GET /v1"));
     }

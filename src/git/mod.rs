@@ -6170,7 +6170,7 @@ pub fn apply_composed_commits(
 #[cfg(test)]
 mod line_tests;
 #[cfg(test)]
-mod ops_tests;
+pub(crate) mod ops_tests;
 
 mod preview;
 pub(crate) use preview::impact;

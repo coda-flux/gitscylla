@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn init_repo(dir: &tempfile::TempDir) -> String {
+pub(crate) fn init_repo(dir: &tempfile::TempDir) -> String {
     let root = dir.path().to_str().unwrap().to_string();
     run(&root, &["init", "-b", "main"]).unwrap();
     run(&root, &["config", "user.name", "Test User"]).unwrap();
@@ -10,7 +10,7 @@ fn init_repo(dir: &tempfile::TempDir) -> String {
     root
 }
 
-fn commit_file(root: &str, rel: &str, content: &str, msg: &str) -> String {
+pub(crate) fn commit_file(root: &str, rel: &str, content: &str, msg: &str) -> String {
     let full = Path::new(root).join(rel);
     if let Some(parent) = full.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -2450,21 +2450,28 @@ fn loaded_fingerprint_reveals_changes_made_after_loading() {
     assert_ne!(repo_fingerprint(&root, Some("a.txt")).unwrap(), loaded);
 }
 
+/// Sets up a signing program that records each call and accepts every signature.
 #[cfg(unix)]
-#[test]
-fn history_never_verifies_signatures_but_single_commits_do() {
+pub(crate) fn use_fake_gpg(root: &str, tools: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let tools = tempfile::tempdir().unwrap();
-    let root = init_repo(&dir);
-    let log = tools.path().join("calls");
-    let program = tools.path().join("gpg");
+    let log = tools.join("calls");
+    let program = tools.join("gpg");
     std::fs::write(&program, format!(
         "#!/bin/sh\necho call >> '{}'\ncase \"$*\" in\n*--verify*) echo '[GNUPG:] GOODSIG 0123456789ABCDEF Test Signer'; echo '[GNUPG:] TRUST_FULLY';;\n*) cat >/dev/null; echo '[GNUPG:] SIG_CREATED ' >&2; printf -- '-----BEGIN PGP SIGNATURE-----\\nx\\n-----END PGP SIGNATURE-----\\n';;\nesac\n",
         log.display()
     )).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    run(&root, &["config", "gpg.program", program.to_str().unwrap()]).unwrap();
+    run(root, &["config", "gpg.program", program.to_str().unwrap()]).unwrap();
+    log
+}
+
+#[cfg(unix)]
+#[test]
+fn history_never_verifies_signatures_but_single_commits_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let log = use_fake_gpg(&root, tools.path());
     run(&root, &["commit", "--allow-empty", "-S", "-m", "signed"]).unwrap();
     std::fs::remove_file(&log).unwrap();
 
