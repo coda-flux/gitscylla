@@ -455,6 +455,19 @@ pub fn models_list_url(provider: AiProvider, endpoint: &str) -> String {
     }
 }
 
+/// curl options for the headers, sent over stdin so API keys never appear in
+/// the process list.
+fn curl_header_config(headers: &[(&str, String)]) -> String {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value: String = value.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+            let value = value.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("header = \"{name}: {value}\"\n")
+        })
+        .collect()
+}
+
 fn get_json_curl(
     url: &str,
     headers: &[(&str, String)],
@@ -463,12 +476,20 @@ fn get_json_curl(
     let secs = timeout_secs.clamp(1, 3600);
     let secs_str = secs.to_string();
     let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "--max-time", &secs_str, url]);
-    for (name, value) in headers {
-        cmd.args(["-H", &format!("{name}: {value}")]);
+    cmd.args(["-q", "-sS", "-g", "--max-time", &secs_str, "-K", "-", "--", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to run curl to fetch models: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(curl_header_config(headers).as_bytes())
+            .map_err(|e| format!("Failed to send headers to curl: {e}"))?;
     }
-    let output = cmd
-        .output()
+    let output = child
+        .wait_with_output()
         .map_err(|e| format!("Failed to run curl to fetch models: {e}"))?;
     if !output.status.success() {
         if output.status.code() == Some(28) {
@@ -1291,6 +1312,15 @@ fn post_json_curl_streaming(
     use std::io::Read;
     let secs = timeout_secs.clamp(1, 3600);
     let secs_str = secs.to_string();
+    // Stdin carries the headers, so the request body goes through a private file.
+    let mut body_file = tempfile::NamedTempFile::new()
+        .map_err(|e| format!("Failed to prepare the AI request: {e}"))?;
+    body_file
+        .write_all(payload.as_bytes())
+        .and_then(|()| body_file.flush())
+        .map_err(|e| format!("Failed to prepare the AI request: {e}"))?;
+    let mut body_arg = std::ffi::OsString::from("@");
+    body_arg.push(body_file.path());
     let mut cmd = Command::new("curl");
     let write_out = format!("%{{stderr}}{HTTP_STATUS_MARKER}%{{http_code}}");
     cmd.args([
@@ -1306,13 +1336,11 @@ fn post_json_curl_streaming(
         "POST",
         "-H",
         "Content-Type: application/json",
+        "-K",
+        "-",
         "--data-binary",
-        "@-",
     ]);
-    for (name, value) in headers {
-        cmd.args(["-H", &format!("{name}: {value}")]);
-    }
-    cmd.args(["--", url]);
+    cmd.arg(&body_arg).args(["--", url]);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1321,10 +1349,10 @@ fn post_json_curl_streaming(
         .spawn()
         .map_err(|e| format!("Failed to run curl for AI request: {e}"))?;
     let mut stdin_pipe = child.stdin.take();
-    let payload_bytes = payload.as_bytes().to_vec();
+    let header_config = curl_header_config(headers);
     let in_handle = std::thread::spawn(move || {
         if let Some(ref mut w) = stdin_pipe {
-            let _ = w.write_all(&payload_bytes);
+            let _ = w.write_all(header_config.as_bytes());
         }
     });
     let mut stdout_pipe = child.stdout.take();
@@ -2619,5 +2647,52 @@ mod tests {
         }
         assert!(tracker.saw_sse);
         assert_eq!(tracker.answer, "café — 🚀");
+    }
+
+    #[test]
+    fn curl_requests_send_keys_and_body_without_command_arguments() {
+        use std::io::Read;
+        let config = curl_header_config(&[("x-api-key", "a\"b\\c\r\nurl = evil".into())]);
+        assert_eq!(config, "header = \"x-api-key: a\\\"b\\\\curl = evil\"\n");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            (0..2)
+                .map(|_| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let text = String::from_utf8_lossy(&request).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let length = head
+                                .lines()
+                                .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ")?.parse().ok())
+                                .unwrap_or(0usize);
+                            if body.len() >= length {
+                                break;
+                            }
+                        }
+                        let read = stream.read(&mut chunk).unwrap();
+                        assert!(read > 0);
+                        request.extend_from_slice(&chunk[..read]);
+                    }
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .unwrap();
+                    String::from_utf8(request).unwrap()
+                })
+                .collect::<Vec<_>>()
+        });
+        let headers = [("x-test-key", "se\"cr\\et".to_string())];
+        let payload = "{\"text\":\"line one \\n \u{e9}\"}";
+        assert_eq!(post_json_curl(&url, &headers, payload, 10).unwrap(), "{}");
+        assert_eq!(get_json_curl(&url, &headers, 10).unwrap(), "{}");
+        let requests = server.join().unwrap();
+        assert!(requests.iter().all(|request| request.contains("x-test-key: se\"cr\\et\r\n")));
+        assert!(requests[0].starts_with("POST /v1") && requests[0].ends_with(payload));
+        assert!(requests[1].starts_with("GET /v1"));
     }
 }

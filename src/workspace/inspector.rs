@@ -248,17 +248,19 @@ impl App {
                             .text_color(rgb(TEXT))
                             .into_any_element()
                         })
-                        .when(!commit.sig_status.is_empty() && commit.sig_status != "N", |hdr| {
-                            let (badge_text, bg, fg) = match commit.sig_status.as_str() {
+                        .when_some(self.commit_signature.as_ref().filter(|(id, status, _)| {
+                            *id == commit.id && !status.is_empty() && status != "N"
+                        }), |hdr, (_, status, signer)| {
+                            let (badge_text, bg, fg) = match status.as_str() {
                                 "G" => ("✓ Verified", 0x264b39, 0x9ef0b5),
                                 "U" => ("✓ Signed", 0x3b4834, 0xd8f0b5),
                                 "B" | "R" => ("✗ Invalid Sig", 0x572b30, 0xfa9f99),
                                 _ => ("Signed", 0x4b4228, 0xf0d68a),
                             };
-                            let text = if commit.signer.trim().is_empty() {
+                            let text = if signer.is_empty() {
                                 badge_text.to_string()
                             } else {
-                                format!("{badge_text} · {}", commit.signer.trim())
+                                format!("{badge_text} · {}", signer)
                             };
                             hdr.child(
                                 label(text, fg)

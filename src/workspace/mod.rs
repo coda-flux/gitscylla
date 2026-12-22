@@ -167,6 +167,9 @@ impl App {
                         {
                             cx.notify();
                         }
+                        if app.poll_commit_signature() | app.poll_branch_filters() {
+                            cx.notify();
+                        }
                         if app.poll_bg_sync() {
                             cx.notify();
                         }

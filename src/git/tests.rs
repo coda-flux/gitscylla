@@ -325,6 +325,8 @@
         run(p, &["init", "-b", "main"]).unwrap();
         run(p, &["config", "user.name", "Test Author"]).unwrap();
         run(p, &["config", "user.email", "test@example.invalid"]).unwrap();
+        // Finder can add this file while the test runs.
+        std::fs::write(dir.join(".git/info/exclude"), ".DS_Store\n").unwrap();
         std::fs::write(dir.join("a file.txt"), "first\n").unwrap();
         let r = load(p).unwrap();
         assert_eq!(r.branch, "main");

@@ -21,8 +21,6 @@ pub struct Commit {
     pub body: String,
     pub committer: String,
     pub committed_date: String,
-    pub sig_status: String,
-    pub signer: String,
 }
 #[derive(Clone, Default, Debug)]
 pub struct File {
@@ -133,6 +131,8 @@ pub struct Repo {
     pub files: Vec<File>,
     pub non_utf8_changes: usize,
     pub non_utf8_conflicts: usize,
+    /// State recorded just before loading, so later changes can be detected.
+    pub fingerprint: Option<String>,
 }
 
 impl Repo {
@@ -232,6 +232,18 @@ fn match_marker_line(line: &str, ch: u8, min_len: usize, exact_len: Option<usize
     } else {
         None
     }
+}
+
+/// The marker character when a line is exactly a conflict marker.
+fn conflict_marker(line: &str, size: usize) -> Option<u8> {
+    let line = line.trim_end();
+    let marker @ (b'<' | b'=' | b'>' | b'|') = line.bytes().next()? else {
+        return None;
+    };
+    let count = line.bytes().take_while(|&byte| byte == marker).count();
+    (count == size.max(1)
+        && (count == line.len() || (marker != b'=' && line.as_bytes()[count] == b' ')))
+        .then_some(marker)
 }
 
 pub fn parse_conflict_segments(text: &str) -> Vec<ConflictSegment> {
@@ -397,6 +409,8 @@ pub struct ConflictEdit {
     pub theirs_label: String,
     pub active_hunk: usize,
     pub marker_size: usize,
+    /// Lines identical to a conflict separator that the merged file may contain.
+    separator_lines: usize,
 }
 
 impl ConflictEdit {
@@ -470,6 +484,7 @@ impl ConflictEdit {
         };
         let trailing_newline = normalized.ends_with('\n');
         let segments = parse_conflict_segments_with_size(&normalized, marker_size);
+        let separator_lines = Self::count_separator_lines(root, &stages, &segments, marker_size);
         let (ours_label, theirs_label) = segments
             .iter()
             .find_map(|s| match s {
@@ -490,6 +505,7 @@ impl ConflictEdit {
             theirs_label,
             active_hunk: 0,
             marker_size,
+            separator_lines,
         })
     }
 
@@ -573,17 +589,44 @@ impl ConflictEdit {
         };
     }
 
-    pub fn has_conflict_markers(&self) -> bool {
-        let size = self.marker_size.max(1);
-        self.text.lines().any(|line| {
-            let line = line.trim_end();
-            let Some(marker @ (b'<' | b'=' | b'>' | b'|')) = line.bytes().next() else {
-                return false;
-            };
-            let count = line.bytes().take_while(|&byte| byte == marker).count();
-            count == size
-                && (count == line.len() || (marker != b'=' && line.as_bytes()[count] == b' '))
+    /// A heading underline can look exactly like a conflict separator. Count
+    /// the ones outside every conflict, limited to what the merged versions hold.
+    fn count_separator_lines(root: &str, stages: &[u8], segments: &[ConflictSegment], size: usize) -> usize {
+        let is_separator = |line: &str| conflict_marker(line, size) == Some(b'=');
+        let mut counts = [0usize; 3];
+        for record in stages.split(|&byte| byte == 0) {
+            let Some(tab) = record.iter().position(|&byte| byte == b'\t') else { continue };
+            let Ok(header) = std::str::from_utf8(&record[..tab]) else { continue };
+            let mut fields = header.split(' ').skip(1);
+            let (Some(id), Some(stage)) = (fields.next(), fields.next()) else { continue };
+            let index = match stage { "1" => 0, "2" => 1, "3" => 2, _ => continue };
+            if let Ok((blob, _)) = git_bytes(root, &["cat-file", "blob", id]) {
+                counts[index] = String::from_utf8_lossy(&blob).lines().filter(|line| is_separator(line)).count();
+            }
+        }
+        let [base, ours, theirs] = counts;
+        let merged = (ours + theirs).saturating_sub(base).max(ours).max(theirs);
+        let common = segments.iter().filter_map(|segment| match segment {
+            ConflictSegment::Common(lines) => Some(lines),
+            ConflictSegment::Conflict(_) => None,
+        });
+        merged.min(common.flatten().filter(|line| is_separator(line)).count())
+    }
+
+    fn has_markers_of_size(&self, size: usize) -> bool {
+        let mut separators = 0;
+        self.text.lines().any(|line| match conflict_marker(line, size) {
+            Some(b'=') => {
+                separators += 1;
+                separators > self.separator_lines
+            }
+            Some(_) => true,
+            None => false,
         })
+    }
+
+    pub fn has_conflict_markers(&self) -> bool {
+        self.has_markers_of_size(self.marker_size)
     }
 
     pub fn next_hunk(&mut self) {
@@ -685,6 +728,7 @@ impl SyncEngine {
             theirs_label: "feature/native-fs-watch".into(),
             active_hunk: 0,
             marker_size: 7,
+            separator_lines: 0,
         };
         edit.set_hunk_choice(1, HunkChoice::Theirs);
         edit.active_hunk = 0;
@@ -697,15 +741,7 @@ impl SyncEngine {
             return Err("The conflict changed. Reopen the merge editor.".into());
         }
         let size = Self::marker_size_for(root, &self.path)?;
-        if self.text.lines().any(|line| {
-            let line = line.trim_end();
-            let Some(marker @ (b'<' | b'=' | b'>' | b'|')) = line.bytes().next() else {
-                return false;
-            };
-            let count = line.bytes().take_while(|&byte| byte == marker).count();
-            (count == size || count == self.marker_size)
-                && (count == line.len() || (marker != b'=' && line.as_bytes()[count] == b' '))
-        }) {
+        if self.has_markers_of_size(size) || self.has_conflict_markers() {
             return Err("Conflict markers remain in the result".into());
         }
         let full = Path::new(root).canonicalize().map_err(|e| e.to_string())?.join(&self.path);
@@ -713,11 +749,7 @@ impl SyncEngine {
         if current != self.original {
             return Err("The file changed. Reopen the merge editor before saving.".into());
         }
-        let out_text = if self.eol == "\r\n" {
-            self.text.replace("\r\n", "\n").replace('\n', "\r\n")
-        } else {
-            self.text.clone()
-        };
+        let out_text = restore_line_endings(&self.original, &self.text, self.eol);
         #[cfg(unix)]
         {
             use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
@@ -749,6 +781,91 @@ impl SyncEngine {
         }
         Ok(())
     }
+}
+
+/// Convert edited text back to the file's line endings. In a file that mixes
+/// them, unchanged lines keep their own ending and new lines follow their neighbor.
+fn restore_line_endings(original: &str, text: &str, eol: &str) -> String {
+    if eol != "\r\n" {
+        return text.to_string();
+    }
+    let text = text.replace("\r\n", "\n");
+    let crlf = original.matches("\r\n").count();
+    if crlf == 0 || crlf == original.matches('\n').count() {
+        return text.replace('\n', "\r\n");
+    }
+    // Each original line with its ending; None marks an unterminated last line.
+    let old: Vec<(&str, Option<&str>)> = original
+        .split_inclusive('\n')
+        .map(|line| match line.strip_suffix('\n') {
+            Some(body) => match body.strip_suffix('\r') {
+                Some(body) => (body, Some("\r\n")),
+                None => (body, Some("\n")),
+            },
+            None => (line, None),
+        })
+        .collect();
+    let new: Vec<&str> = text.split_inclusive('\n').map(|line| line.trim_end_matches('\n')).collect();
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a.0 == **b).count();
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a.0 == **b).count();
+    let (old_mid, new_mid) = (&old[prefix..old.len() - suffix], &new[prefix..new.len() - suffix]);
+
+    // Longest common subsequence of the changed region. Past the size limit,
+    // lines are paired by position instead.
+    let mut matches = Vec::new();
+    let width = new_mid.len() + 1;
+    if old_mid.len().saturating_mul(new_mid.len()) <= 4_000_000 {
+        let mut lengths = vec![0u32; (old_mid.len() + 1) * width];
+        for i in (0..old_mid.len()).rev() {
+            for j in (0..new_mid.len()).rev() {
+                lengths[i * width + j] = if old_mid[i].0 == new_mid[j] {
+                    lengths[(i + 1) * width + j + 1] + 1
+                } else {
+                    lengths[(i + 1) * width + j].max(lengths[i * width + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < old_mid.len() && j < new_mid.len() {
+            if old_mid[i].0 == new_mid[j] {
+                matches.push((prefix + i, prefix + j));
+                i += 1;
+                j += 1;
+            } else if lengths[(i + 1) * width + j] >= lengths[i * width + j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+    matches.extend((0..suffix).map(|k| (old.len() - suffix + k, new.len() - suffix + k)));
+    matches.push((old.len(), new.len()));
+
+    let mut endings: Vec<Option<&str>> = old[..prefix].iter().map(|line| line.1).collect();
+    let mut old_at = prefix;
+    for (old_match, new_match) in matches {
+        while endings.len() < new_match {
+            // A replaced line takes the ending of the line it replaced.
+            endings.push((old_at < old_match).then(|| old[old_at].1).flatten());
+            old_at += 1;
+        }
+        if let Some(line) = old.get(old_match) {
+            endings.push(line.1);
+        }
+        old_at = old_match + 1;
+    }
+
+    let mut out = String::with_capacity(text.len() + new.len());
+    let mut previous = old[0].1.unwrap_or(eol);
+    for (index, line) in new.iter().enumerate() {
+        out.push_str(line);
+        if index + 1 < new.len() || text.ends_with('\n') {
+            previous = endings[index].unwrap_or(previous);
+            out.push_str(previous);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -846,11 +963,7 @@ pub fn save_editor_snapshot(root: &str, path: &str, text_lf: &str, eol: &str, or
         .ok()
         .filter(|m| m.is_file())
         .map(|m| m.permissions());
-    let content = if eol == "\r\n" {
-        text_lf.replace("\r\n", "\n").replace('\n', "\r\n")
-    } else {
-        text_lf.to_string()
-    };
+    let content = restore_line_endings(original, text_lf, eol);
     #[cfg(unix)]
     {
         use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
@@ -1639,6 +1752,18 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
         }
         "revert" => {
             guard_history_obstructions(root, revision, true, "Revert", false)?;
+            // Reverting restores files the commit deleted. Those exist only in
+            // the parent, so an ignored copy there must be checked as well.
+            let mainline = options
+                .iter()
+                .position(|option| *option == "-m")
+                .and_then(|index| options.get(index + 1))
+                .and_then(|number| number.parse::<usize>().ok())
+                .unwrap_or(1);
+            let (parents, _) = git_output(root, &["rev-list", "--parents", "-n", "1", "--end-of-options", revision, "--"])?;
+            if let Some(parent) = parents.split_whitespace().nth(mainline) {
+                guard_history_obstructions(root, parent, true, "Revert", false)?;
+            }
             let mut args = vec!["-c", "submodule.recurse=false", "revert"];
             let mut flags = &options[..options.len() - 1];
             while let Some(rest) = flags
@@ -1798,6 +1923,32 @@ pub fn guard_undo_redo(root: &str, expected_head: &str, expected_branch: &str) -
         return Err("Commit or unstage your staged changes before undoing or redoing.".into());
     }
     Ok(())
+}
+
+/// Undo and redo normally keep the changes in the work tree. These actions
+/// replaced the files themselves, so moving back must restore the files too.
+pub fn undo_reset_mode(label: &str) -> &'static str {
+    if matches!(
+        label,
+        "Merge"
+            | "Merge branch"
+            | "Fast-forward"
+            | "Continue Merge"
+            | "Rebase"
+            | "Rebase branch"
+            | "Interactive rebase"
+            | "Drop commit"
+            | "Pull"
+            | "Pull (ff-only)"
+            | "Pull (rebase)"
+            | "Cherry-pick"
+            | "Revert"
+            | "Reset Hard"
+    ) {
+        "--keep"
+    } else {
+        "--mixed"
+    }
 }
 
 fn worktree_root(path: &str) -> Result<String, String> {
@@ -2408,11 +2559,6 @@ pub fn run_interactive_rebase(
         }
         cat "$GITSCYLLA_TODO" > "$1"
     ' editor"##;
-    let msg_editor = if reword_messages.is_empty() {
-        "true"
-    } else {
-        REBASE_MSG_EDITOR
-    };
     let started = std::time::Instant::now();
     let mut cmd = git_command();
     cmd.arg("-C")
@@ -2442,7 +2588,9 @@ pub fn run_interactive_rebase(
         .env("GITSCYLLA_EXPECTED", expected_path)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
-        .env("GIT_EDITOR", msg_editor);
+        // Also strips Git's comment template from squash messages, which
+        // commit.cleanup=whitespace would otherwise keep.
+        .env("GIT_EDITOR", REBASE_MSG_EDITOR);
     if !reword_messages.is_empty() {
         cmd.env("GITSCYLLA_REWORD_DIR", &reword_dir)
             .env("GITSCYLLA_REWORD_IDX", &reword_idx_path);
@@ -3309,6 +3457,32 @@ pub fn git_dirs(root: &str) -> Option<Vec<std::path::PathBuf>> {
 /// index, HEAD, refs, stashes, pending operations, and (optionally) currently open file.
 /// Does not perform any network I/O and does not log to the live Git Console.
 pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
+    let stamp = open_file_stamp(root, open_file);
+    Some(join_fingerprint(&repo_state_fingerprint(root)?, &stamp))
+}
+
+pub fn join_fingerprint(state: &str, file_stamp: &str) -> String {
+    format!("{state}\x1e{file_stamp}")
+}
+
+/// Size and modification time of the open file.
+pub fn open_file_stamp(root: &str, open_file: Option<&str>) -> String {
+    open_file
+        .filter(|p| !p.is_empty())
+        .and_then(|rel| std::fs::metadata(Path::new(root).join(rel)).ok())
+        .map(|m| {
+            let nanos = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{}:{nanos}", m.len())
+        })
+        .unwrap_or_default()
+}
+
+fn repo_state_fingerprint(root: &str) -> Option<String> {
     let run_silent = |args: &[&str]| -> Option<String> {
         run_silent_bytes(root, args).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     };
@@ -3356,25 +3530,11 @@ pub fn repo_fingerprint(root: &str, open_file: Option<&str>) -> Option<String> {
             ops.push(',');
         }
     }
-    let open_meta = open_file
-        .filter(|p| !p.is_empty())
-        .and_then(|rel| std::fs::metadata(std::path::Path::new(root).join(rel)).ok())
-        .map(|m| {
-            let secs = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            format!("{}:{secs}", m.len())
-        })
-        .unwrap_or_default();
     let empty_dirs = find_empty_untracked_dirs_inner(root, &[], true).join("\0");
     Some(format!(
-        "{}\x1e{}\x1e{}\x1e{}\x1e{}\x1e{}\x1e{}",
+        "{}\x1e{}\x1e{}\x1e{}\x1e{}\x1e{}",
         head.trim(),
         ops,
-        open_meta,
         status,
         refs,
         stash_ids,
@@ -3451,8 +3611,6 @@ pub fn stash_commit(root: &str, stash_ref: &str) -> Result<Commit, String> {
         body: parts.next().unwrap_or("").trim().to_string(),
         committer: parts.next().unwrap_or("").to_string(),
         committed_date: parts.next().unwrap_or("").to_string(),
-        sig_status: String::new(),
-        signer: String::new(),
     })
 }
 
@@ -4191,6 +4349,17 @@ pub fn load(path: &str) -> Result<Repo, String> {
     load_with_history(path, HISTORY_PAGE_SIZE)
 }
 
+/// Verify one commit's signature, returning Git's status letter and the signer.
+/// Verification starts a helper process per commit, so history never asks for it.
+pub fn commit_signature(root: &str, id: &str) -> Option<(String, String)> {
+    let out = run_silent_bytes(root, &[
+        "log", "-1", "--no-color", "--no-show-signature", "--no-patch", "--format=%G?%x00%GS", "--end-of-options", id, "--",
+    ])?;
+    let out = String::from_utf8_lossy(&out);
+    let (status, signer) = out.trim_end_matches('\n').split_once('\0')?;
+    Some((status.to_owned(), signer.trim().to_owned()))
+}
+
 pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> {
     let count = format!("--max-count={}", limit + 1);
     let mut args = vec![
@@ -4207,7 +4376,7 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
         "--topo-order",
         "--date=format:%b %d, %Y at %H:%M",
         &count,
-        "--format=%H%x00%P%x00%D%x00%s%x00%an%x00%ae%x00%ar%x00%ad%x00%cn%x00%cr%x00%G?%x00%GS%x00%b",
+        "--format=%H%x00%P%x00%D%x00%s%x00%an%x00%ae%x00%ar%x00%ad%x00%cn%x00%cr%x00%b",
     ];
     if run(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
         args.push("HEAD");
@@ -4215,10 +4384,10 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
     args.push("--");
     let (log, _) = git_output(root, &args)?;
     let fields: Vec<_> = log.split_terminator('\0').collect();
-    if fields.len() % 13 != 0 {
+    if fields.len() % 11 != 0 {
         return Err("Git returned an incomplete history record.".into());
     }
-    let mut commits: Vec<_> = fields.as_chunks::<13>().0.iter()
+    let mut commits: Vec<_> = fields.as_chunks::<11>().0.iter()
         .filter_map(|record| {
             let mut fields = record.iter().copied();
             Some(Commit {
@@ -4236,8 +4405,6 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
                 date_time: fields.next()?.into(),
                 committer: fields.next()?.into(),
                 committed_date: fields.next()?.into(),
-                sig_status: fields.next()?.into(),
-                signer: fields.next()?.into(),
                 body: fields.next()?.into(),
             })
         })
@@ -4583,6 +4750,15 @@ pub fn detect_missing_git_hooks(root: &str) -> Option<MissingHooksWarning> {
     None
 }
 
+/// Load a repository together with the state it was read from. The state is
+/// taken first, so a change made while loading is seen by the next check.
+pub fn load_with_fingerprint(path: &str, limit: usize) -> Result<Repo, String> {
+    let fingerprint = repo_state_fingerprint(&worktree_root(path)?);
+    let mut repo = load_with_history(path, limit)?;
+    repo.fingerprint = fingerprint;
+    Ok(repo)
+}
+
 pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
     let root = worktree_root(path)?;
     let branch = current_branch(&root).unwrap_or_else(|| "Detached HEAD".into());
@@ -4662,6 +4838,7 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
         ignored_files,
         is_bisecting: is_bisecting(&root),
         missing_hooks_warning: detect_missing_git_hooks(&root),
+        fingerprint: None,
         root,
     })
 }

@@ -623,9 +623,10 @@ impl App {
                 match r {
                     Ok((_, Some(repo))) => {
                         self.replace_repo_preserving_selection(repo);
-                        self.last_repo_fingerprint = None;
+                        // Only the commit list grew. Keep the known state and check
+                        // again, since a check in progress was dropped.
                         self.bg_sync_rx = None;
-                        self.last_sync_check = std::time::Instant::now();
+                        self.sync_retry_at = Some(std::time::Instant::now());
                         self.notice = format!("Showing {} commits", self.repo.commits.len());
                     }
                     Err(error) => {
@@ -725,6 +726,7 @@ impl App {
                             self.replace_repo_preserving_selection(repo);
                         } else {
                             self.repo = repo;
+                            self.refresh_branch_filters();
                         }
                         self.graph_cache = None;
                         if label == "Refresh" && self.session.preferences.gitlab.enabled {
@@ -741,9 +743,7 @@ impl App {
                                 self.detect_gitlab_project(true);
                             }
                         }
-                        self.last_repo_fingerprint = None;
-                        self.bg_sync_rx = None;
-                        self.last_sync_check = std::time::Instant::now();
+                        self.reset_sync_baseline();
                         if matches!(
                             label.as_str(),
                             "Opening repository" | "Clone repository" | "Initialize repository"
@@ -955,7 +955,7 @@ impl App {
                     // A failed merge may still have created conflicts in the worktree.
                     if self.real() && git::is_own_git_repo_root(&self.repo.root) {
                         let limit = self.repo.commits.len().max(git::HISTORY_PAGE_SIZE);
-                        if let Ok(repo) = git::load_with_history(&self.repo.root, limit) {
+                        if let Ok(repo) = git::load_with_fingerprint(&self.repo.root, limit) {
                             if self.repo.root != repo.root {
                                 self.cancel_amend();
                             }
@@ -964,9 +964,8 @@ impl App {
                             let conflicts_started = !self.repo.has_conflicts() && repo.has_conflicts();
                             self.repo = repo;
                             self.graph_cache = None;
-                            self.last_repo_fingerprint = None;
-                            self.bg_sync_rx = None;
-                            self.last_sync_check = std::time::Instant::now();
+                            self.reset_sync_baseline();
+                            self.refresh_branch_filters();
                             if operation_started || conflicts_started || self.selected.is_some() {
                                 self.working_tree();
                             }

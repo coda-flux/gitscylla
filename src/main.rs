@@ -39,6 +39,8 @@ type LaunchpadDataRx = mpsc::Receiver<Result<gitlab::GitLabLaunchpadData, String
 type LaunchpadDiscussionsRx =
     mpsc::Receiver<(String, Result<Vec<gitlab::GitLabDiscussion>, String>)>;
 type LaunchpadCloneUrlRx = mpsc::Receiver<(String, Result<String, String>)>;
+/// Commit ID with Git's signature status letter and signer name.
+type CommitSignature = (String, String, String);
 type BgSyncRx = mpsc::Receiver<(String, String, Option<git::Repo>)>;
 use gpui::{
     point, px, size, AppContext, Application, Bounds, Context, FocusHandle, ScrollHandle,
@@ -1013,6 +1015,14 @@ struct RetryContext {
 
 type TaskResult = Result<(String, Result<Option<git::Repo>, String>), String>;
 
+/// Fresh commits for the active branch filters. `None` means the branch is gone.
+struct BranchFilterUpdate {
+    root: String,
+    solo: Option<(String, Option<HashSet<String>>)>,
+    pinned: Option<(String, Option<String>)>,
+    hidden: Vec<(String, Option<HashSet<String>>)>,
+}
+
 struct AmendDraft {
     summary: String,
     description: String,
@@ -1403,6 +1413,14 @@ struct App {
     gitlab_last_mr_poll: std::time::Instant,
     gitlab_last_issue_poll: std::time::Instant,
     last_repo_fingerprint: Option<(String, String)>,
+    /// Open file and its stamp when the repository was last loaded.
+    loaded_file_stamp: Option<(String, String)>,
+    /// Signature of the last selected commit, verified in the background.
+    commit_signature: Option<CommitSignature>,
+    commit_signature_rx: Option<mpsc::Receiver<CommitSignature>>,
+    /// Full ref names behind soloed, hidden, and pinned branches.
+    branch_filter_refs: HashMap<String, String>,
+    branch_filter_rx: Option<mpsc::Receiver<BranchFilterUpdate>>,
     last_sync_check: std::time::Instant,
     bg_sync_rx: Option<BgSyncRx>,
     /// File-event watcher for the open repository; Git runs only after events.
@@ -1705,6 +1723,11 @@ impl App {
             gitlab_last_mr_poll: std::time::Instant::now(),
             gitlab_last_issue_poll: std::time::Instant::now(),
             last_repo_fingerprint: None,
+            loaded_file_stamp: None,
+            commit_signature: None,
+            commit_signature_rx: None,
+            branch_filter_refs: HashMap::new(),
+            branch_filter_rx: None,
             last_sync_check: std::time::Instant::now(),
             bg_sync_rx: None,
             repo_watcher: None,
@@ -1945,6 +1968,10 @@ impl App {
                         (&entry.prev_head, &entry.prev_branch, &entry.after_head, &entry.after_branch)
                     };
                     git::guard_undo_redo(&path, head, branch)?;
+                    if args.iter().any(|arg| arg == "--keep") {
+                        // Git's --keep protects untracked files but replaces ignored ones.
+                        git::guard_reset_obstructions(&path, target_head, true)?;
+                    }
                     if target_branch != branch && target_branch != "Detached HEAD" {
                         let target_ref = format!("refs/heads/{target_branch}");
                         if git::head_of_ref(&path, &target_ref).as_ref() != Some(target_head) {
@@ -2028,7 +2055,7 @@ impl App {
                     }
                 };
                 let repo = if reload {
-                    git::load_with_history(&path, limit).map(Some)
+                    git::load_with_fingerprint(&path, limit).map(Some)
                 } else {
                     Ok(None)
                 };
@@ -2134,23 +2161,9 @@ impl App {
                 return;
             }
             vec!["switch".into(), "--".into(), target_branch.clone()]
-        } else if matches!(
-            entry.label.as_str(),
-            "Merge"
-                | "Merge branch"
-                | "Fast-forward"
-                | "Continue Merge"
-                | "Rebase"
-                | "Rebase branch"
-                | "Interactive rebase"
-                | "Drop commit"
-                | "Pull"
-                | "Pull (ff-only)"
-                | "Pull (rebase)"
-        ) {
-            vec!["reset".into(), "--keep".into(), "--no-recurse-submodules".into(), target_head.clone()]
         } else {
-            vec!["reset".into(), "--mixed".into(), "--no-recurse-submodules".into(), target_head.clone()]
+            let mode = git::undo_reset_mode(&entry.label);
+            vec!["reset".into(), mode.into(), "--no-recurse-submodules".into(), target_head.clone()]
         };
         let mut args = args;
         if args[0] == "switch" {
@@ -2232,7 +2245,12 @@ impl App {
             match rx.try_recv() {
                 Ok((root, fp, maybe_repo)) => {
                     self.bg_sync_rx = None;
-                    if !self.real() || self.repo.root != root || self.task.is_some() {
+                    if !self.real() || self.repo.root != root {
+                        return false;
+                    }
+                    if self.task.is_some() {
+                        // This result may be out of date. Check again after the task.
+                        self.sync_retry_at = Some(std::time::Instant::now());
                         return false;
                     }
                     self.last_repo_fingerprint = Some((root, fp));
@@ -2275,6 +2293,15 @@ impl App {
             .filter(|(r, _)| r == &root)
             .map(|(_, fp)| fp.clone());
         let open_file = (!self.file.is_empty()).then(|| self.file.clone());
+        // Without a baseline, compare with the state recorded when loading.
+        let prev_fp = prev_fp.or_else(|| {
+            let state = self.repo.fingerprint.as_deref()?;
+            let stamp = match &self.loaded_file_stamp {
+                Some((path, stamp)) if *path == self.file => stamp.clone(),
+                _ => git::open_file_stamp(&root, open_file.as_deref()),
+            };
+            Some(git::join_fingerprint(state, &stamp))
+        });
         let limit = self
             .session
             .preferences
@@ -2297,6 +2324,127 @@ impl App {
             let _ = tx.send((root, fp, loaded));
         });
         false
+    }
+
+    /// Call after loading a repository so the next check compares with it.
+    pub(crate) fn reset_sync_baseline(&mut self) {
+        self.last_repo_fingerprint = None;
+        self.bg_sync_rx = None;
+        self.last_sync_check = std::time::Instant::now();
+        let stamp = git::open_file_stamp(&self.repo.root, Some(&self.file));
+        self.loaded_file_stamp = Some((self.file.clone(), stamp));
+    }
+
+    /// Verifies the selected commit's signature without blocking the window.
+    pub(crate) fn poll_commit_signature(&mut self) -> bool {
+        let selected = self
+            .selected
+            .filter(|_| self.real())
+            .and_then(|index| self.repo.commits.get(index))
+            .map(|commit| commit.id.clone());
+        if let Some(rx) = &self.commit_signature_rx {
+            match rx.try_recv() {
+                Ok(signature) => {
+                    self.commit_signature_rx = None;
+                    self.commit_signature = Some(signature);
+                    return true;
+                }
+                Err(mpsc::TryRecvError::Empty) => return false,
+                Err(mpsc::TryRecvError::Disconnected) => self.commit_signature_rx = None,
+            }
+        }
+        let Some(id) = selected else { return false };
+        if self.commit_signature.as_ref().is_some_and(|(known, ..)| *known == id) {
+            return false;
+        }
+        let root = self.repo.root.clone();
+        let (tx, rx) = mpsc::channel();
+        self.commit_signature_rx = Some(rx);
+        std::thread::spawn(move || {
+            let (status, signer) = git::commit_signature(&root, &id).unwrap_or_default();
+            let _ = tx.send((id, status, signer));
+        });
+        false
+    }
+
+    /// Recomputes soloed, hidden, and pinned branches after a reload.
+    pub(crate) fn refresh_branch_filters(&mut self) {
+        self.branch_filter_rx = None;
+        if !self.real()
+            || (self.solo_branch.is_none() && self.pinned_branch.is_none() && self.hidden_branches.is_empty())
+        {
+            return;
+        }
+        let root = self.repo.root.clone();
+        let limit = self.repo.commits.len().max(2000);
+        let refs = self.branch_filter_refs.clone();
+        let solo = self.solo_branch.as_ref().map(|(name, _)| name.clone());
+        let pinned = self.pinned_branch.as_ref().map(|(name, _)| name.clone());
+        let hidden: Vec<String> = self.hidden_branches.keys().cloned().collect();
+        let (tx, rx) = mpsc::channel();
+        self.branch_filter_rx = Some(rx);
+        std::thread::spawn(move || {
+            // Keep the old commits when Git fails but the branch still exists.
+            let commits = |name: String, load: fn(&str, &str, usize) -> Result<HashSet<String>, String>| {
+                let reference = refs.get(&name)?;
+                match load(&root, reference, limit) {
+                    Ok(ids) => Some((name, Some(ids))),
+                    Err(_) if git::head_of_ref(&root, reference).is_none() => Some((name, None)),
+                    Err(_) => None,
+                }
+            };
+            let solo = solo.and_then(|name| commits(name, git::branch_commit_ids));
+            let hidden = hidden
+                .into_iter()
+                .filter_map(|name| commits(name, git::branch_exclusive_commit_ids))
+                .collect();
+            let pinned = pinned.and_then(|name| {
+                let head = git::head_of_ref(&root, refs.get(&name)?);
+                Some((name, head))
+            });
+            let _ = tx.send(BranchFilterUpdate { root, solo, pinned, hidden });
+        });
+    }
+
+    pub(crate) fn poll_branch_filters(&mut self) -> bool {
+        let Some(rx) = &self.branch_filter_rx else { return false };
+        let update = match rx.try_recv() {
+            Ok(update) => update,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.branch_filter_rx = None;
+                return false;
+            }
+        };
+        self.branch_filter_rx = None;
+        if self.repo.root != update.root {
+            return false;
+        }
+        // Skip filters the user turned off or changed in the meantime.
+        if let Some((name, ids)) = update.solo {
+            if self.solo_branch.as_ref().is_some_and(|(active, _)| *active == name) {
+                self.solo_branch = ids.map(|ids| (name, ids));
+            }
+        }
+        if let Some((name, head)) = update.pinned {
+            if self.pinned_branch.as_ref().is_some_and(|(active, _)| *active == name) {
+                self.pinned_branch = head.map(|head| (name, head));
+                self.graph_cache = None;
+            }
+        }
+        for (name, ids) in update.hidden {
+            match ids {
+                Some(ids) => {
+                    if let Some(hidden) = self.hidden_branches.get_mut(&name) {
+                        *hidden = ids;
+                    }
+                }
+                None => {
+                    self.hidden_branches.remove(&name);
+                }
+            }
+        }
+        true
     }
 
     /// Starts (or restarts) the file watcher for `root`. Returns false when
@@ -2982,6 +3130,7 @@ impl App {
         let limit = self.repo.commits.len().max(2000);
         match git::branch_commit_ids(&self.repo.root, &Self::branch_ref(branch, remote), limit) {
             Ok(ids) => {
+                self.branch_filter_refs.insert(branch.to_string(), Self::branch_ref(branch, remote));
                 self.solo_branch = Some((branch.to_string(), ids));
                 self.notice = format!("Soloing branch {branch}");
                 self.error = false;
@@ -3007,6 +3156,7 @@ impl App {
         let reference = Self::branch_ref(branch, remote);
         match git::head_of_ref(&self.repo.root, &reference) {
             Some(sha) => {
+                self.branch_filter_refs.insert(branch.to_string(), reference);
                 self.pinned_branch = Some((branch.to_string(), sha));
                 self.graph_cache = None;
                 self.notice = format!("Pinned branch {branch} to left");
@@ -3036,6 +3186,7 @@ impl App {
         let limit = self.repo.commits.len().max(2000);
         match git::branch_exclusive_commit_ids(&self.repo.root, &Self::branch_ref(branch, remote), limit) {
             Ok(ids) => {
+                self.branch_filter_refs.insert(branch.to_string(), Self::branch_ref(branch, remote));
                 self.hidden_branches.insert(branch.to_string(), ids);
                 self.notice = format!("Hid branch {branch}");
                 self.error = false;
@@ -3060,6 +3211,7 @@ impl App {
         let mut count = 0usize;
         for branch in branches {
             if let Ok(ids) = git::branch_exclusive_commit_ids(&self.repo.root, &Self::branch_ref(&branch, remote), limit) {
+                self.branch_filter_refs.insert(branch.clone(), Self::branch_ref(&branch, remote));
                 self.hidden_branches.insert(branch, ids);
                 count += 1;
             }
@@ -4196,6 +4348,7 @@ impl App {
         );
         self.repo = repo;
         self.graph_cache = None;
+        self.refresh_branch_filters();
         self.selected = remapped.selected;
         self.compare_commit = remapped.compared;
         self.selected_stash = remapped.selected_stash;
@@ -5987,8 +6140,6 @@ mod app_tests {
             body: String::new(),
             committer: String::new(),
             committed_date: String::new(),
-            sig_status: String::new(),
-            signer: String::new(),
         }
     }
 

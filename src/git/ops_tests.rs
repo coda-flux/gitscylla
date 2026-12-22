@@ -2273,3 +2273,204 @@ fn exports_leave_existing_files_intact_and_failed_archives_unpublished() {
     assert!(export_commit_archive(&root, &tip, name).is_err());
     assert_eq!(std::fs::read(file).unwrap(), b"keep this");
 }
+
+#[test]
+fn interactive_rebase_squash_without_reword_drops_git_template() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let base = commit_file(&root, "a.txt", "0\n", "base");
+    let c1 = commit_file(&root, "a.txt", "1\n", "first change");
+    let c2 = commit_file(&root, "a.txt", "2\n", "second change");
+
+    run_interactive_rebase(&root, &base, &[format!("pick {c1}"), format!("squash {c2}")], &[]).unwrap();
+    let message = run(&root, &["log", "-1", "--format=%B"]).unwrap();
+    assert_eq!(message.trim(), "first change\n\nsecond change");
+}
+
+#[test]
+fn interactive_rebase_squash_conflict_continue_drops_git_template() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let base = commit_file(&root, "a.txt", "0\n", "base");
+    let c1 = commit_file(&root, "a.txt", "1\n", "dropped change");
+    let c2 = commit_file(&root, "b.txt", "b\n", "first change");
+    let c3 = commit_file(&root, "a.txt", "2\n", "second change");
+
+    let todo = [format!("drop {c1}"), format!("pick {c2}"), format!("squash {c3}")];
+    assert!(run_interactive_rebase(&root, &base, &todo, &[]).is_err());
+    std::fs::write(dir.path().join("a.txt"), "2\n").unwrap();
+    run(&root, &["add", "a.txt"]).unwrap();
+    run_operation_control(&root, PendingOperation::Rebase, "--continue").unwrap();
+    let message = run(&root, &["log", "-1", "--format=%B"]).unwrap();
+    assert_eq!(message.trim(), "first change\n\nsecond change");
+}
+
+#[test]
+fn revert_preserves_ignored_files_the_commit_stopped_tracking() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let env = dir.path().join(".env");
+    let first = commit_file(&root, ".env", "old\n", "track env");
+    run(&root, &["rm", "--cached", "--", ".env"]).unwrap();
+    let untrack = commit_file(&root, ".gitignore", ".env\n", "stop tracking env");
+    std::fs::write(&env, "secret\n").unwrap();
+
+    for flag in ["--no-edit", "--no-commit"] {
+        let error = run_history_action(&root, &["revert", flag, "--end-of-options", &untrack]).unwrap_err();
+        assert!(error.contains(".env"), "{error}");
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), "secret\n");
+        assert_eq!(head_sha(&root).unwrap(), untrack);
+    }
+
+    // The same revert works once the ignored file is out of the way.
+    std::fs::remove_file(&env).unwrap();
+    run_history_action(&root, &["revert", "--no-edit", "--end-of-options", &untrack]).unwrap();
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), "old\n");
+    // A root commit has no parent to check.
+    run_history_action(&root, &["revert", "--no-edit", "--end-of-options", &first]).unwrap();
+    assert!(!env.exists());
+}
+
+#[test]
+fn revert_merge_preserves_ignored_files_the_merge_stopped_tracking() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let env = dir.path().join(".env");
+    commit_file(&root, ".env", "old\n", "track env");
+    run(&root, &["switch", "-c", "side"]).unwrap();
+    run(&root, &["rm", "--cached", "--", ".env"]).unwrap();
+    commit_file(&root, ".gitignore", ".env\n", "stop tracking env");
+    std::fs::remove_file(&env).unwrap();
+    run(&root, &["switch", "--", "main"]).unwrap();
+    run(&root, &["merge", "--no-ff", "--no-edit", "--", "refs/heads/side"]).unwrap();
+    let merge = head_sha(&root).unwrap();
+    std::fs::write(&env, "secret\n").unwrap();
+
+    let error = run_history_action(&root, &["revert", "-m", "1", "--no-edit", "--end-of-options", &merge]).unwrap_err();
+    assert!(error.contains(".env"), "{error}");
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), "secret\n");
+}
+
+#[test]
+fn undo_restores_files_after_reset_hard_cherry_pick_and_revert() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let file = dir.path().join("f.txt");
+    let c1 = commit_file(&root, "f.txt", "one\n", "one");
+    let c2 = commit_file(&root, "f.txt", "two\n", "two");
+    let undo = |label: &str, target: &str| {
+        run(&root, &["reset", undo_reset_mode(label), "--no-recurse-submodules", target])
+    };
+
+    run(&root, &["reset", "--hard", &c1]).unwrap();
+    undo("Reset Hard", &c2).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+    assert!(run(&root, &["status", "--porcelain"]).unwrap().is_empty());
+
+    run_history_action(&root, &["revert", "--no-edit", "--end-of-options", &c2]).unwrap();
+    undo("Revert", &c2).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+    assert!(run(&root, &["status", "--porcelain"]).unwrap().is_empty());
+
+    // Edits made since the action are never overwritten.
+    run(&root, &["reset", "--hard", &c1]).unwrap();
+    std::fs::write(&file, "edited\n").unwrap();
+    assert!(undo("Reset Hard", &c2).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited\n");
+
+    // Undoing a commit still keeps its changes in the work tree.
+    for label in ["Commit", "Reset Soft", "Reset Mixed"] {
+        assert_eq!(undo_reset_mode(label), "--mixed");
+    }
+    assert_eq!(undo_reset_mode("Cherry-pick"), "--keep");
+}
+
+#[test]
+fn merge_editor_accepts_heading_underlines_but_not_leftover_separators() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "R.md", "Title\n=======\nbase\n", "base");
+    run(&root, &["switch", "-c", "side"]).unwrap();
+    commit_file(&root, "R.md", "Title\n=======\nside\n", "side");
+    run(&root, &["switch", "--", "main"]).unwrap();
+    commit_file(&root, "R.md", "Title\n=======\nmain\n", "main");
+    assert!(run(&root, &["merge", "--no-edit", "--", "refs/heads/side"]).is_err());
+
+    let mut edit = ConflictEdit::open(&root, "R.md".into()).unwrap();
+    assert!(edit.has_conflict_markers());
+    edit.text = "Title\n=======\nmain\n=======\nside\n".into();
+    assert!(edit.has_conflict_markers());
+    assert!(edit.save(&root).is_err());
+    edit.set_hunk_choice(0, HunkChoice::BothOursFirst);
+    assert!(!edit.has_conflict_markers());
+    edit.save(&root).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.path().join("R.md")).unwrap(), "Title\n=======\nmain\nside\n");
+
+    // A file whose conflicts were partly cleaned up elsewhere stays blocked.
+    std::fs::write(dir.path().join("R.md"), "Title\n=======\nmain\n=======\nside\n").unwrap();
+    run(&root, &["reset", "--hard"]).unwrap();
+    assert!(run(&root, &["merge", "--no-edit", "--", "refs/heads/side"]).is_err());
+    std::fs::write(dir.path().join("R.md"), "Title\n=======\nmain\n=======\nside\n").unwrap();
+    assert!(ConflictEdit::open(&root, "R.md".into()).unwrap().has_conflict_markers());
+    std::fs::write(dir.path().join("R.md"), "Title\n=======\nmain\n").unwrap();
+    assert!(!ConflictEdit::open(&root, "R.md".into()).unwrap().has_conflict_markers());
+}
+
+#[test]
+fn saving_mixed_line_endings_changes_only_edited_lines() {
+    let restore = |original: &str, text: &str| restore_line_endings(original, text, "\r\n");
+    let mixed = "a\nb\r\nc\nd\n";
+    assert_eq!(restore(mixed, "a\nb\nc\nd\n"), mixed);
+    assert_eq!(restore(mixed, "a\nB\nc\nD\n"), "a\nB\r\nc\nD\n");
+    assert_eq!(restore(mixed, "a\nb\nnew\nc\nd\n"), "a\nb\r\nnew\r\nc\nd\n");
+    assert_eq!(restore(mixed, "a\nc\nd\n"), "a\nc\nd\n");
+    assert_eq!(restore(mixed, "x\na\nb\nc\ny\nd"), "x\na\nb\r\nc\ny\nd");
+    assert_eq!(restore(mixed, ""), "");
+    assert_eq!(restore("a\r\nb\nend", "a\nb\nend\nmore\n"), "a\r\nb\nend\nmore\n");
+    // Consistent files keep one style.
+    assert_eq!(restore("a\r\nb\r\n", "a\nx\nb\n"), "a\r\nx\r\nb\r\n");
+    assert_eq!(restore_line_endings("a\n", "a\nb\n", "\n"), "a\nb\n");
+    // A region too large to compare line by line still ends correctly.
+    let original: String = (0..3000).map(|i| format!("o{i}\r\n")).collect::<String>() + "tail\n";
+    let text: String = (0..3000).map(|i| format!("n{i}\n")).collect::<String>() + "tail\n";
+    let expected: String = (0..3000).map(|i| format!("n{i}\r\n")).collect::<String>() + "tail\n";
+    assert_eq!(restore(&original, &text), expected);
+}
+
+#[test]
+fn loaded_fingerprint_reveals_changes_made_after_loading() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "a.txt", "1\n", "one");
+    let repo = load_with_fingerprint(&root, 10).unwrap();
+    let stamp = open_file_stamp(&root, Some("a.txt"));
+    let loaded = join_fingerprint(repo.fingerprint.as_deref().unwrap(), &stamp);
+    assert_eq!(repo_fingerprint(&root, Some("a.txt")).unwrap(), loaded);
+    std::fs::write(dir.path().join("a.txt"), "changed\n").unwrap();
+    assert_ne!(repo_fingerprint(&root, Some("a.txt")).unwrap(), loaded);
+}
+
+#[cfg(unix)]
+#[test]
+fn history_never_verifies_signatures_but_single_commits_do() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    let log = tools.path().join("calls");
+    let program = tools.path().join("gpg");
+    std::fs::write(&program, format!(
+        "#!/bin/sh\necho call >> '{}'\ncase \"$*\" in\n*--verify*) echo '[GNUPG:] GOODSIG 0123456789ABCDEF Test Signer'; echo '[GNUPG:] TRUST_FULLY';;\n*) cat >/dev/null; echo '[GNUPG:] SIG_CREATED ' >&2; printf -- '-----BEGIN PGP SIGNATURE-----\\nx\\n-----END PGP SIGNATURE-----\\n';;\nesac\n",
+        log.display()
+    )).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    run(&root, &["config", "gpg.program", program.to_str().unwrap()]).unwrap();
+    run(&root, &["commit", "--allow-empty", "-S", "-m", "signed"]).unwrap();
+    std::fs::remove_file(&log).unwrap();
+
+    let (commits, _) = history(&root, 10).unwrap();
+    assert_eq!(commits[0].subject, "signed");
+    assert!(!log.exists(), "loading history must not run the signature helper");
+    assert_eq!(commit_signature(&root, &commits[0].id), Some(("G".into(), "Test Signer".into())));
+    assert!(log.exists());
+}
