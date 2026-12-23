@@ -6372,6 +6372,8 @@ pub fn apply_composed_commits(
 mod line_tests;
 #[cfg(test)]
 pub(crate) mod ops_tests;
+#[cfg(test)]
+mod patch_tests;
 
 mod preview;
 pub(crate) use preview::impact;

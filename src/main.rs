@@ -3404,6 +3404,12 @@ impl App {
         }
         match git::read_commit_template(&self.repo.root) {
             Some((summary, desc)) => {
+                let is_empty = self.summary.trim().is_empty() && self.description.trim().is_empty();
+                if !is_empty && (&self.summary, &self.description) != (&summary, &desc) {
+                    self.notice = "Clear the commit message before loading the template.".into();
+                    self.error = true;
+                    return;
+                }
                 self.summary = summary;
                 self.description = desc;
                 self.notice = "Loaded commit.template".into();

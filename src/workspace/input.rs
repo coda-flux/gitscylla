@@ -1074,6 +1074,23 @@ impl App {
             cx.notify();
             return;
         }
+        if !in_modal
+            && self.editing.is_none()
+            && !self.settings
+            && (key.modifiers.platform || key.modifiers.control)
+            && matches!(key.key.as_str(), "z" | "Z" | "y" | "Y")
+        {
+            // With a text open, undo belongs to the text and never to the repository.
+            if self.file_editor.is_some() {
+                self.editing = Some(Field::FileEditor);
+            } else if self.merge.is_some() {
+                self.notice = "Save or close the merge editor before undoing a Git action.".into();
+                self.error = true;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
         'shortcut: {
             if in_modal || !(key.modifiers.platform || key.modifiers.control) {
                 break 'shortcut;
