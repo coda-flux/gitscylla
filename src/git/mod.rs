@@ -3991,6 +3991,17 @@ pub fn diff_file_numstat(
     Ok(parse_numstat(&stdout))
 }
 
+/// Added and removed lines for each file in a stash, untracked files included.
+pub fn stash_file_numstat(
+    root: &str,
+    stash: &str,
+) -> Result<std::collections::HashMap<String, (usize, usize)>, String> {
+    let mut stats = diff_file_numstat(root, &format!("{stash}^1"), stash)?;
+    // Only stashes with untracked files have a third parent.
+    stats.extend(commit_file_numstat(root, &format!("{stash}^3")).unwrap_or_default());
+    Ok(stats)
+}
+
 pub fn parse_coauthors(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in body.lines() {
@@ -4054,6 +4065,8 @@ pub fn commit_paths(root: &str, revision: &str, all: bool) -> Result<Vec<String>
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileHistoryEntry {
+    /// The name the file had in this commit.
+    pub path: String,
     pub sha: String,
     pub short_sha: String,
     pub date: String,
@@ -4097,8 +4110,12 @@ pub fn file_history_entries(
         root,
         &[
             "--literal-pathspecs",
+            "-c",
+            "core.quotePath=false",
             "log",
             "--no-color",
+            "--no-show-signature",
+            "--name-only",
             "--follow",
             "--date-order",
             "--date=format:%d/%m/%Y",
@@ -4109,16 +4126,22 @@ pub fn file_history_entries(
             path,
         ],
     )?;
-    let mut entries = Vec::new();
-    for line in stdout.lines() {
+    let mut entries: Vec<FileHistoryEntry> = Vec::new();
+    for line in stdout.lines().filter(|line| !line.is_empty()) {
         let mut parts = line.split('\x1f');
-        let sha = parts.next().unwrap_or("").trim();
-        if sha.is_empty() {
+        let first = parts.next().unwrap_or("");
+        let Some(short_sha) = parts.next() else {
+            // The file's name follows the commit. Git quotes unusual names.
+            if let Some(entry) = entries.last_mut() {
+                entry.path = if first.starts_with('"') { unquote_git_path(first) } else { first.to_string() };
+            }
             continue;
-        }
+        };
         entries.push(FileHistoryEntry {
-            sha: sha.to_string(),
-            short_sha: parts.next().unwrap_or("").to_string(),
+            // Entries run from new to old, so without a name of its own the last one still applies.
+            path: entries.last().map_or(path, |entry| &entry.path).to_string(),
+            sha: first.to_string(),
+            short_sha: short_sha.to_string(),
             date: parts.next().unwrap_or("").to_string(),
             author: parts.next().unwrap_or("").to_string(),
             subject: parts.next().unwrap_or("").to_string(),

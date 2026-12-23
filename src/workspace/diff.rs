@@ -242,15 +242,14 @@ impl App {
                             args.push("--tool".into());
                             args.push(tool.into());
                         }
-                        if let Some((base, rev)) = app.compare_commit.and_then(|base_idx| {
-                            let base_id = app.repo.commits.get(base_idx)?.id.clone();
-                            let head_id = app.active_file_revision()?.to_string();
-                            Some((base_id, head_id))
-                        }) {
+                        if let Some((base, rev)) = app
+                            .compared_commits()
+                            .map(|(older, newer)| (older.to_string(), newer.to_string()))
+                        {
                             args.push("--end-of-options".into());
                             args.push(base);
                             args.push(rev);
-                        } else if let Some((_, stash_commit)) = app.selected_stash.as_ref() {
+                        } else if let Some(stash_commit) = app.shown_stash() {
                             let stash_id = stash_commit.id.clone();
                             let parent_spec = format!("{stash_id}^");
                             args.push("--end-of-options".into());
@@ -275,7 +274,7 @@ impl App {
                             args.push("--cached".into());
                         }
                         args.push("--".into());
-                        args.push(app.file.clone());
+                        args.push(app.active_file_path().to_string());
                         let root = app.repo.root.clone();
                         app.start("External diff", root, args, false);
                     }
@@ -1919,7 +1918,8 @@ impl App {
                     )
                     .when_some(
                         self.active_file_revision()
-                            .filter(|_| self.selected_stash.is_none())
+                            // Git can only restore a version under the name it had then.
+                            .filter(|_| self.selected_stash.is_none() && self.active_file_path() == self.file)
                             .map(str::to_string),
                         |header, rev| {
                             let file_path = self.file.clone();

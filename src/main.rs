@@ -4573,6 +4573,7 @@ impl App {
                     git::stash_paths_and_statuses(&self.repo.root, &commit.id).unwrap_or_default();
                 self.commit_files = paths;
                 self.commit_file_statuses = statuses;
+                self.commit_file_stats = git::stash_file_numstat(&self.repo.root, &commit.id).unwrap_or_default();
                 self.selected_stash = Some((stash_ref.to_string(), commit));
                 self.diff.clear();
             }
@@ -4592,9 +4593,35 @@ impl App {
         if let Some((_, commit)) = &self.selected_stash {
             return Some(commit.id.as_str());
         }
+        if let Some((_, newer)) = self.compared_commits() {
+            return Some(newer);
+        }
         self.selected
             .and_then(|index| self.repo.commits.get(index))
             .map(|commit| commit.id.as_str())
+    }
+
+    /// The older and the newer commit being compared, whichever was clicked first.
+    pub(crate) fn compared_commits(&self) -> Option<(&str, &str)> {
+        if self.file_history_state.is_some() {
+            return None;
+        }
+        let (first, second) = (self.selected?, self.compare_commit?);
+        let id = |index: usize| self.repo.commits.get(index).map(|commit| commit.id.as_str());
+        Some((id(first.max(second))?, id(first.min(second))?))
+    }
+
+    /// The selected stash, unless the file's history is open instead.
+    pub(crate) fn shown_stash(&self) -> Option<&git::Commit> {
+        self.selected_stash.as_ref().filter(|_| self.file_history_state.is_none()).map(|(_, commit)| commit)
+    }
+
+    /// The name the file had in the version shown. History follows renames.
+    pub(crate) fn active_file_path(&self) -> &str {
+        self.file_history_state
+            .as_ref()
+            .and_then(|history| history.entries.get(history.selected_idx))
+            .map_or(&self.file, |entry| &entry.path)
     }
 
     pub(crate) fn open_file_history(&mut self) {
@@ -4602,6 +4629,9 @@ impl App {
             self.file_history_state = None;
             self.blame_lines = None;
             self.reload_current_diff();
+            if self.file_view {
+                self.show_selected_file();
+            }
             return;
         }
         if !self.real() || self.file.is_empty() {
@@ -4609,8 +4639,8 @@ impl App {
         }
         let rev: String = if let Some((_, stash_commit)) = &self.selected_stash {
             format!("{}^1", stash_commit.id)
-        } else if let Some(commit) = self.selected.and_then(|index| self.repo.commits.get(index)) {
-            commit.id.clone()
+        } else if let Some(revision) = self.active_file_revision() {
+            revision.to_string()
         } else {
             if !self.repo.has_head {
                 self.notice = "No commit history yet in this repository.".into();
@@ -4719,28 +4749,29 @@ impl App {
             }
             "HEAD".to_string()
         };
-        self.blame_lines = Some(git::file_blame_lines(&self.repo.root, &rev, &self.file));
+        self.blame_lines = Some(git::file_blame_lines(&self.repo.root, &rev, self.active_file_path()));
     }
 
     fn build_binary_file_info(&self, bytes_hint: Option<&[u8]>) -> git::BinaryFileInfo {
         type ImagePreviewInfo = (Option<std::path::PathBuf>, Option<(u32, u32)>, Option<Vec<u8>>);
-        let full_path = std::path::Path::new(&self.repo.root).join(&self.file);
-        let is_image = git::is_image_path(&self.file);
+        let file = self.active_file_path();
+        let full_path = std::path::Path::new(&self.repo.root).join(file);
+        let is_image = git::is_image_path(file);
         let load_rev_preview = |rev: &str, tag: &str| -> ImagePreviewInfo {
             let max_read = if is_image { 20 * 1024 * 1024 } else { 0 };
             if max_read == 0 {
                 return (None, None, None);
             }
-            if let Some(sz) = git::object_size(&self.repo.root, rev, &self.file) {
+            if let Some(sz) = git::object_size(&self.repo.root, rev, file) {
                 if sz == 0 || sz > max_read {
                     return (None, None, None);
                 }
             }
-            let Ok(bytes) = git::show_file_bytes(&self.repo.root, rev, &self.file) else {
+            let Ok(bytes) = git::show_file_bytes(&self.repo.root, rev, file) else {
                 return (None, None, None);
             };
             let dims = git::image_dimensions(&bytes);
-            let p = git::write_preview_temp(&format!("{tag}_{rev}_{}", self.file), &self.file, &bytes);
+            let p = git::write_preview_temp(&format!("{tag}_{rev}_{}", file), file, &bytes);
             (p, dims, Some(bytes))
         };
         let load_disk_preview = || -> ImagePreviewInfo {
@@ -4758,26 +4789,26 @@ impl App {
             };
             let dims = git::image_dimensions(&bytes);
             // Hash-keyed temp copy avoids stale GPUI image cache when working-tree image changes.
-            let p = git::write_preview_temp(&format!("work_{}", self.file), &self.file, &bytes);
+            let p = git::write_preview_temp(&format!("work_{}", file), file, &bytes);
             (p, dims, Some(bytes))
         };
 
         let mut head_sample: Option<Vec<u8>> = bytes_hint.map(|b| b[..b.len().min(512)].to_vec());
         let (old_size, new_size, old_preview_path, preview_path, old_dims, new_dims) =
-            if let Some((_, commit)) = &self.selected_stash {
+            if let Some(commit) = self.shown_stash() {
                 let old_rev = format!("{}^1", commit.id);
-                let old_s = git::object_size(&self.repo.root, &old_rev, &self.file);
+                let old_s = git::object_size(&self.repo.root, &old_rev, file);
                 let new_s = bytes_hint
                     .map(|b| b.len() as u64)
-                    .or_else(|| git::object_size(&self.repo.root, &commit.id, &self.file))
+                    .or_else(|| git::object_size(&self.repo.root, &commit.id, file))
                     .or_else(|| {
-                        git::object_size(&self.repo.root, &format!("{}^3", commit.id), &self.file)
+                        git::object_size(&self.repo.root, &format!("{}^3", commit.id), file)
                     });
                 let (old_p, old_d, old_b) = load_rev_preview(&old_rev, "old");
                 let (new_p, new_d, new_b) = if is_image {
                     if let Some(b) = bytes_hint {
                         (
-                            git::write_preview_temp(&format!("new_stash_{}", self.file), &self.file, b),
+                            git::write_preview_temp(&format!("new_stash_{}", file), file, b),
                             git::image_dimensions(b),
                             None,
                         )
@@ -4797,23 +4828,18 @@ impl App {
                 }
                 (old_s, new_s, old_p, new_p, old_d, new_d)
             } else if let Some(rev) = self.active_file_revision() {
-                let old_rev = if self.file_history_state.is_none() {
-                    self.compare_commit
-                        .and_then(|ci| self.repo.commits.get(ci))
-                        .map(|c| c.id.clone())
-                        .unwrap_or_else(|| format!("{rev}^"))
-                } else {
-                    format!("{rev}^")
-                };
-                let old_s = git::object_size(&self.repo.root, &old_rev, &self.file);
+                let old_rev = self
+                    .compared_commits()
+                    .map_or_else(|| format!("{rev}^"), |(older, _)| older.to_string());
+                let old_s = git::object_size(&self.repo.root, &old_rev, file);
                 let new_s = bytes_hint
                     .map(|b| b.len() as u64)
-                    .or_else(|| git::object_size(&self.repo.root, rev, &self.file));
+                    .or_else(|| git::object_size(&self.repo.root, rev, file));
                 let (old_p, old_d, old_b) = load_rev_preview(&old_rev, "old");
                 let (new_p, new_d, new_b) = if is_image {
                     if let Some(b) = bytes_hint {
                         (
-                            git::write_preview_temp(&format!("new_{rev}_{}", self.file), &self.file, b),
+                            git::write_preview_temp(&format!("new_{rev}_{}", file), file, b),
                             git::image_dimensions(b),
                             None,
                         )
@@ -4828,10 +4854,10 @@ impl App {
                 }
                 (old_s, new_s, old_p, new_p, old_d, new_d)
             } else if self.staged_diff {
-                let old_s = git::object_size(&self.repo.root, "HEAD", &self.file);
+                let old_s = git::object_size(&self.repo.root, "HEAD", file);
                 let new_s = bytes_hint
                     .map(|b| b.len() as u64)
-                    .or_else(|| git::object_size(&self.repo.root, "", &self.file));
+                    .or_else(|| git::object_size(&self.repo.root, "", file));
                 let (old_p, old_d, old_b) = load_rev_preview("HEAD", "old");
                 let (new_p, new_d, new_b) = {
                     let staged_res = load_rev_preview("", "staged");
@@ -4846,12 +4872,12 @@ impl App {
                 }
                 (old_s, new_s, old_p, new_p, old_d, new_d)
             } else {
-                let old_rev = if git::object_size(&self.repo.root, "", &self.file).is_some() {
+                let old_rev = if git::object_size(&self.repo.root, "", file).is_some() {
                     ""
                 } else {
                     "HEAD"
                 };
-                let old_s = git::object_size(&self.repo.root, old_rev, &self.file);
+                let old_s = git::object_size(&self.repo.root, old_rev, file);
                 let new_s = std::fs::metadata(&full_path)
                     .ok()
                     .map(|m| m.len())
@@ -4869,9 +4895,9 @@ impl App {
                 }
                 (old_s, new_s, old_p, new_p, old_d, new_d)
             };
-        let kind = git::detect_binary_kind(&self.file, head_sample.as_deref().unwrap_or(&[]));
+        let kind = git::detect_binary_kind(file, head_sample.as_deref().unwrap_or(&[]));
         git::BinaryFileInfo {
-            path: self.file.clone(),
+            path: file.to_string(),
             kind,
             old_size,
             new_size,
@@ -5021,11 +5047,11 @@ impl App {
                 }
             }
         }
-        let raw_bytes = if let Some((_, commit)) = &self.selected_stash {
+        let raw_bytes = if let Some(commit) = self.shown_stash() {
             git::show_file_bytes(&self.repo.root, &commit.id, &self.file)
                 .or_else(|_| git::show_file_bytes(&self.repo.root, &format!("{}^3", commit.id), &self.file))
         } else if let Some(rev) = self.active_file_revision() {
-            git::show_file_bytes(&self.repo.root, rev, &self.file)
+            git::show_file_bytes(&self.repo.root, rev, self.active_file_path())
         } else if self.staged_diff {
             git::show_file_bytes(&self.repo.root, "", &self.file)
         } else {
@@ -5209,44 +5235,30 @@ impl App {
             DiffLayout::Hunks => self.session.preferences.diff_context_lines.max(1),
             DiffLayout::Split | DiffLayout::Inline => 999_999,
         };
-        if let Some((_, commit)) = &self.selected_stash {
-            if self.file_history_state.is_none() {
-                return git::stash_file_diff(
-                    &self.repo.root,
-                    &commit.id,
-                    &self.file,
-                    context_lines,
-                    ignore_whitespace,
-                );
-            }
+        if let Some(commit) = self.shown_stash() {
+            return git::stash_file_diff(
+                &self.repo.root,
+                &commit.id,
+                &self.file,
+                context_lines,
+                ignore_whitespace,
+            );
         }
-        if let (Some(first), Some(second)) = (self.selected, self.compare_commit) {
-            if self.file_history_state.is_none()
-                && first < self.repo.commits.len()
-                && second < self.repo.commits.len()
-            {
-                let (base_idx, head_idx) = if first > second {
-                    (first, second)
-                } else {
-                    (second, first)
-                };
-                let base_id = &self.repo.commits[base_idx].id;
-                let head_id = &self.repo.commits[head_idx].id;
-                let unified = format!("--unified={context_lines}");
-                let mut args = vec![
-                    "--literal-pathspecs",
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    &unified,
-                ];
-                if ignore_whitespace {
-                    args.push("--ignore-space-change");
-                }
-                args.extend(["--end-of-options", base_id.as_str(), head_id.as_str(), "--", &self.file]);
-                return git::run(&self.repo.root, &args);
+        if let Some((base_id, head_id)) = self.compared_commits() {
+            let unified = format!("--unified={context_lines}");
+            let mut args = vec![
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                &unified,
+            ];
+            if ignore_whitespace {
+                args.push("--ignore-space-change");
             }
+            args.extend(["--end-of-options", base_id, head_id, "--", &self.file]);
+            return git::run(&self.repo.root, &args);
         }
         let revision = self.active_file_revision();
         let mut args = vec!["--literal-pathspecs"];
@@ -5266,7 +5278,7 @@ impl App {
         if let Some(rev) = revision {
             args.extend(["--end-of-options", rev]);
         }
-        args.extend(["--", &self.file]);
+        args.extend(["--", self.active_file_path()]);
         git::run(&self.repo.root, &args)
     }
     pub(crate) fn visible_graph_row_for_commit(&self, commit_idx: usize) -> Option<usize> {
