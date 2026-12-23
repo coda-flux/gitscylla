@@ -1147,6 +1147,22 @@ pub struct PullUpstream {
 }
 
 impl PullUpstream {
+    /// Sets the upstream, then stops a pull that would silently remove merge commits.
+    pub fn prepare_pull(
+        &self,
+        root: &str,
+        pull_args: &[String],
+        fetch: impl FnOnce(&[&str]) -> Result<String, String>,
+    ) -> Result<(), String> {
+        guard_history_operation(root)?;
+        self.configure(root, fetch)?;
+        // The upstream was unknown until now, so nothing could be reviewed.
+        if pull_args.iter().any(|arg| arg == "--rebase") && !merges_lost_by_pull(root)?.is_empty() {
+            return Err("The upstream is set, but nothing was pulled: rebasing would remove merge commits. Pull again to review them.".into());
+        }
+        Ok(())
+    }
+
     pub fn configure(
         &self,
         root: &str,

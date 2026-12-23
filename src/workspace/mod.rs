@@ -1923,6 +1923,19 @@ impl Render for App {
                     }
                     return;
                 }
+                // The button can be released outside the window, where nothing reports it.
+                if event.pressed_button != Some(gpui::MouseButton::Left) {
+                    app.hover_graph_col = None;
+                    let dropped = app.dragging_graph_col.take().is_some();
+                    let resized = app.resizing.take().is_some();
+                    if resized {
+                        app.save();
+                    }
+                    if dropped || resized {
+                        cx.notify();
+                    }
+                    return;
+                }
                 let Some((target, start, initial)) = app.resizing else {
                     return;
                 };
@@ -1939,8 +1952,8 @@ impl Render for App {
                         let delta = start - f32::from(event.position.y);
                         let new_h = (initial + delta).clamp(120., 520.);
                         app.session.preferences.terminal_height = new_h;
-                        let rows = (((new_h - 46.) / 15.5).floor() as u16).max(4);
-                        if let Some(pty) = app.terminals.get(app.active_terminal) {
+                        let rows = app.terminal_rows();
+                        for pty in &app.terminals {
                             pty.resize(rows, 110);
                         }
                     }

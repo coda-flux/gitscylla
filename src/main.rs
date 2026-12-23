@@ -1016,6 +1016,12 @@ struct RetryContext {
     pull_upstream: Option<git::PullUpstream>,
 }
 
+/// The commit and branch that undo returns to.
+fn undo_point(path: &str) -> Option<(String, String)> {
+    let branch = git::current_branch(path).unwrap_or_else(|| "Detached HEAD".into());
+    git::head_sha(path).map(|sha| (sha, branch))
+}
+
 type TaskResult = Result<(String, Result<Option<git::Repo>, String>), String>;
 
 /// Fresh commits for the active branch filters. `None` means the branch is gone.
@@ -1827,6 +1833,17 @@ impl App {
         self.start_git_task(label, path, args, reload, 0, None, None);
     }
 
+    /// How many commits to load. `keep_loaded` includes the older ones already on screen.
+    fn history_limit(&self, keep_loaded: bool) -> usize {
+        let preferences = &self.session.preferences;
+        let limit = if preferences.show_all_commits || !preferences.lazy_load_commits {
+            100_000
+        } else {
+            preferences.initial_commits.max(500)
+        };
+        if keep_loaded { limit.max(self.repo.commits.len()) } else { limit }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_git_task(
         &mut self,
@@ -1856,7 +1873,7 @@ impl App {
         } else if !is_operation_recovery
             && (!args.is_empty() || interactive_rebase.is_some())
         {
-            git::head_sha(&path).map(|sha| (sha, git::current_branch(&path).unwrap_or_else(|| "Detached HEAD".into())))
+            undo_point(&path)
         } else {
             None
         };
@@ -1903,18 +1920,7 @@ impl App {
             }
             _ => {}
         }
-        let default_limit = if self.session.preferences.show_all_commits
-            || !self.session.preferences.lazy_load_commits
-        {
-            100_000
-        } else {
-            self.session.preferences.initial_commits.max(500)
-        };
-        let limit = if self.repo.root == path && label != "Reload graph" {
-            self.repo.commits.len().max(default_limit)
-        } else {
-            default_limit
-        };
+        let limit = self.history_limit(self.repo.root == path && label != "Reload graph");
         let discard_all = label == "Discard all changes";
         let reset = matches!(label, "Reset Soft" | "Reset Mixed" | "Reset Hard");
         let hard_reset = label == "Reset Hard";
@@ -2028,12 +2034,7 @@ impl App {
                     git::guard_history_target(&path, expected)?;
                 }
                 if let Some(upstream) = pull_upstream {
-                    git::guard_history_operation(&path)?;
-                    upstream.configure(&path, |args| git::run_network_action(&path, args))?;
-                    // The upstream was unknown until now, so nothing could be reviewed.
-                    if args.iter().any(|arg| arg == "--rebase") && !git::merges_lost_by_pull(&path)?.is_empty() {
-                        return Err("The upstream is set, but nothing was pulled: rebasing would remove merge commits. Pull again to review them.".into());
-                    }
+                    upstream.prepare_pull(&path, &args, |args| git::run_network_action(&path, args))?;
                 }
                 if let Some(expected) = &pull_target {
                     git::guard_history_target(&path, expected)?;
@@ -2218,6 +2219,12 @@ impl App {
         );
     }
 
+    /// How many lines of text fit in the terminal panel.
+    fn terminal_rows(&self) -> u16 {
+        let height = self.session.preferences.terminal_height.clamp(120., 520.);
+        (((height - 46.) / 15.5).floor() as u16).max(4)
+    }
+
     fn spawn_terminal_tab(&mut self) {
         let cwd = if self.real() {
             self.repo.root.clone()
@@ -2227,7 +2234,7 @@ impl App {
                 .unwrap_or_else(|_| ".".into())
         };
         let shell = self.session.preferences.terminal_shell.clone();
-        match terminal::PtyTerminal::spawn(&cwd, &shell, 14, 110) {
+        match terminal::PtyTerminal::spawn(&cwd, &shell, self.terminal_rows(), 110) {
             Ok(pty) => {
                 self.terminals.push(pty);
                 self.active_terminal = self.terminals.len() - 1;
@@ -2268,7 +2275,13 @@ impl App {
                     self.editing = None;
                 }
             } else {
+                if idx < self.active_terminal {
+                    self.active_terminal -= 1;
+                }
                 self.active_terminal = self.active_terminal.min(self.terminals.len() - 1);
+                if !self.git_console_active {
+                    self.editing = Some(Field::Terminal);
+                }
             }
         }
     }

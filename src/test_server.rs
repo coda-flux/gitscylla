@@ -85,12 +85,40 @@ impl TestServer {
     }
 }
 
-fn respond(stream: &mut std::net::TcpStream, status: u16, body: &str) {
+/// Serves a bare repository to `git clone`, `fetch`, and `pull`, but only with this login.
+pub(crate) fn serve_git(bare: &std::path::Path, login: &str) -> String {
+    crate::git::run(&bare.to_string_lossy(), &["update-server-info"]).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/repo.git", listener.local_addr().unwrap());
+    let (bare, login) = (bare.to_path_buf(), format!("Authorization: Basic {login}\r\n"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let (bare, login) = (bare.clone(), login.clone());
+            std::thread::spawn(move || {
+                let request = read_request(&mut stream);
+                if !request.contains(&login) {
+                    return respond(&mut stream, 401, "");
+                }
+                let path = request.split([' ', '?']).nth(1).unwrap_or("").trim_start_matches("/repo.git/");
+                match std::fs::read(bare.join(path)) {
+                    Ok(body) => respond(&mut stream, 200, body),
+                    Err(_) => respond(&mut stream, 404, ""),
+                }
+            });
+        }
+    });
+    url
+}
+
+fn respond(stream: &mut std::net::TcpStream, status: u16, body: impl AsRef<[u8]>) {
+    let body = body.as_ref();
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} Test\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} Test\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
+    let _ = stream.write_all(body);
 }
 
 fn read_request(stream: &mut std::net::TcpStream) -> String {

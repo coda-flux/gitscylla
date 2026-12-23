@@ -21,3 +21,5 @@ mod window_tests;
 mod merge_tests;
 #[cfg(test)]
 mod mouse_tests;
+#[cfg(test)]
+mod panel_tests;

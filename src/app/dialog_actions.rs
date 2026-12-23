@@ -546,6 +546,11 @@ impl App {
                     let pull_upstream = ctx.pull_upstream.clone();
                     let load_path = ctx.load_path.clone();
                     let cmd_desc = format!("git {}", args_owned.join(" "));
+                    let is_open = self.real() && self.repo.root == path;
+                    let limit = self.history_limit(is_open);
+                    let undo_before = (is_open && self.repo.pending_operation.is_none())
+                        .then(|| undo_point(&path))
+                        .flatten();
                     let (tx, rx) = mpsc::channel();
                     std::thread::spawn(move || {
                         let result = (|| {
@@ -561,8 +566,7 @@ impl App {
                                 )
                             };
                             if let Some(upstream) = pull_upstream {
-                                git::guard_history_operation(&path)?;
-                                upstream.configure(&path, run)?;
+                                upstream.prepare_pull(&path, &args_owned, run)?;
                             }
                             if let Some(expected) = &pull_target {
                                 git::guard_history_target(&path, expected)?;
@@ -570,7 +574,7 @@ impl App {
                             let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
                             let output = run(&arg_refs)?;
                             let repo = if reload {
-                                git::load(&load_path).map(Some)
+                                git::load_with_fingerprint(&load_path, limit).map(Some)
                             } else {
                                 Ok(None)
                             };
@@ -585,7 +589,7 @@ impl App {
                         label,
                         command: cmd_desc,
                         history_only: false,
-                        undo_before: None,
+                        undo_before,
                         undo_direction: 0,
                         retry_ctx: Some(ctx),
                     });
