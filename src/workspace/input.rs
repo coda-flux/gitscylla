@@ -34,7 +34,7 @@ impl App {
     }
 
 
-    pub(super) fn field_text(&self, field: Field) -> Option<&str> {
+    pub(crate) fn field_text(&self, field: Field) -> Option<&str> {
         match field {
             Field::Filter => Some(self.ref_filter.as_str()),
             Field::Summary => Some(self.summary.as_str()),
@@ -1074,9 +1074,11 @@ impl App {
             cx.notify();
             return;
         }
+        // Shortcuts that change the repository only work while it is on screen.
+        let repo_shown = !self.settings && self.in_repo_view();
         if !in_modal
             && self.editing.is_none()
-            && !self.settings
+            && repo_shown
             && (key.modifiers.platform || key.modifiers.control)
             && matches!(key.key.as_str(), "z" | "Z" | "y" | "Y")
         {
@@ -1189,12 +1191,14 @@ impl App {
                 }
                 "enter"
                     if matches!(self.editing, Some(Field::Summary | Field::Description))
+                        && repo_shown
                         && self.can_commit() =>
                 {
                     self.commit();
                 }
                 "enter"
                     if self.editing == Some(Field::StashMessage)
+                        && repo_shown
                         && self.real()
                         && self.task.is_none()
                         && self.repo.change_count() > 0 =>
@@ -1266,17 +1270,17 @@ impl App {
                         self.selection_anchor = self.cursor;
                     }
                 }
-                "l" | "L" => {
+                "l" | "L" if repo_shown => {
                     let args = PullMode::FetchAll.args(self.session.preferences.auto_prune);
                     self.action("Fetch", &args);
                 }
-                "s" | "S" if key.modifiers.shift => self.stage_all_changes_with_empty_dirs(),
-                "u" | "U" if key.modifiers.shift => {
+                "s" | "S" if key.modifiers.shift && repo_shown => self.stage_all_changes_with_empty_dirs(),
+                "u" | "U" if key.modifiers.shift && repo_shown => {
                     self.action("Unstage all", &["reset", "--mixed", "HEAD"])
                 }
-                "z" | "Z" if self.editing.is_none() && key.modifiers.shift => self.perform_redo(),
-                "y" | "Y" if self.editing.is_none() => self.perform_redo(),
-                "z" | "Z" if self.editing.is_none() => self.perform_undo(),
+                "z" | "Z" if repo_shown && self.editing.is_none() && key.modifiers.shift => self.perform_redo(),
+                "y" | "Y" if repo_shown && self.editing.is_none() => self.perform_redo(),
+                "z" | "Z" if repo_shown && self.editing.is_none() => self.perform_undo(),
                 "m" | "M" if key.modifiers.shift && self.dialog.is_none() && self.real() => {
                     self.working_tree();
                     self.inspector_collapsed = false;
@@ -1285,7 +1289,7 @@ impl App {
                     self.cursor = self.summary.len();
                     self.selection_anchor = self.cursor;
                 }
-                "enter" if self.can_commit() => self.commit(),
+                "enter" if repo_shown && self.can_commit() => self.commit(),
                 _ => break 'shortcut,
             }
             cx.stop_propagation();

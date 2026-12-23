@@ -1709,4 +1709,42 @@ let x = 1;\r\n\
         assert_eq!(p2, "0 New issues");
         assert!(!p2.contains("!["));
     }
+
+    #[test]
+    fn random_markdown_is_parsed_with_valid_style_ranges() {
+        use crate::git::patch_tests::Random;
+        const PIECES: [&str; 40] = [
+            "*", "**", "***", "_", "__", "~~", "`", "```", "~~~", "[", "](", ")", "(", "![", "]", "|", "|-|", "\n", "\r\n", "\n\n",
+            "<img alt=", "<a href=\"", ">", "</a>", "<!--", "-->", "<br>", "<summary>", "</summary>", "\"", "'", "é", "🎉", " ",
+            "word", "# ", "- [x] ", "1. ", "> ", "---",
+        ];
+        let mut random = Random(3);
+        for _ in 0..4000 {
+            let text: String = (0..random.below(30)).map(|_| PIECES[random.below(PIECES.len())]).collect();
+            let check = |plain: &str, ranges: &[(Range<usize>, HighlightStyle)]| {
+                let mut end = 0;
+                for (range, _) in ranges {
+                    assert!(range.start >= end && plain.get(range.clone()).is_some(), "{text:?} {plain:?} {range:?}");
+                    end = range.end;
+                }
+            };
+            for block in parse_markdown_blocks(&text) {
+                let inner = match block {
+                    MdBlock::Heading { text, .. } | MdBlock::BulletItem { text, .. } | MdBlock::TaskItem { text, .. }
+                    | MdBlock::NumberedItem { text, .. } | MdBlock::Blockquote { text } | MdBlock::Paragraph { text } => vec![text],
+                    MdBlock::Table { headers, rows } => headers.into_iter().chain(rows.into_iter().flatten()).collect(),
+                    MdBlock::CodeBlock { .. } | MdBlock::HorizontalRule => vec![],
+                };
+                for inner in inner {
+                    let (plain, styles) = parse_inline_markdown(&inner);
+                    check(&plain, &styles);
+                    let (a, b) = (random.below(plain.len() + 1), random.below(plain.len() + 1));
+                    let selection = plain.floor_char_boundary(a.min(b))..plain.floor_char_boundary(a.max(b));
+                    check(&plain, &apply_selection_highlight(styles, selection));
+                    let (start, end) = word_bounds_at(&plain, a);
+                    assert!(plain.get(start..end).is_some());
+                }
+            }
+        }
+    }
 }

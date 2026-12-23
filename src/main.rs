@@ -2767,8 +2767,18 @@ impl App {
         }
     }
 
+    /// True when the open repository can't be left yet: a draft is unsaved or a Git action is running.
+    fn must_stay_in_repo(&mut self) -> bool {
+        if self.task.is_some() {
+            self.notice = "Wait for the current action to finish, then try again.".into();
+            self.error = true;
+            return true;
+        }
+        self.guard_draft()
+    }
+
     fn close_repo_tab(&mut self, path: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        if self.repo.root == path && self.guard_draft() { return; }
+        if self.repo.root == path && self.must_stay_in_repo() { return; }
         let closed_pos = self.session.open_tabs.iter().position(|p| p == path);
         if !path.is_empty() && closed_pos.is_some() {
             self.closed_tabs.retain(|p| p != path);
@@ -2853,7 +2863,7 @@ impl App {
     }
 
     pub(crate) fn close_other_repo_tabs(&mut self, keep_path: &str) {
-        if self.repo.root != keep_path && self.guard_draft() { return; }
+        if self.repo.root != keep_path && self.must_stay_in_repo() { return; }
         let to_close: Vec<String> = self
             .session
             .open_tabs
@@ -2881,7 +2891,7 @@ impl App {
         if pos + 1 >= self.session.open_tabs.len() {
             return;
         }
-        if self.session.open_tabs[pos + 1..].contains(&self.repo.root) && self.guard_draft() { return; }
+        if self.session.open_tabs[pos + 1..].contains(&self.repo.root) && self.must_stay_in_repo() { return; }
         let closed: Vec<String> = self.session.open_tabs.drain((pos + 1)..).collect();
         self.tab_order.retain(|tab| !matches!(tab, WorkspaceTab::Repo(path) if closed.contains(path)));
         let active_was_closed = closed
@@ -2899,6 +2909,7 @@ impl App {
     }
 
     pub(crate) fn reopen_closed_tab(&mut self) {
+        if !self.closed_tabs.is_empty() && self.must_stay_in_repo() { return; }
         while let Some(path) = self.closed_tabs.pop() {
             if std::path::Path::new(&path).exists() {
                 self.open(path);

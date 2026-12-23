@@ -1316,4 +1316,66 @@ mod tests {
         }
         assert!(py_spans.iter().any(|(r, c)| &py[r.clone()] == "7" && *c == NUMBER));
     }
+
+    #[test]
+    fn random_text_is_always_highlighted_in_order_and_on_character_boundaries() {
+        use crate::git::patch_tests::Random;
+        const PIECES: [&str; 34] = [
+            "\"", "'", "`", "\\", "/*", "*/", "//", "#", "--", "<!--", "-->", "<", "</", ">", "\"\"\"", "'''", "é", "🎉",
+            " ", "\t", "\n", "\r\n", "a", "fn", "r\"", "Type(", "1.5e-", "@x.", "**", "https://é", "- [", "]", "key: ", "日本",
+        ];
+        let mut random = Random(11);
+        for file in ["a.rs", "a.py", "a.ts", "a.c", "a.json", "a.yaml", "a.sh", "a.html", "a.md", "a.sql", "a.txt"] {
+            for _ in 0..400 {
+                let text: String = (0..random.below(24)).map(|_| PIECES[random.below(PIECES.len())]).collect();
+                let check = |ranges: Vec<Range<usize>>, what: &str| {
+                    let mut end = 0;
+                    for range in ranges {
+                        assert!(range.start >= end && range.end > range.start, "{what} {file} {text:?} {range:?}");
+                        assert!(text.get(range.clone()).is_some(), "{what} {file} {text:?} {range:?}");
+                        end = range.end;
+                    }
+                };
+                let spans = highlight_document(&text, file);
+                check(spans.iter().map(|(range, _)| range.clone()).collect(), "document");
+                let mut pick = || {
+                    let (a, b) = (random.below(text.len() + 1), random.below(text.len() + 1));
+                    text.floor_char_boundary(a.min(b))..text.floor_char_boundary(a.max(b))
+                };
+                let (first, second, selection) = (pick(), pick(), pick());
+                let selected = |merged: &[(Range<usize>, HighlightStyle)]| -> usize {
+                    let color = Some(rgb(0x3b6396).into());
+                    merged.iter().filter(|(_, style)| style.background_color == color).map(|(range, _)| range.len()).sum()
+                };
+                let merged = merge_syntax_and_selection(&spans, Some(selection.clone()));
+                assert_eq!(selected(&merged), selection.len(), "{file} {text:?}");
+                check(merged.into_iter().map(|(range, _)| range).collect(), "selection");
+                let mut matches = vec![first.clone()];
+                if second.start >= first.end {
+                    matches.push(second);
+                }
+                let merged = merge_editor_highlights(&spans, &matches, Some(first), Some(selection.clone()));
+                assert_eq!(selected(&merged), selection.len(), "{file} {text:?}");
+                check(merged.into_iter().map(|(range, _)| range).collect(), "editor");
+            }
+        }
+    }
+
+    #[test]
+    fn random_line_changes_mark_exactly_the_differing_middle() {
+        use crate::git::patch_tests::Random;
+        let mut random = Random(5);
+        let mut word = |max: usize| -> String { (0..random.below(max)).map(|_| ['a', 'b', 'é', '🎉'][random.below(4)]).collect() };
+        for _ in 0..2000 {
+            let (start, end) = (word(5), word(5));
+            let (old, new) = (format!("{start}{}{end}", word(4)), format!("{start}{}{end}", word(4)));
+            let (was, now) = intraline_diff_ranges(&old, &new);
+            let cut = |text: &str, range: &Option<Range<usize>>| {
+                range.clone().map_or_else(|| text.to_string(), |range| format!("{}{}", &text[..range.start], &text[range.end..]))
+            };
+            if was.is_some() || now.is_some() {
+                assert_eq!(cut(&old, &was), cut(&new, &now), "{old} {new}");
+            }
+        }
+    }
 }

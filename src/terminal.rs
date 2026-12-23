@@ -56,11 +56,40 @@ enum ParseState {
     Osc(bool), // true if saw ESC waiting for '\'
 }
 
+/// What a program saves with `ESC 7` and gets back with `ESC 8`.
+#[derive(Clone, Copy)]
+struct SavedCursor {
+    row: usize,
+    col: usize,
+    fg: u32,
+    bg: Option<u32>,
+    bold: bool,
+    inverse: bool,
+}
+
+impl Default for SavedCursor {
+    fn default() -> Self {
+        Self { row: 0, col: 0, fg: DEFAULT_FG, bg: None, bold: false, inverse: false }
+    }
+}
+
+/// Makes a grid shorter. Empty rows below the cursor go first, then rows from the top, which are returned.
+fn shorten(grid: &mut Vec<Vec<Cell>>, cursor_row: usize, rows: usize) -> Vec<Vec<Cell>> {
+    while grid.len() > rows.max(cursor_row + 1)
+        && grid.last().is_some_and(|row| row.iter().all(|cell| *cell == Cell::default()))
+    {
+        grid.pop();
+    }
+    let extra = grid.len().saturating_sub(rows);
+    grid.drain(..extra).collect()
+}
+
 pub struct TerminalScreen {
     pub rows: usize,
     pub cols: usize,
     grid: Vec<Vec<Cell>>,
     alt_grid: Option<(Vec<Vec<Cell>>, usize, usize)>,
+    saved_cursor: SavedCursor,
     scrollback: Vec<Vec<Cell>>,
     scrollback_limit: usize,
     pub cursor_row: usize,
@@ -85,6 +114,7 @@ impl TerminalScreen {
             cols,
             grid: vec![vec![Cell::default(); cols]; rows],
             alt_grid: None,
+            saved_cursor: SavedCursor::default(),
             scrollback: Vec::new(),
             scrollback_limit: 500,
             cursor_row: 0,
@@ -124,12 +154,10 @@ impl TerminalScreen {
                 self.grid.push(vec![Cell::default(); cols]);
             }
         } else {
-            while self.grid.len() > rows {
-                let removed = self.grid.remove(0);
-                if self.alt_grid.is_none() {
-                    self.scrollback.push(removed);
-                }
-                self.cursor_row = self.cursor_row.saturating_sub(1);
+            let removed = shorten(&mut self.grid, self.cursor_row, rows);
+            self.cursor_row = self.cursor_row.saturating_sub(removed.len());
+            if self.alt_grid.is_none() {
+                self.scrollback.extend(removed);
             }
         }
         self.rows = rows;
@@ -190,16 +218,26 @@ impl TerminalScreen {
             }
             ParseState::Esc => match b {
                 b'[' => self.state = ParseState::Csi(Vec::new()),
-                b']' => self.state = ParseState::Osc(false),
-                b'(' | b')' | b'*' | b'+' => self.state = ParseState::EscCharset,
+                0x1b => {}
+                // Titles, and queries that are skipped up to their end mark.
+                b']' | b'P' | b'X' | b'^' | b'_' => self.state = ParseState::Osc(false),
+                b' ' | b'#' | b'%' | b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' => self.state = ParseState::EscCharset,
                 b'M' => {
                     self.reverse_index();
                     self.state = ParseState::Normal;
                 }
-                b'c' => {
-                    self.clear_all();
+                b'D' | b'E' => {
+                    if b == b'E' {
+                        self.cursor_col = 0;
+                    }
+                    self.line_feed();
                     self.state = ParseState::Normal;
                 }
+                b'7' | b'8' => {
+                    if b == b'7' { self.save_cursor() } else { self.restore_cursor() }
+                    self.state = ParseState::Normal;
+                }
+                b'c' => *self = Self::new(self.rows, self.cols),
                 _ => self.state = ParseState::Normal,
             },
             ParseState::EscCharset => {
@@ -212,6 +250,8 @@ impl TerminalScreen {
                     *saw_esc = b == 0x1b;
                 }
             }
+            ParseState::Csi(_) if b == 0x1b => self.state = ParseState::Esc,
+            ParseState::Csi(_) if matches!(b, 0x18 | 0x1a) => self.state = ParseState::Normal,
             ParseState::Csi(buf) => {
                 if (0x40..=0x7e).contains(&b) {
                     let params = std::mem::take(buf);
@@ -267,11 +307,33 @@ impl TerminalScreen {
         }
     }
 
+    fn save_cursor(&mut self) {
+        self.saved_cursor = SavedCursor {
+            row: self.cursor_row,
+            col: self.cursor_col,
+            fg: self.fg,
+            bg: self.bg,
+            bold: self.bold,
+            inverse: self.inverse,
+        };
+    }
+
+    fn restore_cursor(&mut self) {
+        let saved = self.saved_cursor;
+        self.cursor_row = saved.row.min(self.rows - 1);
+        self.cursor_col = saved.col.min(self.cols - 1);
+        self.fg = saved.fg;
+        self.bg = saved.bg;
+        self.bold = saved.bold;
+        self.inverse = saved.inverse;
+    }
+
     fn dispatch_csi(&mut self, raw: &[u8], final_byte: u8) {
         let s = std::str::from_utf8(raw).unwrap_or("");
         let (private, body) = if let Some(rest) = s.strip_prefix('?') {
             (true, rest)
-        } else if s.starts_with('>') {
+        } else if s.starts_with(['<', '=', '>']) || s.contains(|c| (' '..='/').contains(&c)) {
+            // Keyboard modes, cursor shapes, and other requests that change nothing on screen.
             return;
         } else {
             (false, s)
@@ -322,8 +384,9 @@ impl TerminalScreen {
                                     while saved.len() < self.rows {
                                         saved.push(vec![Cell::default(); self.cols]);
                                     }
-                                    let removed_rows = saved.len().saturating_sub(self.rows);
-                                    self.scrollback.extend(saved.drain(..removed_rows));
+                                    let removed = shorten(&mut saved, r, self.rows);
+                                    let removed_rows = removed.len();
+                                    self.scrollback.extend(removed);
                                     self.trim_scrollback();
                                     self.grid = saved;
                                     self.scroll_top = 0;
@@ -444,8 +507,56 @@ impl TerminalScreen {
                 self.cursor_row = 0;
                 self.cursor_col = 0;
             }
+            b'E' | b'F' => {
+                let count = n(0, 1);
+                self.cursor_row = if final_byte == b'E' {
+                    self.cursor_row.saturating_add(count).min(self.rows - 1)
+                } else {
+                    self.cursor_row.saturating_sub(count)
+                };
+                self.cursor_col = 0;
+            }
+            b'S' | b'T' => {
+                let (from, to) = if final_byte == b'S' {
+                    (self.scroll_top, self.scroll_bottom)
+                } else {
+                    (self.scroll_bottom, self.scroll_top)
+                };
+                for _ in 0..n(0, 1).min(self.rows) {
+                    self.grid.remove(from);
+                    self.grid.insert(to, vec![Cell::default(); self.cols]);
+                }
+            }
+            b's' if body.is_empty() => self.save_cursor(),
+            b'u' if body.is_empty() => self.restore_cursor(),
+            b'm' if body.contains(':') => self.apply_colon_sgr(body),
             b'm' => self.apply_sgr(&nums),
             _ => {}
+        }
+    }
+
+    /// Styles with colon parts: `38:2::r:g:b` is a color, and `4:3` is an underline shape.
+    fn apply_colon_sgr(&mut self, body: &str) {
+        let number = |part: &str| part.parse().unwrap_or(0);
+        let mut plain: Vec<usize> = Vec::new();
+        for style in body.split(';') {
+            if !style.contains(':') {
+                plain.push(number(style));
+                continue;
+            }
+            if !plain.is_empty() {
+                self.apply_sgr(&std::mem::take(&mut plain));
+            }
+            let mut parts: Vec<usize> = style.split(':').map(number).collect();
+            if matches!(parts[0], 38 | 48) {
+                if parts[1] == 2 && parts.len() > 5 {
+                    parts.remove(2); // The color space.
+                }
+                self.apply_sgr(&parts);
+            }
+        }
+        if !plain.is_empty() {
+            self.apply_sgr(&plain);
         }
     }
 
@@ -468,6 +579,12 @@ impl TerminalScreen {
                 49 => self.bg = None,
                 90..=97 => self.fg = ansi_color(nums[i] - 90, true),
                 100..=107 => self.bg = Some(ansi_color(nums[i] - 100, true)),
+                // The underline color isn't drawn, but its numbers aren't styles.
+                58 => match nums.get(i + 1) {
+                    Some(5) => i += 2,
+                    Some(2) => i += 4,
+                    _ => {}
+                },
                 38 | 48 => {
                     let is_fg = nums[i] == 38;
                     if i + 2 < nums.len() && nums[i + 1] == 5 {
@@ -1217,7 +1334,7 @@ mod tests {
         assert_eq!(scr.scrollback.len(), 3);
         scr.feed(b"\x1b[3J");
         assert!(scr.scrollback.is_empty());
-        assert_eq!(scr.grid[1][0].ch, 'v');
+        assert_eq!(scr.grid[3][0].ch, 'v');
     }
 
     #[test]
@@ -1226,8 +1343,8 @@ mod tests {
         scr.feed(b"\x1b[6;1Hprimary\x1b[?1049h");
         scr.resize(4, 20);
         scr.feed(b"\x1b[?1049l!");
-        assert_eq!(scr.cursor_row, 1);
-        assert_eq!(scr.grid[1][7].ch, '!');
+        assert_eq!(scr.cursor_row, 3);
+        assert_eq!((scr.grid[3][6].ch, scr.grid[3][7].ch), ('y', '!'));
     }
 
     #[test]
@@ -1251,5 +1368,117 @@ mod tests {
         scr.feed(b"\x1b[1;40H@\x1b[999999999X\x1b[999999999P\x1b[999999999@\x1b[999999999B\x1b[999999999C");
         assert_eq!(scr.cursor_row, 9);
         assert_eq!(scr.cursor_col, 39);
+    }
+
+    fn lines(screen: &TerminalScreen) -> Vec<String> {
+        let rows = screen.snapshot(false);
+        rows.iter().map(|row| row.spans.iter().map(|span| span.text.as_str()).collect()).collect()
+    }
+
+    #[test]
+    fn terminal_survives_random_output_and_resizes() {
+        use crate::git::patch_tests::Random;
+        const PIECES: [&[u8]; 30] = [
+            b"\x1b[", b"\x1b[?", b"\x1b]0;t\x07", b"\x1b", b"M", b"c", b"\r", b"\n", b"\t", b"\x08", b"text", "é🎉".as_bytes(),
+            b"\xf0\x9f", b"\xff", b"1049h", b"1049l", b"25l", b";", b"0", b"3", b"99999999999999999999", b"r", b"H", b"L",
+            b"P", b"@", b"J", b"K", b"m", b"48;5;",
+        ];
+        let mut random = Random(8);
+        for _ in 0..300 {
+            let mut screen = TerminalScreen::new(6, 24);
+            for _ in 0..120 {
+                if random.below(15) == 0 {
+                    screen.resize(random.below(14), random.below(60));
+                }
+                screen.feed(PIECES[random.below(PIECES.len())]);
+                assert!(screen.grid.len() == screen.rows && screen.grid.iter().all(|row| row.len() == screen.cols));
+                assert!(screen.cursor_row < screen.rows && screen.cursor_col <= screen.cols);
+                assert!(screen.scroll_top < screen.scroll_bottom && screen.scroll_bottom < screen.rows);
+                screen.snapshot(true);
+            }
+        }
+    }
+
+    #[test]
+    fn a_smaller_panel_keeps_the_prompt_in_view() {
+        for alternate in [false, true] {
+            let mut screen = TerminalScreen::new(10, 20);
+            screen.feed(b"hello\r\n$ ");
+            if alternate {
+                screen.feed(b"\x1b[?1049h");
+            }
+            screen.resize(5, 20);
+            if alternate {
+                screen.feed(b"\x1b[?1049l");
+            }
+            screen.feed(b"ls");
+            assert_eq!(lines(&screen)[..2], ["hello", "$ ls"], "alternate {alternate}");
+            assert!(screen.scrollback.is_empty(), "nothing had to scroll away");
+        }
+    }
+
+    #[test]
+    fn a_smaller_panel_keeps_an_empty_line_with_the_cursor() {
+        let mut screen = TerminalScreen::new(10, 20);
+        screen.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n");
+        screen.resize(4, 20);
+        screen.feed(b"6");
+        assert_eq!(lines(&screen), ["3", "4", "5", "6"]);
+        assert_eq!(screen.scrollback.len(), 2);
+    }
+
+    #[test]
+    fn queries_from_programs_are_not_printed() {
+        let mut screen = TerminalScreen::new(4, 20);
+        screen.feed(b"a\x1bP+q544e;436f\x1b\\b\x1b_Gi=31\x1b\\c\x1b^x\x1b\\d");
+        assert_eq!(lines(&screen)[0], "abcd");
+    }
+
+    #[test]
+    fn unknown_styles_leave_the_colors_alone() {
+        let mut screen = TerminalScreen::new(4, 20);
+        screen.feed(b"\x1b[31m\x1b[4:3mred\x1b[58:2::1:2:3m still");
+        let spans = &screen.snapshot(false)[0].spans;
+        assert_eq!((spans.len(), spans[0].fg), (1, ansi_color(1, false)));
+        screen.feed(b"\x1b[;m plain");
+        assert_eq!(screen.snapshot(false)[0].spans[1].fg, DEFAULT_FG);
+    }
+
+    #[test]
+    fn colon_colors_match_the_usual_ones() {
+        let mut screen = TerminalScreen::new(4, 40);
+        screen.feed(b"\x1b[38:2::1:2:3mA\x1b[38:2:1:2:3mB\x1b[38;2;1;2;3mC\x1b[58;2;0;1;7mD\x1b[1;38:5:9;48;5;12mE\x1b[38;5;9mF");
+        let spans = &screen.snapshot(false)[0].spans;
+        assert_eq!((spans[0].text.as_str(), spans[0].fg, spans[0].bg), ("ABCD", 0x010203, None));
+        assert_eq!((spans[1].text.as_str(), spans[1].fg, spans[1].bg), ("EF", xterm256(9), Some(xterm256(12))));
+    }
+
+    #[test]
+    fn programs_can_save_the_cursor_and_scroll() {
+        for (save, restore) in [("\x1b7", "\x1b8"), ("\x1b[s", "\x1b[u")] {
+            let mut screen = TerminalScreen::new(4, 20);
+            screen.feed(format!("ab\x1b[31m{save}\x1b[0m\x1b[3;5Hx{restore}c").as_bytes());
+            assert_eq!(lines(&screen)[..3], ["abc", "", "    x"], "{save:?}");
+            assert_eq!(screen.snapshot(false)[0].spans[1].fg, ansi_color(1, false));
+        }
+        let mut screen = TerminalScreen::new(4, 20);
+        screen.feed(b"1\r\n2\r\n3\r\n4\x1b[2;3r\x1b[S");
+        assert_eq!(lines(&screen), ["1", "3", "", "4"]);
+        screen.feed(b"\x1b[T\x1b[4;9H\x1b[2Fup\x1b[Edown");
+        assert_eq!(lines(&screen), ["1", "up", "down", "4"]);
+    }
+
+    #[test]
+    fn a_reset_and_interrupted_sequences_leave_nothing_behind() {
+        let mut screen = TerminalScreen::new(4, 20);
+        screen.feed(b"old\x1b[?1049h\x1b[?25l\x1b[2;3r\x1b[7;31mx\x1bcnew");
+        assert_eq!(lines(&screen), ["new", "", "", ""]);
+        assert_eq!(screen.snapshot(false)[0].spans[0].fg, DEFAULT_FG);
+        assert!(screen.cursor_visible && screen.alt_grid.is_none() && screen.scroll_bottom == 3);
+        screen.feed(b"\x1b[3\x1b[31mred\x1b[3\x18!\x1b%G\x1b[<u\x1b[>1u\x1b[=1u\x1b[2 q\x1b[1 @");
+        assert_eq!(lines(&screen)[0], "newred!");
+        screen.feed(b"\x1b[32m\x1b[>4;1m\x1b[1G\x1b[1 @N");
+        assert_eq!(lines(&screen)[0], "Newred!");
+        assert_eq!(screen.snapshot(false)[0].spans[0].fg, ansi_color(2, false), "a keyboard mode is not a style");
     }
 }

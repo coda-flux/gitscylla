@@ -6425,7 +6425,7 @@ mod line_tests;
 #[cfg(test)]
 pub(crate) mod ops_tests;
 #[cfg(test)]
-mod patch_tests;
+pub(crate) mod patch_tests;
 #[cfg(test)]
 mod compose_tests;
 

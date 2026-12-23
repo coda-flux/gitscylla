@@ -22,6 +22,8 @@ mod merge_tests;
 #[cfg(test)]
 mod draft_tests;
 #[cfg(test)]
+mod key_tests;
+#[cfg(test)]
 mod view_tests;
 #[cfg(test)]
 mod confirm_tests;
