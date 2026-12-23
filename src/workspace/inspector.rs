@@ -886,6 +886,28 @@ impl App {
                         )),
                 )
             })
+            // A squash merge, a pick without a commit, or a stash can conflict
+            // without leaving an operation that Git itself could abort.
+            .when(
+                self.real() && self.repo.pending_operation.is_none() && self.repo.has_conflicts(),
+                |panel| {
+                    panel.child(
+                        column()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .child(label("Resolve the conflicts, then commit", MUTED))
+                            .when(self.task.is_none(), |notice| {
+                                notice.child(row().child(simple("abort-conflicts", "Abort", cx, |app| {
+                                    app.dialog(
+                                        "Abort conflicted changes",
+                                        "Return conflicted and staged files to the last commit? Staged changes made earlier are discarded too. Saved stashes are kept.",
+                                    );
+                                })))
+                            }),
+                    )
+                },
+            )
             .when_some(self.repo.pending_operation, |panel, operation| {
                 let idle = self.task.is_none();
                 let conflicted = self.repo.has_conflicts();

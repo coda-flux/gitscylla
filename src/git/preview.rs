@@ -45,7 +45,7 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
     let section = |name: &str, list: String| format!("{name}  ·  {}\n{list}", list.lines().count());
     let calculate = || -> Result<String, String> {
         Ok(match kind {
-            "Abort operation" | "Skip commit" => section("Local changes at risk", status(root, None)?),
+            "Abort operation" | "Skip commit" | "Abort conflicted changes" => section("Local changes at risk", status(root, None)?),
             "Discard all changes" => {
                 let files = status(root, None)?;
                 let clean = read(&["clean", "-nd"])?;
@@ -104,6 +104,20 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
                     ));
                 }
                 text
+            }
+            // Shown only when the rebase would lose something.
+            "Rebase onto branch" | "Pull (rebase)" => {
+                let merges = if kind == "Pull (rebase)" {
+                    merges_lost_by_pull(root)?
+                } else {
+                    let branch = format!("refs/heads/{value}");
+                    let target = if head_of_ref(root, &branch).is_some() { &branch } else { value };
+                    merges_lost_by_rebase(root, target)?
+                };
+                if merges.is_empty() {
+                    return Ok(merges);
+                }
+                format!("{}\n{merges}", merge_loss_warning(merges.lines().count()))
             }
             "Drop commit" => format!(
                 "Remove  {}\n{}",

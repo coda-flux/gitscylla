@@ -479,6 +479,13 @@ impl App {
                 )
                 .text_size(crate::tpx(12.)),
             )
+            .when(!state.merges.is_empty(), |modal| {
+                modal.child(
+                    label(git::merge_loss_warning(state.merges.lines().count()), 0xf2c97d)
+                        .text_size(crate::tpx(12.))
+                        .whitespace_normal(),
+                )
+            })
             .child(
                 column()
                     .id("irebase-list")
@@ -571,7 +578,7 @@ impl App {
                                         .pb_2()
                                         .gap_2()
                                         .child(
-                                            label("New message:", MUTED)
+                                            label("New subject:", MUTED)
                                                 .text_size(crate::tpx(11.))
                                                 .w(px(84.)),
                                         )
@@ -579,11 +586,15 @@ impl App {
                                             self.input_with_id(
                                                 ("ireb-reword-msg", idx),
                                                 Field::RebaseReword(idx),
-                                                "Replacement commit message",
+                                                "Replacement subject",
                                                 &step.new_message,
                                                 cx,
                                             )
                                             .flex_1(),
+                                        )
+                                        .child(
+                                            label("Any description is kept", MUTED)
+                                                .text_size(crate::tpx(11.)),
                                         ),
                                 )
                             })

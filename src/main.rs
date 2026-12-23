@@ -482,6 +482,7 @@ pub(crate) struct InteractiveRebaseState {
     root: String,
     target: (Option<String>, Option<String>),
     pub(crate) base: String,
+    pub(crate) merges: String,
     pub(crate) steps: Vec<RebaseStep>,
 }
 
@@ -1845,9 +1846,12 @@ impl App {
                 "Abort operation" | "Skip commit"
             )
             || label.starts_with("Continue ");
-        let undo_before = if !is_operation_recovery
-            && self.real()
-            && self.repo.root == path
+        let undo_before = if !self.real() || self.repo.root != path {
+            None
+        } else if label == "Skip commit" || label.starts_with("Continue ") {
+            // Finishing an operation is undone back to where it started.
+            self.repo.pending_operation.and_then(|operation| git::operation_start(&path, operation))
+        } else if !is_operation_recovery
             && (!args.is_empty() || interactive_rebase.is_some())
         {
             git::head_sha(&path).map(|sha| (sha, git::current_branch(&path).unwrap_or_else(|| "Detached HEAD".into())))
@@ -1912,12 +1916,13 @@ impl App {
         let discard_all = label == "Discard all changes";
         let reset = matches!(label, "Reset Soft" | "Reset Mixed" | "Reset Hard");
         let hard_reset = label == "Reset Hard";
+        let abort_conflicts = label == "Abort conflicted changes";
         let drop_commit = label == "Drop commit";
         let existing_repo = self.real() && self.repo.root == path && label != "Initialize repository";
         let history_action = matches!(args.first().map(String::as_str), Some("merge" | "rebase" | "cherry-pick" | "revert"));
         let operation_control = matches!(label, "Abort operation" | "Skip commit") || label.starts_with("Continue ");
         let expected_operation = self.repo.pending_operation;
-        let history_target = (reset || drop_commit || discard_all || history_action || operation_control)
+        let history_target = (reset || drop_commit || discard_all || abort_conflicts || history_action || operation_control)
             .then(|| (git::current_branch(&path), git::head_sha(&path)));
         let amend_target = if label == "Commit" {
             self.draft_before_amend.as_ref().map(|draft| draft.target.clone())
@@ -2023,12 +2028,18 @@ impl App {
                 if let Some(upstream) = pull_upstream {
                     git::guard_history_operation(&path)?;
                     upstream.configure(&path, |args| git::run_network_action(&path, args))?;
+                    // The upstream was unknown until now, so nothing could be reviewed.
+                    if args.iter().any(|arg| arg == "--rebase") && !git::merges_lost_by_pull(&path)?.is_empty() {
+                        return Err("The upstream is set, but nothing was pulled: rebasing would remove merge commits. Pull again to review them.".into());
+                    }
                 }
                 if let Some(expected) = &pull_target {
                     git::guard_history_target(&path, expected)?;
                 }
                 let out = if discard_all {
                     git::discard_all_changes(&path)?
+                } else if abort_conflicts {
+                    git::abort_conflicts(&path)?
                 } else if let Some(state) = interactive_rebase {
                     git::guard_history_target(&path, &state.target)?;
                     let todo: Vec<_> = state.steps.iter().map(|step| format!("{} {}", step.action, step.sha)).collect();
@@ -2036,8 +2047,11 @@ impl App {
                         .steps
                         .iter()
                         .filter(|step| step.action == "reword")
-                        .map(|step| step.new_message.clone())
-                        .collect();
+                        .map(|step| {
+                            let body = git::commit_body(&path, &step.sha)?;
+                            Ok(format!("{}\n\n{body}", step.new_message.trim()))
+                        })
+                        .collect::<Result<_, String>>()?;
                     git::run_interactive_rebase(&path, &state.base, &todo, &rewords)?
                 } else if operation_control {
                     let operation = expected_operation.ok_or("There is no Git operation in progress.")?;
@@ -2123,8 +2137,24 @@ impl App {
                 return;
             }
         }
+        if mode == PullMode::PullRebase {
+            self.dialog(mode.action_name(), "");
+            if self.dialog.as_ref().is_some_and(|dialog| dialog.preview.is_some()) {
+                return;
+            }
+            self.dialog = None;
+        }
         let args = mode.args(self.session.preferences.auto_prune);
         self.action(mode.action_name(), &args);
+    }
+
+    /// Starts at once unless merge commits would be lost, which needs a review.
+    pub(crate) fn rebase_onto(&mut self, reference: &str) {
+        self.dialog("Rebase onto branch", reference);
+        if self.dialog.as_ref().is_some_and(|dialog| dialog.preview.is_none()) {
+            self.dialog = None;
+            self.action("Rebase", &["rebase", "--no-update-refs", "--no-autostash", "--", reference]);
+        }
     }
 
     pub(crate) fn is_detached_head(&self) -> bool {
@@ -3062,12 +3092,13 @@ impl App {
             let base = git::run(&self.repo.root, &["rev-parse", "--verify", "--end-of-options", &format!("{base}^{{commit}}")])?;
             let target = (git::current_branch(&self.repo.root), git::head_sha(&self.repo.root));
             let commits = git::rebase_commits(&self.repo.root, base.trim())?;
-            Ok((base.trim().to_string(), target, commits))
+            let merges = git::merges_lost_by_rebase(&self.repo.root, base.trim())?;
+            Ok((base.trim().to_string(), target, commits, merges))
         })();
         match context {
-            Ok((base, target, commits)) if !commits.is_empty() => {
+            Ok((base, target, commits, merges)) if !commits.is_empty() => {
                 self.interactive_rebase = Some(InteractiveRebaseState {
-                    base, target, root: self.repo.root.clone(),
+                    base, target, merges, root: self.repo.root.clone(),
                     steps: commits
                         .into_iter()
                         .map(|(sha, subject)| RebaseStep {
@@ -3992,7 +4023,7 @@ impl App {
             kind,
             "Reset Hard" | "Reset Mixed" | "Reset Soft" | "Drop commit" | "Discard all changes"
                 | "Merge branch" | "Rebase onto branch" | "Cherry-pick commit" | "Revert commit"
-                | "Skip commit" | "Abort operation"
+                | "Skip commit" | "Abort operation" | "Abort conflicted changes" | "Pull (rebase)"
         )
             .then(|| (git::current_branch(&self.repo.root).unwrap_or_else(|| "Detached HEAD".into()), git::head_sha(&self.repo.root)));
         let pending_operation = if matches!(kind, "Skip commit" | "Abort operation") {

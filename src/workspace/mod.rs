@@ -267,7 +267,7 @@ impl App {
         }
     }
 
-    fn resolve_conflict_side(&mut self, path: &str, use_theirs: bool) {
+    pub(crate) fn resolve_conflict_side(&mut self, path: &str, use_theirs: bool) {
         if !self.real() || self.task.is_some() {
             return;
         }
@@ -367,6 +367,7 @@ impl App {
             Some(Field::GitFlowName) => self.gitflow_open,
             Some(Field::ConfigKey | Field::ConfigVal) => self.git_config_entries.is_some(),
             Some(Field::GrepQuery) => self.grep_open,
+            Some(Field::RebaseReword(_)) => self.interactive_rebase.is_some(),
             Some(Field::Value | Field::Extra | Field::CloneRepoSearch) => self.dialog.is_some(),
             Some(Field::BranchSearch) => self.branch_menu_open && !self.settings,
             _ => false,
@@ -758,6 +759,7 @@ impl App {
                 | "Discard unsaved edits"
                 | "Discard all changes"
                 | "Discard file changes"
+                | "Abort conflicted changes"
                 | "Delete branch"
                 | "Force delete branch"
                 | "Delete remote branch"
@@ -785,7 +787,8 @@ impl App {
             "Add to .gitignore" => "Add Pattern",
             "Discard unsaved edits" => "Discard Draft",
             "Discard all changes" => "Discard All",
-            "Discard file changes" => "Discard Changes",
+            "Discard file changes" | "Abort conflicted changes" => "Discard Changes",
+            "Rebase onto branch" | "Pull (rebase)" if dialog.preview.is_some() => "Rebase Anyway",
             "Drop commit" => "Drop Commit",
             "Reset Hard" => "Reset Hard",
             _ => "Continue",

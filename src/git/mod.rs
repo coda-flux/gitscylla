@@ -1797,10 +1797,125 @@ const REBASE_MSG_EDITOR: &str = r##"sh -c '
             fi
             ;;
         *)
-            grep -v "^#" "$1" > "$1.tmp" && mv "$1.tmp" "$1" || true
+            grep -a -v "^$GITSCYLLA_COMMENT" "$1" > "$1.tmp" && mv "$1.tmp" "$1" || true
             ;;
     esac
 ' msg_editor"##;
+
+/// Marks Git's own message lines when `#` may begin a line the user wrote.
+const PRIVATE_COMMENT_CHAR: &str = "\u{1}";
+
+/// The comment character that Git should use to finish the current commit.
+fn continue_comment_char(root: &str) -> Result<&'static str, String> {
+    let state = git_state_path(root, "rebase-merge")?;
+    // A squash message already contains comments, written when it was started.
+    match std::fs::read(state.join("message-squash")).ok().as_deref().and_then(<[u8]>::first) {
+        Some(1) | None => {}
+        Some(b';') => return Ok(";"),
+        Some(_) => return Ok("#"),
+    }
+    for path in [git_state_path(root, "MERGE_MSG")?, state.join("message")] {
+        if let Ok(message) = std::fs::read(&path) {
+            let kept = without_conflict_list(&message);
+            if kept.len() != message.len() {
+                std::fs::write(&path, kept).map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    Ok(PRIVATE_COMMENT_CHAR)
+}
+
+/// Removes the commented list of conflicted files that Git adds to a message.
+fn without_conflict_list(message: &[u8]) -> &[u8] {
+    let mut lines: Vec<&[u8]> = message.split_inclusive(|byte| *byte == b'\n').collect();
+    while lines.last().is_some_and(|line| line.trim_ascii().is_empty()) {
+        lines.pop();
+    }
+    let files = lines.iter().rev().take_while(|line| line.contains(&b'\t')).count();
+    let Some(heading) = lines.len().checked_sub(files + 1).filter(|_| files > 0) else {
+        return message;
+    };
+    let Some(comment) = lines[heading].trim_ascii_end().strip_suffix(b" Conflicts:") else {
+        return message;
+    };
+    let is_comment = |line: &[u8]| line.starts_with(comment);
+    if comment.is_empty()
+        || comment.iter().any(u8::is_ascii_alphanumeric)
+        || !lines[heading + 1..].iter().all(|line| line.strip_prefix(comment).is_some_and(|rest| rest.starts_with(b"\t")))
+    {
+        return message;
+    }
+    // With commit.cleanup=scissors, Git puts a cut line above the list.
+    let cut = lines[..heading]
+        .iter()
+        .rposition(|line| is_comment(line) && line.trim_ascii_end().ends_with(b"- >8 ------------------------"))
+        .filter(|cut| lines[*cut..heading].iter().all(|line| is_comment(line)))
+        .unwrap_or(heading);
+    let length = lines[..cut].iter().map(|line| line.len()).sum();
+    &message[..length]
+}
+
+fn git_state_path(root: &str, name: &str) -> Result<std::path::PathBuf, String> {
+    let (mut raw, _) = git_bytes(root, &["rev-parse", "--path-format=absolute", "--git-path", name])?;
+    if raw.last() == Some(&b'\n') {
+        raw.pop();
+    }
+    Ok(std::path::PathBuf::from(os_string_from_git_path(raw)?))
+}
+
+/// The commit and branch that were current before an unfinished operation.
+pub fn operation_start(root: &str, operation: PendingOperation) -> Option<(String, String)> {
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(git_state_path(root, name).ok()?).ok()?;
+        Some(text.trim_end().to_owned()).filter(|text| !text.is_empty())
+    };
+    if operation == PendingOperation::Rebase {
+        return ["rebase-merge", "rebase-apply"].iter().find_map(|dir| {
+            let head = read(&format!("{dir}/orig-head"))?;
+            let name = read(&format!("{dir}/head-name"))?;
+            let branch = name.strip_prefix("refs/heads/").unwrap_or("Detached HEAD");
+            Some((head, branch.to_owned()))
+        });
+    }
+    // Several commits can be picked or reverted at once outside this app.
+    let head = read("sequencer/head").or_else(|| head_sha(root))?;
+    Some((head, current_branch(root).unwrap_or_else(|| "Detached HEAD".into())))
+}
+
+/// Clears conflicts left by a squash merge, a pick without a commit, or a stash.
+/// Git keeps unrelated unstaged edits, or refuses if it cannot.
+pub fn abort_conflicts(root: &str) -> Result<String, String> {
+    guard_history_operation(root)?;
+    if git_bytes(root, &["ls-files", "--unmerged", "-z"])?.0.is_empty() {
+        return Err("There are no conflicts left to abort. Review the repository and try again.".into());
+    }
+    run(root, &["-c", "submodule.recurse=false", "reset", "--merge"])
+}
+
+/// Merge commits that rebasing onto `target` would remove, one per line.
+pub fn merges_lost_by_rebase(root: &str, target: &str) -> Result<String, String> {
+    list_merges(root, &["--end-of-options", &format!("{target}..HEAD")])
+}
+
+pub fn merges_lost_by_pull(root: &str) -> Result<String, String> {
+    if run(root, &["rev-parse", "--verify", "--quiet", "@{upstream}^{commit}"]).is_ok() {
+        merges_lost_by_rebase(root, "@{upstream}")
+    } else {
+        list_merges(root, &["HEAD", "--not", "--remotes"])
+    }
+}
+
+fn list_merges(root: &str, revisions: &[&str]) -> Result<String, String> {
+    let mut args = vec!["log", "--merges", "--no-color", "--no-show-signature", "--format=%h  %s"];
+    args.extend_from_slice(revisions);
+    args.push("--");
+    Ok(git_output(root, &args)?.0.trim_end_matches('\n').to_owned())
+}
+
+pub fn merge_loss_warning(count: usize) -> String {
+    let (commits, them) = if count == 1 { ("merge commit", "it") } else { ("merge commits", "them") };
+    format!("Rebasing removes {count} {commits}. Changes made only in {them}, such as conflict fixes, will be lost.")
+}
 
 fn rebase_reword_state_dir(root: &str) -> Option<std::path::PathBuf> {
     let (raw, _) = git_bytes(root, &["rev-parse", "--path-format=absolute", "--git-path", "rebase-merge"]).ok()?;
@@ -1823,9 +1938,14 @@ pub fn run_operation_control(
     if pending_operation(root) != Some(operation) {
         return Err("The Git operation changed. Review the repository and try again.".into());
     }
+    let mut comment = PRIVATE_COMMENT_CHAR;
     if flag == "--continue" {
         guard_staging_conflicts(root, &[])?;
+        comment = continue_comment_char(root)?;
+    } else if operation == PendingOperation::Rebase && flag == "--skip" {
+        comment = continue_comment_char(root)?;
     }
+    let comment_config = format!("core.commentChar={comment}");
     if operation == PendingOperation::Rebase {
         if let Some(state_dir) = rebase_reword_state_dir(root).filter(|d| d.is_dir()) {
             let reword_dir = state_dir.join("rewords");
@@ -1861,7 +1981,7 @@ pub fn run_operation_control(
                         "-c",
                         "submodule.recurse=false",
                         "-c",
-                        "core.commentChar=#",
+                        &comment_config,
                         "-c",
                         "commit.cleanup=whitespace",
                         "rebase",
@@ -1870,6 +1990,7 @@ pub fn run_operation_control(
                     .env("GIT_TERMINAL_PROMPT", "0")
                     .env("GIT_PAGER", "cat")
                     .env("GIT_EDITOR", REBASE_MSG_EDITOR)
+                    .env("GITSCYLLA_COMMENT", comment)
                     .env("GITSCYLLA_REWORD_DIR", &reword_dir)
                     .env("GITSCYLLA_REWORD_IDX", &idx_path);
                 let out = cmd.output().map_err(|e| e.to_string())?;
@@ -1898,6 +2019,10 @@ pub fn run_operation_control(
         &[
             "-c",
             "core.editor=true",
+            "-c",
+            &comment_config,
+            "-c",
+            "commit.cleanup=strip",
             "-c",
             "submodule.recurse=false",
             operation.command(),
@@ -1934,6 +2059,10 @@ pub fn undo_reset_mode(label: &str) -> &'static str {
             | "Merge branch"
             | "Fast-forward"
             | "Continue Merge"
+            | "Continue Rebase"
+            | "Continue Cherry-pick"
+            | "Continue Revert"
+            | "Skip commit"
             | "Rebase"
             | "Rebase branch"
             | "Interactive rebase"
@@ -2459,6 +2588,12 @@ pub fn rebase_commits(root: &str, base: &str) -> Result<Vec<(String, String)>, S
         .collect())
 }
 
+/// Everything after the subject of a commit message.
+pub fn commit_body(root: &str, commit: &str) -> Result<String, String> {
+    let (body, _) = git_output(root, &["show", "-s", "--no-notes", "--no-show-signature", "--format=%b", "--end-of-options", commit, "--"])?;
+    Ok(body.trim_end().to_owned())
+}
+
 pub fn guard_drop_commit(root: &str, commit: &str) -> Result<(), String> {
     guard_history_operation(root)?;
     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -2541,13 +2676,21 @@ pub fn run_interactive_rebase(
         }
         std::fs::write(&reword_idx_path, "0\n").map_err(|e| e.to_string())?;
     }
+    // Other Git tools can finish a squash more tidily with the usual character.
+    let messages = git_bytes(root, &["log", "--format=%B", "--end-of-options", &format!("{base}..HEAD"), "--"])?.0;
+    let comment = if messages.split(|byte| *byte == b'\n').any(|line| line.starts_with(b"#")) {
+        PRIVATE_COMMENT_CHAR
+    } else {
+        "#"
+    };
+    let comment_config = format!("core.commentChar={comment}");
     // Compare with Git's actual plan after it starts the rebase. Refuse to
     // discard new commits or replace instructions this editor cannot represent.
     let editor = r##"sh -c '
         set -eu
         while read -r action sha rest; do
             case "$action" in
-                "" | "#"*) continue ;;
+                "" | "#"* | "$GITSCYLLA_COMMENT"*) continue ;;
                 pick) git rev-parse --verify "$sha^{commit}" ;;
                 *) exit 1 ;;
             esac
@@ -2571,7 +2714,7 @@ pub fn run_interactive_rebase(
             "-c",
             "rebase.abbreviateCommands=false",
             "-c",
-            "core.commentChar=#",
+            &comment_config,
             "-c",
             "commit.cleanup=whitespace",
             "rebase",
@@ -2584,6 +2727,7 @@ pub fn run_interactive_rebase(
             base,
         ])
         .env("GIT_SEQUENCE_EDITOR", editor)
+        .env("GITSCYLLA_COMMENT", comment)
         .env("GITSCYLLA_TODO", todo_path)
         .env("GITSCYLLA_EXPECTED", expected_path)
         .env("GIT_TERMINAL_PROMPT", "0")

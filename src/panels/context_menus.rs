@@ -293,7 +293,7 @@ impl App {
                         }
                         "Merge branch" => app.dialog("Merge branch", &val),
                         "Rebase onto branch" => {
-                            app.action("Rebase", &["rebase", "--no-update-refs", "--no-autostash", "--", &format!("refs/heads/{val}")])
+                            app.rebase_onto(&format!("refs/heads/{val}"))
                         }
                         "Interactive rebase onto branch" => app.open_interactive_rebase(&format!("refs/heads/{val}")),
                         "Create worktree from branch" => {
@@ -313,7 +313,7 @@ impl App {
                             app.action("Merge", &["merge", "--no-edit", "--", &format!("refs/remotes/{val}")])
                         }
                         "Rebase onto remote branch" => {
-                            app.action("Rebase", &["rebase", "--no-update-refs", "--no-autostash", "--", &format!("refs/remotes/{val}")])
+                            app.rebase_onto(&format!("refs/remotes/{val}"))
                         }
                         "Interactive rebase onto remote branch" => {
                             app.open_interactive_rebase(&format!("refs/remotes/{val}"));

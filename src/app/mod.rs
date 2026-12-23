@@ -18,4 +18,6 @@ mod state_tests;
 #[cfg(test)]
 mod window_tests;
 #[cfg(test)]
+mod merge_tests;
+#[cfg(test)]
 mod mouse_tests;

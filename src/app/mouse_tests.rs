@@ -7,7 +7,7 @@ use crate::*;
 use git::ops_tests::commit_file;
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
 
-fn bounds(win: Win, cx: &mut TestAppContext, id: &str) -> Option<Bounds<gpui::Pixels>> {
+pub(super) fn bounds(win: Win, cx: &mut TestAppContext, id: &str) -> Option<Bounds<gpui::Pixels>> {
     // The lookup only takes static text.
     VisualTestContext::from_window(win.into(), cx).debug_bounds(Box::leak(id.to_string().into_boxed_str()))
 }
@@ -24,7 +24,7 @@ fn press(win: Win, cx: &mut TestAppContext, id: &str, button: MouseButton, modif
     }
 }
 
-fn click(win: Win, cx: &mut TestAppContext, id: &str) {
+pub(super) fn click(win: Win, cx: &mut TestAppContext, id: &str) {
     press(win, cx, id, MouseButton::Left, Modifiers::default());
 }
 
@@ -37,7 +37,7 @@ fn assert_ok(win: Win, cx: &mut TestAppContext, what: &str) {
     with(win, cx, |app| assert!(!app.error, "{what}: {}", app.notice));
 }
 
-fn dialog(win: Win, cx: &mut TestAppContext) -> (String, String, String) {
+pub(super) fn dialog(win: Win, cx: &mut TestAppContext) -> (String, String, String) {
     with(win, cx, |app| {
         let dialog = app.dialog.as_ref().unwrap_or_else(|| panic!("no dialog: {}", app.notice));
         (dialog.kind.clone(), dialog.value.clone(), dialog.extra.clone())
@@ -61,7 +61,7 @@ fn ref_menu(win: Win, cx: &mut TestAppContext, kind: &'static str, value: &str, 
 }
 
 /// `main` and `topic` (one commit ahead), both pushed to a bare `origin`.
-fn with_origin() -> (Fixture, tempfile::TempDir) {
+pub(super) fn with_origin() -> (Fixture, tempfile::TempDir) {
     let repo = started();
     let bare = tempfile::tempdir().unwrap();
     git::run(&bare.path().to_string_lossy(), &["init", "--bare", "-b", "main"]).unwrap();

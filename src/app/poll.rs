@@ -696,7 +696,10 @@ impl App {
                             ) {
                                 self.editing = None;
                             }
-                        } else if undo_direction == 0 && label != "Rename branch" {
+                        } else if undo_direction == 0
+                            && label != "Rename branch"
+                            && repo.pending_operation.is_none()
+                        {
                             if let Some((prev_head, prev_branch)) = undo_before {
                                 if let Some(after_head) = git::head_sha(&repo.root) {
                                     if after_head != prev_head || repo.branch != prev_branch {

@@ -436,6 +436,11 @@ impl App {
                     self.action("Cherry-pick", &args);
                 }
             }
+            "Abort conflicted changes" => self.action(&d.kind, &["reset", "--merge"]),
+            "Pull (rebase)" => {
+                let mode = PullMode::PullRebase;
+                self.action(mode.action_name(), &mode.args(self.session.preferences.auto_prune));
+            }
             "Skip commit" | "Abort operation" => {
                 if d.pending_operation != self.repo.pending_operation {
                     self.notice = "The Git operation changed. Review the repository and try again.".into();
