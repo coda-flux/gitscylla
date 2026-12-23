@@ -22,6 +22,8 @@ mod merge_tests;
 #[cfg(test)]
 mod draft_tests;
 #[cfg(test)]
+mod confirm_tests;
+#[cfg(test)]
 mod mouse_tests;
 #[cfg(test)]
 mod navigation_tests;

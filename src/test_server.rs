@@ -86,10 +86,12 @@ impl TestServer {
 }
 
 /// Serves a bare repository to `git clone`, `fetch`, and `pull`, but only with this login.
+/// An empty login lets everyone in.
 pub(crate) fn serve_git(bare: &std::path::Path, login: &str) -> String {
     crate::git::run(&bare.to_string_lossy(), &["update-server-info"]).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/repo.git", listener.local_addr().unwrap());
+    let open = login.is_empty();
     let (bare, login) = (bare.to_path_buf(), format!("Authorization: Basic {login}\r\n"));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -97,7 +99,7 @@ pub(crate) fn serve_git(bare: &std::path::Path, login: &str) -> String {
             let (bare, login) = (bare.clone(), login.clone());
             std::thread::spawn(move || {
                 let request = read_request(&mut stream);
-                if !request.contains(&login) {
+                if !request.contains(&login) && !open {
                     return respond(&mut stream, 401, "");
                 }
                 let path = request.split([' ', '?']).nth(1).unwrap_or("").trim_start_matches("/repo.git/");

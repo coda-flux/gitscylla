@@ -3603,7 +3603,8 @@ impl App {
             } else {
                 "."
             };
-            ["rm", "--cached", "--ignore-unmatch", "-r", "--", path]
+            // "-f" also covers files edited after they were staged. The files themselves stay.
+            ["rm", "--cached", "-f", "--ignore-unmatch", "-r", "--", path]
                 .iter()
                 .map(|s| s.to_string())
                 .collect()

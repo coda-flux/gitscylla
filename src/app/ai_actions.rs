@@ -529,24 +529,7 @@ impl App {
             self.error = true;
             return;
         }
-        let diff = git::run(
-            &self.repo.root,
-            &[
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "diff.noprefix=false",
-                "-c",
-                "diff.mnemonicPrefix=false",
-                "diff",
-                "--cached",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--",
-            ],
-        )
-        .unwrap_or_default();
+        let diff = git::staged_compose_diff(&self.repo.root).unwrap_or_default();
         let extracted_hunks = git::extract_diff_hunks(&diff, &files);
         if extracted_hunks.is_empty() {
             self.notice = "No staged diff hunks to compose".into();
@@ -668,27 +651,7 @@ impl App {
             self.error = true;
             return;
         }
-        let diff = git::run(
-            &self.repo.root,
-            &[
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "diff.noprefix=false",
-                "-c",
-                "diff.mnemonicPrefix=false",
-                "show",
-                "--format=",
-                "--diff-merges=first-parent",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--end-of-options",
-                &sha,
-                "--",
-            ],
-        )
-        .unwrap_or_default();
+        let diff = git::commit_compose_diff(&self.repo.root, &sha).unwrap_or_default();
         let extracted_hunks = git::extract_diff_hunks(&diff, &files);
         if extracted_hunks.is_empty() {
             self.notice = "This commit has no diff hunks to recompose".into();

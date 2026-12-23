@@ -5,17 +5,17 @@ use crate::*;
 use git::ops_tests::commit_file;
 use gpui::TestAppContext;
 
-type Ui = gpui::Entity<App>;
+pub(super) type Ui = gpui::Entity<App>;
 
 /// Runs an action and waits for the Git task it starts, if any.
-fn act<R>(app: &Ui, cx: &mut TestAppContext, action: impl FnOnce(&mut App) -> R) -> R {
+pub(super) fn act<R>(app: &Ui, cx: &mut TestAppContext, action: impl FnOnce(&mut App) -> R) -> R {
     let result = app.update(cx, |app, _| action(app));
     finish_task(app, cx);
     result
 }
 
 /// Opens a dialog, fills it in, and confirms it.
-fn confirm(app: &Ui, cx: &mut TestAppContext, kind: &str, value: &str, fill: impl FnOnce(&mut Dialog)) {
+pub(super) fn confirm(app: &Ui, cx: &mut TestAppContext, kind: &str, value: &str, fill: impl FnOnce(&mut Dialog)) {
     act(app, cx, |app| {
         app.dialog(kind, value);
         fill(app.dialog.as_mut().unwrap());
@@ -23,25 +23,25 @@ fn confirm(app: &Ui, cx: &mut TestAppContext, kind: &str, value: &str, fill: imp
     });
 }
 
-fn assert_ok(app: &Ui, cx: &mut TestAppContext) {
+pub(super) fn assert_ok(app: &Ui, cx: &mut TestAppContext) {
     app.read_with(cx, |app, _| assert!(!app.error, "{}", app.notice));
 }
 
-fn assert_refused(app: &Ui, cx: &mut TestAppContext, reason: &str) {
+pub(super) fn assert_refused(app: &Ui, cx: &mut TestAppContext, reason: &str) {
     app.read_with(cx, |app, _| {
         assert!(app.error, "expected a refusal, got: {}", app.notice);
         assert!(app.notice.contains(reason), "{}", app.notice);
     });
 }
 
-fn started() -> (Fixture, String) {
+pub(super) fn started() -> (Fixture, String) {
     let repo = Fixture::new();
     let first = commit_file(&repo.root, "a.txt", "one\n", "one");
     (repo, first)
 }
 
 /// Adds a bare `origin` with `main` pushed and tracked.
-fn add_origin(repo: &Fixture) -> tempfile::TempDir {
+pub(super) fn add_origin(repo: &Fixture) -> tempfile::TempDir {
     let bare = tempfile::tempdir().unwrap();
     let path = bare.path().to_str().unwrap();
     git::run(path, &["init", "--bare", "-b", "main"]).unwrap();
@@ -50,12 +50,12 @@ fn add_origin(repo: &Fixture) -> tempfile::TempDir {
     bare
 }
 
-fn remote_tip(bare: &tempfile::TempDir, reference: &str) -> Option<String> {
+pub(super) fn remote_tip(bare: &tempfile::TempDir, reference: &str) -> Option<String> {
     git::head_of_ref(bare.path().to_str().unwrap(), reference)
 }
 
 /// Moves `main` on the remote from a second clone, as another person would.
-fn push_from_elsewhere(bare: &tempfile::TempDir, file: &str) -> String {
+pub(super) fn push_from_elsewhere(bare: &tempfile::TempDir, file: &str) -> String {
     let clone = tempfile::tempdir().unwrap();
     let path = clone.path().to_str().unwrap();
     git::run(path, &["clone", bare.path().to_str().unwrap(), "."]).unwrap();

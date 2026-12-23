@@ -1827,7 +1827,12 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
             }
             args.extend_from_slice(flags);
             args.extend(["--", revision]);
-            run(root, &args)
+            let output = run(root, &args)?;
+            if flags.contains(&"--no-commit") {
+                // Git still marks the revert as in progress, which would block a normal commit.
+                run(root, &["revert", "--quit"])?;
+            }
+            Ok(output)
         }
         _ => Err("Unsupported Git history operation.".into()),
     }
@@ -5825,6 +5830,24 @@ fn parse_hunk_range_header(line: &str) -> Option<(isize, isize, isize, isize)> {
     Some((os, oc, ns, nc))
 }
 
+/// The staged changes, in the form that `extract_diff_hunks` reads.
+pub fn staged_compose_diff(root: &str) -> Result<String, String> {
+    compose_diff(root, &["diff", "--cached"], &["--"])
+}
+
+/// The changes one commit made, in the form that `extract_diff_hunks` reads.
+pub fn commit_compose_diff(root: &str, sha: &str) -> Result<String, String> {
+    compose_diff(root, &["show", "--format=", "--diff-merges=first-parent"], &["--end-of-options", sha, "--"])
+}
+
+fn compose_diff(root: &str, command: &[&str], target: &[&str]) -> Result<String, String> {
+    let mut args = vec!["-c", "core.quotePath=false"];
+    args.extend_from_slice(command);
+    args.extend(["--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"]);
+    args.extend_from_slice(target);
+    git_output(root, &args).map(|(diff, _)| diff)
+}
+
 /// Split a unified diff (plus any untracked/binary files in `all_files`) into numbered hunk units
 /// (`H1`, `H2`, ...) so AI Compose/Recompose can group individual hunks across commits.
 pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit> {
@@ -5864,7 +5887,9 @@ pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit>
                 header_slice
                     .iter()
                     .find_map(|l| {
+                        // Git ends the line with a tab when the name contains a space.
                         let rhs = l.strip_prefix("+++ ")?;
+                        let rhs = rhs.strip_suffix('\t').unwrap_or(rhs);
                         if rhs == "/dev/null" {
                             return None;
                         }
@@ -5957,7 +5982,10 @@ pub fn extract_diff_hunks(diff: &str, all_files: &[String]) -> Vec<DiffHunkUnit>
             .filter_map(|(i, l)| l.starts_with("@@ -").then_some(i))
             .collect();
 
-        if hunk_starts.is_empty() || force_whole_file || is_new_or_deleted {
+        // Text that is not UTF-8 was altered when the diff was read, so its lines cannot be
+        // committed separately without damaging the file.
+        let altered = section[first_hunk..].iter().any(|l| l.contains(char::REPLACEMENT_CHARACTER));
+        if hunk_starts.is_empty() || force_whole_file || is_new_or_deleted || altered {
             let (hunk_header, body) = if let Some(&hs) = hunk_starts.first() {
                 let b = section[hs + 1..].join("\n");
                 (
@@ -6230,7 +6258,8 @@ pub fn apply_composed_hunk_commits_with_state(
 
         if !whole_paths.is_empty() {
             if recompose_head {
-                let mut add_args = vec!["--literal-pathspecs", "add", "-A", "--"];
+                // The commit may contain files that .gitignore now excludes.
+                let mut add_args = vec!["--literal-pathspecs", "add", "-A", "-f", "--"];
                 add_args.extend_from_slice(&whole_paths);
                 if let Err(err) = run(root, &add_args) {
                     rollback_if_needed(created)?;
@@ -6374,6 +6403,8 @@ mod line_tests;
 pub(crate) mod ops_tests;
 #[cfg(test)]
 mod patch_tests;
+#[cfg(test)]
+mod compose_tests;
 
 mod preview;
 pub(crate) use preview::impact;
