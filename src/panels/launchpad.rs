@@ -1310,3 +1310,41 @@ fn launchpad_empty_card(title: &str, description: &str) -> Div {
         .child(label(title.to_string(), TEXT).text_size(crate::tpx(13.5)))
         .child(label(description.to_string(), MUTED).text_size(crate::tpx(12.)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launchpad_filters_match_people_and_text() {
+        let mr: GitLabMergeRequest = serde_json::from_str(
+            r#"{"id":1,"iid":42,"title":"Fix Login","web_url":"https://h/team/web/-/merge_requests/42","state":"opened",
+                "source_branch":"fix/login","target_branch":"main","author":{"username":"ann","name":"Ann Ölund"},
+                "assignees":[{"username":"bob","name":"Bob"}],"reviewers":[{"username":"cy","name":"Cy"}],"labels":["Urgent"]}"#,
+        )
+        .unwrap();
+        for (user, involvement, expected) in [
+            ("ann", "Created by Me", true), ("@Ann", "Created by Me", true), ("bob", "Created by Me", false), ("", "Created by Me", false),
+            ("bob", "Assigned to Me", true), ("cy", "Assigned to Me", false), ("cy", "Needs my review", true), ("ann", "Needs my review", false),
+            ("nobody", "Mine", true),
+        ] {
+            assert_eq!(mr_matches_filters(&mr, user, involvement, ""), expected, "{user} {involvement}");
+        }
+        // The search box passes lowercase text.
+        for query in ["login", "!42", "fix/login", "main", "ölund", "urgent", "team/web"] {
+            assert!(mr_matches_filters(&mr, "ann", "Mine", query), "{query}");
+        }
+        assert!(!mr_matches_filters(&mr, "ann", "Mine", "logout"));
+        assert!(!mr_matches_filters(&mr, "bob", "Created by Me", "login"), "both filters must match");
+
+        let issue: GitLabIssue = serde_json::from_str(
+            r#"{"id":1,"iid":7,"title":"Crash","web_url":"https://h/team/web/-/issues/7","state":"opened",
+                "author":{"username":"ann","name":"Ann"},"assignees":[{"username":"bob","name":"Bob"}],"labels":["Bug"]}"#,
+        )
+        .unwrap();
+        assert!(issue_matches_filters(&issue, "bob", "Assigned to Me", "#7"));
+        assert!(issue_matches_filters(&issue, "ann", "Created by Me", "bug"));
+        assert!(!issue_matches_filters(&issue, "ann", "Assigned to Me", ""));
+        assert!(!issue_matches_filters(&issue, "ann", "Needs my review", ""), "issues have no reviewers");
+    }
+}

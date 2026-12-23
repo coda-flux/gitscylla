@@ -34,6 +34,28 @@ impl App {
         self.gitlab_issue_detail_rx = None;
     }
 
+    /// Launchpad belongs to one account, so it is dropped when the account or server may change.
+    fn clear_launchpad(&mut self) {
+        self.launchpad_data = None;
+        self.launchpad_loading = false;
+        self.launchpad_error = None;
+        self.launchpad_last_updated = None;
+        self.launchpad_rx = None;
+        self.launchpad_selected_mr = None;
+        self.launchpad_mr_discussions.clear();
+        self.launchpad_mr_discussions_loading = None;
+        self.launchpad_mr_discussions_error = None;
+        self.launchpad_mr_discussions_rx = None;
+        self.launchpad_clone_url_rx = None;
+    }
+
+    fn reload_launchpad(&mut self) {
+        self.clear_launchpad();
+        if self.tab == "Launchpad" {
+            self.fetch_launchpad(true);
+        }
+    }
+
     pub(crate) fn save_gitlab_token(&mut self) {
         let prev_url = self.session.preferences.gitlab.server_url.clone();
         let server_url = match gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url) {
@@ -73,6 +95,7 @@ impl App {
                 self.notice = "GitLab settings saved".into();
                 self.error = false;
                 self.save();
+                self.reload_launchpad();
                 self.detect_gitlab_project(true);
                 return;
             }
@@ -109,6 +132,7 @@ impl App {
                 self.notice = "GitLab settings saved".into();
                 self.error = false;
                 self.save();
+                self.reload_launchpad();
                 self.detect_gitlab_project(true);
             }
             Err(err) => {
@@ -155,6 +179,7 @@ impl App {
         self.gitlab_browse_error = None;
         self.gitlab_browse_loaded = false;
         self.gitlab_browse_rx = None;
+        self.clear_launchpad();
         self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
         self.notice = "Disconnected from GitLab".into();
         self.error = false;

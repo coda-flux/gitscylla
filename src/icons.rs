@@ -56,8 +56,11 @@ fn svg_data(path: &str) -> Option<&'static str> {
         "icons/push.svg" => Some(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="M7.5 8.5L12 4l4.5 4.5"/><path d="M5 19.5h14"/></svg>"#,
         ),
-        "icons/branch.svg" => Some(
+        "icons/branch.svg" | "icons/git-branch.svg" => Some(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="6" r="2.2"/><circle cx="7" cy="18" r="2.2"/><circle cx="17" cy="9" r="2.2"/><path d="M7 8.2v7.6"/><path d="M17 11.2c0 3.2-3 4.8-10 4.8"/></svg>"#,
+        ),
+        "icons/file.svg" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9z"/><path d="M13.5 3.5V9H19"/></svg>"#,
         ),
         "icons/stash.svg" => Some(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v10"/><path d="M8.5 10L12 13.5 15.5 10"/><path d="M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>"#,
@@ -186,5 +189,37 @@ fn svg_data(path: &str) -> Option<&'static str> {
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 38 38" fill="none" stroke="currentColor"><g stroke-width="4" transform="translate(1 1)"><circle cx="18" cy="18" r="16" stroke-opacity="0.4"/><path d="M34 18c0-8.84-7.16-16-16-16" stroke-linecap="round" transform="rotate(330 18 18)"/></g></svg>"#,
         ),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect(dir: &std::path::Path, names: &mut std::collections::BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect(&path, names);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for rest in text.split("\"icons/").skip(1) {
+                    let name = rest.split('"').next().unwrap();
+                    if name.ends_with(".svg") || name.ends_with(".png") {
+                        names.insert(format!("icons/{name}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_icon_named_in_the_code_exists() {
+        let mut names = std::collections::BTreeSet::new();
+        collect(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut names);
+        assert!(names.len() > 20);
+        names.retain(|name| IconAssets.load(name).unwrap().is_none_or(|data| data.is_empty()));
+        assert!(names.is_empty(), "missing icons: {names:?}");
+        assert!(IconAssets.load("missing").unwrap().is_none());
     }
 }

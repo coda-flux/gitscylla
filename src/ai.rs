@@ -2040,6 +2040,30 @@ pub fn call_ai_with_status(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_custom_agent_can_report_its_models() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("agent");
+        let ask = |body: &str| {
+            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            query_cli_models(&AiConfig {
+                provider: AiProvider::CustomAgent,
+                agent_command: script.to_string_lossy().into_owned(),
+                ..AiConfig::default()
+            })
+        };
+        assert_eq!(ask("[ \"$1\" = models ] && echo model-a && echo model-b").unwrap(), ["model-a", "model-b"]);
+        // Tools without `models` are asked with `model list`.
+        assert_eq!(ask("[ \"$1 $2\" = 'model list' ] && echo model-c").unwrap(), ["model-c"]);
+        assert!(ask("echo model-a; exit 1").unwrap_err().contains("did not report"));
+        std::fs::remove_file(&script).unwrap();
+        let missing = AiConfig { provider: AiProvider::CustomAgent, agent_command: script.to_string_lossy().into_owned(), ..AiConfig::default() };
+        assert!(query_cli_models(&missing).unwrap_err().contains("not installed"));
+    }
+
     #[test]
     fn coding_agent_command_lines_are_scoped_to_reviews() {
         let cases: &[(AiProvider, &[&str], &[&str], bool)] = &[
@@ -2702,5 +2726,84 @@ mod tests {
         assert!(requests.iter().all(|request| request.contains("x-test-key: process-list-secret\"\\x\r\n")));
         assert!(requests[0].starts_with("POST /v1") && requests[0].ends_with(payload));
         assert!(requests[1].starts_with("GET /v1"));
+    }
+
+    fn network_config(provider: AiProvider, url: &str) -> AiConfig {
+        AiConfig {
+            provider,
+            endpoint: url.into(),
+            model: "test-model".into(),
+            api_key: "test-key".into(),
+            timeout_secs: 10,
+            ..AiConfig::default()
+        }
+    }
+
+    #[test]
+    fn openai_streams_answers_and_retries_an_empty_stream_once() {
+        use crate::test_server::TestServer;
+        let server = TestServer::start(vec![(
+            200,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n".into(),
+        )]);
+        let cfg = network_config(AiProvider::OpenAiCompatible, &server.url);
+        assert_eq!(call_openai_compatible(&cfg, "Say hello").unwrap(), "Hello");
+        let request = &server.requests()[0];
+        assert!(request.starts_with("POST /chat/completions"));
+        assert!(request.contains("Authorization: Bearer test-key\r\n"));
+        assert!(request.contains("\"stream\":true") && request.contains("Say hello"));
+
+        let server = TestServer::start(vec![
+            (200, "data: {\"choices\":[{\"delta\":{}}]}\n\ndata: [DONE]\n\n".into()),
+            (200, "{\"choices\":[{\"message\":{\"content\":\"Second try\"}}]}".into()),
+        ]);
+        let cfg = network_config(AiProvider::OpenAiCompatible, &server.url);
+        assert_eq!(call_openai_compatible(&cfg, "x").unwrap(), "Second try");
+        assert!(server.requests()[1].contains("\"stream\":false"));
+    }
+
+    #[test]
+    fn anthropic_and_google_requests_use_their_own_formats() {
+        use crate::test_server::TestServer;
+        let server = TestServer::start(vec![(
+            200,
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n".into(),
+        )]);
+        let cfg = network_config(AiProvider::Anthropic, &server.url);
+        assert_eq!(call_anthropic(&cfg, "x", None).unwrap(), "Hi");
+        let request = &server.requests()[0];
+        assert!(request.starts_with("POST /messages"));
+        assert!(request.contains("x-api-key: test-key\r\n") && request.contains("anthropic-version: "));
+
+        let server = TestServer::start(vec![(
+            200,
+            "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hey\"}]}}]}".into(),
+        )]);
+        let cfg = network_config(AiProvider::Google, &server.url);
+        assert_eq!(call_google(&cfg, "x").unwrap(), "Hey");
+        let request = &server.requests()[0];
+        assert!(request.starts_with("POST /models/test-model:generateContent "), "the key must not be in the URL");
+        assert!(request.contains("x-goog-api-key: test-key\r\n"));
+    }
+
+    #[test]
+    fn ai_errors_are_reported_without_the_key() {
+        use crate::test_server::TestServer;
+        let error = "{\"error\":{\"message\":\"quota exceeded\"}}";
+        for provider in [AiProvider::OpenAiCompatible, AiProvider::Anthropic, AiProvider::Google] {
+            let server = TestServer::start(vec![(429, error.into())]);
+            let cfg = network_config(provider, &server.url);
+            let result = match provider {
+                AiProvider::Anthropic => call_anthropic(&cfg, "x", None),
+                AiProvider::Google => call_google(&cfg, "x"),
+                _ => call_openai_compatible(&cfg, "x"),
+            };
+            let message = result.unwrap_err();
+            assert!(message.contains("HTTP 429"), "{message}");
+            assert!(!message.contains("test-key"));
+        }
+        let mut cfg = network_config(AiProvider::OpenAiCompatible, "http://127.0.0.1:9");
+        cfg.model = " ".into();
+        assert!(call_openai_compatible(&cfg, "x").unwrap_err().contains("model name is empty"));
     }
 }

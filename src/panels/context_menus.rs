@@ -539,6 +539,7 @@ impl App {
                         _ => app.dialog(name, &val),
                     }
                 })
+                .debug_selector(|| format!("menu:{name}")) // Only used by tests.
                 .h(px(26.))
                 .px_3()
                 .text_size(crate::tpx(12.5))

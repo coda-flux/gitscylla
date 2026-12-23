@@ -8,4 +8,14 @@ mod poll;
 mod tabs;
 
 #[cfg(test)]
+mod action_tests;
+#[cfg(test)]
+mod ai_action_tests;
+#[cfg(test)]
+mod gitlab_action_tests;
+#[cfg(test)]
 mod state_tests;
+#[cfg(test)]
+mod window_tests;
+#[cfg(test)]
+mod mouse_tests;

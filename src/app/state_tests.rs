@@ -5,32 +5,32 @@ use crate::*;
 use git::ops_tests::{commit_file, init_repo};
 use gpui::TestAppContext;
 
-struct Fixture {
-    dir: tempfile::TempDir,
-    root: String,
+pub(super) struct Fixture {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) root: String,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().canonicalize().unwrap();
         init_repo(&dir);
         Self { root: real.to_str().unwrap().into(), dir }
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub(super) fn git(&self, args: &[&str]) -> String {
         git::run(&self.root, args).unwrap().trim().to_string()
     }
 
-    fn write(&self, path: &str, text: &str) {
+    pub(super) fn write(&self, path: &str, text: &str) {
         std::fs::write(self.dir.path().join(path), text).unwrap();
     }
 
-    fn read(&self, path: &str) -> String {
+    pub(super) fn read(&self, path: &str) -> String {
         std::fs::read_to_string(self.dir.path().join(path)).unwrap()
     }
 
-    fn open(&self, cx: &mut TestAppContext) -> gpui::Entity<App> {
+    pub(super) fn open(&self, cx: &mut TestAppContext) -> gpui::Entity<App> {
         let session = Session {
             active: self.root.clone(),
             open_tabs: vec![self.root.clone()],
@@ -65,7 +65,7 @@ fn wait_until(app: &gpui::Entity<App>, cx: &mut TestAppContext, what: &str, done
 }
 
 /// Waits for the running task only, so nothing else has been checked yet.
-fn finish_task(app: &gpui::Entity<App>, cx: &mut TestAppContext) {
+pub(super) fn finish_task(app: &gpui::Entity<App>, cx: &mut TestAppContext) {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while app.update(cx, |app, _| {
         app.poll();
@@ -76,7 +76,7 @@ fn finish_task(app: &gpui::Entity<App>, cx: &mut TestAppContext) {
     }
 }
 
-fn refresh(app: &gpui::Entity<App>, cx: &mut TestAppContext) {
+pub(super) fn refresh(app: &gpui::Entity<App>, cx: &mut TestAppContext) {
     app.update(cx, |app, _| app.start("Refresh", app.repo.root.clone(), Vec::new(), true));
     finish_task(app, cx);
 }

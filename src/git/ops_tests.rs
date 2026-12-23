@@ -2481,3 +2481,30 @@ fn history_never_verifies_signatures_but_single_commits_do() {
     assert_eq!(commit_signature(&root, &commits[0].id), Some(("G".into(), "Test Signer".into())));
     assert!(log.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn credentials_go_only_to_the_server_that_asked() {
+    use crate::test_server::TestServer;
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    // "alice:s3cret" in the Basic format Git sends.
+    let expected = "Authorization: Basic YWxpY2U6czNjcmV0\r\n";
+
+    let server = TestServer::start(vec![(401, String::new()), (404, String::new())]);
+    let url = format!("{}/repo.git", server.url);
+    run_with_credentials(&root, &["ls-remote", "--", &url], "alice", "s3cret", false, &url).unwrap_err();
+    let requests = server.requests();
+    assert!(!requests[0].contains("Authorization"));
+    assert!(requests[1].contains(expected), "{requests:?}");
+
+    let other = TestServer::start(vec![(401, String::new()), (404, String::new())]);
+    let other_url = format!("{}/repo.git", other.url);
+    let error = run_with_credentials(&root, &["ls-remote", "--", &other_url], "alice", "s3cret", false, &url).unwrap_err();
+    assert!(!error.contains("s3cret"));
+    assert!(other.requests().iter().all(|request| !request.contains("Authorization")));
+
+    for (user, password, url) in [("a\nb", "p", url.as_str()), ("a", "p\0", &url), ("a", "p", "ssh://host/repo")] {
+        assert!(run_with_credentials(&root, &["ls-remote", "--", &other_url], user, password, false, url).is_err());
+    }
+}

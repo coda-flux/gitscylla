@@ -1,0 +1,116 @@
+//! A local stand-in for HTTP services, so tests never contact a real one.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub(crate) struct TestServer {
+    pub(crate) url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    routes: Arc<Mutex<HashMap<String, (u16, String)>>>,
+}
+
+impl TestServer {
+    /// Answers one request with each `(status, body)` in order, then stops.
+    pub(crate) fn start(responses: Vec<(u16, String)>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                let request = read_request(&mut stream);
+                log.lock().unwrap().push(request);
+                respond(&mut stream, status, &body);
+            }
+        });
+        Self { url, requests, routes: Arc::default() }
+    }
+
+    /// Answers any number of requests by path, in any order. Unknown paths get a 404.
+    /// A path with a `?` also has to match the start of the query.
+    pub(crate) fn with_routes(routes: &[(&str, &str)]) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Self {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            requests: Arc::default(),
+            routes: Arc::default(),
+        };
+        for (path, body) in routes {
+            server.route(path, 200, body);
+        }
+        let (requests, routes) = (server.requests.clone(), server.routes.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (requests, routes) = (requests.clone(), routes.clone());
+                std::thread::spawn(move || {
+                    let request = read_request(&mut stream);
+                    let target = request.split(' ').nth(1).unwrap_or("").to_string();
+                    requests.lock().unwrap().push(request);
+                    let path = target.split('?').next().unwrap_or("");
+                    let (status, body) = {
+                        let routes = routes.lock().unwrap();
+                        routes
+                            .iter()
+                            .find(|(route, _)| route.contains('?') && target.starts_with(route.as_str()))
+                            .map(|(_, answer)| answer)
+                            .or_else(|| routes.get(path))
+                            .cloned()
+                            .unwrap_or((404, String::new()))
+                    };
+                    respond(&mut stream, status, &body);
+                });
+            }
+        });
+        server
+    }
+
+    pub(crate) fn route(&self, path: &str, status: u16, body: &str) {
+        self.routes.lock().unwrap().insert(path.into(), (status, body.into()));
+    }
+
+    /// How many requests asked for exactly this path, ignoring the query.
+    pub(crate) fn hits(&self, path: &str) -> usize {
+        self.requests()
+            .iter()
+            .filter(|request| request.split([' ', '?']).nth(1) == Some(path))
+            .count()
+    }
+
+    pub(crate) fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn respond(stream: &mut std::net::TcpStream, status: u16, body: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} Test\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&request).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let length = head
+                .lines()
+                .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ")?.parse().ok())
+                .unwrap_or(0usize);
+            if body.len() >= length {
+                return text;
+            }
+        }
+        match stream.read(&mut chunk) {
+            Ok(read) if read > 0 => request.extend_from_slice(&chunk[..read]),
+            _ => return text,
+        }
+    }
+}

@@ -1802,6 +1802,12 @@ impl Interactivity {
                         .next_frame
                         .debug_bounds
                         .insert(debug_selector.clone(), bounds);
+                } else if let Some(element_id) = &self.element_id {
+                    // GitScylla: lets tests find any element by its ID.
+                    window
+                        .next_frame
+                        .debug_bounds
+                        .insert(element_id.to_string(), bounds);
                 }
 
                 self.paint_hover_group_handler(window, cx);

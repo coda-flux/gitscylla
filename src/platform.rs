@@ -53,6 +53,7 @@ pub fn expand_tilde(raw: &str) -> String {
     raw.to_string()
 }
 
+#[cfg_attr(test, allow(dead_code))] // Tests use a temporary settings folder.
 pub fn app_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {

@@ -471,11 +471,12 @@ impl App {
                     gitlab_changed = true;
                     match res {
                         Ok(data) => {
+                            let gitlab = &mut self.session.preferences.gitlab;
                             if !data.username.is_empty()
-                                && self.session.preferences.gitlab.connected_username.is_none()
+                                && gitlab.connected_username.as_deref() != Some(data.username.as_str())
                             {
-                                self.session.preferences.gitlab.connected_username =
-                                    Some(data.username.clone());
+                                gitlab.connected_username = Some(data.username.clone());
+                                gitlab.connected_name = None;
                                 self.save();
                             }
                             self.launchpad_data = Some(data);

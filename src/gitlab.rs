@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_SERVER_URL: &str = "https://gitlab.com";
 #[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
 const KEYCHAIN_SERVICE: &str = "com.gitscylla.gitlab.readonly";
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
 pub const PROJECT_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -1117,7 +1118,7 @@ fn escape_security_arg(s: &str) -> String {
 
 /// Save a read-only GitLab Personal Access Token to the macOS Keychain.
 /// Uses `security -i` via stdin so the token is never exposed in process arguments.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 pub fn save_token_keychain(server_url: &str, token: &str) -> Result<(), String> {
     let token = token.trim();
     if token.is_empty() {
@@ -1156,13 +1157,13 @@ pub fn save_token_keychain(server_url: &str, token: &str) -> Result<(), String> 
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", test)))]
 pub fn save_token_keychain(_server_url: &str, _token: &str) -> Result<(), String> {
     Err("Keychain storage is only supported on macOS".into())
 }
 
 /// Load a previously saved GitLab token from the macOS Keychain.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 pub fn load_token_keychain(server_url: &str) -> Result<Option<String>, String> {
     let account = keychain_account(server_url)?;
     let output = Command::new("/usr/bin/security")
@@ -1203,13 +1204,13 @@ pub fn load_token_keychain(server_url: &str) -> Result<Option<String>, String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", test)))]
 pub fn load_token_keychain(_server_url: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
 /// Delete a saved GitLab token from the macOS Keychain.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 pub fn delete_token_keychain(server_url: &str) -> Result<(), String> {
     let account = keychain_account(server_url)?;
     let output = Command::new("/usr/bin/security")
@@ -1238,10 +1239,43 @@ pub fn delete_token_keychain(server_url: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", test)))]
 pub fn delete_token_keychain(_server_url: &str) -> Result<(), String> {
     Ok(())
 }
+
+/// Tests keep tokens in memory, so they never read or change the real Keychain.
+#[cfg(test)]
+mod memory_keychain {
+    use super::normalize_server_url;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static TOKENS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+    fn with<R>(server_url: &str, run: impl FnOnce(&mut HashMap<String, String>, String) -> R) -> Result<R, String> {
+        let key = normalize_server_url(server_url)?;
+        Ok(run(TOKENS.lock().unwrap().get_or_insert_with(HashMap::new), key))
+    }
+
+    pub fn save_token_keychain(server_url: &str, token: &str) -> Result<(), String> {
+        with(server_url, |tokens, key| {
+            tokens.insert(key, token.trim().to_string());
+        })
+    }
+
+    pub fn load_token_keychain(server_url: &str) -> Result<Option<String>, String> {
+        with(server_url, |tokens, key| tokens.get(&key).cloned())
+    }
+
+    pub fn delete_token_keychain(server_url: &str) -> Result<(), String> {
+        with(server_url, |tokens, key| {
+            tokens.remove(&key);
+        })
+    }
+}
+#[cfg(test)]
+pub use memory_keychain::{delete_token_keychain, load_token_keychain, save_token_keychain};
 
 /// Strictly read-only HTTP GET helper using `curl -K -` so the token never appears in `ps`.
 fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String> {
@@ -1738,16 +1772,10 @@ fn merge_unique_issues(batches: Vec<Vec<GitLabIssue>>) -> Vec<GitLabIssue> {
 
 /// Fetch all open Merge Requests and Issues involving the authenticated GitLab user
 /// across accessible projects (strictly read-only HTTP `GET` requests).
-pub fn fetch_launchpad(
-    server_url: &str,
-    token: &str,
-    cached_username: Option<&str>,
-) -> Result<GitLabLaunchpadData, String> {
+pub fn fetch_launchpad(server_url: &str, token: &str) -> Result<GitLabLaunchpadData, String> {
     let base = normalize_server_url(server_url)?;
-    let username = match cached_username.map(str::trim).filter(|u| !u.is_empty()) {
-        Some(u) => u.to_string(),
-        None => fetch_current_user(&base, token)?.username,
-    };
+    // A remembered name may belong to a previous token, so always ask.
+    let username = fetch_current_user(&base, token)?.username;
 
     let mut mr_batches = Vec::new();
     let mut first_error: Option<String> = None;
@@ -2745,5 +2773,88 @@ mod tests {
         );
         assert!(!discussions[0].is_resolved());
         assert!(discussions[1].is_resolved());
+    }
+
+    #[test]
+    fn requests_are_read_only_and_keep_the_token_in_a_header() {
+        use crate::test_server::TestServer;
+        let server = TestServer::start(vec![
+            (200, r#"{"id":7,"name":"app","path_with_namespace":"group/app"}"#.into()),
+            (200, r#"[{"iid":3,"title":"Bug"}]"#.into()),
+            (200, "[]".into()),
+        ]);
+        let project = fetch_project(&server.url, "test-token", "group/app").unwrap();
+        assert_eq!(project.id, 7);
+        assert_eq!(fetch_issues(&server.url, "test-token", 7, "bad&state").unwrap()[0].iid, 3);
+        assert!(fetch_merge_requests(&server.url, "test-token", 7).unwrap().is_empty());
+        let requests = server.requests();
+        assert!(requests[0].starts_with("GET /api/v4/projects/group%2Fapp "));
+        assert!(requests[1].contains("state=opened&"));
+        for request in requests {
+            assert!(request.starts_with("GET "));
+            assert!(request.contains("PRIVATE-TOKEN: test-token\r\n"));
+            assert!(!request.lines().next().unwrap().contains("test-token"));
+        }
+    }
+
+    #[test]
+    fn merge_request_notes_follow_pages_and_report_missing_ones() {
+        use crate::test_server::TestServer;
+        let mr = r#"{"iid":5,"title":"Change"}"#;
+        let note = r#"{"id":1,"body":"note","author":{"username":"a","name":"A"},"created_at":"2026-12-01T00:00:00Z","system":false}"#;
+        let full_page = format!("[{}]", vec![note; 100].join(","));
+        let server = TestServer::start(vec![
+            (200, mr.into()),
+            (200, full_page.clone()),
+            (200, format!("[{note}]")),
+            (200, "[]".into()),
+        ]);
+        let detail = fetch_merge_request_detail(&server.url, "t", 7, 5).unwrap();
+        assert_eq!(detail.notes.len(), 101);
+        assert!(detail.notes_complete);
+        assert!(server.requests()[2].contains("&page=2 "));
+
+        let server = TestServer::start(vec![
+            (200, mr.into()),
+            (200, full_page),
+            (500, "down".into()),
+            (200, "[]".into()),
+        ]);
+        let detail = fetch_merge_request_detail(&server.url, "t", 7, 5).unwrap();
+        assert_eq!(detail.notes.len(), 100);
+        assert!(!detail.notes_complete, "a failed page must not look complete");
+    }
+
+    #[test]
+    fn request_failures_explain_the_cause() {
+        use crate::test_server::TestServer;
+        for (status, expected) in [(301, "redirected"), (401, "401"), (403, "read_api"), (404, "not found"), (500, "HTTP 500: broken")] {
+            let server = TestServer::start(vec![(status, "broken".into())]);
+            let error = fetch_current_user(&server.url, "test-token").unwrap_err();
+            assert!(error.contains(expected), "{status}: {error}");
+            assert!(!error.contains("test-token"));
+        }
+        let server = TestServer::start(vec![(200, "<html>".into())]);
+        assert!(fetch_current_user(&server.url, "t").unwrap_err().contains("Unexpected GitLab user response"));
+        assert!(fetch_current_user(&server.url, "\r\n").unwrap_err().contains("No GitLab"));
+    }
+
+    #[test]
+    fn launchpad_issues_are_merged_once_and_newest_first() {
+        let issue = |iid: u64, updated: &str| {
+            parse_issue_json(&format!(r#"{{"iid":{iid},"project_id":1,"title":"t","updated_at":"{updated}"}}"#)).unwrap()
+        };
+        let merged = merge_unique_issues(vec![
+            vec![issue(1, "2026-01-01"), issue(2, "2026-03-01")],
+            vec![issue(1, "2026-01-01"), issue(3, "2026-02-01")],
+        ]);
+        assert_eq!(merged.iter().map(|issue| issue.iid).collect::<Vec<_>>(), [2, 3, 1]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_arguments_cannot_add_a_second_command() {
+        assert_eq!(escape_security_arg("a\"b\\c\nquit\r"), r#""a\"b\\cquit""#);
+        assert_eq!(keychain_account("https://GitLab.example.com:8443/base/").unwrap(), "gitlab.example.com");
     }
 }

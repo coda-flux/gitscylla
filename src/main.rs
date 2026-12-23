@@ -10,6 +10,8 @@ mod platform;
 mod review;
 mod syntax;
 mod terminal;
+#[cfg(test)]
+mod test_server;
 mod ui_metrics;
 mod watch;
 mod workspace;
@@ -1432,6 +1434,16 @@ struct App {
     /// True only when the user explicitly invoked Refresh Repository (not internal refreshes).
     manual_refresh_toast: bool,
 }
+/// Each test gets its own settings file, so tests never read or change the real one.
+#[cfg(test)]
+fn session_file_path() -> std::path::PathBuf {
+    thread_local! {
+        static DIR: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    DIR.with(|dir| dir.path().join("session.json"))
+}
+
+#[cfg(not(test))]
 fn session_file_path() -> std::path::PathBuf {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     if manifest_dir.exists() {
@@ -2571,11 +2583,10 @@ impl App {
         };
         self.launchpad_loading = true;
         self.launchpad_error = None;
-        let cached_user = self.session.preferences.gitlab.connected_username.clone();
         let (tx, rx) = mpsc::channel();
         self.launchpad_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_launchpad(&server_url, &token, cached_user.as_deref());
+            let res = gitlab::fetch_launchpad(&server_url, &token);
             let _ = tx.send(res);
         });
     }
@@ -3971,6 +3982,7 @@ impl App {
                     | "Add submodule"
                     | "Add to .gitignore"
                     | "Save stash"
+                    | "Edit stash message"
                     | "Clone repository"
                     | "Merge branch"
                     | "Git Credentials"
@@ -5230,28 +5242,26 @@ impl App {
 
 }
 
-static RENDER_ZOOM_BITS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0x3f80_0000); // 1.0f32
-static RENDER_REVIEW_FONT_BITS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0x4150_0000); // 13.0f32
+// Drawing happens on one thread. Like the fonts, these are per thread so parallel tests do not mix.
+thread_local! {
+    static RENDER_ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    static RENDER_REVIEW_FONT: std::cell::Cell<f32> = const { std::cell::Cell::new(13.0) };
+}
 
 pub(crate) fn set_render_zoom(scale: f32) {
-    let clamped = scale.clamp(0.5, 2.0);
-    RENDER_ZOOM_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    RENDER_ZOOM.set(scale.clamp(0.5, 2.0));
 }
 
 pub(crate) fn set_render_review_font(size: f32) {
-    let clamped = size.clamp(9.5, 20.0);
-    RENDER_REVIEW_FONT_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    RENDER_REVIEW_FONT.set(size.clamp(9.5, 20.0));
 }
 
 pub(crate) fn current_render_review_font() -> f32 {
-    f32::from_bits(RENDER_REVIEW_FONT_BITS.load(std::sync::atomic::Ordering::Relaxed))
-        .clamp(9.5, 20.0)
+    RENDER_REVIEW_FONT.get()
 }
 
 pub(crate) fn current_render_zoom() -> f32 {
-    f32::from_bits(RENDER_ZOOM_BITS.load(std::sync::atomic::Ordering::Relaxed)).clamp(0.5, 2.0)
+    RENDER_ZOOM.get()
 }
 
 pub(crate) fn tpx(size: f32) -> gpui::Pixels {
