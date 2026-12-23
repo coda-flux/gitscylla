@@ -1124,6 +1124,8 @@ struct Dialog {
     stash_snapshot: Option<Vec<String>>,
     history_target: Option<(String, Option<String>)>,
     pending_operation: Option<git::PendingOperation>,
+    /// The commit a new tag belongs to, whatever is selected later.
+    tag_target: Option<String>,
     repository: Option<String>,
     kind: String,
     value: String,
@@ -4031,6 +4033,11 @@ impl App {
         } else {
             None
         };
+        let tag_target = self
+            .selected
+            .filter(|_| kind == "Create tag at commit")
+            .and_then(|index| self.repo.commits.get(index))
+            .map(|commit| commit.id.clone());
         let stash_snapshot = matches!(kind,
             "Apply stash" | "Pop stash" | "Drop stash" | "Clear all stashes" | "Create branch from stash")
             .then(|| self.repo.stash_ids.clone());
@@ -4056,6 +4063,7 @@ impl App {
             preview: git::impact(&self.repo.root, kind, value),
             history_target,
             pending_operation,
+            tag_target,
             ref_snapshot,
             discard_file_snapshot,
             stash_snapshot,

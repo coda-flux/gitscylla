@@ -167,6 +167,12 @@ impl App {
             _ => d.value.trim(),
         };
         match d.kind.as_str() {
+            "Discard unsaved edits" if self.file_editor.as_ref().is_none_or(|editor| !editor.dirty) => {
+                self.merge = None;
+                if self.editing == Some(Field::Merge) {
+                    self.editing = None;
+                }
+            }
             "Discard unsaved edits" => {
                 self.revert_file_editor();
                 self.close_file_editor();
@@ -331,11 +337,7 @@ impl App {
                     self.notice = "Enter a valid tag name that does not start with '-'.".into();
                     self.error = true;
                 } else {
-                    let id = self
-                        .selected
-                        .and_then(|i| self.repo.commits.get(i))
-                        .map(|c| c.id.clone())
-                        .unwrap_or_else(|| "HEAD".into());
+                    let id = d.tag_target.unwrap_or_else(|| "HEAD".into());
                     let msg = d.extra.trim();
                     if msg.is_empty() {
                         self.action("Create tag", &["tag", "--", v, &id]);

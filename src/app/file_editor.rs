@@ -4,8 +4,17 @@ use crate::*;
 
 impl App {
     pub(crate) fn guard_draft(&mut self) -> bool {
-        let Some(editor) = self.file_editor.as_ref().filter(|ed| ed.dirty) else { return false };
+        let Some(editor) = self.file_editor.as_ref().filter(|ed| ed.dirty) else {
+            return self.guard_merge_draft();
+        };
         let message = format!("{} has unsaved edits. Cancel to keep editing, or discard the draft. Then retry your action.", editor.path);
+        self.dialog("Discard unsaved edits", &message);
+        true
+    }
+
+    pub(crate) fn guard_merge_draft(&mut self) -> bool {
+        let Some(edit) = self.merge.as_ref().filter(|edit| edit.has_unsaved_work()) else { return false };
+        let message = format!("The resolution of {} is not saved. Cancel to keep working on it, or discard it. Then retry your action.", edit.path);
         self.dialog("Discard unsaved edits", &message);
         true
     }

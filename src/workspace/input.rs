@@ -915,7 +915,8 @@ impl App {
         }
 
         // 6. Three-way merge editor, in-app file editor, then Blame overlay, then File History / Diff View -> back to Commit Graph.
-        if self.merge.take().is_some() {
+        if self.merge.is_some() {
+            self.close_merge_editor();
             return true;
         }
         if self.file_editor.is_some() {
@@ -1115,10 +1116,8 @@ impl App {
                     self.save_file_editor();
                 }
                 "w" | "W" if self.dialog.is_none() && !self.settings => {
-                    if self.merge.take().is_some() {
-                        if self.editing == Some(Field::Merge) {
-                            self.editing = None;
-                        }
+                    if self.merge.is_some() {
+                        self.close_merge_editor();
                     } else if self.tab == "Repository Management" {
                         if !self.leave_repository_management() {
                             break 'shortcut;

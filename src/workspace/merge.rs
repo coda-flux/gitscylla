@@ -639,10 +639,7 @@ impl App {
                     .border_color(rgb(BORDER))
                     .child(outlined(
                         simple("merge-back-btn", "← Back", cx, |app| {
-                            app.merge = None;
-                            if app.editing == Some(Field::Merge) {
-                                app.editing = None;
-                            }
+                            app.close_merge_editor();
                         })
                         .text_size(crate::tpx(11.)),
                         false,
@@ -801,6 +798,9 @@ impl App {
                     ))
                     .child(outlined(
                         simple("ext-mergetool", "External Tool", cx, |app| {
+                            if app.guard_merge_draft() {
+                                return;
+                            }
                             if let Some(path) = app.merge.as_ref().map(|edit| edit.path.clone()) {
                                 app.external_merge(&path);
                                 if app.task.is_some() {
@@ -981,11 +981,8 @@ impl App {
                             )
                             .child(outlined(
                                 simple("cancel-merge", "Cancel", cx, |app| {
-                                    app.merge = None;
-                                    if app.editing == Some(Field::Merge) {
-                                        app.editing = None;
-                                    }
-                                })
+                            app.close_merge_editor();
+                        })
                                 .text_size(crate::tpx(11.)),
                                 false,
                             ))

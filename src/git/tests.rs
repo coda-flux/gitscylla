@@ -215,6 +215,7 @@
                 PendingOperation::CherryPick
                 | PendingOperation::Merge
                 | PendingOperation::Revert => "feature",
+                PendingOperation::Patch => unreachable!("started with a patch file"),
             };
             let original_head = git(&["rev-parse", "HEAD"]);
             let start = || {

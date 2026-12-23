@@ -759,3 +759,207 @@ fn remaining_dialogs_run_their_git_command() {
     with(win, cx, |app| assert!(app.error && app.notice.contains("active repository changed")));
     assert!(repo.git(&["tag"]).contains("v1"));
 }
+
+#[test]
+fn a_tag_goes_on_the_commit_it_was_opened_for() {
+    let repo = started();
+    let chosen = repo.git(&["rev-parse", "HEAD"]);
+    let head = commit_file(&repo.root, "b.txt", "b\n", "b");
+    repo.git(&["switch", "-c", "gone", &chosen]);
+    let doomed = commit_file(&repo.root, "c.txt", "c\n", "doomed");
+    repo.git(&["switch", "main"]);
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let select = |app: &mut App, id: &str| {
+        let index = app.repo.commits.iter().position(|commit| commit.id == id).unwrap();
+        app.select_commit(index);
+    };
+    let tag = |cx: &mut TestAppContext, id: &str, name: &str, message: &str, meanwhile: &dyn Fn(&mut App)| {
+        with(win, cx, |app| {
+            select(app, id);
+            app.dialog("Create tag at commit", "");
+            meanwhile(app);
+        });
+        settle(win, cx);
+        with(win, cx, |app| {
+            let dialog = app.dialog.as_mut().unwrap();
+            (dialog.value, dialog.extra) = (name.into(), message.into());
+            app.confirm_dialog();
+        });
+        settle(win, cx);
+    };
+    tag(cx, &chosen, "plain", "", &|_| {});
+    assert_ok(win, cx, "plain tag");
+    // Selecting something else does not move the open dialog.
+    tag(cx, &chosen, "noted", "a note", &|app| select(app, &head));
+    assert_ok(win, cx, "annotated tag");
+    assert_eq!(repo.git(&["rev-parse", "plain", "noted^{}"]), format!("{chosen}\n{chosen}"));
+    assert_eq!(repo.git(&["tag", "-l", "--format=%(contents)", "noted"]), "a note");
+    // The commit disappears from the graph while the dialog is open.
+    tag(cx, &doomed, "late", "", &|app| {
+        git::run(&app.repo.root, &["branch", "-D", "gone"]).unwrap();
+        app.start("Refresh", app.repo.root.clone(), vec![], true);
+    });
+    assert_eq!(repo.git(&["rev-parse", "late"]), doomed, "never on HEAD instead");
+}
+
+#[test]
+fn confirmations_notice_changes_made_meanwhile() {
+    let (repo, bare) = with_origin();
+    let topic = repo.git(&["rev-parse", "topic"]);
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let refused = |cx: &mut TestAppContext, reason: &str| {
+        with(win, cx, |app| {
+            assert!(app.error && app.notice.contains(reason), "{}", app.notice);
+            app.error = false;
+        });
+    };
+    // Each confirmation is opened, the repository changes, and then it is accepted.
+    let cases: [(&str, &str, &[&str], &str); 5] = [
+        ("Cherry-pick commit", &topic, &["commit", "--allow-empty", "-m", "new"], "branch or commit changed"),
+        ("Revert commit", "HEAD", &["switch", "-c", "elsewhere"], "branch or commit changed"),
+        ("Delete branch", "topic", &["branch", "-f", "topic", "main"], "changed"),
+        ("Force delete branch", "topic", &["branch", "-f", "topic", &topic], "changed"),
+        ("Delete remote branch", "origin/topic", &["update-ref", "refs/remotes/origin/topic", "main"], "changed"),
+    ];
+    for (kind, value, change, reason) in cases {
+        with(win, cx, |app| app.dialog(kind, value));
+        repo.git(change);
+        let before = repo.git(&["for-each-ref"]);
+        with(win, cx, App::confirm_dialog);
+        settle(win, cx);
+        refused(cx, reason);
+        assert_eq!(repo.git(&["for-each-ref"]), before, "{kind}");
+    }
+    assert_eq!(git::head_of_ref(&bare.path().to_string_lossy(), "refs/heads/topic"), Some(topic));
+}
+
+#[test]
+fn a_rejected_push_can_be_forced_to_the_same_branch_after_review() {
+    let (repo, bare) = with_origin();
+    let remote = bare.path().to_string_lossy().into_owned();
+    repo.git(&["switch", "topic"]);
+    repo.git(&["branch", "--set-upstream-to=origin/topic"]);
+    let old = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["commit", "--amend", "-m", "rewritten"]);
+    let new = repo.git(&["rev-parse", "HEAD"]);
+    let main = repo.git(&["rev-parse", "main"]);
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let push = |cx: &mut TestAppContext| {
+        with(win, cx, App::push_current_branch);
+        settle(win, cx);
+        with(win, cx, |app| assert!(matches!(app.toolbar_prompt, Some(ToolbarPrompt::PushRejected { .. })), "{}", app.notice));
+    };
+    push(cx);
+    click(win, cx, "push-rejected-cancel");
+    with(win, cx, |app| assert!(app.toolbar_prompt.is_none() && app.dialog.is_none()));
+    push(cx);
+    click(win, cx, "push-rejected-force");
+    assert_eq!(dialog(win, cx).0, "Review force push");
+    assert_eq!(git::head_of_ref(&remote, "refs/heads/topic"), Some(old));
+    with(win, cx, App::confirm_dialog);
+    settle(win, cx);
+    assert_ok(win, cx, "force push");
+    assert_eq!(git::head_of_ref(&remote, "refs/heads/topic"), Some(new));
+    assert_eq!(git::head_of_ref(&remote, "refs/heads/main"), Some(main));
+}
+
+#[test]
+fn number_settings_are_kept_within_limits() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let cases = [
+        (Field::AiTimeout, [("0", 1), ("99999", 3600), ("words", 60), ("45", 45)]),
+        (Field::AiMaxTokens, [("1", 256), ("9999999", 131_072), ("-5", 4096), ("8000", 8000)]),
+        (Field::AiMaxPromptChars, [("0", 0), ("5", 4_000), ("words", 100_000), ("99999999", 10_000_000)]),
+    ];
+    with(win, cx, App::open_preferences);
+    for (field, inputs) in cases {
+        for (typed, expected) in inputs {
+            with(win, cx, |app| app.editing = Some(field));
+            keys(win, cx, "ctrl-a");
+            type_text(win, cx, typed);
+            keys(win, cx, "enter");
+            with(win, cx, |app| {
+                let ai = &app.session.preferences.ai;
+                let kept = match field {
+                    Field::AiTimeout => ai.timeout_secs as usize,
+                    Field::AiMaxTokens => ai.max_tokens as usize,
+                    _ => ai.max_prompt_chars,
+                };
+                assert_eq!(kept, expected, "{typed}");
+                assert!(app.editing.is_none());
+            });
+        }
+    }
+    with(win, cx, |app| {
+        assert_eq!(app.prefs_ai_timeout_text, "45");
+        assert_eq!(app.prefs_ai_max_tokens_text, "8000");
+    });
+}
+
+#[test]
+fn escape_closes_one_thing_at_a_time() {
+    let repo = started();
+    repo.git(&["branch", "topic"]);
+    repo.write("a.txt", "edited\n");
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, |app| {
+        app.activity_open = true;
+        app.solo_branch("topic", false);
+        app.ref_filter = "top".into();
+        app.file_filter = "a".into();
+        app.select_file("a.txt".into(), false);
+        app.settings = true;
+        app.commit_search_open = true;
+        app.branch_menu_open = true;
+    });
+    let open_things = |app: &App| {
+        [
+            app.branch_menu_open,
+            app.commit_search_open,
+            app.settings,
+            !app.file.is_empty(),
+            !app.ref_filter.is_empty(),
+            !app.file_filter.is_empty(),
+            app.solo_branch.is_some(),
+            app.activity_open,
+        ]
+    };
+    for closed in 0..=8 {
+        let expected: Vec<bool> = (0..8).map(|n| n >= closed).collect();
+        with(win, cx, |app| assert_eq!(open_things(app)[..], expected[..], "after {closed} escapes"));
+        keys(win, cx, "escape");
+    }
+    with(win, cx, |app| assert_eq!(app.repo.root, repo.root));
+}
+
+#[test]
+fn a_stash_is_saved_with_the_keyboard() {
+    let repo = started();
+    repo.write("a.txt", "edited\n");
+    repo.write("new.txt", "untracked\n");
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    for (untracked, message) in [(false, ""), (true, "with new files")] {
+        with(win, cx, |app| {
+            app.stash_tab_active = true;
+            app.stash_include_untracked = untracked;
+            app.editing = Some(Field::StashMessage);
+        });
+        type_text(win, cx, message);
+        keys(win, cx, "ctrl-enter");
+        settle(win, cx);
+        assert_ok(win, cx, "stash");
+        with(win, cx, |app| assert!(app.stash_message.is_empty() && app.editing.is_none()));
+        assert_eq!(repo.dir.path().join("new.txt").exists(), !untracked);
+        repo.write("a.txt", "edited again\n");
+    }
+    assert!(repo.git(&["stash", "list"]).lines().next().unwrap().ends_with("with new files"));
+    assert_eq!(repo.git(&["stash", "list"]).lines().count(), 2);
+    assert_eq!(repo.read("a.txt"), "edited again\n");
+}

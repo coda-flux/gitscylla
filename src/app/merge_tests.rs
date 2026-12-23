@@ -675,3 +675,346 @@ fn a_rebase_from_a_terminal_is_undone_only_as_a_whole() {
     assert_eq!(subjects(&repo), "edit me main topic one");
     undo_and_redo(win, cx, &repo, &before, "Continue Rebase");
 }
+
+/// Each branch moves the submodule `sub` to a commit of its own.
+fn submodule_conflict() -> (Fixture, tempfile::TempDir, [String; 2]) {
+    let source = started();
+    let base = source.git(&["rev-parse", "HEAD"]);
+    source.git(&["switch", "-c", "one"]);
+    let ours = commit_file(&source.root, "sub.txt", "ours\n", "sub ours");
+    source.git(&["switch", "-c", "two", &base]);
+    let theirs = commit_file(&source.root, "sub.txt", "theirs\n", "sub theirs");
+    source.git(&["switch", "main"]);
+    let repo = started();
+    repo.git(&["-c", "protocol.file.allow=always", "submodule", "add", "--", &source.root, "sub"]);
+    repo.git(&["commit", "-m", "add sub"]);
+    let sub = format!("{}/sub", repo.root);
+    for (branch, commit) in [("topic", &theirs), ("main", &ours)] {
+        if branch == "topic" {
+            repo.git(&["switch", "-c", "topic"]);
+        } else {
+            repo.git(&["switch", "main"]);
+        }
+        git::run(&sub, &["checkout", commit]).unwrap();
+        repo.git(&["commit", "-am", branch]);
+    }
+    (repo, source.dir, [ours, theirs])
+}
+
+#[test]
+fn a_submodule_conflict_takes_the_chosen_commit() {
+    let cx = &mut TestAppContext::single();
+    for theirs in [false, true] {
+        let (repo, _source, commits) = submodule_conflict();
+        let win = open(cx, &[&repo.root]);
+        confirm(win, cx, "Merge branch", "topic", |_| {});
+        stopped(win, cx, PendingOperation::Merge);
+        act(win, cx, |app| app.resolve_file("sub".into()));
+        with(win, cx, |app| assert!(app.error && app.merge.is_none(), "not a text file"));
+        act(win, cx, |app| app.resolve_conflict_side("sub", theirs));
+        with(win, cx, |app| assert!(!app.error && !app.repo.has_conflicts(), "{}", app.notice));
+        assert_eq!(repo.git(&["rev-parse", ":sub"]), commits[usize::from(theirs)]);
+        press(win, cx, "continue-operation");
+        finished(win, cx);
+        assert_eq!(repo.git(&["rev-parse", "HEAD:sub"]), commits[usize::from(theirs)]);
+    }
+}
+
+#[test]
+fn a_submodule_conflict_can_be_aborted() {
+    let (repo, _source, [ours, _]) = submodule_conflict();
+    let before = repo.git(&["rev-parse", "HEAD"]);
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    for kind in ["Merge branch", "Rebase onto branch"] {
+        confirm(win, cx, kind, "topic", |_| {});
+        press(win, cx, "abort-operation");
+        act(win, cx, App::confirm_dialog);
+        finished(win, cx);
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), before);
+        assert_eq!(repo.git(&["rev-parse", ":sub"]), ours);
+        assert_eq!(repo.read("sub/sub.txt"), "ours\n", "{kind}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn signing_that_fails_midway_can_be_retried() {
+    let repo = diverged("main", "topic");
+    let before = commit_file(&repo.root, "b.txt", "b\n", "second");
+    let tools = tempfile::tempdir().unwrap();
+    git::ops_tests::use_fake_gpg(&repo.root, tools.path());
+    let works = repo.git(&["config", "gpg.program"]);
+    repo.git(&["config", "commit.gpgSign", "true"]);
+    repo.git(&["config", "gpg.program", "/nonexistent/gpg"]);
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    confirm(win, cx, "Rebase onto branch", "topic", |_| {});
+    stopped(win, cx, PendingOperation::Rebase);
+    resolve(win, cx, "a.txt", "both\n");
+    for _ in 0..2 {
+        press(win, cx, "continue-operation");
+        with(win, cx, |app| {
+            assert!(app.error, "{}", app.notice);
+            assert_eq!(app.repo.pending_operation, Some(PendingOperation::Rebase));
+            assert!(app.undo_stack.is_empty());
+        });
+        assert_eq!(repo.read("a.txt"), "both\n", "the resolution is not lost");
+    }
+    repo.git(&["config", "gpg.program", &works]);
+    press(win, cx, "continue-operation");
+    finished(win, cx);
+    assert_eq!(subjects(&repo), "second main topic one");
+    assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "both");
+    assert_eq!(repo.read("b.txt"), "b\n");
+    undo_and_redo(win, cx, &repo, &before, "Continue Rebase");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_external_merge_tool_resolves_only_the_chosen_file() {
+    let cx = &mut TestAppContext::single();
+    for (succeeds, delete_backup) in [(true, true), (true, false), (false, true)] {
+        let repo = started();
+        // Names that a shell or Git could read as something else.
+        let names = ["a b$(x).txt", "[id].txt", "[ab].txt", "a.txt", "-dash.txt"];
+        repo.git(&["switch", "-c", "topic"]);
+        for branch in ["topic", "main"] {
+            if branch == "main" {
+                repo.git(&["switch", "main"]);
+            }
+            for name in names {
+                repo.write(name, &format!("{branch}\n"));
+            }
+            repo.git(&["add", "-A"]);
+            repo.git(&["commit", "-m", branch]);
+        }
+        repo.git(&["config", "merge.tool", "fake"]);
+        repo.git(&["config", "mergetool.fake.trustExitCode", "true"]);
+        let command = if succeeds { "cat \"$LOCAL\" \"$REMOTE\" > \"$MERGED\"" } else { "exit 1" };
+        repo.git(&["config", "mergetool.fake.cmd", command]);
+        let win = open(cx, &[&repo.root]);
+        with(win, cx, |app| {
+            app.session.preferences.external_merge_tool = "System default".into();
+            app.session.preferences.delete_orig_files = delete_backup;
+        });
+        confirm(win, cx, "Merge branch", "topic", |_| {});
+        stopped(win, cx, PendingOperation::Merge);
+        for (done, name) in names.iter().take(2).enumerate() {
+            act(win, cx, |app| app.external_merge(name));
+            with(win, cx, |app| {
+                assert_eq!(app.error, !succeeds, "{name}: {}", app.notice);
+                let left = app.repo.files.iter().filter(|file| file.is_conflicted()).count();
+                assert_eq!(left, if succeeds { 4 - done } else { 5 }, "{name}");
+            });
+            if succeeds {
+                assert_eq!(repo.read(name), "main\ntopic\n");
+                assert_eq!(repo.dir.path().join(format!("{name}.orig")).exists(), !delete_backup, "{name}");
+            }
+        }
+        // Git itself would resolve "a.txt" here.
+        act(win, cx, |app| app.external_merge("[ab].txt"));
+        with(win, cx, |app| assert!(app.error && app.notice.contains("another conflicted file"), "{}", app.notice));
+        assert!(repo.read("a.txt").contains("<<<<<<<") && repo.read("[ab].txt").contains("<<<<<<<"));
+        // The built-in editor saves and stages exactly one file.
+        resolve(win, cx, "[ab].txt", "both\n");
+        assert_eq!(repo.git(&["diff", "--name-only", "--diff-filter=U", "--", ":(literal)a.txt"]), "a.txt");
+        assert_eq!(repo.git(&["show", ":[ab].txt"]), "both");
+        // Git itself would stage this one as an empty file.
+        act(win, cx, |app| app.external_merge("-dash.txt"));
+        with(win, cx, |app| assert!(app.error && app.notice.contains("starting with '-'"), "{}", app.notice));
+        assert!(repo.read("-dash.txt").contains("<<<<<<<"));
+        act(win, cx, |app| app.resolve_conflict_side("-dash.txt", true));
+        assert_eq!(repo.git(&["show", ":-dash.txt"]), "topic");
+    }
+}
+
+#[test]
+fn a_rebase_plan_is_refused_when_the_branch_moved() {
+    let repo = started();
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    commit_file(&repo.root, "b.txt", "b\n", "b");
+    commit_file(&repo.root, "c.txt", "c\n", "c");
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    act(win, cx, |app| app.open_interactive_rebase(&base));
+    let head = commit_file(&repo.root, "d.txt", "d\n", "made elsewhere");
+    press(win, cx, "run-irebase");
+    with(win, cx, |app| {
+        assert!(app.error && app.notice.contains("changed"), "{}", app.notice);
+        assert_eq!(app.repo.pending_operation, None);
+    });
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), head);
+
+    // The same commit on another branch is not the branch that was reviewed.
+    act(win, cx, |app| app.open_interactive_rebase(&base));
+    repo.git(&["switch", "-c", "other"]);
+    press(win, cx, "run-irebase");
+    with(win, cx, |app| assert!(app.error && app.notice.contains("changed"), "{}", app.notice));
+    assert_eq!(repo.git(&["rev-parse", "main", "other"]), format!("{head}\n{head}"));
+
+    // Local edits stop it before anything moves.
+    repo.write("a.txt", "edited\n");
+    act(win, cx, |app| app.open_interactive_rebase(&base));
+    press(win, cx, "run-irebase");
+    with(win, cx, |app| assert!(app.error, "{}", app.notice));
+    assert_eq!(repo.read("a.txt"), "edited\n");
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn several_picks_from_a_terminal_can_be_finished_here() {
+    for finish in [true, false] {
+        let repo = diverged("main", "topic");
+        repo.git(&["switch", "topic"]);
+        commit_file(&repo.root, "a.txt", "topic again\n", "again");
+        commit_file(&repo.root, "z.txt", "z\n", "last");
+        repo.git(&["switch", "main"]);
+        let before = repo.git(&["rev-parse", "HEAD"]);
+        assert!(git::run(&repo.root, &["cherry-pick", "topic~2", "topic~1", "topic"]).is_err());
+        let cx = &mut TestAppContext::single();
+        let win = open(cx, &[&repo.root]);
+        stopped(win, cx, PendingOperation::CherryPick);
+        // Committing one pick in the terminal leaves the rest waiting.
+        repo.write("a.txt", "both\n");
+        repo.git(&["commit", "-am", "topic"]);
+        act(win, cx, |app| app.start("Refresh", app.repo.root.clone(), vec![], true));
+        with(win, cx, |app| {
+            assert_eq!(app.repo.pending_operation, Some(PendingOperation::CherryPick), "more picks are waiting");
+        });
+        if finish {
+            press(win, cx, "continue-operation");
+            stopped(win, cx, PendingOperation::CherryPick);
+            resolve(win, cx, "a.txt", "both again\n");
+            press(win, cx, "continue-operation");
+            finished(win, cx);
+            assert_eq!(subjects(&repo), "last again topic main one");
+            undo_and_redo(win, cx, &repo, &before, "Continue Cherry-pick");
+        } else {
+            press(win, cx, "abort-operation");
+            act(win, cx, App::confirm_dialog);
+            finished(win, cx);
+            assert_eq!(repo.git(&["status", "--porcelain"]), "");
+        }
+    }
+}
+
+#[test]
+fn patches_from_a_terminal_can_be_finished_here() {
+    for (button, expected) in [("continue-operation", "topic clean main one"), ("skip-operation", "clean main one"), ("abort-operation", "main one")] {
+        let repo = diverged("main", "topic");
+        let before = repo.git(&["rev-parse", "HEAD"]);
+        // The first patch applies and the second one conflicts.
+        repo.git(&["switch", "-c", "patches", "main^"]);
+        commit_file(&repo.root, "clean.txt", "clean\n", "clean");
+        commit_file(&repo.root, "a.txt", "topic\n", "topic");
+        repo.git(&["switch", "main"]);
+        let patch = repo.git(&["format-patch", "--stdout", "-2", "patches"]) + "\n";
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), patch).unwrap();
+        assert!(git::run(&repo.root, &["am", "--3way", &file.path().to_string_lossy()]).is_err());
+        let cx = &mut TestAppContext::single();
+        let win = open(cx, &[&repo.root]);
+        with(win, cx, |app| {
+            assert!(app.repo.pending_operation.is_some(), "the patch must be offered for finishing");
+        });
+        if button == "continue-operation" {
+            resolve(win, cx, "a.txt", "both\n");
+        }
+        press(win, cx, button);
+        if button != "continue-operation" {
+            act(win, cx, App::confirm_dialog);
+        }
+        finished(win, cx);
+        assert_eq!(subjects(&repo), expected);
+        assert_eq!(repo.git(&["status", "--porcelain"]), "");
+        if button == "continue-operation" {
+            undo_and_redo(win, cx, &repo, &before, "Continue Patch");
+        }
+    }
+}
+
+#[test]
+fn unstaging_everything_keeps_the_operation_open() {
+    let cx = &mut TestAppContext::single();
+    for (kind, operation) in [
+        ("Merge branch", PendingOperation::Merge),
+        ("Cherry-pick commit", PendingOperation::CherryPick),
+        ("Rebase onto branch", PendingOperation::Rebase),
+    ] {
+        let repo = diverged("main", "topic");
+        let topic = repo.git(&["rev-parse", "topic"]);
+        let win = open(cx, &[&repo.root]);
+        confirm(win, cx, kind, if operation == PendingOperation::CherryPick { &topic } else { "topic" }, |_| {});
+        resolve(win, cx, "a.txt", "both\n");
+        with(win, cx, |app| app.editing = None);
+        keys(win, cx, "ctrl-shift-u");
+        settle(win, cx);
+        assert_eq!(repo.read("a.txt"), "both\n");
+        with(win, cx, |app| assert_eq!(app.repo.pending_operation, Some(operation), "{kind}: {}", app.notice));
+        keys(win, cx, "ctrl-shift-s");
+        settle(win, cx);
+        press(win, cx, "continue-operation");
+        finished(win, cx);
+        assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "both");
+        let parents = repo.git(&["show", "-s", "--format=%P"]).split(' ').count();
+        assert_eq!(parents, if operation == PendingOperation::Merge { 2 } else { 1 }, "{kind}");
+    }
+}
+
+#[test]
+fn an_unsaved_resolution_is_never_thrown_away_silently() {
+    let repo = started();
+    repo.git(&["switch", "-c", "topic"]);
+    commit_file(&repo.root, "b.txt", "topic\n", "b");
+    commit_file(&repo.root, "a.txt", "topic\n", "a");
+    repo.git(&["switch", "main"]);
+    commit_file(&repo.root, "b.txt", "main\n", "b");
+    commit_file(&repo.root, "a.txt", "main\n", "a");
+    let other = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root, &other.root]);
+    confirm(win, cx, "Merge branch", "topic", |_| {});
+    // Looking at a conflict without changing it closes without a question.
+    for leave in ["escape", "ctrl-w"] {
+        act(win, cx, |app| {
+            app.editing = None;
+            app.resolve_file("a.txt".into());
+        });
+        keys(win, cx, leave);
+        with(win, cx, |app| assert!(app.merge.is_none() && app.dialog.is_none(), "{leave}"));
+    }
+
+    act(win, cx, |app| {
+        app.resolve_file("a.txt".into());
+        app.editing = Some(Field::Merge);
+    });
+    keys(win, cx, "ctrl-a");
+    type_text(win, cx, "mine");
+    let kept = |win: Win, cx: &mut TestAppContext, how: &str, asks: bool| {
+        settle(win, cx);
+        with(win, cx, |app| {
+            let edit = app.merge.as_ref().unwrap_or_else(|| panic!("{how} lost the resolution"));
+            assert_eq!((edit.path.as_str(), edit.text.as_str()), ("a.txt", "mine"), "{how}");
+            assert_eq!(app.repo.root, repo.root, "{how}");
+            let question = app.dialog.take().map(|dialog| dialog.kind);
+            assert_eq!(question.as_deref(), asks.then_some("Discard unsaved edits"), "{how}");
+        });
+    };
+    for (leave, asks) in [("escape", false), ("escape", true), ("ctrl-w", true), ("ctrl-r", false), ("ctrl-2", true)] {
+        keys(win, cx, leave);
+        kept(win, cx, leave, asks);
+    }
+    for button in ["merge-back-btn", "cancel-merge", "ext-mergetool"] {
+        click(win, cx, button);
+        kept(win, cx, button, true);
+    }
+    act(win, cx, |app| app.resolve_file("b.txt".into()));
+    kept(win, cx, "opening another conflict", true);
+
+    // Saying yes discards it. The file on disk was never touched.
+    keys(win, cx, "escape");
+    act(win, cx, App::confirm_dialog);
+    with(win, cx, |app| assert!(app.merge.is_none() && app.repo.has_conflicts()));
+    assert!(repo.read("a.txt").contains("<<<<<<<"));
+}

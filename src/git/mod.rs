@@ -34,6 +34,8 @@ pub enum PendingOperation {
     CherryPick,
     Merge,
     Revert,
+    /// Patches being applied by `git am`.
+    Patch,
 }
 
 impl PendingOperation {
@@ -43,6 +45,7 @@ impl PendingOperation {
             Self::CherryPick => "cherry-pick",
             Self::Merge => "merge",
             Self::Revert => "revert",
+            Self::Patch => "am",
         }
     }
 
@@ -52,6 +55,7 @@ impl PendingOperation {
             Self::CherryPick => "Cherry-pick",
             Self::Merge => "Merge",
             Self::Revert => "Revert",
+            Self::Patch => "Patch",
         }
     }
 
@@ -76,8 +80,16 @@ fn pending_operation(root: &str) -> Option<PendingOperation> {
         Some(PendingOperation::Revert)
     } else if exists("MERGE_HEAD") {
         Some(PendingOperation::Merge)
+    } else if exists("rebase-apply/applying") {
+        Some(PendingOperation::Patch)
     } else {
-        None
+        // Between two of several picks or reverts, only the list of steps is left.
+        let steps = std::fs::read_to_string(git_state_path(root, "sequencer/todo").ok()?).ok()?;
+        match steps.split_whitespace().next()? {
+            "pick" => Some(PendingOperation::CherryPick),
+            "revert" => Some(PendingOperation::Revert),
+            _ => None,
+        }
     }
 }
 
@@ -661,6 +673,10 @@ impl ConflictEdit {
         self.text != render_conflict_segments(&self.segments, self.trailing_newline)
     }
 
+    pub fn has_unsaved_work(&self) -> bool {
+        self.text != self.original.replace("\r\n", "\n")
+    }
+
     pub fn is_preview(&self) -> bool {
         self.root.is_empty() && self.stages.is_empty()
     }
@@ -1035,19 +1051,40 @@ pub fn resolve_conflict_side(root: &str, path: &str, use_theirs: bool) -> Result
         return Err("This file no longer has a conflict.".into());
     }
     let wanted_stage = if use_theirs { b"3" } else { b"2" };
-    let has_stage = stages.split(|&byte| byte == 0).any(|record| {
-        let Some(tab) = record.iter().position(|&byte| byte == b'\t') else {
-            return false;
-        };
-        record[..tab].split(|&byte| byte == b' ').nth(2) == Some(&wanted_stage[..])
+    let entry = stages.split(|&byte| byte == 0).find_map(|record| {
+        let tab = record.iter().position(|&byte| byte == b'\t')?;
+        let mut fields = record[..tab].split(|&byte| byte == b' ');
+        let (mode, id, stage) = (fields.next()?, fields.next()?, fields.next()?);
+        (stage == wanted_stage).then_some((mode, id))
     });
-    if has_stage {
+    if let Some((b"160000", commit)) = entry {
+        // Adding a submodule would record whatever it has checked out.
+        let entry = format!("160000,{},{path}", String::from_utf8_lossy(commit));
+        run(root, &["update-index", "--add", "--cacheinfo", &entry])
+    } else if entry.is_some() {
         let flag = if use_theirs { "--theirs" } else { "--ours" };
         run(root, &["--literal-pathspecs", "checkout", flag, "--", path])?;
         run(root, &["--literal-pathspecs", "add", "--", path])
     } else {
         run(root, &["--literal-pathspecs", "rm", "-f", "--", path])
     }
+}
+
+/// Git's merge tool script reads a path as a shell pattern, so `[ab].txt`
+/// can open `a.txt` instead. It also fails to read names starting with `-`.
+pub fn guard_external_merge(root: &str, path: &str) -> Result<(), String> {
+    if path.starts_with('-') {
+        return Err("Git cannot open names starting with '-' in an external tool. Resolve this file here instead.".into());
+    }
+    let (matches, _) = git_bytes(root, &["ls-files", "--unmerged", "-z", "--", &format!(":(top){path}")])?;
+    let other = matches.split(|&byte| byte == 0).any(|record| {
+        let name = record.iter().position(|&byte| byte == b'\t').map(|tab| &record[tab + 1..]);
+        name.is_some_and(|name| name != path.as_bytes())
+    });
+    if other {
+        return Err(format!("Git would open another conflicted file that also matches {path}. Resolve this file here instead."));
+    }
+    Ok(())
 }
 
 pub fn wip_patch(root: &str) -> Result<Vec<u8>, String> {
@@ -1877,8 +1914,11 @@ pub fn operation_start(root: &str, operation: PendingOperation) -> Option<(Strin
             Some((head, branch.to_owned()))
         });
     }
-    // Several commits can be picked or reverted at once outside this app.
-    let head = read("sequencer/head").or_else(|| head_sha(root))?;
+    // Several commits can be picked, reverted or patched in at once outside this app.
+    let head = match operation {
+        PendingOperation::Patch => read("ORIG_HEAD"),
+        _ => read("sequencer/head").or_else(|| head_sha(root)),
+    }?;
     Some((head, current_branch(root).unwrap_or_else(|| "Detached HEAD".into())))
 }
 
@@ -2062,6 +2102,7 @@ pub fn undo_reset_mode(label: &str) -> &'static str {
             | "Continue Rebase"
             | "Continue Cherry-pick"
             | "Continue Revert"
+            | "Continue Patch"
             | "Skip commit"
             | "Rebase"
             | "Rebase branch"

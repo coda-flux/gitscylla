@@ -254,7 +254,7 @@ impl App {
     }
 
     pub(crate) fn resolve_file(&mut self, path: String) {
-        if self.task.is_some() {
+        if self.task.is_some() || self.guard_draft() {
             return;
         }
         self.working_tree();
@@ -288,7 +288,12 @@ impl App {
         }
     }
 
-    fn external_merge(&mut self, path: &str) {
+    pub(crate) fn external_merge(&mut self, path: &str) {
+        if let Err(error) = git::guard_external_merge(&self.repo.root, path) {
+            self.notice = error;
+            self.error = true;
+            return;
+        }
         let mut args = vec!["--literal-pathspecs"];
         if self.session.preferences.delete_orig_files {
             args.extend(["-c", "mergetool.keepBackup=false"]);
@@ -299,6 +304,18 @@ impl App {
         }
         args.extend(["--", path]);
         self.action("External merge", &args);
+    }
+
+    /// Closes the conflict editor, asking first if that loses work.
+    pub(crate) fn close_merge_editor(&mut self) -> bool {
+        if self.merge.is_none() || self.guard_merge_draft() {
+            return false;
+        }
+        self.merge = None;
+        if self.editing == Some(Field::Merge) {
+            self.editing = None;
+        }
+        true
     }
 
     pub(crate) fn save_merge_conflict(&mut self) {
