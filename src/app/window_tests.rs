@@ -194,7 +194,7 @@ fn searching_and_moving_through_history_with_the_keyboard() {
     keys(win, cx, "escape alt-down alt-up right");
     with(win, cx, |app| {
         assert!(!app.diff_search_open && app.comparison_hunk == Some(0));
-        assert_eq!(app.diff_hscroll, 64.);
+        assert_eq!(app.diff_hscroll, 0., "short lines have nowhere to go");
     });
     // Escape goes back one step at a time.
     keys(win, cx, "escape");

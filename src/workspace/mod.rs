@@ -1879,18 +1879,17 @@ impl Render for App {
                 if app.handle_tuner_mouse_move(event, window, cx) {
                     return;
                 }
-                if let Some((start_x, initial_h, max_h)) = app.dragging_diff_hscroll {
+                if let Some((start_x, initial_h, max_h, travel)) = app.dragging_diff_hscroll {
                     if event.pressed_button != Some(gpui::MouseButton::Left) {
                         app.dragging_diff_hscroll = None;
                         return;
                     }
                     let delta_x = f32::from(event.position.x) - start_x;
-                    let scale = (max_h / 420.0).max(1.0);
-                    app.diff_hscroll = (initial_h + delta_x * scale).clamp(0.0, max_h);
+                    app.diff_hscroll = (initial_h + delta_x * max_h / travel).clamp(0.0, max_h);
                     cx.notify();
                     return;
                 }
-                if let Some((top_y, bottom_y, grab_offset)) = app.dragging_diff_ruler {
+                if let Some((top_y, bottom_y, grab_offset, start_y)) = app.dragging_diff_ruler {
                     if event.pressed_button != Some(gpui::MouseButton::Left) {
                         app.dragging_diff_ruler = None;
                         return;
@@ -1900,6 +1899,7 @@ impl Render for App {
                         top_y,
                         bottom_y,
                         grab_offset,
+                        start_y,
                     );
                     cx.notify();
                     return;
@@ -3758,6 +3758,21 @@ impl MinimapLayout {
     pub(super) fn row_for_rel_y(&self, rel_y: f32) -> f32 {
         let max_y = self.content_h.max(0.0);
         ((rel_y + self.scroll_y).clamp(0.0, max_y)) / MINIMAP_ROW_PITCH
+    }
+
+    /// Where the lens belongs while the mouse is at `rel_y`, for a drag that began at `start`.
+    /// In a long file the lens can land away from a click. The rest of the ruler then
+    /// covers the rest of the file, so both ends stay within reach.
+    pub(super) fn dragged_lens_top(&self, rel_y: f32, grab: f32, start: f32, ruler_h: f32) -> f32 {
+        if (-4.0..=self.lens_h + 4.0).contains(&grab) {
+            return rel_y - grab;
+        }
+        let from = start - grab;
+        if rel_y < start {
+            from * rel_y / start.max(1.0)
+        } else {
+            from + (rel_y - start) * (self.lens_travel - from) / (ruler_h - start).max(1.0)
+        }
     }
 
     /// Map a dragged lens top (relative to minimap top) to the desired editor top row.

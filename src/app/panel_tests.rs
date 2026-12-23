@@ -222,7 +222,7 @@ fn closing_a_terminal_keeps_typing_in_the_same_one() {
     with(win, cx, |app| assert!(!app.terminal_open && app.terminals.is_empty() && app.editing.is_none()));
 }
 
-fn drag(win: Win, cx: &mut TestAppContext, id: &str, by: (f32, f32)) {
+pub(super) fn drag(win: Win, cx: &mut TestAppContext, id: &str, by: (f32, f32)) {
     with(win, cx, |_| {});
     let from = bounds(win, cx, id).unwrap_or_else(|| panic!("{id} is not on screen")).center();
     // Stay inside the 1400 × 900 window.

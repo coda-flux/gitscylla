@@ -1354,10 +1354,14 @@ struct App {
     dragging_slider: Option<(UiMetricKey, f32, f32)>,
     dragging_graph_col: Option<GraphColumn>,
     hover_graph_col: Option<GraphColumn>,
-    dragging_diff_ruler: Option<(f32, f32, f32)>,
+    /// Top and bottom of the ruler, the grab offset, and where on the ruler the drag began.
+    dragging_diff_ruler: Option<(f32, f32, f32, f32)>,
     diff_ruler_bounds: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     diff_hscroll: f32,
-    dragging_diff_hscroll: Option<(f32, f32, f32)>,
+    /// The most the diff can scroll sideways, as last drawn.
+    diff_hscroll_max: std::cell::Cell<f32>,
+    /// Where the drag began, the scroll position then, the most it can scroll, and how far the thumb can move.
+    dragging_diff_hscroll: Option<(f32, f32, f32, f32)>,
     diff_scroll_axis: Option<(bool, std::time::Instant)>,
     pending_diff_scroll: Option<gpui::ListOffset>,
     ai_busy: bool,
@@ -1677,6 +1681,7 @@ impl App {
             dragging_diff_ruler: None,
             diff_ruler_bounds: std::rc::Rc::new(std::cell::Cell::new((172.0, 720.0))),
             diff_hscroll: 0.0,
+            diff_hscroll_max: std::cell::Cell::new(0.0),
             dragging_diff_hscroll: None,
             diff_scroll_axis: None,
             pending_diff_scroll: None,
@@ -3519,32 +3524,31 @@ impl App {
         });
     }
 
+    /// Selects the commit of a full ref, such as `refs/heads/main`.
     pub(crate) fn jump_to_ref(&mut self, ref_name: &str) {
         if !self.real() {
             return;
         }
         let target_spec = format!("{ref_name}^{{commit}}");
-        if let Ok(sha) = git::run(&self.repo.root, &["rev-parse", "--verify", "--end-of-options", &target_spec]) {
-            let sha = sha.trim();
-            if let Some(idx) = self.repo.commits.iter().position(|c| c.id == sha) {
-                self.select_commit(idx);
-                self.scroll_history_to_commit(idx);
-                return;
-            }
+        let commit = git::run(&self.repo.root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &target_spec]);
+        let index = commit
+            .as_ref()
+            .ok()
+            .and_then(|sha| self.repo.commits.iter().position(|c| c.id == sha.trim()));
+        if let Some(index) = index {
+            self.select_commit(index);
+            self.scroll_history_to_commit(index);
+            return;
         }
-        // Fallback: match by ref label in loaded commits
-        if let Some(idx) = self
-            .repo
-            .commits
-            .iter()
-            .position(|c| c.refs.split(',').any(|r| {
-                let t = r.trim().strip_prefix("HEAD -> ").unwrap_or(r.trim());
-                let t = t.strip_prefix("tag: ").unwrap_or(t);
-                t == ref_name
-            }))
-        {
-            self.select_commit(idx);
-        }
+        let name = ref_name.splitn(3, '/').last().unwrap_or(ref_name);
+        self.notice = if commit.is_err() {
+            format!("{name} no longer points to a commit. Refresh the repository.")
+        } else if self.repo.has_more_commits {
+            format!("Load older commits to find {name}")
+        } else {
+            format!("The commit of {name} is not in the loaded history")
+        };
+        self.error = true;
     }
 
     fn select_parent(&mut self, parent: &str) {
@@ -4670,6 +4674,7 @@ impl App {
     }
 
     pub(crate) fn toggle_blame(&mut self) {
+        self.diff_search_match = None;
         if self.blame_lines.is_some() {
             self.blame_lines = None;
             return;
@@ -4965,6 +4970,7 @@ impl App {
     }
 
     fn show_selected_file(&mut self) {
+        self.diff_search_match = None;
         self.file_view = true;
         self.file_inspection = None;
         self.blame_lines = None;
@@ -5042,6 +5048,7 @@ impl App {
         self.comparison_data = None;
         self.diff_scroll = ScrollHandle::new();
         self.diff_hscroll = 0.0;
+        self.diff_search_match = None;
         self.pending_diff_scroll = None;
         self.file_view = false;
         self.whitespace_diff = None;

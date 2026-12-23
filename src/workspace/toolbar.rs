@@ -1594,7 +1594,12 @@ impl App {
                                                     simple((group, index), "", cx, move |app| {
                                                         match group {
                                                             "LOCAL" | "REMOTE" | "TAGS" => {
-                                                                app.jump_to_ref(&target);
+                                                                let folder = match group {
+                                                                    "LOCAL" => "heads",
+                                                                    "REMOTE" => "remotes",
+                                                                    _ => "tags",
+                                                                };
+                                                                app.jump_to_ref(&format!("refs/{folder}/{target}"));
                                                             }
                                                             "STASHES" => {
                                                                 let stash_ref = target

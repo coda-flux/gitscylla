@@ -1337,7 +1337,7 @@ impl App {
         {
             match key.key.as_str() {
                 "right" => {
-                    self.diff_hscroll = (self.diff_hscroll + 64.0).min(8000.0);
+                    self.diff_hscroll = (self.diff_hscroll + 64.0).min(self.diff_hscroll_max.get());
                     cx.notify();
                     return;
                 }

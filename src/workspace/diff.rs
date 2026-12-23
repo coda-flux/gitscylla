@@ -87,7 +87,8 @@ impl App {
                         .unwrap_or(*matches.last().unwrap())
                 }
             }
-            None => matches[0],
+            None if forward => matches[0],
+            None => *matches.last().unwrap(),
         };
         self.diff_search_match = Some(target);
         if self.blame_lines.is_some() {
@@ -291,6 +292,7 @@ impl App {
                     app.file_view = false;
                     app.file_inspection = None;
                     app.blame_lines = None;
+                    app.diff_search_match = None;
                 }),
                 !self.file_view && self.file_inspection.is_none() && self.blame_lines.is_none(),
             ))
@@ -1451,7 +1453,7 @@ impl App {
                                 click_row - desired_top
                             }
                         };
-                        app.dragging_diff_ruler = Some((top_y, bottom_y, grab_offset));
+                        app.dragging_diff_ruler = Some((top_y, bottom_y, grab_offset, mouse_y));
                         cx.notify();
                     }),
                 )
@@ -2409,6 +2411,7 @@ impl App {
                                         } else {
                                             (content_px - visible_code_w).max(0.0)
                                         };
+                                        self.diff_hscroll_max.set(max_hscroll);
                                         let cur_hscroll = self.diff_hscroll.clamp(0.0, max_hscroll);
                                         let track_w = 560.0_f32;
                                         let thumb_frac = if content_px > 0.0 {
@@ -2621,6 +2624,7 @@ impl App {
                                                                                     f32::from(ev.position.x),
                                                                                     cur_hscroll,
                                                                                     max_hscroll,
+                                                                                    travel,
                                                                                 ));
                                                                                 cx.notify();
                                                                             }),
@@ -3203,6 +3207,7 @@ impl App {
         top_y: f32,
         bottom_y: f32,
         grab_offset_rows: f32,
+        start_y: f32,
     ) {
         let count = self.comparison_list.item_count();
         if count == 0 {
@@ -3225,7 +3230,7 @@ impl App {
         let desired_top = if self.session.preferences.show_minimap {
             let mm = MinimapLayout::compute(count, visible_rows, 0.0, ruler_h);
             let rel_y = (mouse_y - top_y).clamp(0.0, ruler_h);
-            mm.editor_top_for_lens_y(rel_y - grab_offset_rows)
+            mm.editor_top_for_lens_y(mm.dragged_lens_top(rel_y, grab_offset_rows, start_y - top_y, ruler_h))
         } else {
             let effective_rows = count_f.max(visible_rows);
             let scale = ruler_h / effective_rows;
