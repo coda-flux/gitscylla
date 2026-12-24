@@ -53,7 +53,20 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
             "Discard all changes" => {
                 let files = status(root, None, false)?;
                 let clean = read(&["clean", "-nd"])?;
-                format!("{}\n{clean}", section("Local changes to discard", files))
+                // Cleaning also removes empty folders, which the status leaves out.
+                let extra: Vec<&str> = clean
+                    .lines()
+                    .filter(|line| {
+                        let path = line.strip_prefix("Would remove ").unwrap_or(line).trim_matches('"');
+                        !files.lines().any(|file| {
+                            file.strip_prefix("Untracked   ").is_some_and(|file| {
+                                let file = file.trim_start().trim_matches('"');
+                                file == path || (path.ends_with('/') && file.starts_with(path))
+                            })
+                        })
+                    })
+                    .collect();
+                format!("{}\n{}", section("Local changes to discard", files), extra.join("\n"))
             }
             "Restore file version" | "Discard file changes" => {
                 let restore = kind == "Restore file version";

@@ -128,6 +128,7 @@ pub struct MissingHooksWarning {
 pub struct Repo {
     pub has_head: bool,
     pub pending_operation: Option<PendingOperation>,
+    pub operation_state: Option<OperationState>,
     pub root: String,
     pub branch: String,
     pub commits: Vec<Commit>,
@@ -3912,11 +3913,11 @@ pub fn stash_commit(root: &str, stash_ref: &str) -> Result<Commit, String> {
         subject,
         author: parts.next().unwrap_or("").to_string(),
         author_email: parts.next().unwrap_or("").to_string(),
-        date: parts.next().unwrap_or("").to_string(),
+        date: just_now(parts.next().unwrap_or("")),
         date_time: parts.next().unwrap_or("").to_string(),
         body: parts.next().unwrap_or("").trim().to_string(),
         committer: parts.next().unwrap_or("").to_string(),
-        committed_date: parts.next().unwrap_or("").to_string(),
+        committed_date: just_now(parts.next().unwrap_or("")),
     })
 }
 
@@ -4730,10 +4731,10 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
                 subject: fields.next()?.into(),
                 author: fields.next()?.into(),
                 author_email: fields.next()?.into(),
-                date: fields.next()?.into(),
+                date: just_now(fields.next()?),
                 date_time: fields.next()?.into(),
                 committer: fields.next()?.into(),
-                committed_date: fields.next()?.into(),
+                committed_date: just_now(fields.next()?),
                 body: fields.next()?.into(),
             })
         })
@@ -4741,6 +4742,11 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
     let has_more = commits.len() > limit;
     commits.truncate(limit);
     Ok((commits, has_more))
+}
+
+/// A count of seconds is out of date as soon as it is shown.
+fn just_now(age: &str) -> String {
+    if age.ends_with(" seconds ago") || age.ends_with(" second ago") { "just now" } else { age }.into()
 }
 
 fn parse_worktree_status_with_ignored(
@@ -5142,8 +5148,10 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
             .collect())
     };
     let (stashes, stash_ids) = stash_entries(&root)?;
+    let pending_operation = pending_operation(&root);
     Ok(Repo {
-        pending_operation: pending_operation(&root),
+        operation_state: pending_operation.map(|operation| operation_state(&root, operation)),
+        pending_operation,
         has_head: run(&root, &["rev-parse", "--verify", "HEAD"]).is_ok(),
         branch,
         commits,

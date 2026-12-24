@@ -40,3 +40,5 @@ mod mouse_tests;
 mod navigation_tests;
 #[cfg(test)]
 mod panel_tests;
+#[cfg(test)]
+mod ui_tests;

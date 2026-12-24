@@ -218,15 +218,15 @@ impl App {
                                 .w_full()
                                 .items_start()
                                 .gap_2()
-                                .child(div().flex_1().min_w_0().child(code_block("OURS", answer.ours.iter().map(String::as_str), OURS, 0x18211c)))
-                                .child(div().flex_1().min_w_0().child(code_block("THEIRS", answer.theirs.iter().map(String::as_str), THEIRS, 0x181e2a))),
+                                .child(div().flex_1().min_w_0().child(code_block("CURRENT (OURS)", answer.ours.iter().map(String::as_str), OURS, 0x18211c)))
+                                .child(div().flex_1().min_w_0().child(code_block("INCOMING (THEIRS)", answer.theirs.iter().map(String::as_str), THEIRS, 0x181e2a))),
                         )
                         .child(code_block("RESULT", answer.result.iter().map(String::as_str), RESULT, 0x231f30));
                 }
                 body = body.children(edits.iter().map(edit_view));
             }
             Change::Side { side, theirs } => {
-                let (ours, theirs_text) = (("OURS", &side.ours), ("THEIRS", &side.theirs));
+                let (ours, theirs_text) = (("CURRENT (OURS)", &side.ours), ("INCOMING (THEIRS)", &side.theirs));
                 let (taken, dropped) = if *theirs { (theirs_text, ours) } else { (ours, theirs_text) };
                 body = body
                     .child(code_block(&format!("TAKE {}", taken.0), lines(taken.1), RESULT, 0x231f30))

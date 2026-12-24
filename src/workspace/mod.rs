@@ -30,6 +30,9 @@ pub(crate) fn column() -> Div {
     div().flex().flex_col()
 }
 
+/// Actions that remove or undo work.
+pub(crate) const DANGER: u32 = 0xe87b7b;
+
 pub(crate) fn label(text: impl Into<SharedString>, color: u32) -> Div {
     div().text_color(rgb(color)).child(text.into())
 }
@@ -140,6 +143,30 @@ pub(crate) fn outlined(button: Stateful<Div>, active: bool) -> Stateful<Div> {
         .bg(rgb(if active { SELECTED } else { PANEL }))
 }
 
+/// The button that carries out the main action of a panel.
+pub(crate) fn primary(button: Stateful<Div>, enabled: bool) -> Stateful<Div> {
+    button
+        .border_1()
+        .border_color(rgb(if enabled { GREEN } else { BORDER }))
+        .bg(rgb(if enabled { 0x245238 } else { BACKGROUND }))
+        .text_color(rgb(if enabled { 0xe6f8ea } else { MUTED }))
+}
+
+/// Names a button that shows only an icon while the pointer is over it.
+pub(crate) fn hinted(button: Stateful<Div>, id: &'static str, cx: &Context<App>) -> Stateful<Div> {
+    let is_shown = move |app: &App| matches!(app.hovered_tab, Some((HoveredTab::Toolbar(shown), _)) if shown == id);
+    button
+        .on_hover(cx.listener(move |app, hovered: &bool, window, cx| {
+            if *hovered {
+                let x = f32::from(window.mouse_position().x) - 100.;
+                app.hovered_tab = Some((HoveredTab::Toolbar(id), x.max(8.)));
+            } else if is_shown(app) {
+                app.hovered_tab = None;
+            }
+            cx.notify();
+        }))
+}
+
 impl App {
     pub(super) fn run_updates(&self, window: &mut Window, cx: &mut Context<Self>) {
         let mut frames_left = if self.shot.is_some() { 120 } else { 0 };
@@ -246,7 +273,7 @@ impl App {
         self.set_zoom(next);
     }
 
-    fn resolve(&mut self) {
+    pub(crate) fn resolve(&mut self) {
         if let Some(file) = self.repo.files.iter().find(|file| file.is_conflicted()) {
             self.resolve_file(file.path.clone());
         } else if self.repo.has_conflicts() {
@@ -581,60 +608,7 @@ impl App {
             return Some(self.grep_modal(cx));
         }
         if self.actions_open {
-            return Some(
-                form.child(label("Repository actions", TEXT).text_size(crate::tpx(18.)))
-                    .children(
-                        [
-                            "Open repository",
-                            "Clone repository",
-                            "Initialize repository",
-                            "Merge branch",
-                            "Resolve conflicts",
-                            "Fetch",
-                            "Force push (with lease)",
-                            "Apply patch…",
-                            "Git Config…",
-                            "Git Flow…",
-                            "Git LFS…",
-                            "Git Bisect…",
-                            "View reflog",
-                            "Repository statistics",
-                            "Add worktree",
-                            "Refresh",
-                            "Create tag",
-                            "Add remote",
-                        ]
-                        .into_iter()
-                        .map(|name| {
-                            simple(name, name, cx, move |app| {
-                                app.actions_open = false;
-                                match name {
-                                    "Open repository" => app.pick_open(),
-                                    "Initialize repository" => app.pick_init(),
-                                    "Resolve conflicts" => app.resolve(),
-                                    "Apply patch…" => app.pick_apply_patch(),
-                                    "Git Config…" => app.open_git_config(),
-                                    "Git Flow…" => {
-                                        app.gitflow_open = true;
-                                        app.gitflow_name.clear();
-                                    }
-                                    "Git LFS…" => app.lfs_open = true,
-                                    "Git Bisect…" => app.bisect_open = true,
-                                    "View reflog" => app.open_reflog(),
-                                    "Repository statistics" => app.open_repo_stats(),
-                                    "Fetch" => {
-                                        let args = PullMode::FetchAll
-                                            .args(app.session.preferences.auto_prune);
-                                        app.action("Fetch", &args);
-                                    }
-                                    "Force push (with lease)" => app.push_branch(&app.repo.branch.clone(), true),
-                                    "Refresh" => app.refresh_workspace_and_gitlab(),
-                                    _ => app.dialog(name, ""),
-                                }
-                            })
-                        }),
-                    ),
-            );
+            return Some(self.actions_modal(cx));
         }
         let dialog = self.dialog.as_ref()?;
         let kind = dialog.kind.as_str();
@@ -864,7 +838,7 @@ impl App {
                 | "Force push (with lease)"
         );
         let confirm_label = match kind {
-            "Clone repository" => "Clone the repo!",
+            "Clone repository" => "Clone Repository",
             "Git Credentials" => "Sign In & Retry",
             "Create branch" | "Create branch at commit" | "Create branch from stash" => "Create Branch",
             "Rename branch" => "Rename Branch",
@@ -2281,7 +2255,7 @@ impl Render for App {
                     })
                     .child(spacer())
                     .child(
-                        simple("status-git-console", "", cx, |app| {
+                        hinted(simple("status-git-console", "", cx, |app| {
                             if app.terminal_open && app.git_console_active {
                                 app.terminal_open = false;
                             } else {
@@ -2296,36 +2270,32 @@ impl Render for App {
                             } else {
                                 MUTED
                             },
-                        )),
-                    )
+                        )), "status-git-console", cx))
                     .child(
-                        simple("status-activity", "", cx, |app| {
+                        hinted(simple("status-activity", "", cx, |app| {
                             app.activity_open = !app.activity_open;
                         })
                         .child(icons::icon(
                             "icons/list.svg",
                             13.,
                             if self.activity_open { TEAL } else { MUTED },
-                        )),
-                    )
+                        )), "status-activity", cx))
                     .child(
-                        simple("status-ui-tuner", "UI", cx, |app| {
+                        hinted(simple("status-ui-tuner", "Aa", cx, |app| {
                             app.ui_tuner_open = !app.ui_tuner_open;
                         })
                         .px_1p5()
                         .text_size(crate::tpx(11.))
-                        .text_color(rgb(if self.ui_tuner_open { TEAL } else { MUTED })),
-                    )
+                        .text_color(rgb(if self.ui_tuner_open { TEAL } else { MUTED })), "status-ui-tuner", cx))
                     .child(
-                        simple("status-shortcuts", "", cx, |app| {
+                        hinted(simple("status-shortcuts", "", cx, |app| {
                             app.shortcuts_open = !app.shortcuts_open;
                         })
                         .child(icons::icon(
                             "icons/keyboard.svg",
                             14.,
                             if self.shortcuts_open { TEAL } else { MUTED },
-                        )),
-                    )
+                        )), "status-shortcuts", cx))
                     .child(
                         row()
                             .gap_0p5()
@@ -2338,7 +2308,7 @@ impl Render for App {
                                 .text_size(crate::tpx(11.)),
                             )
                             .child(
-                                simple("status-zoom", "", cx, |app| {
+                                hinted(simple("status-zoom", "", cx, |app| {
                                     app.set_zoom(100);
                                 })
                                 .px_1()
@@ -2348,8 +2318,7 @@ impl Render for App {
                                         MUTED,
                                     )
                                     .text_size(crate::tpx(11.)),
-                                ),
-                            )
+                                ), "status-zoom", cx))
                             .child(
                                 simple("status-zoom-in", "+", cx, |app| {
                                     app.adjust_zoom(10);
@@ -2798,13 +2767,26 @@ impl Render for App {
                     && !self.branch_menu_open
                     && !self.pull_menu_open
                     && !self.palette_open
+                    && !self.actions_open
                 {
-                    self.hovered_tab.clone()
+                    // Opening the preferences removes the toolbar under the pointer.
+                    self.hovered_tab.clone().filter(|(target, _)| {
+                        !self.settings || !matches!(target, HoveredTab::Toolbar(id) if !id.starts_with("status-"))
+                    })
                 } else {
                     None
                 },
                 |root, (target, left_x)| {
+                    if let HoveredTab::Toolbar(
+                        "status-git-console" | "status-activity" | "status-ui-tuner" | "status-shortcuts" | "status-zoom",
+                    ) = target {
+                        let left = left_x.clamp(8., (win_w - 308.).max(8.));
+                        return root.child(
+                            div().absolute().left(px(left)).bottom(px(34.)).child(self.tab_hover_tooltip(&target)),
+                        );
+                    }
                     let top = match target {
+                        HoveredTab::Toolbar("discard-all") => 126.,
                         HoveredTab::Toolbar(
                             "previous-hunk" | "next-hunk" | "whitespace" | "word-wrap",
                         ) => 170.,

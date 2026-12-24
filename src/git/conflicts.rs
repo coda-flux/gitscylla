@@ -74,6 +74,61 @@ fn describe(root: &str, revision: &str) -> String {
         .map_or_else(|_| revision.into(), |(text, _)| text.trim().to_owned())
 }
 
+/// What an unfinished operation is doing, in the words shown to the user.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OperationState {
+    pub title: String,
+    /// What each side of a conflict holds.
+    pub current: String,
+    pub incoming: String,
+}
+
+pub(super) fn operation_state(root: &str, operation: PendingOperation) -> OperationState {
+    let branch = current_branch(root).unwrap_or_else(|| "a detached HEAD".into());
+    let applied = |name| commit(root, name).map_or_else(|| "a commit".into(), |id| describe(root, &id));
+    match operation {
+        PendingOperation::Merge => {
+            // Git writes "Merge branch 'topic' into main".
+            let message = read_state(root, "MERGE_MSG").unwrap_or_default();
+            let incoming = message
+                .lines()
+                .next()
+                .filter(|line| line.starts_with("Merge "))
+                .and_then(|line| line.split('\'').nth(1))
+                .map_or_else(|| applied("MERGE_HEAD"), str::to_owned);
+            OperationState { title: format!("Merging {incoming} into {branch}"), current: branch, incoming }
+        }
+        PendingOperation::Rebase => {
+            let either = |merge: &str, apply: &str| {
+                read_state(root, &format!("rebase-merge/{merge}")).or_else(|| read_state(root, &format!("rebase-apply/{apply}")))
+            };
+            let name = operation_start(root, operation).map_or("a branch".into(), |(_, branch)| branch);
+            let onto = either("onto", "onto").map_or("another commit".into(), |id| describe(root, &id));
+            let step = either("msgnum", "next").zip(either("end", "last"));
+            let step = step.map_or(String::new(), |(step, all)| format!(", commit {step} of {all}"));
+            OperationState {
+                title: format!("Rebasing {name}{step}"),
+                current: format!("{onto}, and the commits already rebased"),
+                incoming: applied("REBASE_HEAD"),
+            }
+        }
+        PendingOperation::CherryPick => {
+            let incoming = applied("CHERRY_PICK_HEAD");
+            OperationState { title: format!("Cherry-picking onto {branch}"), current: branch, incoming }
+        }
+        PendingOperation::Revert => OperationState {
+            title: format!("Reverting a commit on {branch}"),
+            current: branch,
+            incoming: format!("The code before {}", applied("REVERT_HEAD")),
+        },
+        PendingOperation::Patch => OperationState {
+            title: format!("Applying a patch to {branch}"),
+            current: branch,
+            incoming: "The patched code".into(),
+        },
+    }
+}
+
 struct Sides {
     step: String,
     overview: String,

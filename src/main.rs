@@ -1353,6 +1353,8 @@ struct App {
     grep_open: bool,
     grep_query: String,
     grep_results: Vec<(String, usize, String)>,
+    /// The text of the last search in the repository's files.
+    grep_searched: Option<String>,
     file_filter: String,
     resizing: Option<(ResizeTarget, f32, f32)>,
     staging_resize_next_initial: Option<f32>,
@@ -1689,6 +1691,7 @@ impl App {
             grep_open: false,
             grep_query: String::new(),
             grep_results: Vec::new(),
+            grep_searched: None,
             file_filter: String::new(),
             resizing: None,
             staging_resize_next_initial: None,
@@ -3479,6 +3482,7 @@ impl App {
         match git::grep_files(&self.repo.root, &self.grep_query) {
             Ok(results) => {
                 self.grep_results = results;
+                self.grep_searched = Some(self.grep_query.clone()).filter(|query| !query.trim().is_empty());
                 self.error = false;
             }
             Err(err) => {

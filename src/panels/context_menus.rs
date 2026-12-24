@@ -1335,6 +1335,12 @@ impl App {
                         },
                         "Show code overview minimap in Diff, File, and Blame views".into(),
                     ),
+                    "discard-all" => ("Discard All Changes…".into(), "Shows what will be lost before anything is removed".into()),
+                    "status-git-console" => ("Git Console".into(), "See the Git commands GitScylla runs".into()),
+                    "status-activity" => ("Activity Log".into(), "See what was done in this session".into()),
+                    "status-ui-tuner" => ("Fonts & Sizes".into(), "Change fonts, text sizes and row heights".into()),
+                    "status-shortcuts" => ("Keyboard Shortcuts".into(), "Show every shortcut".into()),
+                    "status-zoom" => ("Reset Zoom".into(), "Return to 100% (⌘0)".into()),
                     _ => ((*id).to_string(), String::new()),
                 };
                 column()

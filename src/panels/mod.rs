@@ -1193,7 +1193,16 @@ impl App {
                             .when(expanded, |sec| {
                                 sec.when(items.is_empty(), |sec| {
                                     sec.child(
-                                        label("No matches", MUTED)
+                                        label(
+                                            if !self.repo_search.trim().is_empty() {
+                                                "No matches"
+                                            } else if title == "Favorites" {
+                                                "Click the star next to a repository to keep it here."
+                                            } else {
+                                                "No repositories yet"
+                                            },
+                                            MUTED,
+                                        )
                                             .px_5()
                                             .py_3()
                                             .text_size(crate::tpx(12.)),
@@ -1906,7 +1915,7 @@ impl App {
                             cx.notify();
                         }),
                     )
-                    .child(label("UI Size Tuner", TEXT).text_size(crate::tpx(12.5)))
+                    .child(label("Fonts & Sizes", TEXT).text_size(crate::tpx(12.5)))
                     .child(spacer())
                     .child(outlined(
                         simple("ui-tuner-reset-all", "Reset All", cx, |app| {

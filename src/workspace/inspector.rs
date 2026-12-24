@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::ai_merge_actions::count;
 
 impl App {
     pub(super) fn path_controls(&self, cx: &Context<Self>) -> Div {
@@ -187,8 +188,8 @@ impl App {
                         .gap_2()
                         .bg(rgb(SELECTED))
                         .child(format!(
-                            "{} file changes in working directory",
-                            self.repo.change_count()
+                            "{} in working directory",
+                            count(self.repo.change_count(), "file change")
                         ))
                         .child(outlined(
                             simple("work-changes", "View Changes", cx, Self::working_tree),
@@ -316,7 +317,7 @@ impl App {
                                 .text_size(crate::tpx(11.)),
                             )
                             .child(
-                                button("copy-msg", "Copy Msg", cx, move |app, _, cx| {
+                                button("copy-msg", "Copy Message", cx, move |app, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(full_msg.clone()));
                                     app.notice = "Commit message copied".into();
                                     app.error = false;
@@ -324,30 +325,6 @@ impl App {
                                 .px_1()
                                 .text_size(crate::tpx(11.)),
                             )
-                            .child(outlined(
-                                button(
-                                    "explain-commit-ai",
-                                    if self.ai_busy { "✦ …" } else { "✦ Explain" },
-                                    cx,
-                                    |app, _, cx| app.explain_commit_ai(cx),
-                                )
-                                .px_1p5()
-                                .text_size(crate::tpx(11.))
-                                .text_color(rgb(0xc4b5fd)),
-                                false,
-                            ))
-                            .child(outlined(
-                                button(
-                                    "recompose-commit-ai",
-                                    if self.ai_busy { "✦ …" } else { "✦ Recompose" },
-                                    cx,
-                                    |app, _, cx| app.recompose_commit_ai(cx),
-                                )
-                                .px_1p5()
-                                .text_size(crate::tpx(11.))
-                                .text_color(rgb(0xc4b5fd)),
-                                false,
-                            ))
                             .child(
                                 row()
                                     .id("commit-actions")
@@ -404,6 +381,36 @@ impl App {
                                     )
                                 }),
                         )
+                        .when(stash_ref_owned.is_none(), |details| {
+                            details.child(
+                                row()
+                                    .gap_2()
+                                    .child(outlined(
+                                        button(
+                                            "explain-commit-ai",
+                                            if self.ai_busy { "✦ …" } else { "✦ Explain" },
+                                            cx,
+                                            |app, _, cx| app.explain_commit_ai(cx),
+                                        )
+                                        .px_1p5()
+                                        .text_size(crate::tpx(11.))
+                                        .text_color(rgb(0xc4b5fd)),
+                                        false,
+                                    ))
+                                    .child(outlined(
+                                        button(
+                                            "recompose-commit-ai",
+                                            if self.ai_busy { "✦ …" } else { "✦ Recompose" },
+                                            cx,
+                                            |app, _, cx| app.recompose_commit_ai(cx),
+                                        )
+                                        .px_1p5()
+                                        .text_size(crate::tpx(11.))
+                                        .text_color(rgb(0xc4b5fd)),
+                                        false,
+                                    ))
+                            )
+                        })
                         .when(!commit.refs.is_empty(), |details| {
                             let (pills, _) =
                                 parse_ref_pills_with_remotes(&commit.refs, &self.repo.remotes);
@@ -829,17 +836,17 @@ impl App {
                     .border_color(rgb(BORDER))
                     .when(self.real() && self.repo.change_count() > 0, |header| {
                         header.child(
-                            outlined(
+                            hinted(outlined(
                                 simple("discard-all", "", cx, |app| {
                                     app.dialog("Discard all changes", "");
                                 })
-                                .child(icons::icon("icons/trash.svg", 14., 0xe87b7b)),
+                                .child(icons::icon("icons/trash.svg", 14., DANGER)),
                                 false,
-                            ),
+                            ), "discard-all", cx),
                         )
                     })
                     .child(spacer())
-                    .child(format!("{} file changes on", self.repo.change_count()))
+                    .child(format!("{} on", count(self.repo.change_count(), "file change")))
                     .child(
                         label(self.repo.branch.clone(), TEXT)
                             .px_2()
@@ -857,8 +864,8 @@ impl App {
                         .bg(rgb(0x3a2f1d))
                         .child(label(
                             format!(
-                                "{} changed path(s) contain invalid UTF-8 and are hidden.",
-                                self.repo.non_utf8_changes
+                                "{} with names that are not valid UTF-8, not shown here.",
+                                count(self.repo.non_utf8_changes, "changed file")
                             ),
                             0xf2c97d,
                         )),
@@ -896,14 +903,14 @@ impl App {
                             .px_3()
                             .py_2()
                             .gap_2()
-                            .child(label("Resolve the conflicts, then commit", MUTED))
+                            .child(label("Resolve the conflicts, then commit", TEXT))
                             .when(self.task.is_none(), |notice| {
-                                notice.child(row().child(simple("abort-conflicts", "Abort", cx, |app| {
+                                notice.child(row().child(outlined(simple("abort-conflicts", "Abort…", cx, |app| {
                                     app.dialog(
                                         "Abort conflicted changes",
                                         "Return conflicted and staged files to the last commit? Staged changes made earlier are discarded too. Saved stashes are kept.",
                                     );
-                                })))
+                                }).text_color(rgb(DANGER)), false)))
                             }),
                     )
                 },
@@ -912,30 +919,65 @@ impl App {
                 let idle = self.task.is_none();
                 let conflicted = self.repo.has_conflicts();
                 let name = operation.name();
+                let state = self.repo.operation_state.as_ref();
+                let continue_text = if operation == git::PendingOperation::Merge {
+                    "Complete Merge".to_owned()
+                } else {
+                    format!("Continue {name}")
+                };
                 panel.child(
                     column()
                         .px_3()
                         .py_2()
                         .gap_2()
-                        .child(label(format!("{name} in progress"), MUTED))
-                        .when(conflicted, |notice| {
-                            notice.child(label("Resolve and stage conflicts to continue", MUTED))
+                        .flex_shrink_0()
+                        .bg(rgb(0x2b3140))
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .child(label(
+                            state.map_or_else(|| format!("{name} in progress"), |state| state.title.clone()),
+                            TEXT,
+                        ))
+                        .when_some(state.filter(|_| conflicted), |notice, state| {
+                            let side = |id, name, color, text: &str| row()
+                                .id(id)
+                                .items_start()
+                                .gap_1p5()
+                                .text_size(crate::tpx(11.5))
+                                .child(label(name, color).w(px(60.)).flex_shrink_0())
+                                .child(label(text.to_owned(), MUTED).min_w_0().flex_1());
+                            notice
+                                .child(side("operation-current", "Current", GREEN, &state.current))
+                                .child(side("operation-incoming", "Incoming", 0x7aa2f7, &state.incoming))
                         })
+                        .child(
+                            label(
+                                if conflicted {
+                                    "Resolve every conflicted file to continue."
+                                } else if operation == git::PendingOperation::Merge {
+                                    "No conflicts left. Complete the merge to commit the staged files."
+                                } else {
+                                    "No conflicts left. Continue when the staged files are right."
+                                },
+                                MUTED,
+                            )
+                            .text_size(crate::tpx(11.5)),
+                        )
                         .when(idle, |notice| {
                             notice.child(
                                 row()
                                     .gap_2()
                                     .when(!conflicted, |buttons| {
-                                        buttons.child(simple("continue-operation", "Continue", cx, App::continue_operation))
+                                        buttons.child(primary(simple("continue-operation", continue_text, cx, App::continue_operation), true))
                                     })
                                     .when(operation.can_skip(), |buttons| {
-                                        buttons.child(simple("skip-operation", "Skip commit", cx, |app| {
+                                        buttons.child(outlined(simple("skip-operation", "Skip Commit…", cx, |app| {
                                             app.dialog("Skip commit", "Skip the current commit and discard any changes made while resolving it?");
-                                        }))
+                                        }), false))
                                     })
-                                    .child(simple("abort-operation", "Abort", cx, move |app| {
+                                    .child(outlined(simple("abort-operation", "Abort…", cx, move |app| {
                                         app.dialog("Abort operation", &format!("Abort {name} and discard any changes made while resolving conflicts?"));
-                                    })),
+                                    }).text_color(rgb(DANGER)), false)),
                             )
                         }),
                 )
@@ -1019,7 +1061,7 @@ impl App {
                     .id("working-files")
                     .relative()
                     .flex_1()
-                    .min_h_0()
+                    .min_h(px(150.))
                     .overflow_hidden()
                     .px(px(self.session.preferences.ui_metrics.panel_pad))
                     .child(
@@ -1097,15 +1139,15 @@ impl App {
                                                             .child(label("!", 0xf59e0b))
                                                             .child(label(file.path.clone(), TEXT).truncate()),
                                                         )
-                                                        .child(simple(("conflict-ours", index), "Ours", cx, move |app| {
+                                                        .child(outlined(simple(("conflict-ours", index), "Current", cx, move |app| {
                                                             app.resolve_conflict_side(&ours_path, false);
-                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)))
-                                                        .child(simple(("conflict-theirs", index), "Theirs", cx, move |app| {
+                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)).min_h(px(20.)).px_1p5(), false))
+                                                        .child(outlined(simple(("conflict-theirs", index), "Incoming", cx, move |app| {
                                                             app.resolve_conflict_side(&theirs_path, true);
-                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)))
-                                                        .child(simple(("external-conflict", index), "External", cx, move |app| {
+                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)).min_h(px(20.)).px_1p5(), false))
+                                                        .child(outlined(simple(("external-conflict", index), "External", cx, move |app| {
                                                             app.external_merge(&external_path);
-                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)))
+                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)).min_h(px(20.)).px_1p5(), false))
                                                         .into_any_element(),
                                                 );
                                             }
@@ -1906,7 +1948,9 @@ impl App {
                         )
                     }),
             )
-            .child({
+            // Git itself commits the result of a merge or rebase, so the
+            // commit form would only compete with the button that finishes it.
+            .when(self.repo.pending_operation.is_none(), |panel| panel.child({
                 let commit_box_h = self
                     .session
                     .preferences
@@ -1916,10 +1960,13 @@ impl App {
                     .px_3()
                     .pb_3()
                     .gap_2()
-                    .flex_shrink_0()
+                    // In a short window the message box gives way to the files.
+                    .flex_shrink()
+                    .min_h_0()
                     .child(
                         div()
                             .id("resize-commit-box")
+                            .flex_shrink_0()
                             .h(px(7.))
                             .w_full()
                             .flex()
@@ -2009,6 +2056,8 @@ impl App {
                             let stash_box_h = (commit_box_h - 40.0).max(72.0);
                             column()
                                 .h(px(stash_box_h))
+                                .min_h(px(72.))
+                                .flex_shrink()
                                 .bg(rgb(BACKGROUND))
                                 .border_1()
                                 .border_color(rgb(if stash_focused { 0x5b82c4 } else { BORDER }))
@@ -2049,10 +2098,12 @@ impl App {
                                         )),
                                 )
                         })
-                        .child(outlined(
+                        .child(primary(
                             simple(
                                 "inline-stash-submit",
-                                if has_changes {
+                                if self.repo.has_conflicts() {
+                                    "Resolve conflicts before stashing"
+                                } else if has_changes {
                                     "Stash Changes"
                                 } else {
                                     "No changes to stash"
@@ -2083,9 +2134,8 @@ impl App {
                             )
                             .w_full()
                             .justify_center()
-                            .h(px(39.))
-                            .text_color(rgb(if has_changes { TEAL } else { MUTED })),
-                            has_changes,
+                            .h(px(39.)),
+                            has_changes && !self.repo.has_conflicts(),
                         ))
                     })
                     .when(!self.stash_tab_active, |form| {
@@ -2114,6 +2164,8 @@ impl App {
                         );
                         column()
                             .h(px(commit_box_h))
+                            .min_h(px(72.))
+                            .flex_shrink()
                             .bg(rgb(BACKGROUND))
                             .border_1()
                             .border_color(rgb(if commit_focused { 0x5b82c4 } else { BORDER }))
@@ -2376,6 +2428,8 @@ impl App {
                                 "Commit {staged_count} staged file{}",
                                 if staged_count == 1 { "" } else { "s" }
                             )
+                        } else if self.repo.change_count() == 0 {
+                            "No changes to commit".into()
                         } else {
                             "Stage changes to commit".into()
                         };
@@ -2442,7 +2496,7 @@ impl App {
                             })
                     })
                     })
-            })
+            }))
     }
 
     pub(crate) fn can_commit(&self) -> bool {

@@ -18,7 +18,7 @@ fn commit_as(repo: &Fixture, file: &str, text: &str, message: &str) -> String {
 }
 
 /// `main` and `topic` change the same line. `main` is checked out.
-fn diverged(main: &str, topic: &str) -> Fixture {
+pub(super) fn diverged(main: &str, topic: &str) -> Fixture {
     let repo = started();
     repo.git(&["switch", "-c", "topic"]);
     commit_as(&repo, "a.txt", "topic\n", topic);
@@ -43,7 +43,7 @@ fn act(win: Win, cx: &mut TestAppContext, run: impl FnOnce(&mut App)) {
     settle(win, cx);
 }
 
-fn confirm(win: Win, cx: &mut TestAppContext, kind: &str, value: &str, fill: impl FnOnce(&mut Dialog)) {
+pub(super) fn confirm(win: Win, cx: &mut TestAppContext, kind: &str, value: &str, fill: impl FnOnce(&mut Dialog)) {
     act(win, cx, |app| {
         app.dialog(kind, value);
         fill(app.dialog.as_mut().unwrap());
@@ -58,7 +58,7 @@ fn press(win: Win, cx: &mut TestAppContext, id: &str) {
     settle(win, cx);
 }
 
-fn stopped(win: Win, cx: &mut TestAppContext, operation: PendingOperation) {
+pub(super) fn stopped(win: Win, cx: &mut TestAppContext, operation: PendingOperation) {
     with(win, cx, |app| {
         assert_eq!(app.repo.pending_operation, Some(operation), "{}", app.notice);
         assert!(app.repo.has_conflicts(), "{}", app.notice);
@@ -75,7 +75,7 @@ fn finished(win: Win, cx: &mut TestAppContext) {
 }
 
 /// Saves `text` as the resolution in the conflict editor.
-fn resolve(win: Win, cx: &mut TestAppContext, path: &str, text: &str) {
+pub(super) fn resolve(win: Win, cx: &mut TestAppContext, path: &str, text: &str) {
     act(win, cx, |app| {
         app.resolve_file(path.into());
         app.merge.as_mut().expect("conflict editor").text = text.into();

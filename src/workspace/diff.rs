@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::ai_merge_actions::count;
 
 impl App {
     pub(super) fn jump_diff_hunk(&mut self, forward: bool) {
@@ -202,14 +203,17 @@ impl App {
             .unwrap_or("HEAD");
         let edit_path = std::path::Path::new(&self.repo.root).join(&self.file);
         let toolbar = row()
-            .h(px(46.))
+            .min_h(px(46.))
+            .py_1p5()
+            // A narrow window needs a second line for the last buttons.
+            .flex_wrap()
             .flex_shrink_0()
             .px_3()
             .gap_2()
             .child(outlined(
                 simple(
                     "edit-file",
-                    "✎ Edit in Working Directory",
+                    "Open in Editor",
                     cx,
                     move |app| {
                         if app.real() {
@@ -255,7 +259,7 @@ impl App {
             .when(!data.hunks.is_empty(), |bar| {
                 let text = match self.comparison_hunk {
                     Some(i) => format!("{}/{}", i + 1, data.hunks.len()),
-                    None => format!("{} hunks", data.hunks.len()),
+                    None => count(data.hunks.len(), "hunk"),
                 };
                 bar.child(label(text, MUTED).text_size(crate::tpx(11.)).px_1())
             })
@@ -1726,7 +1730,7 @@ impl App {
                     self.file.clone()
                 },
                 TEXT,
-            ))
+            ).min_w_0().truncate())
             .when(editor_dirty, |hdr| {
                 hdr.child(
                     div()
@@ -2142,7 +2146,7 @@ impl App {
                                             .bg(rgb(0x161920))
                                             .border_r_1()
                                             .border_color(rgb(BORDER))
-                                            .text_color(rgb(0x5b6475))
+                                            .text_color(rgb(MUTED))
                                             .whitespace_nowrap()
                                             .child(gutter_text),
                                     )
@@ -2191,7 +2195,7 @@ impl App {
                                 },
                                 TEXT,
                             ))
-                            .child(label(format!("{line_count} lines · {char_count} chars"), MUTED))
+                            .child(label(format!("{} · {char_count} chars", count(line_count, "line")), MUTED))
                             .child(label(eol_label, MUTED))
                             .child(spacer())
                             .child(label(
@@ -2286,7 +2290,7 @@ impl App {
                                                         if q.is_empty() {
                                                             String::new()
                                                         } else {
-                                                            format!("{match_total} matches")
+                                                            format!("{match_total} match{}", if match_total == 1 { "" } else { "es" })
                                                         },
                                                         MUTED,
                                                     )

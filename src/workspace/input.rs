@@ -318,7 +318,7 @@ impl App {
         let selected = active && raw_cursor != raw_anchor;
         let sel_start = raw_cursor.min(raw_anchor);
         let sel_end = raw_cursor.max(raw_anchor);
-        let is_placeholder = raw_value.is_empty() && !active;
+        let is_placeholder = raw_value.is_empty();
 
         let display_text = if is_placeholder {
             placeholder.to_string()
@@ -643,7 +643,7 @@ impl App {
         } else {
             None
         };
-        let is_placeholder = raw_value.is_empty() && !active;
+        let is_placeholder = raw_value.is_empty();
 
         let display_text = if is_placeholder {
             placeholder.to_string()

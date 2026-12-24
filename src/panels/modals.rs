@@ -29,7 +29,7 @@ impl App {
             ("Escape", "Close Active Overlay / Dialog"),
         ];
         column()
-            .w(px(480.))
+            .w(px(600.))
             .max_h_full()
             .bg(rgb(PANEL))
             .border_1()
@@ -59,9 +59,10 @@ impl App {
                             .px_2()
                             .border_b_1()
                             .border_color(rgb(0x2d323c))
-                            .child(label(desc, TEXT).flex_1())
+                            .child(label(desc, TEXT).flex_1().min_w_0().truncate())
                             .child(
                                 label(k, TEAL)
+                                    .flex_shrink_0()
                                     .font_family(crate::code_font())
                                     .text_size(crate::tpx(12.))
                                     .px_2()
@@ -163,7 +164,7 @@ impl App {
                 app.notice = "Refreshing GitLab project…".into();
                 app.error = false;
             }),
-            ("Customize UI Sizes (Live Sliders)", |app| {
+            ("Fonts & Sizes…", |app| {
                 app.ui_tuner_open = !app.ui_tuner_open;
             }),
             ("Open Launchpad", Self::show_launchpad),
@@ -376,7 +377,7 @@ impl App {
     pub(crate) fn reflog_modal(&self, cx: &Context<Self>) -> Div {
         let entries = self.reflog_entries.as_deref().unwrap_or_default();
         column()
-            .w(px(680.))
+            .w(px(780.))
             .max_h(px(520.))
             .bg(rgb(PANEL))
             .border_1()
@@ -419,9 +420,9 @@ impl App {
                                     .text_size(crate::tpx(11.))
                                     .w(px(80.)),
                             )
-                            .child(label(msg.clone(), TEXT).flex_1().truncate())
+                            .child(label(msg.clone(), TEXT).flex_1().min_w_0().truncate())
                             .child(outlined(
-                                simple(("reflog-co", idx), "Checkout", cx, move |app| {
+                                simple(("reflog-co", idx), "Checkout…", cx, move |app| {
                                     app.reflog_entries = None;
                                     app.dialog("Checkout commit", &sha_co);
                                 })
@@ -429,7 +430,7 @@ impl App {
                                 false,
                             ))
                             .child(outlined(
-                                simple(("reflog-rst", idx), "Reset Mixed", cx, move |app| {
+                                simple(("reflog-rst", idx), "Reset Here…", cx, move |app| {
                                     app.reflog_entries = None;
                                     app.dialog("Reset Mixed", &sha_reset);
                                 })
@@ -745,7 +746,9 @@ impl App {
                         app.notice = "Git Flow configuration saved".into();
                         app.error = false;
                     }
-                }),
+                })
+                .justify_center()
+                .min_h(px(30.)),
                 false,
             ))
             .child(self.input(Field::GitFlowName, "Branch name (e.g. login-page or 1.2.0)", &self.gitflow_name, cx))
@@ -841,7 +844,7 @@ impl App {
             .border_color(rgb(BORDER))
             .rounded_lg()
             .p_4()
-            .gap_2()
+            .gap_3()
             .child(
                 row()
                     .child(label("Git LFS", TEXT).text_size(crate::tpx(18.)))
@@ -867,7 +870,9 @@ impl App {
                         } else {
                             app.action(label_text, args);
                         }
-                    }),
+                    })
+                    .justify_center()
+                    .min_h(px(30.)),
                     false,
                 )
             }))
@@ -880,8 +885,10 @@ impl App {
             ("Mark Current Commit Bad", &["bisect", "bad"]),
             ("Mark Current Commit Good", &["bisect", "good"]),
             ("Skip Current Commit", &["bisect", "skip"]),
-            ("Reset / Finish Bisect", &["bisect", "reset"]),
+            ("Finish Bisect", &["bisect", "reset"]),
         ];
+        // Only offer what Git accepts at this point.
+        let items = items.into_iter().enumerate().filter(move |(idx, _)| (*idx > 0) == active);
         column()
             .w(px(460.))
             .bg(rgb(PANEL))
@@ -889,7 +896,7 @@ impl App {
             .border_color(rgb(BORDER))
             .rounded_lg()
             .p_4()
-            .gap_2()
+            .gap_3()
             .child(
                 row()
                     .child(label("Git Bisect", TEXT).text_size(crate::tpx(18.)))
@@ -909,12 +916,14 @@ impl App {
                 )
                 .text_size(crate::tpx(12.)),
             )
-            .children(items.into_iter().enumerate().map(|(idx, (label_text, args))| {
+            .children(items.map(|(idx, (label_text, args))| {
                 outlined(
                     simple(("bisect-cmd", idx), label_text, cx, move |app| {
                         app.bisect_open = false;
                         app.action(label_text, args);
-                    }),
+                    })
+                    .justify_center()
+                    .min_h(px(30.)),
                     false,
                 )
             }))
@@ -1056,13 +1065,14 @@ impl App {
                         true,
                     )),
             )
-            .child(
-                label(
-                    format!("{} matches", self.grep_results.len()),
-                    MUTED,
-                )
-                .text_size(crate::tpx(11.)),
-            )
+            .when_some(self.grep_searched.as_ref(), |modal, query| {
+                let found = match self.grep_results.len() {
+                    0 => format!("No matches for “{query}”"),
+                    1 => format!("1 match for “{query}”"),
+                    many => format!("{many} matches for “{query}”"),
+                };
+                modal.child(label(found, MUTED).text_size(crate::tpx(11.)).truncate())
+            })
             .child(
                 column()
                     .id("grep-results")
@@ -1411,5 +1421,97 @@ impl App {
                             }),
                     ),
             )
+    }
+
+    pub(crate) fn actions_modal(&self, cx: &Context<Self>) -> Div {
+        // Each entry is the name of the action and the text of its button.
+        type Group = (&'static str, &'static [(&'static str, &'static str)]);
+        let left: [Group; 2] = [
+            ("REPOSITORY", &[
+                ("Open repository", "Open…"),
+                ("Clone repository", "Clone…"),
+                ("Initialize repository", "Initialize…"),
+                ("Refresh", "Refresh"),
+                ("Repository statistics", "Statistics"),
+                ("View reflog", "Reflog"),
+                ("Git config", "Git config"),
+            ]),
+            ("ADD", &[
+                ("Create tag", "Tag…"),
+                ("Add remote", "Remote…"),
+                ("Add worktree", "Worktree…"),
+            ]),
+        ];
+        let right: [Group; 2] = [
+            ("CHANGES", &[
+                ("Fetch", "Fetch all"),
+                ("Merge branch", "Merge a branch…"),
+                ("Resolve conflicts", "Resolve conflicts"),
+                ("Apply patch", "Apply a patch…"),
+                ("Force push (with lease)", "Force push (with lease)…"),
+            ]),
+            ("GIT TOOLS", &[
+                ("Git Flow", "Git Flow"),
+                ("Git LFS", "Git LFS"),
+                ("Git Bisect", "Git Bisect"),
+            ]),
+        ];
+        let conflicted = self.repo.has_conflicts();
+        let entry = |name: &'static str, text: &'static str| {
+            simple(name, text, cx, move |app| {
+                app.actions_open = false;
+                match name {
+                    "Open repository" => app.pick_open(),
+                    "Initialize repository" => app.pick_init(),
+                    "Resolve conflicts" => app.resolve(),
+                    "Apply patch" => app.pick_apply_patch(),
+                    "Git config" => app.open_git_config(),
+                    "Git Flow" => {
+                        app.gitflow_open = true;
+                        app.gitflow_name.clear();
+                    }
+                    "Git LFS" => app.lfs_open = true,
+                    "Git Bisect" => app.bisect_open = true,
+                    "View reflog" => app.open_reflog(),
+                    "Repository statistics" => app.open_repo_stats(),
+                    "Fetch" => {
+                        let args = PullMode::FetchAll.args(app.session.preferences.auto_prune);
+                        app.action("Fetch", &args);
+                    }
+                    "Force push (with lease)" => app.push_branch(&app.repo.branch.clone(), true),
+                    "Refresh" => app.refresh_workspace_and_gitlab(),
+                    _ => app.dialog(name, ""),
+                }
+            })
+        };
+        let side = |groups: [Group; 2]| {
+            column().flex_1().min_w_0().gap_3().children(groups.into_iter().map(|(title, entries)| {
+                column()
+                    .gap_0p5()
+                    .child(label(title, MUTED).px_2().text_size(crate::tpx(11.)))
+                    .children(
+                        entries
+                            .iter()
+                            .filter(|(name, _)| conflicted || *name != "Resolve conflicts")
+                            .map(|&(name, text)| entry(name, text)),
+                    )
+            }))
+        };
+        column()
+            .w(px(460.))
+            .max_h_full()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded_lg()
+            .p_4()
+            .gap_3()
+            .child(
+                row()
+                    .child(label("Repository Actions", TEXT).text_size(crate::tpx(18.)))
+                    .child(spacer())
+                    .child(simple("close-actions", "×", cx, |app| app.actions_open = false)),
+            )
+            .child(row().items_start().gap_4().child(side(left)).child(side(right)))
     }
 }

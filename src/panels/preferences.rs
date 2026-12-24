@@ -542,7 +542,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Repository Author Name", TEXT).w(px(200.)))
+                        .child(label("Repository Author Name", TEXT).w(px(200.)).flex_shrink_0())
                         .child(
                             self.input(Field::Name, "Name", &self.identity_name, cx)
                                 .w(px(280.)),
@@ -551,7 +551,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Repository Author Email", TEXT).w(px(200.)))
+                        .child(label("Repository Author Email", TEXT).w(px(200.)).flex_shrink_0())
                         .child(
                             self.input(Field::Email, "Email", &self.identity_email, cx)
                                 .w(px(280.)),
@@ -600,8 +600,17 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Default Pull Action", TEXT).w(px(220.)))
-                        .child(row().gap_2().flex_wrap().children(
+                        .child(label("Fonts & Sizes", TEXT).w(px(220.)).flex_shrink_0())
+                        .child(outlined(
+                            simple("pref-fonts-sizes", "Adjust Fonts & Sizes…", cx, |app| app.ui_tuner_open = true),
+                            false,
+                        )),
+                )
+                .child(
+                    row()
+                        .gap_4()
+                        .child(label("Default Pull Action", TEXT).w(px(220.)).flex_shrink_0())
+                        .child(row().gap_2().flex_wrap().flex_1().min_w_0().children(
                             PullMode::ALL.into_iter().enumerate().map(|(i, mode)| {
                                 outlined(
                                     simple(("pref-pull", i), mode.label(), cx, move |app| {
@@ -616,7 +625,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Default Diff Layout", TEXT).w(px(220.)))
+                        .child(label("Default Diff Layout", TEXT).w(px(220.)).flex_shrink_0())
                         .child(row().gap_2().children(
                             [
                                 (DiffLayout::Split, "Split"),
@@ -640,7 +649,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Ignore Whitespace in Diffs", TEXT).w(px(220.)))
+                        .child(label("Ignore Whitespace in Diffs", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-ignore-ws",
                             self.session.ignore_whitespace,
@@ -661,7 +670,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Repository Management", TEXT).w(px(220.)))
+                        .child(label("Repository Management", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-wip-sum",
                             prefs.show_wip_summary,
@@ -777,7 +786,7 @@ impl App {
                                         .border_1()
                                         .border_color(rgb(0x2a2f3a))
                                         .text_size(crate::tpx(12.))
-                                        .text_color(rgb(0x555d6e))
+                                        .text_color(rgb(0x868e9c))
                                         .child(format!("{} (not installed)", p.label()))
                                         .into_any_element()
                                 }
@@ -826,8 +835,7 @@ impl App {
                                             cx,
                                             |app, _, cx| app.fetch_ai_models(cx),
                                         )
-                                        .text_size(crate::tpx(11.5))
-                                        .text_color(rgb(TEAL)),
+                                        .text_size(crate::tpx(11.5)),
                                         false,
                                     )),
                             )
@@ -926,8 +934,7 @@ impl App {
                                                 cx,
                                                 |app, _, cx| app.fetch_ai_models(cx),
                                             )
-                                            .text_size(crate::tpx(11.5))
-                                            .text_color(rgb(TEAL)),
+                                            .text_size(crate::tpx(11.5)),
                                             false,
                                         ))
                                     }),
@@ -1124,8 +1131,7 @@ impl App {
                                 cx,
                                 |app, _, cx| app.test_ai_connection(cx),
                             )
-                            .text_size(crate::tpx(12.))
-                            .text_color(rgb(TEAL)),
+                            .text_size(crate::tpx(12.)),
                             false,
                         )),
                 )
@@ -1257,12 +1263,11 @@ impl App {
             "External Tools" => column()
                 .gap_4()
                 .child(label("External Tools", TEXT).text_size(crate::tpx(20.)))
-                .child(label("Merge Tool", MUTED).text_size(crate::tpx(13.)))
                 .child(
                     row()
                         .gap_4()
-                        .child(label("External Merge Tool", TEXT).w(px(200.)))
-                        .child(row().gap_2().flex_wrap().children(
+                        .child(label("External Merge Tool", TEXT).w(px(200.)).flex_shrink_0())
+                        .child(row().gap_2().flex_wrap().flex_1().min_w_0().children(
                             [
                                 "Git Config Default",
                                 "Visual Studio Code",
@@ -1285,12 +1290,11 @@ impl App {
                             }),
                         )),
                 )
-                .child(label("Diff Tool", MUTED).text_size(crate::tpx(13.)))
                 .child(
                     row()
                         .gap_4()
-                        .child(label("External Diff Tool", TEXT).w(px(200.)))
-                        .child(row().gap_2().flex_wrap().children(
+                        .child(label("External Diff Tool", TEXT).w(px(200.)).flex_shrink_0())
+                        .child(row().gap_2().flex_wrap().flex_1().min_w_0().children(
                             [
                                 "<Use Merge Tool>",
                                 "Git Config Default",
@@ -1312,12 +1316,11 @@ impl App {
                             }),
                         )),
                 )
-                .child(label("Editor", MUTED).text_size(crate::tpx(13.)))
                 .child(
                     row()
                         .gap_4()
-                        .child(label("External Editor", TEXT).w(px(200.)))
-                        .child(row().gap_2().flex_wrap().children(
+                        .child(label("External Editor", TEXT).w(px(200.)).flex_shrink_0())
+                        .child(row().gap_2().flex_wrap().flex_1().min_w_0().children(
                             [
                                 "Default",
                                 "Visual Studio Code",
@@ -1340,12 +1343,11 @@ impl App {
                             }),
                         )),
                 )
-                .child(label("Terminal", MUTED).text_size(crate::tpx(13.)))
                 .child(
                     row()
                         .gap_4()
-                        .child(label("External Terminal", TEXT).w(px(200.)))
-                        .child(row().gap_2().flex_wrap().children(
+                        .child(label("External Terminal", TEXT).w(px(200.)).flex_shrink_0())
+                        .child(row().gap_2().flex_wrap().flex_1().min_w_0().children(
                             ["Terminal", "iTerm", "Warp", "Ghostty", "Alacritty", "Kitty"]
                                 .into_iter()
                                 .enumerate()
@@ -1475,15 +1477,11 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Sign commits by default", TEXT).w(px(220.)))
+                        .child(label("Sign Commits by Default", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-gpg-sign",
                             self.gpg_sign,
-                            if self.gpg_sign {
-                                "commit.gpgsign = true"
-                            } else {
-                                "commit.gpgsign = false"
-                            },
+                            "Sign every commit made in this repository",
                             cx,
                             |app| app.gpg_sign = !app.gpg_sign,
                         )),
@@ -1491,7 +1489,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Signing Format (gpg.format)", TEXT).w(px(220.)))
+                        .child(label("Signing Format (gpg.format)", TEXT).w(px(220.)).flex_shrink_0())
                         .child(row().gap_2().children(
                             ["openpgp", "ssh"].into_iter().enumerate().map(|(idx, fmt)| {
                                 outlined(
@@ -1506,7 +1504,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Signing Key (user.signingkey)", TEXT).w(px(220.)))
+                        .child(label("Signing Key (user.signingkey)", TEXT).w(px(220.)).flex_shrink_0())
                         .child(
                             self.input(Field::SigningKey, "Key ID or SSH public key path", &self.gpg_signing_key, cx)
                                 .w(px(300.)),
@@ -1554,11 +1552,11 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Show Line Numbers", TEXT).w(px(220.)))
+                        .child(label("Show Line Numbers", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-line-nums",
                             prefs.show_line_numbers,
-                            "",
+                            "Show line numbers in diffs and files",
                             cx,
                             |app| {
                                 app.session.preferences.show_line_numbers =
@@ -1570,11 +1568,11 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Syntax Highlighting", TEXT).w(px(220.)))
+                        .child(label("Syntax Highlighting", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-syntax-hl",
                             prefs.syntax_highlighting,
-                            "",
+                            "Color code by language",
                             cx,
                             |app| {
                                 app.session.preferences.syntax_highlighting =
@@ -1587,11 +1585,11 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Word Wrap", TEXT).w(px(220.)))
+                        .child(label("Word Wrap", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-word-wrap",
                             prefs.word_wrap,
-                            "",
+                            "Wrap long lines",
                             cx,
                             |app| {
                                 app.session.preferences.word_wrap =
@@ -1603,7 +1601,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Show Minimap", TEXT).w(px(220.)))
+                        .child(label("Show Minimap", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-minimap",
                             prefs.show_minimap,
@@ -1619,7 +1617,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Tab Size", TEXT).w(px(220.)))
+                        .child(label("Tab Size", TEXT).w(px(220.)).flex_shrink_0())
                         .child(row().gap_2().children(
                             [2usize, 4, 8].into_iter().enumerate().map(|(idx, sz)| {
                                 outlined(
@@ -1636,7 +1634,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Diff Context Lines", TEXT).w(px(220.)))
+                        .child(label("Diff Context Lines", TEXT).w(px(220.)).flex_shrink_0())
                         .child(row().gap_2().children(
                             [3usize, 5, 10, 20].into_iter().enumerate().map(|(idx, lines)| {
                                 outlined(
@@ -1656,7 +1654,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Default Shell", TEXT).w(px(220.)))
+                        .child(label("Default Shell", TEXT).w(px(220.)).flex_shrink_0())
                         .child(
                             self.input(
                                 Field::TerminalShell,
@@ -1675,7 +1673,7 @@ impl App {
                 )
                 .child(
                     row().pl(px(236.)).child(outlined(
-                        simple("save-shell", "Save Shell", cx, |app| {
+                        simple("save-shell", "Save", cx, |app| {
                             if app.session.preferences.terminal_shell.trim().is_empty() {
                                 app.session.preferences.terminal_shell =
                                     crate::platform::default_shell();
@@ -1692,7 +1690,7 @@ impl App {
                 .child(label("General", TEXT).text_size(crate::tpx(20.)))
                 .child(
                     row().gap_4()
-                        .child(label("Ask before", TEXT).w(px(220.)))
+                        .child(label("Ask Before", TEXT).w(px(220.)).flex_shrink_0())
                         .child(column().gap_2()
                             .children(crate::preview::OPTIONAL_CONFIRMATIONS.into_iter().enumerate().map(
                                 |(i, (key, title))| checkbox(
@@ -1718,11 +1716,11 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Auto-Fetch Interval", TEXT).w(px(220.)))
+                        .child(label("Automatic Fetch", TEXT).w(px(220.)).flex_shrink_0())
                         .child(
-                            column().gap_1().child(label("0 (Disabled for privacy)", MUTED)).child(
+                            column().flex_1().min_w_0().gap_1().child(label("Off", TEXT)).child(
                                 label(
-                                    "Automatic Git fetching is off. Connected GitLab accounts have separate refresh settings.",
+                                    "GitScylla only contacts Git remotes when you ask it to. Connected GitLab accounts have separate refresh settings.",
                                     MUTED,
                                 )
                                 .text_size(crate::tpx(11.)),
@@ -1732,7 +1730,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Auto-Prune", TEXT).w(px(220.)))
+                        .child(label("Auto-Prune", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-auto-prune",
                             prefs.auto_prune,
@@ -1748,7 +1746,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Keep submodules up to date", TEXT).w(px(220.)))
+                        .child(label("Keep Submodules Up to Date", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-auto-submodules",
                             prefs.auto_update_submodules,
@@ -1764,7 +1762,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Default Branch Name", TEXT).w(px(220.)))
+                        .child(label("Default Branch Name", TEXT).w(px(220.)).flex_shrink_0())
                         .child(
                             column()
                                 .gap_1()
@@ -1807,11 +1805,11 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Delete \".orig\" files after merging", TEXT).w(px(220.)))
+                        .child(label("Merge Backups", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-delete-orig",
                             prefs.delete_orig_files,
-                            "",
+                            "Delete “.orig” files after a merge",
                             cx,
                             |app| {
                                 app.session.preferences.delete_orig_files =
@@ -1823,7 +1821,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Commit List", TEXT).w(px(220.)))
+                        .child(label("Commit List", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-commit-descriptions",
                             prefs.show_commit_descriptions,
@@ -1839,11 +1837,11 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Show All Commits in Graph", TEXT).w(px(220.)))
+                        .child(label("Show All Commits in Graph", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-show-all",
                             prefs.show_all_commits,
-                            "",
+                            "Load the whole history at once (slower in large repositories)",
                             cx,
                             |app| {
                                 app.session.preferences.show_all_commits =
@@ -1859,7 +1857,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Initial Commits in Graph", TEXT).w(px(220.)))
+                        .child(label("Initial Commits in Graph", TEXT).w(px(220.)).flex_shrink_0())
                         .child(
                             column()
                                 .gap_1()
@@ -1876,7 +1874,7 @@ impl App {
                                             .w(px(120.)),
                                         )
                                         .child(outlined(
-                                            simple("apply-initial-commits", "Apply", cx, |app| {
+                                            simple("apply-initial-commits", "Save", cx, |app| {
                                                 let parsed = app
                                                     .prefs_initial_commits_text
                                                     .trim()
@@ -1910,11 +1908,11 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Lazy Load Commits in Graph", TEXT).w(px(220.)))
+                        .child(label("Lazy Load Commits in Graph", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-lazy-load",
                             prefs.lazy_load_commits,
-                            "",
+                            "Load older commits while scrolling",
                             cx,
                             |app| {
                                 app.session.preferences.lazy_load_commits =
@@ -1930,11 +1928,11 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Remember tabs", TEXT).w(px(220.)))
+                        .child(label("Remember Tabs", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-remember-tabs",
                             prefs.remember_tabs,
-                            "",
+                            "Reopen the same repositories at the next start",
                             cx,
                             |app| {
                                 app.session.preferences.remember_tabs =
@@ -1946,7 +1944,7 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Git Executable", TEXT).w(px(220.)))
+                        .child(label("Git Executable", TEXT).w(px(220.)).flex_shrink_0())
                         .child(
                             column()
                                 .gap_1()
@@ -1969,11 +1967,11 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Use extended logging in activity log", TEXT).w(px(220.)))
+                        .child(label("Extended Activity Log", TEXT).w(px(220.)).flex_shrink_0())
                         .child(checkbox(
                             "pref-ext-log",
                             prefs.extended_logging,
-                            "Show full Git command arguments in Activity Log",
+                            "Show full Git command arguments",
                             cx,
                             |app| {
                                 app.session.preferences.extended_logging =
