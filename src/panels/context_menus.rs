@@ -310,7 +310,7 @@ impl App {
                             app.checkout_remote_branch(&val);
                         }
                         "Merge remote branch" => {
-                            app.action("Merge", &["merge", "--no-edit", "--", &format!("refs/remotes/{val}")])
+                            app.action("Merge", &["merge", "--no-edit", "--", &git::merge_name(&app.repo.root, &format!("refs/remotes/{val}"))])
                         }
                         "Rebase onto remote branch" => {
                             app.rebase_onto(&format!("refs/remotes/{val}"))

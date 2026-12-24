@@ -209,13 +209,18 @@ impl App {
                     3 => args.extend(["--ff", "--squash"]),
                     _ => {}
                 }
-                let local_ref = format!("refs/heads/{v}");
+                let local_ref = git::merge_name(&self.repo.root, &format!("refs/heads/{v}"));
                 let target = if self.repo.branches.iter().any(|name| name == v) { &local_ref } else { v };
                 args.extend(["--", target]);
                 self.action("Merge branch", &args);
             }
             "Run maintenance" => self.action("Maintenance", &["maintenance", "run", "--auto"]),
             "Restore file version" if !v.is_empty() && !d.extra.is_empty() => {
+                if let Err(error) = git::guard_restore(&self.repo.root, &d.extra, v) {
+                    self.notice = error;
+                    self.error = true;
+                    return;
+                }
                 self.action("Restore file", &["restore", "--staged", "--worktree", "--overlay", "--no-recurse-submodules", &format!("--source={}", d.extra), "--", v])
             }
             "Rebase onto branch" => {

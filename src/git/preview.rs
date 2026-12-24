@@ -15,15 +15,18 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
             "--",
         ])
     };
-    let status = |dir: &str, path: Option<&str>| {
+    let status = |dir: &str, path: Option<&str>, ignored: bool| {
         let mut args = vec![
             "--literal-pathspecs",
             "status",
             "--porcelain=v1",
             "--untracked-files=all",
             "--no-renames",
-            "--",
         ];
+        if ignored {
+            args.push("--ignored");
+        }
+        args.push("--");
         args.extend(path);
         let (s, _) = git_output(dir, &args)?;
         Ok::<_, String>(
@@ -32,6 +35,7 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
                     let (xy, file) = line.split_at(2);
                     let state = match xy {
                         "??" => "Untracked",
+                        "!!" => "Ignored",
                         _ if xy.starts_with(' ') => "Unstaged",
                         _ if xy.ends_with(' ') => "Staged",
                         _ => "Staged and unstaged",
@@ -45,20 +49,21 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
     let section = |name: &str, list: String| format!("{name}  ·  {}\n{list}", list.lines().count());
     let calculate = || -> Result<String, String> {
         Ok(match kind {
-            "Abort operation" | "Skip commit" | "Abort conflicted changes" => section("Local changes at risk", status(root, None)?),
+            "Abort operation" | "Skip commit" | "Abort conflicted changes" => section("Local changes at risk", status(root, None, false)?),
             "Discard all changes" => {
-                let files = status(root, None)?;
+                let files = status(root, None, false)?;
                 let clean = read(&["clean", "-nd"])?;
                 format!("{}\n{clean}", section("Local changes to discard", files))
             }
             "Restore file version" | "Discard file changes" => {
-                let files = status(root, Some(value))?;
+                let restore = kind == "Restore file version";
+                let files = status(root, Some(value), restore)?;
                 format!(
                     "{}\n{files}",
-                    if kind == "Restore file version" {
-                        "Replace index and working copy"
-                    } else {
-                        "Keep staged changes"
+                    match (restore, files.is_empty()) {
+                        (true, true) => "The file has no uncommitted changes.",
+                        (true, false) => "These uncommitted contents will be lost:",
+                        _ => "Keep staged changes",
                     }
                 )
             }
@@ -100,7 +105,7 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
                             },
                             read(&args)?
                         ),
-                        section("Current local changes", status(root, None)?)
+                        section("Current local changes", status(root, None, false)?)
                     ));
                 }
                 text
@@ -173,7 +178,7 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
             ),
             "Remove worktree" => format!(
                 "Remove folder  {value}\n{}",
-                section("Local changes", status(value, None)?)
+                section("Local changes", status(value, None, false)?)
             ),
             "Remove remote" => section(
                 "Remove local tracking references only",

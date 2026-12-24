@@ -14,7 +14,11 @@ mod ai_action_tests;
 #[cfg(test)]
 mod gitlab_action_tests;
 #[cfg(test)]
+mod restore_tests;
+#[cfg(test)]
 mod state_tests;
+#[cfg(test)]
+mod text_input_tests;
 #[cfg(test)]
 mod window_tests;
 #[cfg(test)]

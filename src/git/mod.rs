@@ -1443,6 +1443,34 @@ pub fn discard_all_changes(root: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(if stdout.is_empty() { &stderr } else { &stdout }).into_owned())
 }
 
+/// The short name of a branch, which Git writes into merge messages and conflict markers.
+/// Stays in full when the short name means something else, such as a tag.
+pub fn merge_name(root: &str, reference: &str) -> String {
+    let short = reference.strip_prefix("refs/heads/").or_else(|| reference.strip_prefix("refs/remotes/")).unwrap_or(reference);
+    let is_same = git_output(root, &["rev-parse", "--symbolic-full-name", short, "--"])
+        .is_ok_and(|(found, _)| found.lines().next() == Some(reference));
+    if is_same { short } else { reference }.to_string()
+}
+
+/// Git replaces a folder or a parent that is now a file without asking, with everything inside it.
+pub fn guard_restore(root: &str, revision: &str, path: &str) -> Result<(), String> {
+    let (entry, _) = git_output(root, &["--literal-pathspecs", "ls-tree", "--full-tree", "-z", "--end-of-options", revision, "--", path])?;
+    if entry.is_empty() {
+        return Err(format!("{path} does not exist in this version."));
+    }
+    let is_submodule = entry.split(' ').nth(1) == Some("commit");
+    let full = Path::new(root).join(path);
+    for parent in Path::new(path).ancestors().skip(1).take_while(|parent| !parent.as_os_str().is_empty()) {
+        if Path::new(root).join(parent).symlink_metadata().is_ok_and(|found| !found.is_dir()) {
+            return Err(format!("{} is no longer a folder. Move it away before restoring {path}.", parent.display()));
+        }
+    }
+    if !is_submodule && full.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+        return Err(format!("{path} is now a folder. Move it away before restoring the file."));
+    }
+    Ok(())
+}
+
 pub fn guard_reset_obstructions(root: &str, target: &str, ignored_only: bool) -> Result<(), String> {
     guard_history_obstructions(root, target, ignored_only, "Reset", false)
 }

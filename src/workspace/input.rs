@@ -1,4 +1,10 @@
+use super::text_input::{self, InputSpot};
 use super::*;
+
+/// Whether a key on its own types text.
+fn is_typing(event: &KeyDownEvent) -> bool {
+    event.keystroke.key_char.as_ref().is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
+}
 
 impl App {
     pub(crate) fn input(
@@ -96,6 +102,141 @@ impl App {
                 .as_ref()
                 .and_then(|st| st.steps.get(idx))
                 .map(|s| s.new_message.as_str()),
+        }
+    }
+
+    fn field_text_mut(&mut self, field: Field) -> Option<&mut String> {
+        match field {
+            Field::Filter => Some(&mut self.ref_filter),
+            Field::Summary => Some(&mut self.summary),
+            Field::Description => Some(&mut self.description),
+            Field::Name => Some(&mut self.identity_name),
+            Field::Email => Some(&mut self.identity_email),
+            Field::Value => self.dialog.as_mut().map(|dialog| &mut dialog.value),
+            Field::Extra => self.dialog.as_mut().map(|dialog| &mut dialog.extra),
+            Field::Merge => self.merge.as_mut().map(|edit| &mut edit.text),
+            Field::FileEditor => self.file_editor.as_mut().map(|edit| &mut edit.text),
+            Field::EditorFind => self.file_editor.as_mut().map(|edit| &mut edit.find_query),
+            Field::EditorReplace => self
+                .file_editor
+                .as_mut()
+                .map(|edit| &mut edit.replace_query),
+            Field::BranchSearch => Some(&mut self.branch_search),
+            Field::CommitSearch => Some(&mut self.commit_search),
+            Field::DiffSearch => Some(&mut self.diff_search),
+            Field::RepoSearch => Some(&mut self.repo_search),
+            Field::CloneRepoSearch => self.dialog.as_mut().map(|d| &mut d.clone_repo_search),
+            Field::LaunchpadSearch => Some(&mut self.launchpad_search),
+            Field::ConsoleSearch => Some(&mut self.console_search),
+            Field::FontSearch => Some(&mut self.font_search),
+            Field::Terminal => None,
+            Field::DefaultBranch => Some(&mut self.session.preferences.default_branch_name),
+            Field::InitialCommits => Some(&mut self.prefs_initial_commits_text),
+            Field::TerminalShell => Some(&mut self.session.preferences.terminal_shell),
+            Field::SshKeyName => Some(&mut self.ssh_key_name),
+            Field::SigningKey => Some(&mut self.gpg_signing_key),
+            Field::PaletteQuery => Some(&mut self.palette_query),
+            Field::GitFlowName => Some(&mut self.gitflow_name),
+            Field::ConfigKey => Some(&mut self.config_key_input),
+            Field::ConfigVal => Some(&mut self.config_val_input),
+            Field::GrepQuery => Some(&mut self.grep_query),
+            Field::FileFilter => Some(&mut self.file_filter),
+            Field::StashMessage => Some(&mut self.stash_message),
+            Field::UpstreamBranch => Some(&mut self.upstream_branch_input),
+            Field::AiEndpoint => Some(&mut self.session.preferences.ai.endpoint),
+            Field::AiModel => Some(&mut self.session.preferences.ai.model),
+            Field::AiApiKey => Some(&mut self.session.preferences.ai.api_key),
+            Field::AiAgentCmd => Some(&mut self.session.preferences.ai.agent_command),
+            Field::AiAgentArgs => Some(&mut self.session.preferences.ai.agent_args),
+            Field::AiTimeout => Some(&mut self.prefs_ai_timeout_text),
+            Field::AiMaxTokens => Some(&mut self.prefs_ai_max_tokens_text),
+            Field::AiMaxPromptChars => Some(&mut self.prefs_ai_max_prompt_text),
+            Field::AiGlobalInstructions => {
+                Some(&mut self.session.preferences.ai.global_instructions)
+            }
+            Field::AiCommitInstructions => {
+                Some(&mut self.session.preferences.ai.commit_instructions)
+            }
+            Field::AiExplainInstructions => {
+                Some(&mut self.session.preferences.ai.explain_instructions)
+            }
+            Field::GitLabServerUrl => Some(&mut self.session.preferences.gitlab.server_url),
+            Field::GitLabToken => Some(&mut self.gitlab_token_input),
+            Field::RebaseReword(idx) => self
+                .interactive_rebase
+                .as_mut()
+                .and_then(|st| st.steps.get_mut(idx))
+                .map(|s| &mut s.new_message),
+        }
+    }
+
+    /// Replaces part of a field's text, puts the cursor after it, and updates what depends on the text.
+    /// `undo_step` is false while text is being composed, so that undo skips the steps in between.
+    pub(super) fn replace_text(&mut self, field: Field, range: std::ops::Range<usize>, text: &str, undo_step: bool) {
+        self.composition = None;
+        let cursor = self.cursor;
+        let before = (field == Field::FileEditor && undo_step)
+            .then(|| self.file_editor.as_ref().map(|editor| editor.text.clone()))
+            .flatten();
+        let Some(value) = self.field_text_mut(field) else {
+            return;
+        };
+        let end = range.start + text.len();
+        value.replace_range(range, text);
+        self.cursor = end;
+        self.selection_anchor = end;
+        match field {
+            Field::PaletteQuery => self.palette_selected = 0,
+            Field::AiTimeout => {
+                if let Ok(parsed) = self.prefs_ai_timeout_text.trim().parse::<u64>() {
+                    self.session.preferences.ai.timeout_secs = parsed.clamp(1, 3600);
+                    self.save();
+                }
+            }
+            Field::AiMaxTokens => {
+                if let Ok(parsed) = self.prefs_ai_max_tokens_text.trim().parse::<u32>() {
+                    self.session.preferences.ai.max_tokens = parsed.clamp(256, 131_072);
+                    self.save();
+                }
+            }
+            Field::AiMaxPromptChars => {
+                if let Ok(parsed) = self.prefs_ai_max_prompt_text.trim().parse::<usize>() {
+                    self.session.preferences.ai.max_prompt_chars =
+                        if parsed == 0 { 0 } else { parsed.clamp(4_000, 10_000_000) };
+                    self.save();
+                }
+            }
+            Field::EditorFind => {
+                if let Some(editor) = self.file_editor.as_mut() {
+                    editor.recompute_matches(0);
+                }
+                self.editor_reveal_cursor.set(true);
+            }
+            Field::FileEditor => {
+                if let Some(editor) = self.file_editor.as_mut() {
+                    editor.preferred_col = None;
+                    if let Some(before) = before {
+                        if editor.undo_stack.last().is_none_or(|(text, _)| text != &before) {
+                            editor.undo_stack.push((before, cursor));
+                            if editor.undo_stack.len() > 200 {
+                                editor.undo_stack.remove(0);
+                            }
+                            editor.redo_stack.clear();
+                        }
+                    } else if editor.undo_stack.last().is_some_and(|(text, _)| text == &editor.text) {
+                        // The composition was cancelled, so there is nothing to undo.
+                        editor.undo_stack.pop();
+                    }
+                    editor.dirty = editor.text != editor.original;
+                    editor.refresh_highlights();
+                    if editor.find_open {
+                        editor.recompute_matches(self.cursor);
+                    }
+                }
+                self.editor_reveal_cursor.set(true);
+                self.scroll_editor_to_cursor();
+            }
+            _ => {}
         }
     }
 
@@ -200,15 +341,22 @@ impl App {
         };
 
         let mut styled = gpui::StyledText::new(display_text);
+        let mut highlights = Vec::new();
         if selected && disp_sel_start < disp_sel_end {
-            styled = styled.with_highlights([(
+            highlights.push((
                 disp_sel_start..disp_sel_end,
                 gpui::HighlightStyle {
                     color: Some(rgb(0xffffff).into()),
                     background_color: Some(rgb(0x3b6396).into()),
                     ..Default::default()
                 },
-            )]);
+            ));
+        }
+        if let Some(range) = self.composed_range(field).filter(|_| !masked) {
+            highlights = gpui::combine_highlights(highlights, [(range, text_input::composing_style())]).collect();
+        }
+        if !highlights.is_empty() {
+            styled = styled.with_highlights(highlights);
         }
         let text_layout = styled.layout().clone();
         if active && !masked {
@@ -217,6 +365,7 @@ impl App {
 
         let caret_layout = text_layout.clone();
         let reveal_flag = self.reveal_cursor.clone();
+        let input_spot = self.input_spot.clone();
         let elem = div()
             .relative()
             .flex_shrink_0()
@@ -245,6 +394,8 @@ impl App {
                                     gpui::size(px(1.5), (line_h - px(2.)).max(px(12.))),
                                 )
                             };
+                            let layout = (raw_len > 0 && !masked).then(|| caret_layout.clone());
+                            input_spot.replace(Some(InputSpot { field, layout, caret }));
                             if reveal_flag.replace(false) {
                                 if let Some(ref handle) = scroll_handle {
                                     let vp = handle.bounds();
@@ -511,6 +662,10 @@ impl App {
             current_match.clone(),
             sel_range,
         );
+        let merged = match self.composed_range(field) {
+            Some(range) => gpui::combine_highlights(merged, [(range, text_input::composing_style())]).collect(),
+            None => merged,
+        };
         let mut styled = gpui::StyledText::new(display_text);
         if !merged.is_empty() {
             styled = styled.with_highlights(merged);
@@ -536,6 +691,7 @@ impl App {
         let raw_snapshot = raw_value.to_string();
         let click_layout = text_layout.clone();
         let click_reveal = reveal_flag.clone();
+        let input_spot = self.input_spot.clone();
 
         let surface_id: usize = match field {
             Field::Merge => 0,
@@ -591,6 +747,10 @@ impl App {
                                 gpui::point(caret_pos.x, caret_pos.y + px(1.)),
                                 gpui::size(px(1.8), (line_h - px(2.)).max(px(12.))),
                             );
+                            if active {
+                                let layout = (raw_len > 0).then(|| caret_layout.clone());
+                                input_spot.replace(Some(InputSpot { field, layout, caret }));
+                            }
                             if reveal_flag.get() {
                                 let mut scrolled = false;
                                 let mut measured = false;
@@ -976,6 +1136,28 @@ impl App {
 
     pub(super) fn keys(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if key.modifiers.platform && key.modifiers.control && key.key == "space" {
+            window.show_character_palette();
+            cx.stop_propagation();
+            return;
+        }
+        let was_editing = self.editing.is_some();
+        if self.handle_key(event, window, cx) {
+            // The system's text input delivers the text, so accents and other languages can be composed.
+            cx.propagate();
+        } else if (was_editing || self.editing.is_some())
+            && !key.modifiers.platform
+            && !key.modifiers.control
+        {
+            // This key has done its work and must not also be typed.
+            cx.stop_propagation();
+        }
+    }
+
+    /// Runs shortcuts and editing keys. Returns true for a key that should type text.
+    fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut typed = false;
+        let key = &event.keystroke;
         let in_modal = self.modal_focus.is_focused(window) || self.has_focused_popup();
         let palette_shortcut =
             palette_shortcut_applies(key, in_modal, self.palette_open, self.dialog.is_some());
@@ -984,7 +1166,7 @@ impl App {
             if palette_shortcut {
                 self.dismiss_modal();
                 cx.notify();
-                return;
+                return false;
             }
             if key.key == "escape" {
                 if self.has_modal_open() {
@@ -993,7 +1175,7 @@ impl App {
                     self.handle_escape();
                 }
                 cx.notify();
-                return;
+                return false;
             }
             if (key.modifiers.platform || key.modifiers.control)
                 && matches!(key.key.as_str(), "c" | "C")
@@ -1007,17 +1189,17 @@ impl App {
                         cx.notify();
                     }
                 }
-                return;
+                return false;
             }
             if !self.is_editing_active_popup() {
-                return;
+                return false;
             }
         }
         if !in_modal && key.modifiers.control && !key.modifiers.platform && key.key == "`" {
             self.open_or_toggle_terminal();
             cx.stop_propagation();
             cx.notify();
-            return;
+            return false;
         }
         if !in_modal && self.editing == Some(Field::Terminal) && self.terminal_open {
             if let Some(pty) = self.terminals.get(self.active_terminal) {
@@ -1026,7 +1208,7 @@ impl App {
                         pty.write_bytes(text.as_bytes());
                     }
                     cx.notify();
-                    return;
+                    return false;
                 }
                 if key.modifiers.control && !key.modifiers.platform {
                     if let Some(b) = key.key.bytes().next() {
@@ -1034,7 +1216,7 @@ impl App {
                             let ctrl = (b.to_ascii_lowercase() - b'a') + 1;
                             pty.write_bytes(&[ctrl]);
                             cx.notify();
-                            return;
+                            return false;
                         }
                     }
                 }
@@ -1056,14 +1238,15 @@ impl App {
                     if let Some(bytes) = seq {
                         pty.write_bytes(bytes);
                         cx.notify();
-                        return;
+                        return false;
                     }
-                    if let Some(text) = &key.key_char {
-                        if !text.is_empty() {
-                            pty.write_bytes(text.as_bytes());
-                            cx.notify();
-                            return;
+                    if is_typing(event) {
+                        if !event.is_held {
+                            return true;
                         }
+                        pty.write_bytes(key.key_char.as_deref().unwrap_or_default().as_bytes());
+                        cx.notify();
+                        return false;
                     }
                 }
             }
@@ -1072,7 +1255,7 @@ impl App {
             self.toggle_command_palette();
             cx.stop_propagation();
             cx.notify();
-            return;
+            return false;
         }
         // Shortcuts that change the repository only work while it is on screen.
         let repo_shown = !self.settings && self.in_repo_view();
@@ -1090,7 +1273,7 @@ impl App {
                 self.error = true;
                 cx.stop_propagation();
                 cx.notify();
-                return;
+                return false;
             }
         }
         'shortcut: {
@@ -1294,7 +1477,7 @@ impl App {
             }
             cx.stop_propagation();
             cx.notify();
-            return;
+            return false;
         }
         if !in_modal
             && key.modifiers.alt
@@ -1308,13 +1491,13 @@ impl App {
                     self.jump_diff_hunk(true);
                     cx.stop_propagation();
                     cx.notify();
-                    return;
+                    return false;
                 }
                 "up" if !self.file.is_empty() => {
                     self.jump_diff_hunk(false);
                     cx.stop_propagation();
                     cx.notify();
-                    return;
+                    return false;
                 }
                 "t" | "T" if self.real() => {
                     if let Err(err) = crate::platform::open_in_terminal(
@@ -1325,7 +1508,7 @@ impl App {
                         self.error = true;
                     }
                     cx.notify();
-                    return;
+                    return false;
                 }
                 "o" | "O" if self.real() => {
                     if let Err(err) = crate::platform::open_path(std::path::Path::new(&self.repo.root)) {
@@ -1333,7 +1516,7 @@ impl App {
                         self.error = true;
                     }
                     cx.notify();
-                    return;
+                    return false;
                 }
                 _ => {}
             }
@@ -1343,7 +1526,7 @@ impl App {
                 cx.stop_propagation();
                 cx.notify();
             }
-            return;
+            return false;
         }
         if !in_modal
             && self.editing.is_none()
@@ -1360,12 +1543,12 @@ impl App {
                 "right" => {
                     self.diff_hscroll = (self.diff_hscroll + 64.0).min(self.diff_hscroll_max.get());
                     cx.notify();
-                    return;
+                    return false;
                 }
                 "left" => {
                     self.diff_hscroll = (self.diff_hscroll - 64.0).max(0.0);
                     cx.notify();
-                    return;
+                    return false;
                 }
                 _ => {}
             }
@@ -1405,7 +1588,7 @@ impl App {
                         self.scroll_history_to_commit(next);
                     }
                     cx.notify();
-                    return;
+                    return false;
                 }
                 "up" | "k" => {
                     if let Some(cur) = self.selected {
@@ -1418,13 +1601,13 @@ impl App {
                         }
                     }
                     cx.notify();
-                    return;
+                    return false;
                 }
                 "enter" if self.selected.is_some() => {
                     if let Some(first) = self.commit_files.first().cloned() {
                         self.select_file(first, false);
                         cx.notify();
-                        return;
+                        return false;
                     }
                 }
                 _ => {}
@@ -1448,12 +1631,12 @@ impl App {
                     "down" if cur + 1 < len => {
                         self.select_file_history_commit(cur + 1);
                         cx.notify();
-                        return;
+                        return false;
                     }
                     "up" if cur > 0 => {
                         self.select_file_history_commit(cur - 1);
                         cx.notify();
-                        return;
+                        return false;
                     }
                     _ => {}
                 }
@@ -1465,7 +1648,7 @@ impl App {
                     "up" => {
                         self.palette_selected = self.palette_selected.saturating_sub(1);
                         cx.notify();
-                        return;
+                        return false;
                     }
                     "down" => {
                         let count = self.palette_items().len();
@@ -1473,7 +1656,7 @@ impl App {
                             self.palette_selected = (self.palette_selected + 1).min(count - 1);
                         }
                         cx.notify();
-                        return;
+                        return false;
                     }
                     "enter" => {
                         let items = self.palette_items();
@@ -1481,7 +1664,7 @@ impl App {
                             self.run_palette_entry(entry.clone());
                         }
                         cx.notify();
-                        return;
+                        return false;
                     }
                     _ => {}
                 }
@@ -1493,7 +1676,7 @@ impl App {
             {
                 self.jump_diff_search(!key.modifiers.shift);
                 cx.notify();
-                return;
+                return false;
             }
             if field == Field::CommitSearch
                 && key.key == "enter"
@@ -1502,7 +1685,7 @@ impl App {
             {
                 self.jump_commit_search(!key.modifiers.shift);
                 cx.notify();
-                return;
+                return false;
             }
             if field == Field::GrepQuery
                 && key.key == "enter"
@@ -1511,7 +1694,7 @@ impl App {
             {
                 self.run_grep();
                 cx.notify();
-                return;
+                return false;
             }
             if field == Field::CloneRepoSearch
                 && key.key == "enter"
@@ -1520,7 +1703,7 @@ impl App {
             {
                 self.fetch_gitlab_browse_projects();
                 cx.notify();
-                return;
+                return false;
             }
             if field == Field::RepoSearch
                 && key.key == "enter"
@@ -1530,7 +1713,7 @@ impl App {
             {
                 self.fetch_gitlab_browse_projects();
                 cx.notify();
-                return;
+                return false;
             }
             if matches!(field, Field::Value | Field::Extra)
                 && !key.modifiers.platform
@@ -1572,7 +1755,7 @@ impl App {
                         self.cursor = next_len;
                         self.selection_anchor = next_len;
                         cx.notify();
-                        return;
+                        return false;
                     }
                     if key.key == "enter" {
                         if field == Field::Value && extra_required && dialog.extra.trim().is_empty() {
@@ -1580,14 +1763,14 @@ impl App {
                             self.cursor = dialog.extra.len();
                             self.selection_anchor = dialog.extra.len();
                             cx.notify();
-                            return;
+                            return false;
                         }
                         let valid = (!dialog.value.trim().is_empty() || dialog.kind == "Save stash")
                             && (!extra_required || !dialog.extra.trim().is_empty());
                         if valid && dialog.kind != "Discard unsaved edits" {
                             self.confirm_dialog();
                             cx.notify();
-                            return;
+                            return false;
                         }
                     }
                 }
@@ -1598,69 +1781,9 @@ impl App {
                 None
             };
             let multiline = matches!(field, Field::Description | Field::Merge | Field::FileEditor);
-            let value = match field {
-                Field::Filter => Some(&mut self.ref_filter),
-                Field::Summary => Some(&mut self.summary),
-                Field::Description => Some(&mut self.description),
-                Field::Name => Some(&mut self.identity_name),
-                Field::Email => Some(&mut self.identity_email),
-                Field::Value => self.dialog.as_mut().map(|dialog| &mut dialog.value),
-                Field::Extra => self.dialog.as_mut().map(|dialog| &mut dialog.extra),
-                Field::Merge => self.merge.as_mut().map(|edit| &mut edit.text),
-                Field::FileEditor => self.file_editor.as_mut().map(|edit| &mut edit.text),
-                Field::EditorFind => self.file_editor.as_mut().map(|edit| &mut edit.find_query),
-                Field::EditorReplace => self
-                    .file_editor
-                    .as_mut()
-                    .map(|edit| &mut edit.replace_query),
-                Field::BranchSearch => Some(&mut self.branch_search),
-                Field::CommitSearch => Some(&mut self.commit_search),
-                Field::DiffSearch => Some(&mut self.diff_search),
-                Field::RepoSearch => Some(&mut self.repo_search),
-                Field::CloneRepoSearch => self.dialog.as_mut().map(|d| &mut d.clone_repo_search),
-                Field::LaunchpadSearch => Some(&mut self.launchpad_search),
-                Field::ConsoleSearch => Some(&mut self.console_search),
-                Field::FontSearch => Some(&mut self.font_search),
-                Field::Terminal => None,
-                Field::DefaultBranch => Some(&mut self.session.preferences.default_branch_name),
-                Field::InitialCommits => Some(&mut self.prefs_initial_commits_text),
-                Field::TerminalShell => Some(&mut self.session.preferences.terminal_shell),
-                Field::SshKeyName => Some(&mut self.ssh_key_name),
-                Field::SigningKey => Some(&mut self.gpg_signing_key),
-                Field::PaletteQuery => Some(&mut self.palette_query),
-                Field::GitFlowName => Some(&mut self.gitflow_name),
-                Field::ConfigKey => Some(&mut self.config_key_input),
-                Field::ConfigVal => Some(&mut self.config_val_input),
-                Field::GrepQuery => Some(&mut self.grep_query),
-                Field::FileFilter => Some(&mut self.file_filter),
-                Field::StashMessage => Some(&mut self.stash_message),
-                Field::UpstreamBranch => Some(&mut self.upstream_branch_input),
-                Field::AiEndpoint => Some(&mut self.session.preferences.ai.endpoint),
-                Field::AiModel => Some(&mut self.session.preferences.ai.model),
-                Field::AiApiKey => Some(&mut self.session.preferences.ai.api_key),
-                Field::AiAgentCmd => Some(&mut self.session.preferences.ai.agent_command),
-                Field::AiAgentArgs => Some(&mut self.session.preferences.ai.agent_args),
-                Field::AiTimeout => Some(&mut self.prefs_ai_timeout_text),
-                Field::AiMaxTokens => Some(&mut self.prefs_ai_max_tokens_text),
-                Field::AiMaxPromptChars => Some(&mut self.prefs_ai_max_prompt_text),
-                Field::AiGlobalInstructions => {
-                    Some(&mut self.session.preferences.ai.global_instructions)
-                }
-                Field::AiCommitInstructions => {
-                    Some(&mut self.session.preferences.ai.commit_instructions)
-                }
-                Field::AiExplainInstructions => {
-                    Some(&mut self.session.preferences.ai.explain_instructions)
-                }
-                Field::GitLabServerUrl => Some(&mut self.session.preferences.gitlab.server_url),
-                Field::GitLabToken => Some(&mut self.gitlab_token_input),
-                Field::RebaseReword(idx) => self
-                    .interactive_rebase
-                    .as_mut()
-                    .and_then(|st| st.steps.get_mut(idx))
-                    .map(|s| &mut s.new_message),
-            };
-            if let Some(value) = value {
+            // Edited through `replace_text`, which also updates everything that depends on the text.
+            let value = self.field_text(field).map(str::to_owned);
+            if let Some(value) = value.as_ref() {
                 let cursor = value.floor_char_boundary(self.cursor.min(value.len()));
                 let anchor = value.floor_char_boundary(self.selection_anchor.min(value.len()));
                 let mut selection = cursor.min(anchor)..cursor.max(anchor);
@@ -1712,7 +1835,7 @@ impl App {
                             self.cursor = rlen;
                         }
                         cx.notify();
-                        return;
+                        return false;
                     } else if field == Field::EditorReplace && key.modifiers.shift {
                         if let Some(editor) = self.file_editor.as_ref() {
                             let flen = editor.find_query.len();
@@ -1721,7 +1844,7 @@ impl App {
                             self.cursor = flen;
                         }
                         cx.notify();
-                        return;
+                        return false;
                     }
                     if field == Field::Summary && !key.modifiers.shift {
                         self.editing = Some(Field::Description);
@@ -1729,25 +1852,25 @@ impl App {
                         self.selection_anchor = self.cursor;
                         self.reveal_cursor.set(true);
                         cx.notify();
-                        return;
+                        return false;
                     } else if field == Field::Description && key.modifiers.shift {
                         self.editing = Some(Field::Summary);
                         self.cursor = self.summary.len();
                         self.selection_anchor = self.cursor;
                         self.reveal_cursor.set(true);
                         cx.notify();
-                        return;
+                        return false;
                     }
                 }
                 if !command && key.key == "enter" && field == Field::EditorFind {
                     self.jump_editor_match(!key.modifiers.shift);
                     cx.notify();
-                    return;
+                    return false;
                 }
                 if !command && key.key == "enter" && field == Field::EditorReplace {
                     self.replace_current_editor_match();
                     cx.notify();
-                    return;
+                    return false;
                 }
                 if !command && key.key == "enter" && field == Field::AiTimeout {
                     let parsed = self
@@ -1761,7 +1884,7 @@ impl App {
                     self.editing = None;
                     self.save();
                     cx.notify();
-                    return;
+                    return false;
                 }
                 if !command && key.key == "enter" && field == Field::AiMaxTokens {
                     let parsed = self
@@ -1775,7 +1898,7 @@ impl App {
                     self.editing = None;
                     self.save();
                     cx.notify();
-                    return;
+                    return false;
                 }
                 if !command && key.key == "enter" && field == Field::AiMaxPromptChars {
                     let raw = self.prefs_ai_max_prompt_text.trim();
@@ -1789,12 +1912,12 @@ impl App {
                     self.editing = None;
                     self.save();
                     cx.notify();
-                    return;
+                    return false;
                 }
                 if !command && key.key == "enter" && field == Field::UpstreamBranch {
                     self.submit_toolbar_prompt();
                     cx.notify();
-                    return;
+                    return false;
                 }
                 if !command && key.key == "enter" && field == Field::Summary {
                     self.editing = Some(Field::Description);
@@ -1802,7 +1925,7 @@ impl App {
                     self.selection_anchor = self.cursor;
                     self.reveal_cursor.set(true);
                     cx.notify();
-                    return;
+                    return false;
                 }
                 if command && field == Field::FileEditor {
                     if matches!(key.key.as_str(), "z" | "Z") {
@@ -1838,7 +1961,7 @@ impl App {
                             }
                         }
                         cx.notify();
-                        return;
+                        return false;
                     }
                     if matches!(key.key.as_str(), "y" | "Y") {
                         if let Some(editor) = self.file_editor.as_mut() {
@@ -1861,7 +1984,7 @@ impl App {
                             }
                         }
                         cx.notify();
-                        return;
+                        return false;
                     }
                 }
                 if !command && key.key == "tab" && key.modifiers.shift && matches!(field, Field::FileEditor | Field::Merge) {
@@ -1877,7 +2000,9 @@ impl App {
                     };
                     if remove_len > 0 {
                         let before_snapshot = value.clone();
-                        value.replace_range(line_start..(line_start + remove_len), "");
+                        if let Some(text) = self.field_text_mut(field) {
+                            text.replace_range(line_start..(line_start + remove_len), "");
+                        }
                         self.cursor = if cursor >= line_start + remove_len {
                             cursor - remove_len
                         } else {
@@ -1901,7 +2026,7 @@ impl App {
                         }
                     }
                     cx.notify();
-                    return;
+                    return false;
                 }
                 self.reveal_cursor.set(true);
                 if field == Field::FileEditor {
@@ -2186,78 +2311,22 @@ impl App {
                         "tab" if matches!(field, Field::FileEditor | Field::Merge) => {
                             insertion = Some("    ".into());
                         }
-                        _ => {
-                            insertion = key
-                                .key_char
-                                .as_ref()
-                                .filter(|text| !text.chars().any(char::is_control))
-                                .cloned()
-                        }
-                    }
-                }
-                let mut file_editor_undo_snap: Option<String> = None;
-                let did_edit = insertion.is_some();
-                if let Some(text) = insertion {
-                    if field == Field::FileEditor {
-                        file_editor_undo_snap = Some(value.clone());
-                    }
-                    self.cursor = selection.start + text.len();
-                    self.selection_anchor = self.cursor;
-                    value.replace_range(selection, &text);
-                    updated_pref_col = None;
-                    if field == Field::PaletteQuery {
-                        self.palette_selected = 0;
-                    }
-                    if field == Field::AiTimeout {
-                        if let Ok(parsed) = self.prefs_ai_timeout_text.trim().parse::<u64>() {
-                            self.session.preferences.ai.timeout_secs = parsed.clamp(1, 3600);
-                            self.save();
-                        }
-                    }
-                    if field == Field::AiMaxTokens {
-                        if let Ok(parsed) = self.prefs_ai_max_tokens_text.trim().parse::<u32>() {
-                            self.session.preferences.ai.max_tokens = parsed.clamp(256, 131_072);
-                            self.save();
-                        }
-                    }
-                    if field == Field::AiMaxPromptChars {
-                        if let Ok(parsed) = self.prefs_ai_max_prompt_text.trim().parse::<usize>() {
-                            self.session.preferences.ai.max_prompt_chars = if parsed == 0 {
-                                0
+                        _ if is_typing(event) => {
+                            // Code repeats a held key. Other fields let the system offer accents for it.
+                            if event.is_held && matches!(field, Field::FileEditor | Field::Merge) {
+                                insertion = key.key_char.clone();
                             } else {
-                                parsed.clamp(4_000, 10_000_000)
-                            };
-                            self.save();
+                                typed = true;
+                            }
                         }
+                        _ => {}
                     }
                 }
-                if field == Field::EditorFind && did_edit {
-                    if let Some(editor) = self.file_editor.as_mut() {
-                        editor.recompute_matches(0);
-                    }
-                    self.editor_reveal_cursor.set(true);
-                }
-                if field == Field::FileEditor {
+                if let Some(text) = insertion {
+                    self.replace_text(field, selection, &text, true);
+                } else if field == Field::FileEditor {
                     if let Some(editor) = self.file_editor.as_mut() {
                         editor.preferred_col = updated_pref_col;
-                        if let Some(snap) = file_editor_undo_snap {
-                            if editor
-                                .undo_stack
-                                .last()
-                                .is_none_or(|(t, _)| t != &snap)
-                            {
-                                editor.undo_stack.push((snap, cursor));
-                                if editor.undo_stack.len() > 200 {
-                                    editor.undo_stack.remove(0);
-                                }
-                                editor.redo_stack.clear();
-                            }
-                            editor.dirty = editor.text != editor.original;
-                            editor.refresh_highlights();
-                            if editor.find_open {
-                                editor.recompute_matches(self.cursor);
-                            }
-                        }
                     }
                     self.editor_reveal_cursor.set(true);
                     self.scroll_editor_to_cursor();
@@ -2265,6 +2334,7 @@ impl App {
             }
         }
         cx.notify();
+        typed
     }
 
     pub(crate) fn pick_init(&mut self) {

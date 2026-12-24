@@ -20,15 +20,25 @@ pub const DEFAULT_BG: u32 = 0x14171c;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
     pub ch: char,
+    /// Accents and joiners drawn on top of the character.
+    marks: [Option<char>; 2],
     pub fg: u32,
     pub bg: Option<u32>,
     pub bold: bool,
+}
+
+/// The second column of a wide character, such as a Chinese one or an emoji.
+const WIDE_END: char = '\0';
+
+fn columns(ch: char) -> usize {
+    unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1)
 }
 
 impl Default for Cell {
     fn default() -> Self {
         Self {
             ch: ' ',
+            marks: [None; 2],
             fg: DEFAULT_FG,
             bg: None,
             bold: false,
@@ -42,6 +52,8 @@ pub struct StyledSpan {
     pub fg: u32,
     pub bg: Option<u32>,
 }
+
+pub const CURSOR_BG: u32 = 0x48b8b1;
 
 #[derive(Clone, Debug)]
 pub struct RenderRow {
@@ -265,7 +277,12 @@ impl TerminalScreen {
     }
 
     fn put_char(&mut self, ch: char) {
-        if self.cursor_col >= self.cols {
+        let width = columns(ch);
+        if width == 0 {
+            self.add_mark(ch);
+            return;
+        }
+        if self.cursor_col + width > self.cols {
             self.cursor_col = 0;
             self.line_feed();
         }
@@ -274,13 +291,28 @@ impl TerminalScreen {
         } else {
             (self.fg, self.bg)
         };
-        self.grid[self.cursor_row][self.cursor_col] = Cell {
-            ch,
-            fg,
-            bg,
-            bold: self.bold,
-        };
-        self.cursor_col += 1;
+        let cell = Cell { ch, marks: [None; 2], fg, bg, bold: self.bold };
+        let col = self.cursor_col;
+        let end = col + width;
+        let row = &mut self.grid[self.cursor_row];
+        // Overwriting half of a wide character clears its other half.
+        if row[col].ch == WIDE_END && col > 0 {
+            row[col - 1].ch = ' ';
+        }
+        if row.get(end).is_some_and(|next| next.ch == WIDE_END) {
+            row[end].ch = ' ';
+        }
+        row[col] = cell;
+        row[col + 1..end].fill(Cell { ch: WIDE_END, ..cell });
+        self.cursor_col = end;
+    }
+
+    fn add_mark(&mut self, mark: char) {
+        let row = &mut self.grid[self.cursor_row];
+        let base = row[..self.cursor_col.min(self.cols)].iter_mut().rfind(|cell| cell.ch != WIDE_END);
+        if let Some(free) = base.and_then(|cell| cell.marks.iter_mut().find(|slot| slot.is_none())) {
+            *free = Some(mark);
+        }
     }
 
     fn line_feed(&mut self) {
@@ -644,19 +676,28 @@ impl TerminalScreen {
             };
             let mut spans: Vec<StyledSpan> = Vec::new();
             for (c, &cell) in row.iter().enumerate().take(len) {
-                let (fg, bg) = if cursor_here && c == self.cursor_col {
-                    (DEFAULT_BG, Some(0x48b8b1))
+                let at_cursor = cursor_here && c == self.cursor_col;
+                let mut text = String::from(cell.ch);
+                if cell.ch == WIDE_END {
+                    if !at_cursor && c > 0 && columns(row[c - 1].ch) == 2 {
+                        continue;
+                    }
+                    text = " ".into();
+                }
+                text.extend(cell.marks.into_iter().flatten());
+                let (fg, bg) = if at_cursor {
+                    (DEFAULT_BG, Some(CURSOR_BG))
                 } else {
                     (cell.fg, cell.bg)
                 };
                 if let Some(last) = spans.last_mut() {
                     if last.fg == fg && last.bg == bg {
-                        last.text.push(cell.ch);
+                        last.text.push_str(&text);
                         continue;
                     }
                 }
                 spans.push(StyledSpan {
-                    text: cell.ch.to_string(),
+                    text,
                     fg,
                     bg,
                 });
@@ -668,6 +709,14 @@ impl TerminalScreen {
 }
 
 const COMMAND_COLUMNS: u16 = 120;
+
+/// Mac apps opened from the Dock have no language setting, and without one shells garble any text
+/// that is not plain English.
+#[cfg(unix)]
+fn missing_language(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<&'static str> {
+    let is_set = |name| var(name).is_some_and(|value| !value.is_empty());
+    (cfg!(target_os = "macos") && !["LC_ALL", "LC_CTYPE", "LANG"].into_iter().any(is_set)).then_some("en_US.UTF-8")
+}
 
 // Give hooks terminal output streams so tools can detect colour support.
 #[cfg(unix)]
@@ -862,6 +911,7 @@ impl PtyTerminal {
             .current_dir(cwd)
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
+            .envs(missing_language(|name| std::env::var_os(name)).map(|value| ("LANG", value)))
             .stdin(slave_in)
             .stdout(slave_out)
             .stderr(slave_err);
@@ -1146,6 +1196,50 @@ mod tests {
         assert_eq!(rows[0].spans[0].fg, ansi_color(2, false));
         assert_eq!(rows[0].spans[1].text, " world");
         assert_eq!(rows[1].spans[0].text, "line2");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shells_get_a_language_only_when_none_is_set() {
+        let given = |name: &'static str, value: &'static str| {
+            missing_language(move |asked| (asked == name).then(|| value.into()))
+        };
+        assert_eq!(given("HOME", "/"), Some("en_US.UTF-8"));
+        assert_eq!(given("LANG", ""), Some("en_US.UTF-8"));
+        for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            assert_eq!(given(name, "de_DE.UTF-8"), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns_and_accents_none() {
+        let line = |scr: &TerminalScreen, row: usize| -> String {
+            scr.snapshot(false)[row].spans.iter().map(|span| span.text.as_str()).collect()
+        };
+        let mut scr = TerminalScreen::new(4, 20);
+        scr.feed("ab漢🎉".as_bytes());
+        assert_eq!((line(&scr, 0).as_str(), scr.cursor_col), ("ab漢🎉", 6));
+        // How a shell deletes the last two characters.
+        scr.feed(b"\x08\x08  \x08\x08\x08\x08  \x08\x08");
+        assert_eq!((line(&scr, 0).trim_end(), scr.cursor_col), ("ab", 2));
+
+        // Accents sent separately, as in Mac file names, and joined emoji.
+        scr.feed("\r\x1b[Ke\u{302}\u{301}x👩\u{200d}💻!".as_bytes());
+        assert_eq!((line(&scr, 0).as_str(), scr.cursor_col), ("e\u{302}\u{301}x👩\u{200d}💻!", 7));
+        // A wide character that does not fit moves to the next line whole.
+        scr.feed("\x1b[1;20H漢".as_bytes());
+        assert_eq!((line(&scr, 1).as_str(), scr.cursor_row, scr.cursor_col), ("漢", 1, 2));
+
+        // Writing over either half clears the other.
+        scr.feed("\r漢漢\x1b[1;1H\x1b[2;2Hx\x1b[2;3Hy".as_bytes());
+        assert_eq!(line(&scr, 1), " xy");
+        // The cursor covers a wide character once.
+        scr.feed("\r\x1b[K漢z\r".as_bytes());
+        let spans = scr.snapshot(true)[1].spans.clone();
+        assert_eq!(spans.iter().map(|s| (s.text.as_str(), s.bg)).collect::<Vec<_>>(), [("漢", Some(CURSOR_BG)), ("z", None)]);
+        // Nothing to put an accent on.
+        scr.feed("\r\u{301}".as_bytes());
+        assert_eq!(line(&scr, 1), "漢z");
     }
 
     #[test]

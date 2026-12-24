@@ -650,21 +650,25 @@ impl App {
                                 * self.zoom_scale())
                                 .round()
                                 .max(11.0);
+                            let composed = self.terminal_composition();
+                            let spot = self.input_spot.clone();
                             rows.into_iter().map(move |r| {
                                 row()
                                     .h(px(term_row_h))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .children(r.spans.into_iter().map(|span| {
+                                    .children(r.spans.into_iter().flat_map(|span| {
+                                        let at_cursor = focused && span.bg == Some(terminal::CURSOR_BG);
                                         let el = gpui::div()
                                             .text_color(rgb(span.fg))
                                             .whitespace_nowrap()
+                                            .when_some(span.bg, |el, bg| el.bg(rgb(bg)))
+                                            .when(at_cursor, |el| el.relative().child(crate::workspace::text_input::mark_terminal_cursor(spot.clone())))
                                             .child(span.text);
-                                        if let Some(bg) = span.bg {
-                                            el.bg(rgb(bg))
-                                        } else {
-                                            el
-                                        }
+                                        let composed = composed.clone().filter(|_| at_cursor).map(|text| {
+                                            gpui::div().text_color(rgb(TEXT)).whitespace_nowrap().underline().child(text)
+                                        });
+                                        composed.into_iter().chain([el])
                                     }))
                             })
                         }),

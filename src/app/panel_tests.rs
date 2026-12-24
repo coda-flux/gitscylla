@@ -111,7 +111,7 @@ fn signing_in_still_asks_before_a_rebase_removes_merges() {
 
 /// A stand-in for a shell that writes every byte it receives to a file.
 #[cfg(unix)]
-fn recorder(dir: &std::path::Path, name: &str) -> (String, std::path::PathBuf) {
+pub(super) fn recorder(dir: &std::path::Path, name: &str) -> (String, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let (program, log) = (dir.join(name), dir.join(format!("{name}.log")));
     std::fs::write(&program, "#!/bin/sh\nstty raw -echo\necho \"ready ${0##*/}\"\nexec cat > \"$0.log\"\n").unwrap();
@@ -120,7 +120,7 @@ fn recorder(dir: &std::path::Path, name: &str) -> (String, std::path::PathBuf) {
 }
 
 #[cfg(unix)]
-fn received(cx: &mut TestAppContext, log: &std::path::Path, expected: &[u8]) {
+pub(super) fn received(cx: &mut TestAppContext, log: &std::path::Path, expected: &[u8]) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         cx.run_until_parked();
@@ -145,7 +145,7 @@ fn screen(app: &App, index: usize) -> String {
 }
 
 #[cfg(unix)]
-fn add_terminal(win: Win, cx: &mut TestAppContext, program: &str, name: &str) {
+pub(super) fn add_terminal(win: Win, cx: &mut TestAppContext, program: &str, name: &str) {
     with(win, cx, |app| {
         app.session.preferences.terminal_shell = program.into();
         app.spawn_terminal_tab();

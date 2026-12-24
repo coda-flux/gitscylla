@@ -547,7 +547,7 @@ impl App {
             self.detect_gitlab_project(false);
             gitlab_changed = true;
         }
-        let changed = changed || gitlab_changed;
+        let changed = self.poll_external_diffs() || changed || gitlab_changed;
         let result = self
             .task
             .as_ref()

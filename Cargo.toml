@@ -8,6 +8,7 @@ name = "GitScylla"
 path = "src/main.rs"
 
 [dependencies]
+unicode-width = "0.2"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 notify = "8"
 rfd = "0.15.4"

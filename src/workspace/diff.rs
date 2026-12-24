@@ -226,59 +226,7 @@ impl App {
                 false,
             ))
             .child(outlined(
-                simple("ext-difftool", "External Diff", cx, |app| {
-                    if app.real() && !app.file.is_empty() {
-                        let chosen = if app.session.preferences.external_diff_tool == "<Use Merge Tool>" {
-                            app.session.preferences.external_merge_tool.as_str()
-                        } else {
-                            app.session.preferences.external_diff_tool.as_str()
-                        };
-                        let mut args: Vec<String> = vec![
-                            "--literal-pathspecs".into(),
-                            "difftool".into(),
-                            "--no-prompt".into(),
-                        ];
-                        if let Some(tool) = crate::git_difftool_name(chosen) {
-                            args.push("--tool".into());
-                            args.push(tool.into());
-                        }
-                        if let Some((base, rev)) = app
-                            .compared_commits()
-                            .map(|(older, newer)| (older.to_string(), newer.to_string()))
-                        {
-                            args.push("--end-of-options".into());
-                            args.push(base);
-                            args.push(rev);
-                        } else if let Some(stash_commit) = app.shown_stash() {
-                            let stash_id = stash_commit.id.clone();
-                            let parent_spec = format!("{stash_id}^");
-                            args.push("--end-of-options".into());
-                            args.push(parent_spec);
-                            args.push(stash_id);
-                        } else if let Some(rev) = app.active_file_revision().map(str::to_string) {
-                            let parent_spec = format!("{rev}^");
-                            let base = if git::run(
-                                &app.repo.root,
-                                &["rev-parse", "--verify", "--end-of-options", &parent_spec],
-                            )
-                            .is_ok()
-                            {
-                                parent_spec
-                            } else {
-                                "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into()
-                            };
-                            args.push("--end-of-options".into());
-                            args.push(base);
-                            args.push(rev);
-                        } else if app.staged_diff {
-                            args.push("--cached".into());
-                        }
-                        args.push("--".into());
-                        args.push(app.active_file_path().to_string());
-                        let root = app.repo.root.clone();
-                        app.start("External diff", root, args, false);
-                    }
-                }),
+                simple("ext-difftool", "External Diff", cx, |app| app.open_external_diff()),
                 false,
             ))
             .child(spacer())

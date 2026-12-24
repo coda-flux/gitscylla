@@ -3,6 +3,7 @@ mod graph;
 mod input;
 mod inspector;
 mod merge;
+pub(crate) mod text_input;
 mod toolbar;
 
 use super::*;
@@ -286,6 +287,71 @@ impl App {
                 self.error = true;
             }
         }
+    }
+
+    /// Opens the shown change in the chosen diff tool. The app stays usable while the tool is open.
+    pub(crate) fn open_external_diff(&mut self) {
+        if !self.real() || self.file.is_empty() {
+            return;
+        }
+        let prefs = &self.session.preferences;
+        let chosen = if prefs.external_diff_tool == "<Use Merge Tool>" {
+            &prefs.external_merge_tool
+        } else {
+            &prefs.external_diff_tool
+        };
+        let mut args: Vec<String> = ["--literal-pathspecs", "difftool", "--no-prompt"].map(String::from).to_vec();
+        if let Some(tool) = crate::git_difftool_name(chosen) {
+            args.extend(["--tool".into(), tool.into()]);
+        }
+        let versions = if let Some((older, newer)) = self.compared_commits() {
+            Some((older.to_string(), newer.to_string()))
+        } else {
+            self.active_file_revision().map(str::to_string).map(|revision| {
+                let parent = format!("{revision}^");
+                let known = git::run(&self.repo.root, &["rev-parse", "--verify", "--end-of-options", &parent]).is_ok();
+                // The first commit is compared with an empty tree.
+                (if known { parent } else { "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into() }, revision)
+            })
+        };
+        if let Some((older, newer)) = versions {
+            args.extend(["--end-of-options".into(), older, newer]);
+        } else if self.staged_diff {
+            args.push("--cached".into());
+        } else if self.repo.files.iter().any(|file| file.path == self.file && file.index == '?') {
+            self.notice = "Git isn't tracking this file yet, so there is no earlier version to compare.".into();
+            self.error = true;
+            return;
+        }
+        args.extend(["--".into(), self.active_file_path().to_string()]);
+        let root = self.repo.root.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let _ = tx.send(git::run(&root, &args));
+        });
+        self.external_diffs.push(rx);
+        self.notice = "Opening the external diff tool…".into();
+        self.error = false;
+    }
+
+    /// Reports diff tools that could not start. Returns true when one has ended.
+    pub(crate) fn poll_external_diffs(&mut self) -> bool {
+        let before = self.external_diffs.len();
+        let mut failure = None;
+        self.external_diffs.retain(|rx| match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => true,
+            Ok(Err(error)) => {
+                failure = Some(error);
+                false
+            }
+            _ => false,
+        });
+        if let Some(error) = failure {
+            self.notice = format!("External diff failed: {error}");
+            self.error = true;
+        }
+        self.external_diffs.len() != before
     }
 
     pub(crate) fn external_merge(&mut self, path: &str) {
@@ -1654,6 +1720,7 @@ impl App {
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drop_stale_composition();
         crate::set_render_zoom(self.zoom_scale());
         crate::set_render_review_font(self.session.preferences.ui_metrics.review_font);
         crate::set_render_fonts(&self.session.preferences.ui_metrics);
@@ -1875,6 +1942,7 @@ impl Render for App {
             cx,
         )
             .on_key_down(cx.listener(Self::keys))
+            .child(self.text_input_target(cx))
             .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, window, cx| {
                 if app.handle_tuner_mouse_move(event, window, cx) {
                     return;

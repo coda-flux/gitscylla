@@ -208,7 +208,7 @@ fn message_lines_starting_with_a_hash_survive_conflicts() {
         resolve(win, cx, "a.txt", "both\n");
         press(win, cx, "continue-operation");
         finished(win, cx);
-        assert_eq!(message(&repo), "Merge branch 'refs/heads/topic'", "merge, {cleanup:?}");
+        assert_eq!(message(&repo), "Merge branch 'topic'", "merge, {cleanup:?}");
     }
 }
 
@@ -1017,4 +1017,27 @@ fn an_unsaved_resolution_is_never_thrown_away_silently() {
     act(win, cx, App::confirm_dialog);
     with(win, cx, |app| assert!(app.merge.is_none() && app.repo.has_conflicts()));
     assert!(repo.read("a.txt").contains("<<<<<<<"));
+}
+
+#[test]
+fn merge_messages_use_the_short_branch_name_unless_a_tag_shares_it() {
+    let repo = started();
+    repo.git(&["switch", "-c", "team/topic"]);
+    let topic = commit_file(&repo.root, "t.txt", "t\n", "topic");
+    repo.git(&["switch", "main"]);
+    commit_file(&repo.root, "m.txt", "m\n", "main");
+    let start = repo.git(&["rev-parse", "HEAD"]);
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    confirm(win, cx, "Merge branch", "team/topic", |_| {});
+    assert_eq!(repo.git(&["show", "-s", "--format=%s"]), "Merge branch 'team/topic'");
+
+    repo.git(&["reset", "--hard", &start]);
+    repo.git(&["tag", "team/topic", "main"]);
+    confirm(win, cx, "Merge branch", "team/topic", |_| {});
+    assert_eq!(repo.git(&["rev-parse", "HEAD^2"]), topic, "the branch is merged, not the tag");
+
+    repo.git(&["update-ref", "refs/remotes/origin/topic", &topic]);
+    assert_eq!(git::merge_name(&repo.root, "refs/remotes/origin/topic"), "origin/topic");
+    assert_eq!(git::merge_name(&repo.root, "refs/heads/missing"), "refs/heads/missing");
 }
