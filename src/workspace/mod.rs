@@ -1849,6 +1849,7 @@ impl Render for App {
             }));
         }
         let win_w = f32::from(window.viewport_size().width);
+        let win_h = f32::from(window.viewport_size().height);
         let width = self
             .session
             .preferences
@@ -2508,10 +2509,6 @@ impl Render for App {
             })
             .children(self.ai_merge_modal(focused_floating_id == Some("ai-merge-backdrop"), window, cx))
             .when_some(self.commit_menu.clone(), |root, menu| {
-                let win_w = f32::from(window.viewport_size().width);
-                let win_h = f32::from(window.viewport_size().height);
-                let left = menu.x.clamp(12., (win_w - 300.).max(12.));
-                let top = menu.y.clamp(48., (win_h - 560.).max(48.));
                 root.child(
                     self.popup_backdrop(
                         "commit-menu-backdrop",
@@ -2521,17 +2518,10 @@ impl Render for App {
                         },
                         cx,
                     )
-                    .child(
-                        consume_popup_card_clicks(
-                            div().absolute().left(px(left)).top(px(top)),
-                        )
-                        .child(self.commit_context_menu(&menu, cx)),
-                    ),
+                    .child(context_popup("commit-ctx-popup", menu.x, menu.y, win_h, self.commit_context_menu(&menu, cx))),
                 )
             })
             .when_some(self.file_menu.clone(), |root, menu| {
-                let left = menu.x.clamp(8., (win_w - 260.).max(8.));
-                let top = menu.y.clamp(48., 460.);
                 root.child(
                     self.popup_backdrop(
                         "file-ctx-backdrop",
@@ -2541,16 +2531,7 @@ impl Render for App {
                         },
                         cx,
                     )
-                    .child(
-                        consume_popup_card_clicks(
-                            div()
-                                .id("file-ctx-popup")
-                                .absolute()
-                                .left(px(left))
-                                .top(px(top)),
-                        )
-                        .child(self.file_context_menu(&menu, cx)),
-                    ),
+                    .child(context_popup("file-ctx-popup", menu.x, menu.y, win_h, self.file_context_menu(&menu, cx))),
                 )
             })
             .when_some(
@@ -2769,9 +2750,6 @@ impl Render for App {
                 },
             )
             .when_some(self.ref_menu.clone(), |root, menu| {
-                let win_h = f32::from(window.viewport_size().height);
-                let left = menu.x.clamp(8., (win_w - 246.).max(8.));
-                let top = menu.y.clamp(48., (win_h - 360.).max(48.));
                 root.child(
                     self.popup_backdrop(
                         "ref-ctx-backdrop",
@@ -2783,16 +2761,7 @@ impl Render for App {
                         },
                         cx,
                     )
-                    .child(
-                        consume_popup_card_clicks(
-                            div()
-                                .id("ref-ctx-popup")
-                                .absolute()
-                                .left(px(left))
-                                .top(px(top)),
-                        )
-                        .child(self.ref_context_menu(&menu, cx)),
-                    ),
+                    .child(context_popup("ref-ctx-popup", menu.x, menu.y, win_h, self.ref_context_menu(&menu, cx))),
                 )
             })
             .when_some(
