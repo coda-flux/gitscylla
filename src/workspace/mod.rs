@@ -273,7 +273,11 @@ impl App {
             return;
         }
         match git::resolve_conflict_side(&self.repo.root, path, use_theirs) {
-            Ok(_) => {
+            Ok(note) => {
+                if let Some(note) = note {
+                    let message = format!("{path} is resolved, but its folder still has another version. {note}");
+                    self.show_toast(ToastVariant::Info, "Submodule folder not updated", message, 10_000);
+                }
                 if self.merge.as_ref().is_some_and(|edit| edit.path == path) {
                     self.merge = None;
                     if self.editing == Some(Field::Merge) {
@@ -1620,9 +1624,10 @@ impl App {
                             "Remove worktree" => format!("Remove worktree {}?", dialog.value),
                             "Clear all stashes" => "Permanently delete all stashes?".into(),
                             "Restore file version" => format!(
-                                "Replace the staged and working copies of {} with the version from commit {}?",
+                                "Replace the staged and working copies of {} with the version from commit {}{}?",
                                 dialog.value,
-                                dialog.extra.chars().take(7).collect::<String>()
+                                dialog.extra.chars().take(7).collect::<String>(),
+                                dialog.restore_from.as_ref().map(|old| format!(", when it was named {old}")).unwrap_or_default()
                             ),
                             _ => dialog.value.clone(),
                         })),

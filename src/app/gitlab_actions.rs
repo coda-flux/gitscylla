@@ -56,6 +56,15 @@ impl App {
         }
     }
 
+    /// Turning GitLab off also removes what it had already loaded.
+    pub(crate) fn toggle_gitlab(&mut self) {
+        let enabled = !self.session.preferences.gitlab.enabled;
+        self.session.preferences.gitlab.enabled = enabled;
+        self.save();
+        self.reload_launchpad();
+        self.detect_gitlab_project(false);
+    }
+
     pub(crate) fn save_gitlab_token(&mut self) {
         let prev_url = self.session.preferences.gitlab.server_url.clone();
         let server_url = match gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url) {

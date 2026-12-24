@@ -1,5 +1,7 @@
 mod binary;
 mod console;
+mod undo;
+pub use undo::{guard_saved, put_back, save_file, save_index, Saved};
 pub use binary::*;
 pub use console::*;
 
@@ -1039,7 +1041,39 @@ pub fn save_editor_snapshot(root: &str, path: &str, text_lf: &str, eol: &str, or
     Ok(content)
 }
 
-pub fn resolve_conflict_side(root: &str, path: &str, use_theirs: bool) -> Result<String, String> {
+/// Checks out `commit` in the submodule folder at `path`, unless something there could get lost.
+/// `known` are commits the parent repository refers to.
+fn move_submodule(root: &str, path: &str, commit: &str, known: &[String]) -> Result<(), String> {
+    let folder = Path::new(root).join(path);
+    let sub = folder.to_string_lossy();
+    // Not checked out, or something else took its place.
+    let parent = git_output(&sub, &["rev-parse", "--show-superproject-working-tree"]).map(|(parent, _)| parent);
+    let is_ours = parent.is_ok_and(|parent| {
+        let parent = Path::new(parent.trim_end_matches(['\r', '\n'])).canonicalize();
+        parent.is_ok_and(|parent| Path::new(root).canonicalize().is_ok_and(|root| root == parent))
+    });
+    if !is_ours || !is_own_git_repo_root(&sub) {
+        return Ok(());
+    }
+    let short = commit.get(..7).unwrap_or(commit);
+    let head = head_sha(&sub);
+    if head.as_deref() == Some(commit) {
+        return Ok(());
+    }
+    if git_bytes(&sub, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_err() {
+        return Err(format!("Commit {short} is not downloaded yet. Update the submodule to get it."));
+    }
+    if let Some(head) = head.filter(|head| !known.contains(head)) {
+        let (refs, _) = git_output(&sub, &["for-each-ref", "--count=1", "--contains", &head])?;
+        if refs.is_empty() {
+            return Err(format!("Its current commit {} is on no branch, so it was left alone.", head.get(..7).unwrap_or(&head)));
+        }
+    }
+    git_bytes(&sub, &["switch", "--detach", "--no-overwrite-ignore", "--no-recurse-submodules", commit]).map(|_| ())
+}
+
+/// Takes one side of a conflict. `Some` explains why a submodule folder still has another version.
+pub fn resolve_conflict_side(root: &str, path: &str, use_theirs: bool) -> Result<Option<String>, String> {
     if !is_own_git_repo_root(root) {
         return Err("Reopen the repository before resolving conflicts.".into());
     }
@@ -1059,14 +1093,19 @@ pub fn resolve_conflict_side(root: &str, path: &str, use_theirs: bool) -> Result
     });
     if let Some((b"160000", commit)) = entry {
         // Adding a submodule would record whatever it has checked out.
-        let entry = format!("160000,{},{path}", String::from_utf8_lossy(commit));
-        run(root, &["update-index", "--add", "--cacheinfo", &entry])
+        let commit = String::from_utf8_lossy(commit).into_owned();
+        run(root, &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},{path}")])?;
+        let known: Vec<String> = stages
+            .split(|&byte| byte == 0)
+            .filter_map(|record| Some(String::from_utf8_lossy(record.split(|&byte| byte == b' ').nth(1)?).into_owned()))
+            .collect();
+        Ok(move_submodule(root, path, &commit, &known).err())
     } else if entry.is_some() {
         let flag = if use_theirs { "--theirs" } else { "--ours" };
         run(root, &["--literal-pathspecs", "checkout", flag, "--", path])?;
-        run(root, &["--literal-pathspecs", "add", "--", path])
+        run(root, &["--literal-pathspecs", "add", "--", path]).map(|_| None)
     } else {
-        run(root, &["--literal-pathspecs", "rm", "-f", "--", path])
+        run(root, &["--literal-pathspecs", "rm", "-f", "--", path]).map(|_| None)
     }
 }
 
@@ -1460,15 +1499,34 @@ pub fn guard_restore(root: &str, revision: &str, path: &str) -> Result<(), Strin
     }
     let is_submodule = entry.split(' ').nth(1) == Some("commit");
     let full = Path::new(root).join(path);
+    guard_parents(root, path)?;
+    if !is_submodule && full.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+        return Err(format!("{path} is now a folder. Move it away before restoring the file."));
+    }
+    Ok(())
+}
+
+fn guard_parents(root: &str, path: &str) -> Result<(), String> {
     for parent in Path::new(path).ancestors().skip(1).take_while(|parent| !parent.as_os_str().is_empty()) {
         if Path::new(root).join(parent).symlink_metadata().is_ok_and(|found| !found.is_dir()) {
             return Err(format!("{} is no longer a folder. Move it away before restoring {path}.", parent.display()));
         }
     }
-    if !is_submodule && full.symlink_metadata().is_ok_and(|found| found.is_dir()) {
-        return Err(format!("{path} is now a folder. Move it away before restoring the file."));
-    }
     Ok(())
+}
+
+/// Git can only restore a version under the name it had then. This makes a tree
+/// that holds the version of `old_path` in `revision` as `path`.
+pub fn renamed_version(root: &str, revision: &str, old_path: &str, path: &str) -> Result<String, String> {
+    let (mode, _, id) = undo::tree_entry(root, revision, old_path)?
+        .filter(|(_, kind, _)| kind != "tree")
+        .ok_or_else(|| format!("{old_path} does not exist in this version."))?;
+    let folder = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let index = folder.path().join("index");
+    let entry = format!("{mode},{id},{path}");
+    git_bytes_with_index(root, &["update-index", "--add", "--cacheinfo", &entry], Some(&index))?;
+    let (tree, _) = git_bytes_with_index(root, &["write-tree"], Some(&index))?;
+    Ok(String::from_utf8_lossy(&tree).trim().to_owned())
 }
 
 pub fn guard_reset_obstructions(root: &str, target: &str, ignored_only: bool) -> Result<(), String> {
@@ -2128,13 +2186,19 @@ pub fn guard_history_target(root: &str, expected: &(Option<String>, Option<Strin
 }
 
 pub fn guard_undo_redo(root: &str, expected_head: &str, expected_branch: &str) -> Result<(), String> {
+    guard_undo_position(root, expected_head, expected_branch)?;
+    if !run(root, &["diff", "--cached", "--ignore-submodules=none", "--name-only", "-z"])?.is_empty() {
+        return Err("Commit or unstage your staged changes before undoing or redoing.".into());
+    }
+    Ok(())
+}
+
+/// Undo starts from the commit and branch that the action left.
+pub fn guard_undo_position(root: &str, expected_head: &str, expected_branch: &str) -> Result<(), String> {
     guard_history_operation(root)?;
     let branch = current_branch(root).unwrap_or_else(|| "Detached HEAD".into());
     if head_sha(root).as_deref() != Some(expected_head) || branch.trim() != expected_branch {
         return Err("The current branch or commit changed outside this action's history.".into());
-    }
-    if !run(root, &["diff", "--cached", "--ignore-submodules=none", "--name-only", "-z"])?.is_empty() {
-        return Err("Commit or unstage your staged changes before undoing or redoing.".into());
     }
     Ok(())
 }

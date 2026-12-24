@@ -1866,17 +1866,14 @@ impl App {
                     )
                     .when_some(
                         self.active_file_revision()
-                            // Git can only restore a version under the name it had then.
-                            .filter(|_| self.selected_stash.is_none() && self.active_file_path() == self.file)
+                            .filter(|_| self.selected_stash.is_none())
                             .map(str::to_string),
                         |header, rev| {
                             let file_path = self.file.clone();
+                            let old_path = self.active_file_path().to_string();
                             header.child(outlined(
                                 simple("restore-file-ver", "Restore Version", cx, move |app| {
-                                    app.dialog("Restore file version", &file_path);
-                                    if let Some(d) = &mut app.dialog {
-                                        d.extra = rev.clone();
-                                    }
+                                    app.restore_dialog(&file_path, rev.clone(), Some(old_path.clone()));
                                 })
                                 .text_size(crate::tpx(11.)),
                                 false,

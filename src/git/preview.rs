@@ -62,7 +62,7 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
                     "{}\n{files}",
                     match (restore, files.is_empty()) {
                         (true, true) => "The file has no uncommitted changes.",
-                        (true, false) => "These uncommitted contents will be lost:",
+                        (true, false) => "These uncommitted contents will be replaced:",
                         _ => "Keep staged changes",
                     }
                 )

@@ -813,6 +813,8 @@ pub(crate) struct UndoEntry {
     pub(crate) prev_branch: String,
     pub(crate) after_head: String,
     pub(crate) after_branch: String,
+    /// What the action replaced and what it left, where a move to another commit is not enough.
+    pub(crate) saved: Option<(git::Saved, git::Saved)>,
 }
 
 fn deserialize_diff_layout<'de, D>(deserializer: D) -> Result<DiffLayout, D::Error>
@@ -1117,6 +1119,8 @@ struct Task {
     history_only: bool,
     undo_before: Option<(String, String)>,
     undo_direction: i8, // 0 = normal, -1 = undo, 1 = redo
+    /// Sent before the result, for actions that undo has to put back exactly.
+    saved: Option<mpsc::Receiver<(git::Saved, git::Saved)>>,
     retry_ctx: Option<RetryContext>,
 }
 #[derive(Default)]
@@ -1136,6 +1140,8 @@ struct Dialog {
     kind: String,
     value: String,
     extra: String,
+    /// The file's name in the version to restore, if it was renamed since.
+    restore_from: Option<String>,
     stash_staged_only: bool,
     restore_stash_index: bool,
     no_commit: bool,
@@ -1967,6 +1973,12 @@ impl App {
             1 => self.redo_stack.last(),
             _ => None,
         }.cloned();
+        let command_summary = match undo_entry.as_ref().and_then(|entry| entry.saved.as_ref()) {
+            Some((git::Saved::File { path, .. }, _)) => format!("Put back {path}"),
+            Some(_) => "git reset --soft and restore the staged files".into(),
+            None => command_summary,
+        };
+        let (saved_tx, saved_rx) = mpsc::channel();
         let stash_snapshot = match args.as_slice() {
             [tool, operation, ..] if tool == "stash"
                 && matches!(operation.as_str(), "apply" | "pop" | "drop" | "clear" | "branch") =>
@@ -1990,6 +2002,7 @@ impl App {
             pull_target: pull_target.clone(),
             pull_upstream: pull_upstream.clone(),
         });
+        let restore_file = label == "Restore file";
         let protect_staging = label.starts_with("Stage ")
             || label.starts_with("Unstage ")
             || matches!(label, "Restore file" | "Commit");
@@ -1998,13 +2011,21 @@ impl App {
                 if existing_repo && !git::is_own_git_repo_root(&path) {
                     return Err("The repository moved or is unavailable. Reopen it before continuing.".into());
                 }
-                if let Some(entry) = undo_entry {
+                let mut put_back = None;
+                if let Some(entry) = &undo_entry {
                     let (head, branch, target_head, target_branch) = if undo_direction < 0 {
                         (&entry.after_head, &entry.after_branch, &entry.prev_head, &entry.prev_branch)
                     } else {
                         (&entry.prev_head, &entry.prev_branch, &entry.after_head, &entry.after_branch)
                     };
-                    git::guard_undo_redo(&path, head, branch)?;
+                    if let Some((before, after)) = &entry.saved {
+                        let (now, target) = if undo_direction < 0 { (after, before) } else { (before, after) };
+                        git::guard_undo_position(&path, head, branch)?;
+                        git::guard_saved(&path, now)?;
+                        put_back = Some((target, target_head));
+                    } else {
+                        git::guard_undo_redo(&path, head, branch)?;
+                    }
                     if args.iter().any(|arg| arg == "--keep") {
                         // Git's --keep protects untracked files but replaces ignored ones.
                         git::guard_reset_obstructions(&path, target_head, true)?;
@@ -2051,7 +2072,10 @@ impl App {
                 if let Some(expected) = &pull_target {
                     git::guard_history_target(&path, expected)?;
                 }
-                let out = if discard_all {
+                let out = if let Some((target, head)) = put_back {
+                    git::put_back(&path, target, head)?;
+                    String::new()
+                } else if discard_all {
                     git::discard_all_changes(&path)?
                 } else if abort_conflicts {
                     git::abort_conflicts(&path)?
@@ -2081,7 +2105,9 @@ impl App {
                             .map_or(&[][..], |separator| &args[separator + 1..]);
                         git::guard_staging_conflicts(&path, paths)?;
                     }
-                    if matches!(args.first(), Some(&("fetch" | "pull" | "push" | "submodule")))
+                    let restored = args.last().filter(|_| restore_file);
+                    let before = restored.map(|file| git::save_file(&path, file)).transpose()?;
+                    let out = if matches!(args.first(), Some(&("fetch" | "pull" | "push" | "submodule")))
                         || matches!(
                             (args.first(), args.get(1)),
                             (Some(&"remote"), Some(&"prune"))
@@ -2093,7 +2119,14 @@ impl App {
                         git::run_history_action(&path, &args)?
                     } else {
                         git::run(&path, &args)?
+                    };
+                    if let (Some(file), Some(before)) = (restored, before) {
+                        // Taken at once, so that later edits are never mistaken for the restored version.
+                        if let Ok(after) = git::save_file(&path, file) {
+                            let _ = saved_tx.send((before, after));
+                        }
                     }
+                    out
                 };
                 let repo = if reload {
                     git::load_with_fingerprint(&path, limit).map(Some)
@@ -2111,6 +2144,7 @@ impl App {
             history_only: false,
             undo_before,
             undo_direction,
+            saved: Some(saved_rx),
             retry_ctx,
         });
     }
@@ -2203,9 +2237,28 @@ impl App {
         } else {
             (&entry.after_head, &entry.after_branch, &entry.prev_head, &entry.prev_branch)
         };
-        if let Err(error) = git::guard_undo_redo(&root, expected_head, expected_branch) {
+        let guard = match &entry.saved {
+            Some(_) => git::guard_undo_position(&root, expected_head, expected_branch),
+            None => git::guard_undo_redo(&root, expected_head, expected_branch),
+        };
+        if let Err(error) = guard {
             self.notice = error;
             self.error = true;
+            return;
+        }
+        if let Some((before, after)) = &entry.saved {
+            let label = format!("{verb} {}", entry.label);
+            if let Err(error) = git::guard_saved(&root, if redo { before } else { after }) {
+                self.notice = error;
+                self.error = true;
+                if matches!(before, git::Saved::File { .. }) {
+                    // The newer contents win. Earlier actions can still be undone.
+                    self.notice.push_str(&format!(" {label} was skipped to keep the new contents."));
+                    if redo { self.redo_stack.pop() } else { self.undo_stack.pop() };
+                }
+                return;
+            }
+            self.start_git_task(&label, root, Vec::new(), true, direction, None, None);
             return;
         }
         let args = if target_branch == "Detached HEAD" {
@@ -2608,7 +2661,7 @@ impl App {
     }
 
     pub(crate) fn fetch_launchpad(&mut self, force: bool) {
-        if self.launchpad_rx.is_some() {
+        if self.launchpad_rx.is_some() || !self.session.preferences.gitlab.enabled {
             return;
         }
         if !force && self.launchpad_data.is_some() {
@@ -3544,6 +3597,7 @@ impl App {
             history_only: true,
             undo_before: None,
             undo_direction: 0,
+            saved: None,
             retry_ctx: None,
         });
     }
@@ -4632,6 +4686,15 @@ impl App {
     /// The selected stash, unless the file's history is open instead.
     pub(crate) fn shown_stash(&self) -> Option<&git::Commit> {
         self.selected_stash.as_ref().filter(|_| self.file_history_state.is_none()).map(|(_, commit)| commit)
+    }
+
+    /// The name to restore a version under, and its old name if that was different.
+    pub(crate) fn restore_dialog(&mut self, path: &str, revision: String, old_path: Option<String>) {
+        self.dialog("Restore file version", path);
+        if let Some(dialog) = &mut self.dialog {
+            dialog.extra = revision;
+            dialog.restore_from = old_path.filter(|old| old != path);
+        }
     }
 
     /// The name the file had in the version shown. History follows renames.
@@ -5850,6 +5913,7 @@ mod app_tests {
             prev_branch: "main".into(),
             after_head,
             after_branch: "main".into(),
+            saved: None,
         }];
         let mut redo = vec![];
 

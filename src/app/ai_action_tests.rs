@@ -269,6 +269,88 @@ fn composed_commits_take_only_staged_changes() {
     app.read_with(cx, |app, _| assert!(app.ai_compose.is_none()));
 }
 
+/// Everything a split changes, and everything it must not change.
+fn split_state(repo: &Fixture) -> [String; 5] {
+    [
+        repo.git(&["rev-parse", "HEAD"]),
+        repo.git(&["branch", "--show-current"]),
+        repo.git(&["write-tree"]),
+        repo.git(&["status", "--porcelain"]),
+        repo.read("a.txt") + &repo.read("b.txt"),
+    ]
+}
+
+fn step(app: &Ui, cx: &mut TestAppContext, redo: bool) {
+    app.update(cx, |app, _| app.move_history(redo));
+    finish_task(app, cx);
+}
+
+#[test]
+fn undoing_a_split_brings_back_exactly_what_was_staged() {
+    let server = TestServer::with_routes(&[]);
+    let cx = &mut TestAppContext::single();
+    let (repo, app) = composed(&server, cx);
+    let before = split_state(&repo);
+    app.update(cx, |app, _| app.apply_ai_compose());
+    finish_task(&app, cx);
+    let after = split_state(&repo);
+    app.read_with(cx, |app, _| assert_eq!(app.undo_stack.last().unwrap().label, "AI commit split"));
+    for _ in 0..2 {
+        step(&app, cx, false);
+        assert_ok(&app, cx);
+        assert_eq!(split_state(&repo), before);
+        step(&app, cx, true);
+        assert_ok(&app, cx);
+        assert_eq!(split_state(&repo), after);
+    }
+    // New staged work is kept, and undo still works once it is unstaged.
+    repo.git(&["add", "b.txt"]);
+    step(&app, cx, false);
+    assert_refused(&app, cx, "Commit or unstage");
+    assert_eq!(repo.git(&["show", ":b.txt"]), "b staged\nb unstaged");
+    repo.git(&["reset"]);
+    step(&app, cx, false);
+    assert_eq!(split_state(&repo), before);
+}
+
+#[test]
+fn splits_made_one_at_a_time_are_undone_one_at_a_time() {
+    let server = TestServer::with_routes(&[]);
+    let cx = &mut TestAppContext::single();
+    let (repo, app) = composed(&server, cx);
+    let mut states = vec![split_state(&repo)];
+    for index in [1, 0] {
+        app.update(cx, |app, _| app.apply_ai_compose_single(index));
+        finish_task(&app, cx);
+        assert_ok(&app, cx);
+        states.push(split_state(&repo));
+    }
+    for (redo, expected) in [(false, 1), (false, 0), (true, 1), (true, 2)] {
+        step(&app, cx, redo);
+        assert_ok(&app, cx);
+        assert_eq!(split_state(&repo), states[expected]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_split_that_stops_halfway_can_be_undone() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = TestServer::with_routes(&[]);
+    let cx = &mut TestAppContext::single();
+    let (repo, app) = composed(&server, cx);
+    let before = split_state(&repo);
+    let hook = repo.dir.path().join(".git/hooks/commit-msg");
+    repo.write(".git/hooks/commit-msg", "#!/bin/sh\n! grep -q 'Change b' \"$1\"\n");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    app.update(cx, |app, _| app.apply_ai_compose());
+    finish_task(&app, cx);
+    assert_eq!(log(&repo), ["Change a", "two", "one"]);
+    step(&app, cx, false);
+    assert_ok(&app, cx);
+    assert_eq!(split_state(&repo), before);
+}
+
 #[test]
 fn an_outdated_plan_is_never_applied() {
     type Change = fn(&Fixture, &mut App);
@@ -436,6 +518,14 @@ fn recompose_splits_only_a_clean_head() {
     assert_ok(&app, cx);
     assert_eq!(log(&repo), ["Second", "First", "one"]);
     assert_eq!(repo.read("c.txt"), "c\n", "forgotten changes stay in the working tree");
+    assert_eq!(repo.git(&["status", "--porcelain"]), "?? c.txt");
+
+    step(&app, cx, false);
+    assert_ok(&app, cx);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), big, "the original commit is back");
+    assert_eq!(repo.git(&["status", "--porcelain"]), "");
+    step(&app, cx, true);
+    assert_eq!(log(&repo), ["Second", "First", "one"]);
     assert_eq!(repo.git(&["status", "--porcelain"]), "?? c.txt");
 }
 

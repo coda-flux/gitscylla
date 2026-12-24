@@ -566,6 +566,7 @@ impl App {
                 history_only,
                 undo_before,
                 undo_direction,
+                saved,
                 retry_ctx,
                 ..
             } = self.task.take().unwrap();
@@ -702,13 +703,19 @@ impl App {
                         {
                             if let Some((prev_head, prev_branch)) = undo_before {
                                 if let Some(after_head) = git::head_sha(&repo.root) {
-                                    if after_head != prev_head || repo.branch != prev_branch {
+                                    let saved = saved.and_then(|saved| saved.try_recv().ok())
+                                        .filter(|(before, after)| before != after || after_head != prev_head);
+                                    if after_head != prev_head || repo.branch != prev_branch || saved.is_some() {
                                         self.undo_stack.push(UndoEntry {
-                                            label: label.clone(),
+                                            label: match saved {
+                                                Some((git::Saved::Index { .. }, _)) => "AI commit split".into(),
+                                                _ => label.clone(),
+                                            },
                                             prev_head,
                                             prev_branch,
                                             after_head,
                                             after_branch: repo.branch.clone(),
+                                            saved,
                                         });
                                         if self.undo_stack.len() > 30 {
                                             self.undo_stack.remove(0);

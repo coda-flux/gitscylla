@@ -216,12 +216,22 @@ impl App {
             }
             "Run maintenance" => self.action("Maintenance", &["maintenance", "run", "--auto"]),
             "Restore file version" if !v.is_empty() && !d.extra.is_empty() => {
-                if let Err(error) = git::guard_restore(&self.repo.root, &d.extra, v) {
-                    self.notice = error;
-                    self.error = true;
-                    return;
-                }
-                self.action("Restore file", &["restore", "--staged", "--worktree", "--overlay", "--no-recurse-submodules", &format!("--source={}", d.extra), "--", v])
+                let source = match &d.restore_from {
+                    Some(old) => git::renamed_version(&self.repo.root, &d.extra, old, v),
+                    None => Ok(d.extra.clone()),
+                };
+                let source = source.and_then(|source| {
+                    git::guard_restore(&self.repo.root, &source, v).map(|()| source)
+                });
+                let source = match source {
+                    Ok(source) => source,
+                    Err(error) => {
+                        self.notice = error;
+                        self.error = true;
+                        return;
+                    }
+                };
+                self.action("Restore file", &["restore", "--staged", "--worktree", "--overlay", "--no-recurse-submodules", &format!("--source={source}"), "--", v])
             }
             "Rebase onto branch" => {
                 let reference = Self::branch_ref(v, false);
@@ -596,6 +606,7 @@ impl App {
                         history_only: false,
                         undo_before,
                         undo_direction: 0,
+                        saved: None,
                         retry_ctx: Some(ctx),
                     });
                 }
@@ -670,6 +681,7 @@ impl App {
                     history_only: false,
                     undo_before: None,
                     undo_direction: 0,
+                    saved: None,
                     retry_ctx,
                 });
             }

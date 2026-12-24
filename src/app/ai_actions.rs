@@ -749,6 +749,24 @@ impl App {
         );
     }
 
+    /// Where undo returns to: the commit, branch and staged files before a split.
+    fn before_split(&self) -> Option<((String, String), git::Saved)> {
+        Some((undo_point(&self.repo.root)?, git::save_index(&self.repo.root).ok()?))
+    }
+
+    /// Lets the refresh that follows a split add it to the undo list.
+    fn record_split(&mut self, before: Option<((String, String), git::Saved)>) {
+        let (Some((point, staged)), Some(task)) = (before, self.task.as_mut()) else {
+            return;
+        };
+        if let Ok(after) = git::save_index(&self.repo.root) {
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send((staged, after));
+            task.undo_before = Some(point);
+            task.saved = Some(rx);
+        }
+    }
+
     pub(crate) fn apply_ai_compose(&mut self) {
         if !self.real() || self.task.is_some() {
             return;
@@ -786,6 +804,7 @@ impl App {
                 return;
             }
         }
+        let before = self.before_split();
         let mut committed_deltas = state.committed_deltas;
         let groups: Vec<(String, String, Vec<String>)> = state
             .commits
@@ -809,6 +828,7 @@ impl App {
                 };
                 self.show_toast(ToastVariant::Success, "AI Commit Compose", msg.clone(), 4500);
                 self.start(&msg, self.repo.root.clone(), Vec::new(), true);
+                self.record_split(before);
             }
             Err(err) => {
                 self.show_toast(
@@ -818,6 +838,8 @@ impl App {
                     7000,
                 );
                 self.start("Reload", self.repo.root.clone(), Vec::new(), true);
+                // Some of the commits may exist.
+                self.record_split(before);
                 self.notice = err;
                 self.error = true;
             }
@@ -864,6 +886,7 @@ impl App {
         }
         let target = state.commits[index].clone();
         let groups = vec![(target.summary.clone(), target.body.clone(), target.hunks.clone())];
+        let before = self.before_split();
         let keep_remaining_staged = state.commits.len() > 1;
         match git::apply_composed_hunk_commits_with_state(
             &self.repo.root,
@@ -887,6 +910,7 @@ impl App {
                     self.ai_compose = Some(state);
                 }
                 self.start(&msg, self.repo.root.clone(), Vec::new(), true);
+                self.record_split(before);
             }
             Err(err) => {
                 self.ai_compose = Some(state);

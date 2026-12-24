@@ -714,9 +714,76 @@ fn a_submodule_conflict_takes_the_chosen_commit() {
         act(win, cx, |app| app.resolve_conflict_side("sub", theirs));
         with(win, cx, |app| assert!(!app.error && !app.repo.has_conflicts(), "{}", app.notice));
         assert_eq!(repo.git(&["rev-parse", ":sub"]), commits[usize::from(theirs)]);
+        assert_eq!(repo.read("sub/sub.txt"), if theirs { "theirs\n" } else { "ours\n" }, "the folder follows");
         press(win, cx, "continue-operation");
         finished(win, cx);
         assert_eq!(repo.git(&["rev-parse", "HEAD:sub"]), commits[usize::from(theirs)]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn choosing_a_submodule_side_never_loses_work_in_its_folder() {
+    let cx = &mut TestAppContext::single();
+    type Change = fn(&str, &str);
+    let cases: [(&str, Change, &str); 7] = [
+        ("a local edit", |sub, _| std::fs::write(format!("{sub}/sub.txt"), "mine\n").unwrap(), "sub.txt"),
+        ("an ignored file", |sub, _| {
+            git::run(sub, &["switch", "--detach", "HEAD~1"]).unwrap();
+            std::fs::write(format!("{sub}/.git-exclude"), "sub.txt\n").unwrap();
+            git::run(sub, &["config", "core.excludesFile", &format!("{sub}/.git-exclude")]).unwrap();
+            std::fs::write(format!("{sub}/sub.txt"), "mine\n").unwrap();
+        }, "sub.txt"),
+        ("a commit on no branch", |sub, _| {
+            commit_file(sub, "sub.txt", "mine\n", "mine");
+        }, "on no branch"),
+        ("a missing commit", |sub, theirs| {
+            let object = git::run(sub, &["rev-parse", "--git-path", &format!("objects/{}/{}", &theirs[..2], &theirs[2..])]).unwrap();
+            let object = std::path::Path::new(sub).join(object.trim());
+            assert!(object.exists(), "a loose object");
+            std::fs::remove_file(object).unwrap();
+        }, "not downloaded"),
+        ("another repository", |sub, _| {
+            std::fs::remove_dir_all(sub).unwrap();
+            std::fs::create_dir(sub).unwrap();
+            git::run(sub, &["init", "-b", "main"]).unwrap();
+            commit_file(sub, "sub.txt", "mine\n", "mine");
+        }, "not downloaded"),
+        ("a link to another copy", |sub, _| {
+            let source = git::run(sub, &["remote", "get-url", "origin"]).unwrap();
+            let copy = format!("{sub}-copy");
+            git::run(sub, &["clone", "-b", "one", source.trim(), &copy]).unwrap();
+            std::fs::remove_dir_all(sub).unwrap();
+            std::os::unix::fs::symlink(copy, sub).unwrap();
+        }, ""),
+        ("not checked out", |sub, _| {
+            std::fs::remove_dir_all(sub).unwrap();
+            std::fs::create_dir(sub).unwrap();
+            std::fs::write(format!("{sub}/sub.txt"), "mine\n").unwrap();
+        }, ""),
+    ];
+    for (name, change, reason) in cases {
+        let (repo, _source, [_, theirs]) = submodule_conflict();
+        let sub = format!("{}/sub", repo.root);
+        let win = open(cx, &[&repo.root]);
+        confirm(win, cx, "Merge branch", "topic", |_| {});
+        stopped(win, cx, PendingOperation::Merge);
+        change(&sub, &theirs);
+        let state = || (git::head_sha(&sub), repo.read("sub/sub.txt"));
+        let before = state();
+        act(win, cx, |app| app.resolve_conflict_side("sub", true));
+        assert_eq!(state(), before, "{name}");
+        assert_eq!(repo.git(&["rev-parse", ":sub"]), theirs, "{name}");
+        with(win, cx, |app| {
+            if name == "a link to another copy" {
+                // Git itself refuses to read the status until the link is gone.
+                assert!(app.error && app.notice.contains("symbolic link"), "{}", app.notice);
+                return;
+            }
+            assert!(!app.error && !app.repo.has_conflicts(), "{name}: {}", app.notice);
+            let told = app.toasts.iter().any(|toast| toast.title.contains("folder not updated") && toast.content.contains(reason));
+            assert_eq!(told, !reason.is_empty(), "{name}: {:?}", app.toasts);
+        });
     }
 }
 

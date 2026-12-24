@@ -121,12 +121,7 @@ impl App {
                         gl.enabled,
                         "Enable read-only GitLab project detection",
                         cx,
-                        |app| {
-                            app.session.preferences.gitlab.enabled =
-                                !app.session.preferences.gitlab.enabled;
-                            app.save();
-                            app.detect_gitlab_project(false);
-                        },
+                        Self::toggle_gitlab,
                     ))
                     .child(
                         column()

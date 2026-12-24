@@ -589,6 +589,36 @@ fn launchpad_clone_upgrades_only_an_untouched_url() {
 }
 
 #[test]
+fn turning_gitlab_off_clears_launchpad_and_turning_it_on_loads_it_again() {
+    let server = server();
+    server.route(LAUNCHPAD_MRS, 200, &format!("[{MR_5}]"));
+    server.route("/api/v4/issues", 200, "[]");
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    app.update(cx, |app, _| app.show_launchpad());
+    settle(&app, cx);
+    app.update(cx, |app, _| {
+        assert_eq!(app.launchpad_open_count(), 1);
+        app.select_launchpad_mr(mr(5));
+        app.fetch_launchpad(true);
+        app.toggle_gitlab();
+        assert!(app.launchpad_data.is_none() && app.launchpad_selected_mr.is_none() && !app.launchpad_loading);
+        assert!(!app.has_pending_gitlab_work(), "a late reply must not bring it back");
+    });
+    let sent = server.requests().len();
+    app.update(cx, |app, _| {
+        app.fetch_launchpad(true);
+        app.show_launchpad();
+        assert!(app.launchpad_rx.is_none(), "Refresh Data loads nothing while GitLab is off");
+    });
+    settle(&app, cx);
+    assert_eq!(server.requests().len(), sent);
+    app.update(cx, |app, _| app.toggle_gitlab());
+    settle(&app, cx);
+    app.read_with(cx, |app, _| assert_eq!(app.launchpad_open_count(), 1));
+}
+
+#[test]
 fn disconnecting_also_clears_launchpad() {
     let server = server();
     server.route(LAUNCHPAD_MRS, 200, &format!("[{MR_5}]"));

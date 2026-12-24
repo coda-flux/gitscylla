@@ -671,10 +671,7 @@ impl App {
                     "Restore file from commit".into(),
                     cx,
                     move |app, _, _| {
-                        app.dialog("Restore file version", &p_restore);
-                        if let Some(d) = &mut app.dialog {
-                            d.extra = sha.clone();
-                        }
+                        app.restore_dialog(&p_restore, sha.clone(), None);
                     },
                 ))
             })
