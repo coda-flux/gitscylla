@@ -233,36 +233,8 @@ impl App {
                         active_tab == "Changes",
                     ))
                     .child(spacer())
-                    .child(outlined(
-                        button(
-                            "mr-explain-ai",
-                            if self.ai_busy {
-                                "Working…"
-                            } else {
-                                "Explain with AI"
-                            },
-                            cx,
-                            |app, _, cx| {
-                                app.explain_gitlab_mr_ai(cx);
-                            },
-                        ),
-                        !self.ai_busy,
-                    ))
-                    .child(outlined(
-                        button(
-                            "mr-review-ai",
-                            if self.ai_busy {
-                                "Reviewing…"
-                            } else {
-                                "Review with AI"
-                            },
-                            cx,
-                            |app, _, cx| {
-                                app.review_gitlab_mr_ai(cx);
-                            },
-                        ),
-                        !self.ai_busy,
-                    )),
+                    .child(ai_button("mr-explain-ai", "✦ Explain", self.ai_busy, cx, App::explain_gitlab_mr_ai))
+                    .child(ai_button("mr-review-ai", "✦ Review", self.ai_busy, cx, App::review_gitlab_mr_ai)),
             )
             .when(
                 self.session.preferences.ai.enabled

@@ -1048,6 +1048,12 @@ impl App {
         }
     }
 
+    pub(crate) fn review_selected_commit_ai(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected {
+            self.review_commit_ai(index, cx);
+        }
+    }
+
     pub(crate) fn review_commit_ai(&mut self, commit_index: usize, cx: &mut Context<Self>) {
         let Some(commit) = self.repo.commits.get(commit_index) else {
             return;

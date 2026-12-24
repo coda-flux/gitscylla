@@ -1,7 +1,7 @@
 //! Checks what each screen offers, so that the next step is always clear.
 
 use super::merge_tests::{confirm, diverged, resolve, stopped};
-use super::mouse_tests::{bounds, click};
+use super::mouse_tests::{bounds, click, dialog, with_origin};
 use super::panel_tests::drag;
 use super::window_tests::{keys, open, started, type_text, with};
 use crate::*;
@@ -225,4 +225,167 @@ fn an_ai_explanation_is_a_centred_column_that_either_edge_resizes() {
     // The edges reach the bottom even when the text is short.
     let edge = bounds(win, cx, "resize-ai-result-left").unwrap();
     assert!(f32::from(edge.size.height) > 400., "{edge:?}");
+}
+
+fn below(win: super::window_tests::Win, cx: &mut TestAppContext, ids: &[&str], across: bool) {
+    let at: Vec<f32> = ids
+        .iter()
+        .map(|id| {
+            let place = bounds(win, cx, id).unwrap_or_else(|| panic!("{id} is not on screen")).origin;
+            f32::from(if across { place.x } else { place.y })
+        })
+        .collect();
+    assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?} are at {at:?}");
+}
+
+#[test]
+fn ai_actions_are_in_the_details_and_in_the_menu() {
+    let repo = started();
+    commit_file(&repo.root, "b.txt", "b\n", "second");
+    repo.write("a.txt", "parked\n");
+    repo.git(&["stash", "push", "-m", "Parked"]);
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let ref_menu = |cx: &mut TestAppContext, kind, value: &str| {
+        with(win, cx, |app| app.ref_menu = Some(RefContextMenu { kind, value: value.into(), x: 300., y: 60. }));
+        with(win, cx, |_| {});
+    };
+
+    with(win, cx, |app| app.select_commit(0));
+    with(win, cx, |_| {});
+    below(win, cx, &["explain-commit-ai", "review-commit-ai", "recompose-commit-ai"], true);
+    for item in ["explain", "review", "recompose"] {
+        with(win, cx, |app| {
+            app.settings = false;
+            app.working_tree();
+            app.commit_menu = Some(CommitContextMenu { commit_index: 0, x: 300., y: 60., reset_submenu: false });
+        });
+        with(win, cx, |_| {});
+        below(win, cx, &["ctx-explain-commit", "ctx-review-commit", "ctx-recompose-commit", "ctx-checkout", "ctx-drop"], false);
+        // AI is off, so every one of them leads to its settings.
+        click(win, cx, &format!("ctx-{item}-commit"));
+        with(win, cx, |app| assert!(app.settings && app.prefs_section == "AI" && app.commit_menu.is_none(), "{item}"));
+    }
+
+    with(win, cx, |app| {
+        app.settings = false;
+        app.select_stash("stash@{0}");
+    });
+    with(win, cx, |_| {});
+    assert!(bounds(win, cx, "explain-stash-ai").is_some());
+    with(win, cx, |app| app.working_tree());
+    ref_menu(cx, "Stash actions", "stash@{0}");
+    click(win, cx, "menu:Explain stash");
+    with(win, cx, |app| {
+        assert!(app.settings && app.selected_stash.is_some());
+        app.settings = false;
+        app.working_tree();
+    });
+
+    // Staged changes can be reviewed and composed; without any, the items would do nothing.
+    ref_menu(cx, "WIP actions", "Working Directory");
+    assert!(bounds(win, cx, "menu:Stage all changes").is_some() && bounds(win, cx, "menu:Review staged changes").is_none());
+    let commands = |cx: &mut TestAppContext| {
+        with(win, cx, |app| {
+            app.palette_query = "✦".into();
+            let names = app.palette_items().into_iter().filter_map(|entry| match entry {
+                crate::panels::PaletteEntry::Ai(name, _) => Some(name),
+                _ => None,
+            });
+            let names: Vec<_> = names.collect();
+            app.palette_query.clear();
+            names
+        })
+    };
+    assert!(commands(cx).is_empty());
+    repo.write("a.txt", "staged\n");
+    repo.git(&["add", "."]);
+    with(win, cx, |app| app.start("Refresh", app.repo.root.clone(), vec![], true));
+    super::window_tests::settle(win, cx);
+    ref_menu(cx, "WIP actions", "Working Directory");
+    below(win, cx, &["menu:Review staged changes", "menu:Compose commits", "menu:Stage all changes", "menu:Discard all changes"], false);
+    with(win, cx, |app| app.ref_menu = None);
+    with(win, cx, |_| {});
+    assert!(bounds(win, cx, "review-staged").is_some() && bounds(win, cx, "compose-commits-ai").is_some());
+    assert_eq!(commands(cx), ["✦ Review Staged Changes", "✦ Compose Commits from Staged Changes"]);
+    with(win, cx, |app| app.select_commit(0));
+    assert_eq!(commands(cx).len(), 5);
+}
+
+#[test]
+fn menus_opened_at_an_edge_stay_inside_the_window() {
+    let repo = started();
+    commit_file(&repo.root, "b.txt", "b\n", "second");
+    repo.git(&["branch", "topic"]);
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    for (width, height) in [(1400., 900.), (1000., 650.)] {
+        gpui::VisualTestContext::from_window(win.into(), cx).simulate_resize(gpui::size(px(width), px(height)));
+        for menu in ["commit-ctx-popup", "ref-ctx-popup", "file-ctx-popup"] {
+            with(win, cx, |app| {
+                let (x, y) = (width - 5., height - 5.);
+                app.commit_menu = None;
+                app.ref_menu = None;
+                app.file_menu = None;
+                match menu {
+                    "commit-ctx-popup" => app.commit_menu = Some(CommitContextMenu { commit_index: 0, x, y, reset_submenu: true }),
+                    "ref-ctx-popup" => app.ref_menu = Some(RefContextMenu { kind: "Branch actions", value: "topic".into(), x, y }),
+                    _ => app.file_menu = Some(FileContextMenu { path: "a.txt".into(), staged: true, untracked: false, commit_sha: None, x, y }),
+                }
+            });
+            with(win, cx, |_| {});
+            let card = bounds(win, cx, menu).unwrap();
+            assert!(
+                f32::from(card.top()) >= 47. && f32::from(card.bottom()) <= height - 7. && f32::from(card.right()) <= width - 7.,
+                "{menu} at {width}x{height}: {card:?}"
+            );
+            // Nothing is squashed to make it fit.
+            let item = match menu {
+                "commit-ctx-popup" => "ctx-checkout",
+                "ref-ctx-popup" => "menu:Checkout branch",
+                _ => "fctx-diff",
+            };
+            assert_eq!(f32::from(bounds(win, cx, item).unwrap().size.height), 26., "{item}");
+        }
+    }
+}
+
+#[test]
+fn merging_a_remote_branch_asks_first() {
+    let (repo, _bare) = with_origin();
+    let (start, topic) = (repo.git(&["rev-parse", "main"]), repo.git(&["rev-parse", "origin/topic"]));
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let choose = |cx: &mut TestAppContext| {
+        with(win, cx, |app| {
+            app.ref_menu = Some(RefContextMenu { kind: "Remote branch actions", value: "origin/topic".into(), x: 300., y: 60. });
+        });
+        with(win, cx, |_| {});
+        click(win, cx, "menu:Merge remote branch");
+        super::window_tests::settle(win, cx);
+    };
+    choose(cx);
+    let (kind, value, _) = dialog(win, cx);
+    assert_eq!((&*kind, &*value), ("Merge branch", "origin/topic"));
+    keys(win, cx, "escape");
+    super::window_tests::settle(win, cx);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), start, "nothing is merged without a yes");
+
+    choose(cx);
+    with(win, cx, |app| app.dialog.as_mut().unwrap().merge_mode = 1);
+    click(win, cx, "confirm");
+    super::window_tests::settle(win, cx);
+    assert_eq!(repo.git(&["rev-parse", "HEAD^2"]), topic);
+    assert_eq!(repo.git(&["show", "-s", "--format=%s"]), "Merge remote-tracking branch 'origin/topic'");
+
+    // A local branch with the same name must not be merged in its place.
+    repo.git(&["reset", "--hard", &start]);
+    repo.git(&["branch", "origin/topic", "main"]);
+    with(win, cx, |app| app.start("Refresh", app.repo.root.clone(), vec![], true));
+    super::window_tests::settle(win, cx);
+    choose(cx);
+    assert_eq!(dialog(win, cx).1, "refs/remotes/origin/topic");
+    click(win, cx, "confirm");
+    super::window_tests::settle(win, cx);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), topic);
 }

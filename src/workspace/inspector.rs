@@ -278,19 +278,7 @@ impl App {
                             let s_apply = sref.clone();
                             let s_pop = sref.clone();
                             let s_drop = sref.clone();
-                            hdr.child(outlined(
-                                button(
-                                    "explain-stash-ai",
-                                    if self.ai_busy { "✦ …" } else { "✦ Explain stash" },
-                                    cx,
-                                    |app, _, cx| app.explain_stash_ai(cx),
-                                )
-                                .px_1p5()
-                                .text_size(crate::tpx(11.))
-                                .text_color(rgb(0xc4b5fd)),
-                                false,
-                            ))
-                            .child(simple("insp-stash-apply", "Apply", cx, move |app| {
+                            hdr.child(simple("insp-stash-apply", "Apply", cx, move |app| {
                                 app.action("Apply stash", &["stash", "apply", &s_apply]);
                             }))
                             .child(simple("insp-stash-pop", "Pop", cx, move |app| {
@@ -381,35 +369,16 @@ impl App {
                                     )
                                 }),
                         )
-                        .when(stash_ref_owned.is_none(), |details| {
-                            details.child(
-                                row()
-                                    .gap_2()
-                                    .child(outlined(
-                                        button(
-                                            "explain-commit-ai",
-                                            if self.ai_busy { "✦ …" } else { "✦ Explain" },
-                                            cx,
-                                            |app, _, cx| app.explain_commit_ai(cx),
-                                        )
-                                        .px_1p5()
-                                        .text_size(crate::tpx(11.))
-                                        .text_color(rgb(0xc4b5fd)),
-                                        false,
-                                    ))
-                                    .child(outlined(
-                                        button(
-                                            "recompose-commit-ai",
-                                            if self.ai_busy { "✦ …" } else { "✦ Recompose" },
-                                            cx,
-                                            |app, _, cx| app.recompose_commit_ai(cx),
-                                        )
-                                        .px_1p5()
-                                        .text_size(crate::tpx(11.))
-                                        .text_color(rgb(0xc4b5fd)),
-                                        false,
-                                    ))
-                            )
+                        // The same AI actions, in the same order, as in the right-click menus.
+                        .child(if stash_ref_owned.is_some() {
+                            row().child(ai_button("explain-stash-ai", "✦ Explain", self.ai_busy, cx, App::explain_stash_ai))
+                        } else {
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(ai_button("explain-commit-ai", "✦ Explain", self.ai_busy, cx, App::explain_commit_ai))
+                                .child(ai_button("review-commit-ai", "✦ Review", self.ai_busy, cx, App::review_selected_commit_ai))
+                                .child(ai_button("recompose-commit-ai", "✦ Recompose", self.ai_busy, cx, App::recompose_commit_ai))
                         })
                         .when(!commit.refs.is_empty(), |details| {
                             let (pills, _) =
@@ -1257,18 +1226,10 @@ impl App {
                                     )
                                     .child(spacer())
                                     .when(staged && staged_count > 0 && self.real(), |header| {
-                                        header.child(outlined(
-                                            button(
-                                                "review-staged",
-                                                "✦ Review",
-                                                cx,
-                                                |app, _, cx| app.review_staged_ai(None, cx),
-                                            )
-                                            .mr_1()
-                                            .flex_shrink_0()
-                                            .text_color(rgb(if self.ai_busy { MUTED } else { TEXT })),
-                                            false,
-                                        ))
+                                        header.child(
+                                            ai_button("review-staged", "✦ Review", self.ai_busy, cx, |app, cx| app.review_staged_ai(None, cx))
+                                                .mr_1(),
+                                        )
                                     })
                                     .when(has_files && !self.repo.has_conflicts(), |header| {
                                         header.child(outlined(
@@ -2259,29 +2220,8 @@ impl App {
                                     )
                                     .child(spacer())
                                     .when(self.real() && !self.repo.files.is_empty(), |r| {
-                                        let has_staged =
-                                            self.repo.files.iter().any(git::File::is_staged);
-                                        r.child(outlined(
-                                            button(
-                                                "compose-commits-ai",
-                                                if self.ai_busy {
-                                                    "✦ Composing…"
-                                                } else {
-                                                    "✦ Compose commits with AI"
-                                                },
-                                                cx,
-                                                |app, _, cx| app.compose_commits_ai(cx),
-                                            )
-                                            .h(px(24.))
-                                            .px_2()
-                                            .text_size(crate::tpx(11.5))
-                                            .text_color(rgb(if has_staged {
-                                                0xc4b5fd
-                                            } else {
-                                                MUTED
-                                            })),
-                                            false,
-                                        ))
+                                        let waiting = self.ai_busy || !self.repo.files.iter().any(git::File::is_staged);
+                                        r.child(ai_button("compose-commits-ai", "✦ Compose commits", waiting, cx, App::compose_commits_ai))
                                     }),
                             )
                             .when(self.commit_options_open, |opts| {

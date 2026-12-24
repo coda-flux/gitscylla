@@ -1667,7 +1667,7 @@ impl App {
                     "enter" => {
                         let items = self.palette_items();
                         if let Some(entry) = items.get(self.palette_selected.min(items.len().saturating_sub(1))) {
-                            self.run_palette_entry(entry.clone());
+                            self.run_palette_entry(entry.clone(), cx);
                         }
                         cx.notify();
                         return false;

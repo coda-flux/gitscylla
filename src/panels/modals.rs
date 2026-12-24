@@ -175,6 +175,22 @@ impl App {
             }),
         ];
         let mut ranked: Vec<(usize, usize, PaletteEntry)> = Vec::new();
+        type AiAction = (&'static str, bool, fn(&mut App, &mut Context<App>));
+        let commit = self.real() && self.selected.is_some();
+        let staged = self.real() && self.repo.files.iter().any(git::File::is_staged);
+        let ai_actions: [AiAction; 6] = [
+            ("✦ Explain Selected Commit", commit, Self::explain_commit_ai),
+            ("✦ Review Selected Commit", commit, Self::review_selected_commit_ai),
+            ("✦ Recompose Selected Commit", commit, Self::recompose_commit_ai),
+            ("✦ Explain Selected Stash", self.real() && self.selected_stash.is_some(), Self::explain_stash_ai),
+            ("✦ Review Staged Changes", staged, |app, cx| app.review_staged_ai(None, cx)),
+            ("✦ Compose Commits from Staged Changes", staged, Self::compose_commits_ai),
+        ];
+        for (name, usable, run) in ai_actions {
+            if let Some(score) = fuzzy_match_score(&q, name).filter(|_| usable) {
+                ranked.push((score, 0, PaletteEntry::Ai(name, run)));
+            }
+        }
         for (name, run) in actions {
             if let Some(score) = fuzzy_match_score(&q, name) {
                 ranked.push((score, 0, PaletteEntry::Action(name, run)));
@@ -226,7 +242,7 @@ impl App {
         ranked.into_iter().take(60).map(|(_, _, entry)| entry).collect()
     }
 
-    pub(crate) fn run_palette_entry(&mut self, entry: PaletteEntry) {
+    pub(crate) fn run_palette_entry(&mut self, entry: PaletteEntry, cx: &mut Context<Self>) {
         self.palette_open = false;
         self.palette_query.clear();
         self.palette_selected = 0;
@@ -235,6 +251,7 @@ impl App {
         }
         match entry {
             PaletteEntry::Action(_, run) => run(self),
+            PaletteEntry::Ai(_, run) => run(self, cx),
             PaletteEntry::Branch(branch) => {
                 if self.real() && self.repo.branch != branch {
                     self.action("Checkout branch", &["switch", "--", &branch]);
@@ -331,6 +348,7 @@ impl App {
                         let is_sel = idx == selected;
                         let (badge, title, color) = match &entry {
                             PaletteEntry::Action(name, _) => ("Command", (*name).to_string(), TEXT),
+                            PaletteEntry::Ai(name, _) => ("Command", (*name).to_string(), AI),
                             PaletteEntry::Branch(b) => ("Branch", format!("Switch to {b}"), TEAL),
                             PaletteEntry::Tag(t) => ("Tag", format!("Jump to tag {t}"), 0xe0b25c),
                             PaletteEntry::Stash(_, label_str) => {
@@ -346,8 +364,8 @@ impl App {
                             }
                             PaletteEntry::Repo(name, _) => ("Repo", format!("Open {name}"), GREEN),
                         };
-                        simple(("pal-item", idx), "", cx, move |app| {
-                            app.run_palette_entry(entry.clone());
+                        button(("pal-item", idx), "", cx, move |app, _, cx| {
+                            app.run_palette_entry(entry.clone(), cx);
                         })
                         .h(px(30.))
                         .px_2()

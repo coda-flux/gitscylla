@@ -32,6 +32,8 @@ pub(crate) fn column() -> Div {
 
 /// Actions that remove or undo work.
 pub(crate) const DANGER: u32 = 0xe87b7b;
+/// Actions that send something to the AI service.
+pub(crate) const AI: u32 = 0xc4b5fd;
 
 pub(crate) fn label(text: impl Into<SharedString>, color: u32) -> Div {
     div().text_color(rgb(color)).child(text.into())
@@ -150,6 +152,31 @@ pub(crate) fn primary(button: Stateful<Div>, enabled: bool) -> Stateful<Div> {
         .border_color(rgb(if enabled { GREEN } else { BORDER }))
         .bg(rgb(if enabled { 0x245238 } else { BACKGROUND }))
         .text_color(rgb(if enabled { 0xe6f8ea } else { MUTED }))
+}
+
+/// A button that asks the AI service for something. It looks the same everywhere.
+pub(crate) fn ai_button(
+    id: &'static str,
+    text: &'static str,
+    waiting: bool,
+    cx: &Context<App>,
+    run: fn(&mut App, &mut Context<App>),
+) -> Stateful<Div> {
+    outlined(button(id, text, cx, move |app, _, cx| run(app, cx)), false)
+        .flex_shrink_0()
+        .px_1p5()
+        .text_size(crate::tpx(11.))
+        .text_color(rgb(if waiting { MUTED } else { AI }))
+}
+
+/// Places a menu at the pointer, moved as far as needed to keep all of it inside the window.
+fn context_popup(id: &'static str, x: f32, y: f32, win_h: f32, card: Div) -> gpui::Anchored {
+    gpui::anchored()
+        .position(gpui::point(px(x), px(y)))
+        .snap_to_window_with_margin(gpui::Edges { top: px(48.), right: px(8.), bottom: px(8.), left: px(8.) })
+        .child(consume_popup_card_clicks(
+            card.id(id).max_h(px(win_h - 56.)).overflow_x_hidden().overflow_y_scroll(),
+        ))
 }
 
 /// Names a button that shows only an icon while the pointer is over it.

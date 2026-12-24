@@ -22,6 +22,10 @@ fn ref_context_display_label(command: &str, target: &str, current: &str) -> Stri
         "Push tag" => format!("Push tag {target}"),
         "Delete tag" => format!("Delete local tag {target}"),
         "Delete tag from remote" => format!("Delete {target} from remote"),
+        "Explain stash" => format!("✦ Explain {target}"),
+        "Review staged changes" => "✦ Review staged changes".into(),
+        "Compose commits" => "✦ Compose commits".into(),
+        "Set Upstream" => "Set upstream".into(),
         "Apply stash" => format!("Apply {target} to working tree"),
         "Pop stash" => format!("Pop {target} to working tree"),
         "Drop stash" => format!("Drop {target}"),
@@ -444,6 +448,12 @@ impl App {
                                 dialog.extra = remote;
                             }
                         }
+                        "Explain stash" => {
+                            app.select_stash(&val);
+                            app.explain_stash_ai(cx);
+                        }
+                        "Review staged changes" => app.review_staged_ai(None, cx),
+                        "Compose commits" => app.compose_commits_ai(cx),
                         "Inspect stash" => app.select_stash(&val),
                         "Apply stash" => app.action("Apply stash", &["stash", "apply", &val]),
                         "Pop stash" => app.dialog("Pop stash", &val),
@@ -899,46 +909,22 @@ impl App {
             .rounded_lg()
             .shadow_lg()
             .py_2()
+            // The same AI actions, in the same order, as the buttons in the commit details.
             .when(self.real(), |col| {
                 let index = menu.commit_index;
-                col.child(ctx_item(
-                    "ctx-review-commit",
-                    if self.ai_busy {
-                        "✦ AI request in progress…".into()
-                    } else {
-                        "✦ Review this commit".into()
-                    },
-                    cx,
-                    move |app, _, cx| app.review_commit_ai(index, cx),
-                ))
+                col.child(ctx_item("ctx-explain-commit", "✦ Explain commit".into(), cx, move |app, _, cx| {
+                    app.select_commit(index);
+                    app.explain_commit_ai(cx);
+                }))
+                .child(ctx_item("ctx-review-commit", "✦ Review commit".into(), cx, move |app, _, cx| {
+                    app.review_commit_ai(index, cx);
+                }))
+                .child(ctx_item("ctx-recompose-commit", "✦ Recompose commit".into(), cx, move |app, _, cx| {
+                    app.select_commit(index);
+                    app.recompose_commit_ai(cx);
+                }))
                 .child(sep())
             })
-            .when(
-                self.real()
-                    && commit.refs.split(',').any(|r| {
-                        let t = r.trim();
-                        t == "HEAD" || t.starts_with("HEAD -> ")
-                    }),
-                |col| {
-                    col.child(ctx_item(
-                        "ctx-edit-msg",
-                        "Edit commit message".into(),
-                        cx,
-                        |app, _, _| {
-                            app.working_tree();
-                            if app.draft_before_amend.is_none() {
-                                app.toggle_amend();
-                            }
-                            if app.draft_before_amend.is_some() {
-                                app.editing = Some(Field::Summary);
-                                app.cursor = app.summary.len();
-                                app.selection_anchor = app.cursor;
-                            }
-                        },
-                    ))
-                    .child(sep())
-                },
-            )
             .child(ctx_item(
                 "ctx-checkout",
                 "Checkout this commit (detached HEAD)".into(),

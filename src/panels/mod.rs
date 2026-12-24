@@ -7,7 +7,7 @@ mod preferences;
 
 use super::*;
 use crate::workspace::{
-    button, checkbox, column, label, outlined, row, simple, spacer, BACKGROUND, BORDER, GREEN,
+    ai_button, button, checkbox, column, label, outlined, row, simple, spacer, AI, BACKGROUND, BORDER, DANGER, GREEN,
     HEADER, MUTED, PANEL, SELECTED, TEAL, TEXT,
 };
 use gpui::{prelude::*, px, rgb, ClipboardItem, Context, Div};
@@ -22,6 +22,7 @@ pub(crate) fn ai_result_width(wanted: f32, win_w: f32) -> f32 {
 #[derive(Clone)]
 pub(crate) enum PaletteEntry {
     Action(&'static str, fn(&mut App)),
+    Ai(&'static str, fn(&mut App, &mut Context<App>)),
     Branch(String),
     Tag(String),
     Stash(String, String),

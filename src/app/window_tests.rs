@@ -307,12 +307,13 @@ fn the_command_palette_runs_what_was_typed() {
     settle(win, cx);
     with(win, cx, |app| assert!(!app.palette_open && app.dialog.is_none()));
 
-    with(win, cx, |app| {
-        app.run_palette_entry(crate::panels::PaletteEntry::Tag("v1".into()));
+    win.update(cx, |app, _, cx| {
+        app.run_palette_entry(crate::panels::PaletteEntry::Tag("v1".into()), cx);
         assert_eq!(app.selected, Some(0));
-        app.run_palette_entry(crate::panels::PaletteEntry::Tag("missing".into()));
+        app.run_palette_entry(crate::panels::PaletteEntry::Tag("missing".into()), cx);
         assert!(app.notice.contains("outside the currently loaded commits"));
-    });
+    })
+    .unwrap();
 }
 
 #[test]
