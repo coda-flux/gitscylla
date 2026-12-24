@@ -3,43 +3,103 @@
 use crate::*;
 
 impl App {
+    /// Switches the provider and loads its models with its own key.
+    pub(crate) fn choose_ai_provider(&mut self, provider: ai::AiProvider, cx: &mut Context<Self>) {
+        let ai = &mut self.session.preferences.ai;
+        if ai.provider != provider {
+            ai.select_provider(provider);
+            self.ai_fetched_models.clear();
+            self.ai_model_filter.clear();
+            self.editing = None;
+            self.save();
+        }
+        let ai = &self.session.preferences.ai;
+        let name = provider.label();
+        self.error = false;
+        if provider == ai::AiProvider::CustomAgent {
+            return;
+        }
+        if provider.needs_key_for_models() && ai.resolved_api_key().is_empty() {
+            self.notice = format!("Enter your {name} API key to load its models");
+        } else {
+            self.fetch_ai_models(cx);
+        }
+    }
+
+    /// The endpoint or key was entered, so the old list no longer applies.
+    /// A key that was typed for another endpoint is not sent to the new one by itself.
+    pub(crate) fn reload_ai_models(&mut self, new_key: bool, cx: &mut Context<Self>) {
+        self.ai_fetched_models.clear();
+        let ai = &self.session.preferences.ai;
+        if !new_key && !ai.api_key.trim().is_empty() {
+            self.notice = "Click Fetch Models to load the models of this endpoint".into();
+            self.error = false;
+        } else if !ai.provider.needs_key_for_models() || !ai.resolved_api_key().is_empty() {
+            self.fetch_ai_models(cx);
+        }
+    }
+
+    /// The loaded models whose names contain every word of the filter, in any order.
+    pub(crate) fn filtered_ai_models(&self) -> Vec<&String> {
+        let filter = self.ai_model_filter.to_lowercase();
+        let words: Vec<&str> = filter.split_whitespace().collect();
+        let matches = |model: &&String| {
+            let model = model.to_lowercase();
+            words.iter().all(|word| model.contains(word))
+        };
+        self.ai_fetched_models.iter().filter(matches).collect()
+    }
+
     pub(crate) fn fetch_ai_models(&mut self, cx: &mut Context<Self>) {
         if self.ai_fetching_models {
+            self.ai_refetch_models = true;
             return;
         }
         let cfg = self.session.preferences.ai.clone();
-        let provider = cfg.provider;
-        let provider_label = provider.label();
+        let provider_label = cfg.provider.label();
         self.ai_fetching_models = true;
+        self.ai_refetch_models = false;
         self.notice = format!("Fetching available models from {provider_label}…");
         self.error = false;
         cx.spawn(async move |app, cx| {
+            let request = cfg.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { ai::fetch_available_models(&cfg) })
+                .spawn(async move { ai::fetch_available_models(&request) })
                 .await;
             let _ = app.update(cx, |app, cx| {
                 app.ai_fetching_models = false;
+                let ai = &mut app.session.preferences.ai;
+                if (ai.provider, &ai.endpoint, &ai.api_key) != (cfg.provider, &cfg.endpoint, &cfg.api_key) {
+                    // This list belongs to settings that changed meanwhile.
+                    if app.ai_refetch_models {
+                        app.fetch_ai_models(cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                app.error = res.is_err();
                 match res {
                     Ok(models) => {
-                        if app.session.preferences.ai.provider == provider {
-                            let count = models.len();
-                            if app.session.preferences.ai.model.trim().is_empty() {
-                                if let Some(first) = models.first() {
-                                    app.session.preferences.ai.model = first.clone();
-                                    app.save();
-                                }
+                        let count = models.len();
+                        let chosen = ai.model.trim().to_owned();
+                        // A coding agent has its own default. Otherwise the choice, and its price, is the user's.
+                        let next = match models.as_slice() {
+                            [only] if chosen.is_empty() && !cfg.provider.is_agent() => {
+                                ai.model = only.clone();
+                                app.save();
+                                String::new()
                             }
-                            app.ai_fetched_models = models;
-                            app.notice =
-                                format!("Loaded {count} available models from {provider_label}");
-                            app.error = false;
-                        }
+                            _ if chosen.is_empty() && cfg.provider.is_agent() => String::new(),
+                            _ if chosen.is_empty() => ". Choose one to use".into(),
+                            // A name without its version or tag also works.
+                            all if all.iter().any(|model| model.starts_with(&chosen)) => String::new(),
+                            _ => format!(". {chosen} is not one of them"),
+                        };
+                        app.ai_fetched_models = models;
+                        app.notice = format!("Loaded {count} available models from {provider_label}{next}");
                     }
-                    Err(err) => {
-                        app.notice = err;
-                        app.error = true;
-                    }
+                    Err(err) => app.notice = err,
                 }
                 cx.notify();
             });

@@ -97,7 +97,7 @@ Reply with this element and nothing else:
 The name of the stash
 </summary>"#;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 pub enum AiProvider {
     OpenAi,
     Anthropic,
@@ -160,17 +160,6 @@ impl AiProvider {
         }
     }
 
-    pub fn default_model(self) -> &'static str {
-        match self {
-            Self::OpenAi => "gpt-4o-mini",
-            Self::Anthropic => "claude-sonnet-4-20250514",
-            Self::Google => "gemini-2.5-flash",
-            Self::OpenRouter => "anthropic/claude-3.5-sonnet",
-            Self::OpenAiCompatible => "llama3.2",
-            Self::ClaudeCode | Self::CodexCli | Self::AntigravityCli | Self::CustomAgent => "",
-        }
-    }
-
     pub fn default_agent_command(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude",
@@ -187,51 +176,27 @@ impl AiProvider {
             Self::Anthropic => &["ANTHROPIC_API_KEY"],
             Self::Google => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             Self::OpenRouter => &["OPENROUTER_API_KEY"],
-            Self::OpenAiCompatible => &["OPENAI_API_KEY"],
+            // A key for OpenAI must not reach whatever server is set here.
+            Self::OpenAiCompatible => &[],
             _ => &[],
         }
     }
 
-    pub fn suggested_models(self) -> &'static [&'static str] {
-        match self {
-            Self::OpenAi => &[
-                "gpt-4o-mini",
-                "gpt-4o",
-                "gpt-4.1-mini",
-                "gpt-4.1",
-                "o4-mini",
-                "o3-mini",
-            ],
-            Self::Anthropic => &[
-                "claude-sonnet-4-20250514",
-                "claude-opus-4-20250514",
-                "claude-3-7-sonnet-latest",
-                "claude-3-5-sonnet-latest",
-                "claude-3-5-haiku-latest",
-            ],
-            Self::Google => &[
-                "gemini-2.5-flash",
-                "gemini-2.5-pro",
-                "gemini-2.0-flash",
-                "gemini-1.5-pro",
-            ],
-            Self::OpenRouter => &[
-                "anthropic/claude-sonnet-4",
-                "openai/gpt-4o-mini",
-                "google/gemini-2.5-flash",
-                "deepseek/deepseek-chat-v3-0324",
-                "meta-llama/llama-3.3-70b-instruct",
-            ],
-            Self::OpenAiCompatible => &[
-                "llama3.2",
-                "qwen2.5-coder",
-                "deepseek-r1",
-                "mistral",
-                "gemma3",
-            ],
-            Self::ClaudeCode | Self::CodexCli | Self::AntigravityCli | Self::CustomAgent => &[],
-        }
+    /// The provider lists its models only for a valid key.
+    pub fn needs_key_for_models(self) -> bool {
+        matches!(self, Self::OpenAi | Self::Anthropic | Self::Google)
     }
+}
+
+/// What belongs to one provider and must never be used for another.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderSettings {
+    endpoint: String,
+    model: String,
+    api_key: String,
+    agent_command: String,
+    agent_args: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -244,7 +209,8 @@ pub struct AiConfig {
     pub provider: AiProvider,
     #[serde(default = "default_ai_endpoint")]
     pub endpoint: String,
-    #[serde(default = "default_ai_model")]
+    /// Empty until the user picks one of the models that the provider offers.
+    #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub api_key: String,
@@ -252,6 +218,9 @@ pub struct AiConfig {
     pub agent_command: String,
     #[serde(default)]
     pub agent_args: String,
+    /// The settings of the providers that are not in use now.
+    #[serde(default)]
+    pub other_providers: std::collections::BTreeMap<AiProvider, ProviderSettings>,
     #[serde(default)]
     pub global_instructions: String,
     #[serde(default)]
@@ -266,12 +235,17 @@ pub struct AiConfig {
     pub max_prompt_chars: usize,
 }
 
+/// Resolving a large merge can take a slower model several minutes.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
+/// Room for a long answer after the thinking that many models also count.
+pub const DEFAULT_MAX_TOKENS: u32 = 16_384;
+
 fn default_ai_timeout_secs() -> u64 {
-    60
+    DEFAULT_TIMEOUT_SECS
 }
 
 fn default_ai_max_tokens() -> u32 {
-    4096
+    DEFAULT_MAX_TOKENS
 }
 
 fn default_ai_max_prompt_chars() -> usize {
@@ -282,10 +256,6 @@ fn default_ai_endpoint() -> String {
     "http://localhost:11434/v1".into()
 }
 
-fn default_ai_model() -> String {
-    "gpt-4o-mini".into()
-}
-
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
@@ -293,10 +263,11 @@ impl Default for AiConfig {
             allow_agent_reviews: false,
             provider: AiProvider::OpenAiCompatible,
             endpoint: default_ai_endpoint(),
-            model: default_ai_model(),
+            model: String::new(),
             api_key: String::new(),
             agent_command: String::new(),
             agent_args: String::new(),
+            other_providers: Default::default(),
             global_instructions: String::new(),
             commit_instructions: String::new(),
             explain_instructions: String::new(),
@@ -333,15 +304,24 @@ impl AiConfig {
         }
     }
 
+    /// Switches the provider. Each one keeps its own key, endpoint and model for when it is chosen again.
     pub fn select_provider(&mut self, provider: AiProvider) {
-        self.provider = provider;
-        if provider.is_agent() {
-            self.agent_command = provider.default_agent_command().into();
-            self.model.clear();
-        } else {
-            self.endpoint = provider.default_endpoint().into();
-            self.model = provider.default_model().into();
+        if self.provider == provider {
+            return;
         }
+        let next = self.other_providers.remove(&provider).unwrap_or_else(|| ProviderSettings {
+            endpoint: provider.default_endpoint().into(),
+            agent_command: provider.default_agent_command().into(),
+            ..Default::default()
+        });
+        let last = ProviderSettings {
+            endpoint: std::mem::replace(&mut self.endpoint, next.endpoint),
+            model: std::mem::replace(&mut self.model, next.model),
+            api_key: std::mem::replace(&mut self.api_key, next.api_key),
+            agent_command: std::mem::replace(&mut self.agent_command, next.agent_command),
+            agent_args: std::mem::replace(&mut self.agent_args, next.agent_args),
+        };
+        self.other_providers.insert(std::mem::replace(&mut self.provider, provider), last);
     }
 
     pub fn resolved_api_key(&self) -> String {
@@ -448,11 +428,26 @@ pub fn models_list_url(provider: AiProvider, endpoint: &str) -> String {
         .trim_end_matches('/')
         .trim_end_matches("/chat/completions")
         .trim_end_matches("/messages");
-    if trimmed.ends_with("/models") {
+    let url = if trimmed.ends_with("/models") {
         trimmed.to_string()
     } else {
         format!("{trimmed}/models")
+    };
+    // These send only the first few models unless asked for more.
+    match provider {
+        AiProvider::Anthropic => format!("{url}?limit=1000"),
+        AiProvider::Google => format!("{url}?pageSize=1000"),
+        _ => url,
     }
+}
+
+/// OpenAI lists everything it has, and only a part of that can write text.
+fn writes_text(id: &str) -> bool {
+    const OTHER: [&str; 14] = [
+        "embedding", "whisper", "tts", "dall-e", "moderation", "image", "audio", "realtime", "transcribe", "sora", "davinci", "babbage", "-instruct",
+        "computer-use",
+    ];
+    !OTHER.iter().any(|kind| id.contains(kind))
 }
 
 /// curl options for the headers, sent over stdin so API keys never appear in
@@ -494,7 +489,7 @@ fn get_json_curl(
     if !output.status.success() {
         if output.status.code() == Some(28) {
             return Err(format!(
-                "Fetching models timed out after {secs} seconds (increase Response Timeout in Preferences → AI)."
+                "Fetching models timed out after {secs} seconds. Check the endpoint in Preferences → AI."
             ));
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -517,11 +512,19 @@ pub fn parse_models_list(provider: AiProvider, body: &str) -> Result<Vec<String>
     {
         return Err(format!("{} error: {err_msg}", provider.label()));
     }
-    let mut models: Vec<String> = Vec::new();
+    // With the time each model was published, where the provider tells.
+    let mut models: Vec<(i64, String)> = Vec::new();
     if let Some(arr) = parsed.get("data").and_then(|v| v.as_array()) {
         for item in arr {
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                models.push(id.to_string());
+                if provider == AiProvider::OpenAi && !writes_text(id) {
+                    continue;
+                }
+                let created = item.get("created").and_then(|v| v.as_i64()).or_else(|| {
+                    let text = item.get("created_at")?.as_str()?;
+                    text.chars().filter(char::is_ascii_digit).take(14).collect::<String>().parse().ok()
+                });
+                models.push((created.unwrap_or(0), id.to_string()));
             }
         }
     } else if let Some(arr) = parsed.get("models").and_then(|v| v.as_array()) {
@@ -542,12 +545,14 @@ pub fn parse_models_list(provider: AiProvider, body: &str) -> Result<Vec<String>
             }
             if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
                 let clean = name.strip_prefix("models/").unwrap_or(name);
-                models.push(clean.to_string());
+                models.push((0, clean.to_string()));
             }
         }
     }
-    models.sort();
-    models.dedup();
+    // The newest first, and by name where the age is unknown.
+    models.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut known = std::collections::HashSet::new();
+    let models: Vec<String> = models.into_iter().map(|(_, id)| id).filter(|id| known.insert(id.clone())).collect();
     if models.is_empty() {
         return Err(format!("No models returned by {}", provider.label()));
     }
@@ -776,7 +781,8 @@ pub fn fetch_available_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
         }
         _ => {}
     }
-    let timeout_secs = cfg.effective_timeout_secs();
+    // A list is short, so a server that takes longer than this is not answering.
+    let timeout_secs = cfg.effective_timeout_secs().min(30);
     match get_json_curl(&url, &headers, timeout_secs)
         .and_then(|body| parse_models_list(cfg.provider, &body))
     {
@@ -1270,6 +1276,9 @@ fn report_thinking(status: Option<&StatusReporter>, chars: usize) {
 
 const HTTP_STATUS_MARKER: &str = "\nGitScylla HTTP status: ";
 
+const NO_MAX_TOKENS: &str = "The model does not accept the max_tokens setting.";
+const NO_TEMPERATURE: &str = "The model does not accept the temperature setting.";
+
 fn check_ai_http_response(stderr: &str, body: &str) -> Result<(), String> {
     let code = stderr
         .rsplit_once(HTTP_STATUS_MARKER)
@@ -1280,7 +1289,9 @@ fn check_ai_http_response(stderr: &str, body: &str) -> Result<(), String> {
         200..=299 => "The reply was empty. Check the endpoint and model in Preferences → AI.",
         300..=399 => "The server redirected the request. Set the direct API endpoint in Preferences → AI.",
         401 | 403 => "Check your API key and model permissions in Preferences → AI.",
-        404 | 405 => "Check the API endpoint and model in Preferences → AI. Use the provider’s API URL.",
+        400 | 422 if body.contains("max_completion_tokens") => return Err(NO_MAX_TOKENS.into()),
+        400 | 422 if body.contains("temperature") => return Err(NO_TEMPERATURE.into()),
+        404 | 405 => "The model may no longer be available. Fetch Models in Preferences → AI and choose another, and check that the endpoint is the provider’s API URL.",
         429 => "Check your provider’s usage limits or try again later.",
         500..=599 => "The provider could not complete the request. Try again later.",
         _ => "Check the provider, API endpoint, and model in Preferences → AI.",
@@ -1641,15 +1652,21 @@ fn call_openai_compatible_with_status(
         return Err("AI model name is empty. Configure it in Preferences → AI.".into());
     }
     let url = chat_completions_url(endpoint);
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "model": model,
         "messages": [
             { "role": "user", "content": prompt }
         ],
-        "max_tokens": cfg.effective_max_tokens(),
-        "temperature": 0.2,
         "stream": true
     });
+    let limit = serde_json::Value::from(cfg.effective_max_tokens());
+    if cfg.provider == AiProvider::OpenAi {
+        // OpenAI's reasoning models refuse the older settings.
+        payload["max_completion_tokens"] = limit;
+    } else {
+        payload["max_tokens"] = limit;
+        payload["temperature"] = 0.2.into();
+    }
 
     let mut headers: Vec<(&str, String)> = Vec::new();
     let key = cfg.resolved_api_key();
@@ -1660,12 +1677,37 @@ fn call_openai_compatible_with_status(
         headers.push(("HTTP-Referer", "https://gitscylla.local".into()));
         headers.push(("X-Title", "GitScylla".into()));
     }
+    loop {
+        let result = send_openai_compatible(cfg, &url, &headers, &payload, status);
+        let Some(settings) = payload.as_object_mut() else { return result };
+        // Other services pass requests on to models with different rules. Each setting is dropped once at most.
+        let changed = match &result {
+            Err(error) if error == NO_TEMPERATURE => settings.remove("temperature").is_some(),
+            Err(error) if error == NO_MAX_TOKENS => match settings.remove("max_tokens") {
+                Some(limit) => settings.insert("max_completion_tokens".into(), limit).is_none(),
+                None => false,
+            },
+            _ => false,
+        };
+        if !changed {
+            return result;
+        }
+    }
+}
+
+fn send_openai_compatible(
+    cfg: &AiConfig,
+    url: &str,
+    headers: &[(&str, String)],
+    payload: &serde_json::Value,
+    status: Option<&StatusReporter>,
+) -> Result<String, String> {
     let tracker = std::sync::Arc::new(std::sync::Mutex::new(SseStreamTracker::default()));
     let tracker_cb = tracker.clone();
     let status_cb = status.cloned();
     let body = post_json_curl_streaming(
-        &url,
-        &headers,
+        url,
+        headers,
         &payload.to_string(),
         cfg.effective_timeout_secs(),
         move |chunk| {
@@ -1690,7 +1732,7 @@ fn call_openai_compatible_with_status(
         }
     }
     if empty_stream {
-        return retry_empty_ai_stream(cfg, &url, &headers, payload, parse_openai_response);
+        return retry_empty_ai_stream(cfg, url, headers, payload.clone(), parse_openai_response);
     }
     parse_openai_response(&body)
 }
@@ -1717,7 +1759,6 @@ fn call_anthropic(
     let payload = serde_json::json!({
         "model": model,
         "max_tokens": cfg.effective_max_tokens(),
-        "temperature": 0.2,
         "stream": true,
         "messages": [
             { "role": "user", "content": prompt }
@@ -1782,7 +1823,6 @@ fn call_google(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
             { "parts": [{ "text": prompt }] }
         ],
         "generationConfig": {
-            "temperature": 0.2,
             "maxOutputTokens": cfg.effective_max_tokens()
         }
     })
@@ -2221,7 +2261,7 @@ mod tests {
             agent_command: "/bin/cat".into(),
             ..Default::default()
         };
-        assert_eq!(cfg.effective_timeout_secs(), 60);
+        assert_eq!(cfg.effective_timeout_secs(), 300);
         assert_eq!(call_ai(&cfg, "<summary>Echo test</summary>", None).unwrap(), "<summary>Echo test</summary>");
 
         let slow_cfg = AiConfig {
@@ -2241,11 +2281,11 @@ mod tests {
         );
         assert_eq!(
             models_list_url(AiProvider::Anthropic, "https://api.anthropic.com/v1"),
-            "https://api.anthropic.com/v1/models"
+            "https://api.anthropic.com/v1/models?limit=1000"
         );
         assert_eq!(
             models_list_url(AiProvider::Google, "https://generativelanguage.googleapis.com/v1beta"),
-            "https://generativelanguage.googleapis.com/v1beta/models"
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
         );
         assert_eq!(
             parse_models_list(
@@ -2271,9 +2311,6 @@ mod tests {
             .unwrap(),
             vec!["llama3.2:latest", "qwen2.5-coder:7b"]
         );
-        assert!(AiProvider::CodexCli.suggested_models().is_empty());
-        assert!(AiProvider::ClaudeCode.suggested_models().is_empty());
-        assert!(AiProvider::AntigravityCli.suggested_models().is_empty());
         assert_eq!(
             parse_codex_models_cache(
                 r#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-reserve","visibility":"hide"},{"slug":"gpt-6.1-terra","visibility":"list"}]}"#
@@ -2490,14 +2527,16 @@ mod tests {
     #[test]
     fn ai_config_max_tokens_and_prompt_size_clamp_and_deserialize_legacy() {
         let legacy: AiConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
-        assert_eq!(legacy.effective_max_tokens(), 4096);
+        assert_eq!(legacy.effective_max_tokens(), 16_384);
+        assert_eq!(legacy.model, "");
+        assert_eq!(legacy.effective_timeout_secs(), 300);
         assert_eq!(legacy.effective_max_prompt_chars(), 100_000);
 
         let mut cfg = AiConfig {
             max_tokens: 0,
             ..AiConfig::default()
         };
-        assert_eq!(cfg.effective_max_tokens(), 4096);
+        assert_eq!(cfg.effective_max_tokens(), 16_384);
         cfg.max_tokens = 50;
         assert_eq!(cfg.effective_max_tokens(), 256);
         cfg.max_tokens = 999_999;
@@ -2558,6 +2597,17 @@ mod tests {
         .unwrap();
         assert_eq!(google, vec!["gemini-2.5-pro"]);
 
+        let newest = |provider, body: &str| parse_models_list(provider, body).unwrap();
+        assert_eq!(
+            newest(AiProvider::OpenAi, r#"{"data":[{"id":"a","created":1},{"id":"text-embedding-9","created":9},{"id":"b","created":5},{"id":"gpt-image-3","created":8},{"id":"c","created":5}]}"#),
+            ["b", "c", "a"]
+        );
+        assert_eq!(
+            newest(AiProvider::Anthropic, r#"{"data":[{"id":"old","created_at":"2025-12-31T00:00:00Z"},{"id":"new","created_at":"2026-01-01T00:00:00Z"}]}"#),
+            ["new", "old"]
+        );
+        assert_eq!(newest(AiProvider::OpenAiCompatible, r#"{"data":[{"id":"my-embedding"}]}"#), ["my-embedding"], "other servers are not filtered");
+
         assert!(parse_models_list(AiProvider::OpenAi, r#"{"error":{"message":"bad key"}}"#)
             .unwrap_err()
             .contains("bad key"));
@@ -2593,7 +2643,7 @@ mod tests {
         cfg.select_provider(AiProvider::Anthropic);
         assert_eq!(cfg.provider, AiProvider::Anthropic);
         assert_eq!(cfg.endpoint, AiProvider::Anthropic.default_endpoint());
-        assert_eq!(cfg.model, AiProvider::Anthropic.default_model());
+        assert_eq!(cfg.model, "", "the user picks from the provider's own list");
         assert!(!AiProvider::Anthropic.is_agent());
         assert!(AiProvider::ClaudeCode.is_agent());
         assert!(!AiProvider::ClaudeCode.default_agent_command().is_empty());
@@ -2606,6 +2656,34 @@ mod tests {
 
         cfg.timeout_secs = 0;
         assert!(cfg.effective_timeout_secs() >= 30);
+    }
+
+    #[test]
+    fn every_provider_keeps_its_own_key_endpoint_and_model() {
+        // Settings saved before keys were separate: the key stays with the provider in use.
+        let mut cfg: AiConfig =
+            serde_json::from_str(r#"{"provider":"OpenAiCompatible","endpoint":"https://custom.test/v1","model":"mine","api_key":"custom-key"}"#).unwrap();
+        for provider in AiProvider::API_PROVIDERS.into_iter().chain(AiProvider::AGENT_PROVIDERS) {
+            if provider != AiProvider::OpenAiCompatible {
+                cfg.select_provider(provider);
+                assert_eq!((cfg.api_key.as_str(), cfg.model.as_str()), ("", ""), "{provider:?}");
+                assert_eq!((cfg.endpoint.as_str(), cfg.agent_command.as_str()), (provider.default_endpoint(), provider.default_agent_command()));
+                cfg.api_key = format!("{provider:?}-key");
+                cfg.agent_args = format!("{provider:?}-args");
+            }
+        }
+        // Everything survives a restart.
+        let mut cfg: AiConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        for provider in AiProvider::API_PROVIDERS.into_iter().chain(AiProvider::AGENT_PROVIDERS) {
+            cfg.select_provider(provider);
+            cfg.select_provider(provider); // Choosing it again changes nothing.
+            if provider == AiProvider::OpenAiCompatible {
+                assert_eq!([&cfg.endpoint, &cfg.model, &cfg.api_key], ["https://custom.test/v1", "mine", "custom-key"]);
+            } else {
+                assert_eq!([&cfg.api_key, &cfg.agent_args], [&format!("{provider:?}-key"), &format!("{provider:?}-args")]);
+            }
+        }
+        assert!(!AiProvider::OpenAiCompatible.env_key_names().contains(&"OPENAI_API_KEY"));
     }
 
     #[test]

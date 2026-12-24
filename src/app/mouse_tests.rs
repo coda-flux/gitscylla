@@ -872,8 +872,8 @@ fn number_settings_are_kept_within_limits() {
     let cx = &mut TestAppContext::single();
     let win = open(cx, &[&repo.root]);
     let cases = [
-        (Field::AiTimeout, [("0", 1), ("99999", 3600), ("words", 60), ("45", 45)]),
-        (Field::AiMaxTokens, [("1", 256), ("9999999", 131_072), ("-5", 4096), ("8000", 8000)]),
+        (Field::AiTimeout, [("0", 1), ("99999", 3600), ("words", 300), ("45", 45)]),
+        (Field::AiMaxTokens, [("1", 256), ("9999999", 131_072), ("-5", 16_384), ("8000", 8000)]),
         (Field::AiMaxPromptChars, [("0", 0), ("5", 4_000), ("words", 100_000), ("99999999", 10_000_000)]),
     ];
     with(win, cx, App::open_preferences);
@@ -962,4 +962,94 @@ fn a_stash_is_saved_with_the_keyboard() {
     assert!(repo.git(&["stash", "list"]).lines().next().unwrap().ends_with("with new files"));
     assert_eq!(repo.git(&["stash", "list"]).lines().count(), 2);
     assert_eq!(repo.read("a.txt"), "edited again\n");
+}
+
+#[test]
+fn the_model_list_scrolls_without_the_page() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, App::open_preferences);
+    let list = "ai-api-models-box";
+    let wheel = |cx: &mut TestAppContext, lines: f32| {
+        with(win, cx, |_| {});
+        let position = bounds(win, cx, list).unwrap().center();
+        let mut window = VisualTestContext::from_window(win.into(), cx);
+        window.simulate_mouse_move(position, None, Modifiers::default());
+        window.simulate_event(gpui::ScrollWheelEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(lines))),
+            ..Default::default()
+        });
+        settle(win, cx);
+    };
+    let place = |cx: &mut TestAppContext| {
+        with(win, cx, |_| {});
+        let page = bounds(win, cx, list).unwrap().origin.y;
+        (page, bounds(win, cx, "ai-model-chip-0").unwrap().origin.y - page)
+    };
+    with(win, cx, |app| {
+        app.prefs_section = "AI";
+        app.session.preferences.ai.enabled = true;
+        app.session.preferences.ai.model.clear();
+        app.ai_fetched_models = (0..200).map(|n| format!("model-number-{n}")).collect();
+    });
+    assert!(bounds(win, cx, "ai-model-chip-199").is_some(), "every model is in the list");
+    let (page, chip) = place(cx);
+    wheel(cx, -60.);
+    assert_eq!(place(cx), (page, chip - px(60.)));
+    // Also at the end of the list.
+    wheel(cx, -100_000.);
+    wheel(cx, -60.);
+    assert_eq!(place(cx).0, page);
+
+    // A list that shows everything does not hold the page.
+    with(win, cx, |app| app.ai_fetched_models.truncate(2));
+    let (page, _) = place(cx);
+    wheel(cx, -40.);
+    assert_eq!(place(cx).0, page - px(40.));
+
+    click(win, cx, "ai-model-chip-1");
+    with(win, cx, |app| assert_eq!(app.session.preferences.ai.model, "model-number-1"));
+}
+
+#[test]
+fn a_long_model_list_can_be_filtered() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, App::open_preferences);
+    with(win, cx, |app| {
+        app.prefs_section = "AI";
+        app.session.preferences.ai.enabled = true;
+        app.session.preferences.ai.model = "maker/model-7".into();
+        app.ai_fetched_models = (0..300).map(|n| format!("maker/model-{n}")).chain(["Claude/Sonnet-5.6".into(), "claude/opus-5.6".into()]).collect();
+    });
+    let shown = |cx: &mut TestAppContext| with(win, cx, |app| app.filtered_ai_models().into_iter().cloned().collect::<Vec<_>>());
+    let model = |cx: &mut TestAppContext| with(win, cx, |app| app.session.preferences.ai.model.clone());
+    assert_eq!(shown(cx).len(), 302, "the chosen model does not narrow the list");
+    with(win, cx, |app| {
+        app.ai_models_scroll.set_offset(gpui::point(px(0.), px(-500.)));
+        app.editing = Some(Field::AiModelFilter);
+        app.cursor = 0;
+        app.selection_anchor = 0;
+    });
+    type_text(win, cx, "5.6 claude");
+    assert_eq!(shown(cx), ["Claude/Sonnet-5.6", "claude/opus-5.6"], "words match in any order and case");
+    with(win, cx, |app| assert_eq!(app.ai_models_scroll.offset().y, px(0.), "matches start at the top"));
+    assert!(bounds(win, cx, "ai-model-chip-1").is_some() && bounds(win, cx, "ai-model-chip-2").is_none());
+    keys(win, cx, "enter");
+    assert_eq!(model(cx), "maker/model-7", "two matches are not a choice");
+    type_text(win, cx, " son");
+    keys(win, cx, "enter");
+    assert_eq!(model(cx), "Claude/Sonnet-5.6");
+    assert!(with(win, cx, |app| app.editing.is_none()));
+
+    with(win, cx, |app| app.ai_model_filter = "nothing like this".into());
+    assert!(bounds(win, cx, "ai-api-models-box").is_none());
+    click(win, cx, "ai-model-filter-clear");
+    assert_eq!(shown(cx).len(), 302);
+    with(win, cx, |app| app.ai_model_filter = "opus".into());
+    click(win, cx, "ai-model-chip-0");
+    assert_eq!(model(cx), "claude/opus-5.6");
 }

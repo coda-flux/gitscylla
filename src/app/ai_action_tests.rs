@@ -543,11 +543,12 @@ fn model_list_and_connection_test_report_back() {
         app.fetch_ai_models(cx);
         assert!(app.ai_fetching_models);
     });
-    assert_eq!(server.hits("/v1/models"), 1);
+    assert_eq!(server.hits("/v1/models"), 1, "nothing changed, so the second click has nothing to add");
     app.read_with(cx, |app, _| {
         assert!(!app.ai_fetching_models && !app.error, "{}", app.notice);
         assert_eq!(app.ai_fetched_models, ["alpha", "beta"]);
-        assert_eq!(app.session.preferences.ai.model, "alpha", "an empty choice takes the first model");
+        assert_eq!(app.session.preferences.ai.model, "", "the user chooses which model to pay for");
+        assert!(app.notice.ends_with("Choose one to use"), "{}", app.notice);
     });
     ai(&app, cx, |app, cx| {
         app.session.preferences.ai.model = "beta".into();
@@ -663,4 +664,125 @@ fn merge_requests_are_explained_and_reviewed_without_posting() {
         assert!(app.settings && !app.ai_busy, "agents are not used for merge requests");
     });
     assert_eq!(server.requests().len(), sent);
+}
+
+#[test]
+fn models_come_from_the_chosen_provider_only() {
+    let list = |ids: &[&str]| serde_json::json!({"data": ids.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>()}).to_string();
+    let server = TestServer::with_routes(&[("/v1/models", &list(&["claude-a-20260101", "claude-b"]))]);
+    let repo = Fixture::new();
+    commit_file(&repo.root, "a.txt", "one\n", "one");
+    let cx = &mut TestAppContext::single();
+    let app = open(&repo, &server, cx);
+
+    // Each provider has its own key, and the key for one is never sent to another.
+    ai(&app, cx, |app, cx| {
+        app.session.preferences.ai.select_provider(ai::AiProvider::OpenRouter);
+        app.session.preferences.ai.endpoint = format!("{}/v1", server.url);
+        app.session.preferences.ai.select_provider(ai::AiProvider::OpenAiCompatible);
+        assert_eq!(app.session.preferences.ai.api_key, "test-key");
+        app.ai_fetched_models = vec!["old".into()];
+        app.editing = Some(Field::AiApiKey);
+        app.ai_model_filter = "old".into();
+        app.choose_ai_provider(ai::AiProvider::OpenRouter, cx);
+        assert!(app.ai_model_filter.is_empty(), "a filter for one provider would hide the models of another");
+        assert!(app.ai_fetched_models.is_empty() && app.editing.is_none());
+        assert_eq!(app.session.preferences.ai.api_key, "");
+    });
+    let request = server.requests().pop().unwrap();
+    assert!(request.starts_with("GET /v1/models ") && !request.contains("test-key"), "{request}");
+    // Neither is a key sent to a new endpoint without a click.
+    let sent = server.requests().len();
+    ai(&app, cx, |app, cx| {
+        app.choose_ai_provider(ai::AiProvider::OpenAiCompatible, cx);
+        assert_eq!(app.session.preferences.ai.api_key, "test-key", "it is back with its own provider");
+    });
+    assert!(server.requests().pop().unwrap().contains("Bearer test-key"));
+    assert_eq!(server.requests().len(), sent + 1);
+    ai(&app, cx, |app, cx| {
+        app.reload_ai_models(false, cx);
+        assert!(!app.ai_fetching_models);
+    });
+
+    // Clicking the chosen provider again keeps its settings and loads the list.
+    ai(&app, cx, |app, cx| {
+        app.session.preferences.ai.provider = ai::AiProvider::Anthropic;
+        app.session.preferences.ai.model = "claude-a".into();
+        app.choose_ai_provider(ai::AiProvider::Anthropic, cx);
+        assert!(app.ai_fetching_models);
+    });
+    let request = server.requests().pop().unwrap();
+    assert!(request.starts_with("GET /v1/models?limit=1000 ") && request.contains("x-api-key: test-key"), "{request}");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.ai_fetched_models, ["claude-a-20260101", "claude-b"]);
+        assert_eq!(app.session.preferences.ai.model, "claude-a");
+        assert!(app.notice.ends_with("from Anthropic"), "a short name is fine: {}", app.notice);
+    });
+    ai(&app, cx, |app, cx| {
+        app.session.preferences.ai.model = "claude-retired".into();
+        app.reload_ai_models(true, cx);
+    });
+    app.read_with(cx, |app, _| assert!(app.notice.ends_with("claude-retired is not one of them"), "{}", app.notice));
+
+    // A list that arrives after the settings changed is dropped, and the right one is loaded.
+    let other = TestServer::with_routes(&[("/v1/models", &list(&["only"]))]);
+    ai(&app, cx, |app, cx| {
+        app.reload_ai_models(true, cx);
+        app.session.preferences.ai.endpoint = format!("{}/v1", other.url);
+        app.session.preferences.ai.model.clear();
+        app.reload_ai_models(true, cx);
+    });
+    ai(&app, cx, |_, _| {});
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.ai_fetched_models, ["only"]);
+        assert_eq!(app.session.preferences.ai.model, "only", "there is nothing to choose");
+    });
+}
+
+#[test]
+fn requests_leave_out_settings_that_models_refuse() {
+    let sent = |server: &TestServer| -> Vec<serde_json::Value> {
+        server.requests().iter().map(|request| serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()).collect()
+    };
+    let config = |server: &TestServer, provider| ai::AiConfig {
+        enabled: true,
+        provider,
+        endpoint: format!("{}/v1", server.url),
+        model: "m".into(),
+        api_key: "test-key".into(),
+        timeout_secs: 10,
+        ..Default::default()
+    };
+    let ok = || (200, serde_json::json!({"choices": [{"message": {"content": "OK"}}]}).to_string());
+    let refuse = |text: &str| (400, serde_json::json!({"error": {"message": text}}).to_string());
+
+    let server = TestServer::start(vec![ok()]);
+    ai::call_ai(&config(&server, ai::AiProvider::OpenAi), "hi", None).unwrap();
+    let request = &sent(&server)[0];
+    assert_eq!(request["max_completion_tokens"], 16_384);
+    assert!(request.get("max_tokens").is_none() && request.get("temperature").is_none(), "{request}");
+
+    let server = TestServer::start(vec![(200, r#"{"content":[{"text":"OK"}]}"#.into())]);
+    ai::call_ai(&config(&server, ai::AiProvider::Anthropic), "hi", None).unwrap();
+    let request = &sent(&server)[0];
+    assert!(request["max_tokens"] == 16_384 && request.get("temperature").is_none(), "{request}");
+
+    let server = TestServer::start(vec![(200, r#"{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"#.into())]);
+    ai::call_ai(&config(&server, ai::AiProvider::Google), "hi", None).unwrap();
+    assert_eq!(sent(&server)[0]["generationConfig"], serde_json::json!({"maxOutputTokens": 16_384}));
+
+    // Other services keep the usual settings until the model refuses them.
+    let server = TestServer::start(vec![refuse("Use 'max_completion_tokens' instead."), refuse("'temperature' is not supported."), ok()]);
+    assert_eq!(ai::call_ai(&config(&server, ai::AiProvider::OpenAiCompatible), "hi", None).unwrap(), "OK");
+    let requests = sent(&server);
+    assert!(requests[0]["max_tokens"] == 16_384 && requests[0]["temperature"] == 0.2, "{}", requests[0]);
+    assert!(requests[2]["max_completion_tokens"] == 16_384 && requests[2].get("temperature").is_none() && requests[2].get("max_tokens").is_none(), "{}", requests[2]);
+
+    let server = TestServer::with_routes(&[]);
+    server.route(CHAT, 400, "temperature");
+    let error = ai::call_ai(&config(&server, ai::AiProvider::OpenRouter), "hi", None).unwrap_err();
+    assert!(error.contains("temperature") && server.requests().len() == 2, "it does not try forever: {error}");
+    server.route(CHAT, 404, "{}");
+    let error = ai::call_ai(&config(&server, ai::AiProvider::OpenRouter), "hi", None).unwrap_err();
+    assert!(error.contains("may no longer be available"), "{error}");
 }

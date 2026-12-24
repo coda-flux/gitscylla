@@ -83,6 +83,7 @@ impl App {
             Field::AiModel => Some(self.session.preferences.ai.model.as_str()),
             Field::AiApiKey => Some(self.session.preferences.ai.api_key.as_str()),
             Field::AiAgentCmd => Some(self.session.preferences.ai.agent_command.as_str()),
+            Field::AiModelFilter => Some(self.ai_model_filter.as_str()),
             Field::AiAgentArgs => Some(self.session.preferences.ai.agent_args.as_str()),
             Field::AiTimeout => Some(self.prefs_ai_timeout_text.as_str()),
             Field::AiMaxTokens => Some(self.prefs_ai_max_tokens_text.as_str()),
@@ -149,6 +150,7 @@ impl App {
             Field::AiModel => Some(&mut self.session.preferences.ai.model),
             Field::AiApiKey => Some(&mut self.session.preferences.ai.api_key),
             Field::AiAgentCmd => Some(&mut self.session.preferences.ai.agent_command),
+            Field::AiModelFilter => Some(&mut self.ai_model_filter),
             Field::AiAgentArgs => Some(&mut self.session.preferences.ai.agent_args),
             Field::AiTimeout => Some(&mut self.prefs_ai_timeout_text),
             Field::AiMaxTokens => Some(&mut self.prefs_ai_max_tokens_text),
@@ -189,6 +191,7 @@ impl App {
         self.selection_anchor = end;
         match field {
             Field::PaletteQuery => self.palette_selected = 0,
+            Field::AiModelFilter => self.ai_models_scroll.set_offset(Default::default()),
             Field::AiTimeout => {
                 if let Ok(parsed) = self.prefs_ai_timeout_text.trim().parse::<u64>() {
                     self.session.preferences.ai.timeout_secs = parsed.clamp(1, 3600);
@@ -1875,12 +1878,29 @@ impl App {
                     cx.notify();
                     return false;
                 }
+                if !command && key.key == "enter" && field == Field::AiModelFilter {
+                    // Only a clear match is chosen, because models differ a lot in price.
+                    if let [only] = self.filtered_ai_models().as_slice() {
+                        self.session.preferences.ai.model = (*only).clone();
+                        self.editing = None;
+                        self.save();
+                    }
+                    cx.notify();
+                    return false;
+                }
+                if !command && key.key == "enter" && matches!(field, Field::AiApiKey | Field::AiEndpoint) {
+                    self.editing = None;
+                    self.save();
+                    self.reload_ai_models(field == Field::AiApiKey, cx);
+                    cx.notify();
+                    return false;
+                }
                 if !command && key.key == "enter" && field == Field::AiTimeout {
                     let parsed = self
                         .prefs_ai_timeout_text
                         .trim()
                         .parse::<u64>()
-                        .unwrap_or(60)
+                        .unwrap_or(ai::DEFAULT_TIMEOUT_SECS)
                         .clamp(1, 3600);
                     self.session.preferences.ai.timeout_secs = parsed;
                     self.prefs_ai_timeout_text = parsed.to_string();
@@ -1894,7 +1914,7 @@ impl App {
                         .prefs_ai_max_tokens_text
                         .trim()
                         .parse::<u32>()
-                        .unwrap_or(4096)
+                        .unwrap_or(ai::DEFAULT_MAX_TOKENS)
                         .clamp(256, 131_072);
                     self.session.preferences.ai.max_tokens = parsed;
                     self.prefs_ai_max_tokens_text = parsed.to_string();
