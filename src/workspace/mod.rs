@@ -3100,6 +3100,13 @@ impl Render for App {
                                 ),
                             };
                             let is_loading = toast.variant == crate::ToastVariant::Loading;
+                            let action: Option<(_, fn(&mut App))> = if Some(tid) == self.ai_generation_toast {
+                                Some(("Cancel", App::cancel_ai))
+                            } else if self.ai_suggestion.as_ref().is_some_and(|suggestion| suggestion.toast_id == tid) {
+                                Some(("Use This Message", App::use_ai_suggestion))
+                            } else {
+                                None
+                            };
                             let remaining_frac = if is_loading || toast.duration_ms == 0 {
                                 None
                             } else {
@@ -3120,7 +3127,7 @@ impl Render for App {
                                 .border_1()
                                 .border_color(rgb(0x3a4252))
                                 .shadow_lg()
-                                .when(!is_error, |card| {
+                                .when(!is_error && action.is_none(), |card| {
                                     card.cursor_pointer().on_click(cx.listener(
                                         move |app, _, _, cx| {
                                             app.toasts.retain(|t| t.id != tid);
@@ -3179,6 +3186,14 @@ impl Render for App {
                                                     .text_size(crate::tpx(11.5))
                                                     .text_color(rgb(0xb4bece))
                                                     .child(toast.content),
+                                            )
+                                        })
+                                        .when_some(action, |col, (name, run)| {
+                                            col.child(
+                                                row().child(
+                                                    outlined(simple(("toast-action", tid as usize), name, cx, run), false)
+                                                        .text_size(crate::tpx(11.5)),
+                                                ),
                                             )
                                         }),
                                 )

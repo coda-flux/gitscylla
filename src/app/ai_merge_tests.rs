@@ -682,3 +682,22 @@ fn endless_lookups_end_with_an_answer() {
     assert!(sent.len() < limit * 2 + 2000, "{} bytes", sent.len());
     with(win, cx, |app| assert!(app.error && app.ai_merge_plan().is_none(), "{}", app.notice));
 }
+
+#[test]
+fn cancelling_ends_the_open_request() {
+    let repo = conflicted();
+    let server = answers(&[]);
+    let (url, asks, drops) = super::ai_action_tests::silent_server();
+    let cx = &mut TestAppContext::single();
+    let win = merging(cx, &repo, &server);
+    with(win, cx, |app| {
+        app.session.preferences.ai.endpoint = url;
+        app.session.preferences.ai.timeout_secs = 60;
+        app.toggle_ai_merge();
+    });
+    asks.recv_timeout(super::ai_action_tests::SOON).expect("the request was sent");
+    let id = with(win, cx, |app| app.ai_generation_toast.unwrap());
+    click(win, cx, &format!("toast-action-{id}"));
+    drops.recv_timeout(super::ai_action_tests::SOON).expect("the connection is closed");
+    with(win, cx, |app| assert!(!app.ai_merge_running() && !app.ai_busy));
+}

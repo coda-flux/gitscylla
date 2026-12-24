@@ -233,6 +233,9 @@ pub struct AiConfig {
     pub max_tokens: u32,
     #[serde(default = "default_ai_max_prompt_chars")]
     pub max_prompt_chars: usize,
+    /// The raised default limits were taken over, so the values above are the user's choice.
+    #[serde(default)]
+    pub limits_raised: bool,
 }
 
 /// Resolving a large merge can take a slower model several minutes.
@@ -274,11 +277,24 @@ impl Default for AiConfig {
             timeout_secs: default_ai_timeout_secs(),
             max_tokens: default_ai_max_tokens(),
             max_prompt_chars: default_ai_max_prompt_chars(),
+            limits_raised: true,
         }
     }
 }
 
 impl AiConfig {
+    /// Settings saved by earlier versions contain the old defaults, which are too low for a large merge.
+    pub fn raise_old_limits(&mut self) {
+        if !std::mem::replace(&mut self.limits_raised, true) {
+            if self.timeout_secs == 60 {
+                self.timeout_secs = DEFAULT_TIMEOUT_SECS;
+            }
+            if self.max_tokens == 4096 {
+                self.max_tokens = DEFAULT_MAX_TOKENS;
+            }
+        }
+    }
+
     pub fn effective_timeout_secs(&self) -> u64 {
         if self.timeout_secs == 0 {
             default_ai_timeout_secs()
@@ -1268,6 +1284,22 @@ fn report_status(status: Option<&StatusReporter>, phase: impl Into<String>) {
     }
 }
 
+thread_local! {
+    static STOP: std::cell::RefCell<std::sync::Arc<std::sync::atomic::AtomicBool>> = Default::default();
+}
+
+/// Ends the AI requests of this thread as soon as `flag` is set.
+pub fn stop_when(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    STOP.set(flag);
+}
+
+fn check_stopped() -> Result<(), String> {
+    if STOP.with_borrow(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err("The AI request was cancelled.".into());
+    }
+    Ok(())
+}
+
 pub const PROCESSING_STATUS: &str = "Processing...";
 fn report_thinking(status: Option<&StatusReporter>, chars: usize) {
     let approx_tokens = chars.div_ceil(4).max(1);
@@ -1323,6 +1355,7 @@ fn post_json_curl_streaming(
     use std::io::Read;
     let secs = timeout_secs.clamp(1, 3600);
     let secs_str = secs.to_string();
+    check_stopped()?;
     // Stdin carries the headers, so the request body goes through a private file.
     let mut body_file = tempfile::NamedTempFile::new()
         .map_err(|e| format!("Failed to prepare the AI request: {e}"))?;
@@ -1389,9 +1422,17 @@ fn post_json_curl_streaming(
         }
         buf
     });
-    let exit_status = child
-        .wait()
-        .map_err(|e| format!("AI request failed: {e}"))?;
+    let exit_status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("AI request failed: {e}"))? {
+            break status;
+        }
+        if let Err(stopped) = check_stopped() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(stopped);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     let _ = in_handle.join();
     let stdout = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
@@ -1882,6 +1923,11 @@ fn wait_child_with_timeout(
                 return Ok((status, stdout, stderr));
             }
             Ok(None) => {
+                if let Err(stopped) = check_stopped() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(stopped);
+                }
                 if started.elapsed() >= limit {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -1969,6 +2015,7 @@ fn call_coding_agent(
     review: bool,
     status: Option<&StatusReporter>,
 ) -> Result<String, String> {
+    check_stopped()?;
     let binary = cfg.resolved_agent_command();
     if binary.is_empty() {
         return Err("Coding agent CLI command is empty. Configure it in Preferences → AI.".into());
@@ -2051,6 +2098,7 @@ pub fn call_review_ai_with_status(
     call_ai_with_status(cfg, prompt, Some(repo_root), status)
 }
 
+#[cfg(test)]
 pub fn call_ai(cfg: &AiConfig, prompt: &str, repo_root: Option<&str>) -> Result<String, String> {
     call_ai_with_status(cfg, prompt, repo_root, None)
 }

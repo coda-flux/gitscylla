@@ -108,41 +108,97 @@ impl App {
     }
 
     pub(crate) fn test_ai_connection(&mut self, cx: &mut Context<Self>) {
-        if self.ai_busy {
+        if self.ai_is_busy() {
             return;
         }
         let cfg = self.session.preferences.ai.clone();
         let root = self.real().then(|| self.repo.root.clone());
-        let provider_label = cfg.provider.label();
-        self.ai_busy = true;
-        self.notice = format!("Testing {provider_label}…");
-        self.error = false;
-        cx.spawn(async move |app, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { ai::call_ai(&cfg, "Reply with OK.", root.as_deref()) })
-                .await;
-            let _ = app.update(cx, |app, cx| {
-                app.ai_busy = false;
-                match res {
-                    Ok(reply) => {
-                        let snippet: String = reply.trim().chars().take(60).collect();
-                        app.notice = format!("{provider_label} connected ({snippet})");
-                        app.error = false;
-                    }
-                    Err(err) => {
-                        app.notice = err;
-                        app.error = true;
-                    }
+        let name = cfg.provider.label();
+        self.spawn_ai_with_status(
+            &format!("Testing {name}…"),
+            move |status| ai::call_ai_with_status(&cfg, "Reply with OK.", root.as_deref(), Some(status)),
+            move |app, res, _cx| match res {
+                Ok(reply) => {
+                    let snippet: String = reply.trim().chars().take(60).collect();
+                    app.finish_ai_generation(&format!("{name} connected ({snippet})"), None);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Err(err) => app.finish_ai_generation(&format!("Could not connect to {name}"), Some(err)),
+            },
+            cx,
+        );
+    }
+
+    /// Whether an AI request is running. If so, its progress and Cancel button are shown again.
+    pub(crate) fn ai_is_busy(&mut self) -> bool {
+        let shown = self.ai_generation_toast.is_some_and(|id| self.toasts.iter().any(|toast| toast.id == id));
+        if self.ai_busy && !shown {
+            let title = self.ai_title.clone();
+            self.ai_generation_toast = Some(self.push_toast(ToastVariant::Loading, title, ai::PROCESSING_STATUS, 0));
+        }
+        self.ai_busy
+    }
+
+    /// Ends the running AI request, whatever it is for.
+    pub(crate) fn cancel_ai(&mut self) {
+        if self.ai_merge_running() {
+            self.cancel_ai_merge();
+        } else if let Some(flag) = self.ai_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.drop_ai_progress();
+            self.notice = "Cancelled. Nothing was changed.".into();
+            self.error = false;
+        }
+    }
+
+    pub(crate) fn drop_ai_progress(&mut self) {
+        self.ai_busy = false;
+        self.ai_cancel = None;
+        if let Some(id) = self.ai_generation_toast.take() {
+            self.toasts.retain(|toast| toast.id != id);
+        }
+    }
+
+    /// Changes when something is committed or stashed, so a message for it comes too late.
+    fn saved_work(&self) -> (Option<String>, Option<String>) {
+        let root = &self.repo.root;
+        (git::head_sha(root), git::run(root, &["rev-parse", "--verify", "--quiet", "refs/stash"]).ok())
+    }
+
+    /// Offers a message that would replace what the user wrote in the meantime.
+    fn offer_ai_message(&mut self, title: &str, summary: &str, message: AiMessage) {
+        self.drop_ai_progress();
+        self.notice = format!("{title}. Your own text was kept.");
+        self.error = false;
+        self.drop_ai_suggestion();
+        let toast_id = self.push_toast(ToastVariant::Info, "AI message ready. Yours was kept.", summary, 300_000);
+        self.ai_suggestion = Some(AiSuggestion { toast_id, root: self.repo.root.clone(), message });
+    }
+
+    fn drop_ai_suggestion(&mut self) {
+        if let Some(suggestion) = self.ai_suggestion.take() {
+            self.toasts.retain(|toast| toast.id != suggestion.toast_id);
+        }
+    }
+
+    pub(crate) fn use_ai_suggestion(&mut self) {
+        let Some(suggestion) = self.ai_suggestion.clone() else { return };
+        if suggestion.root != self.repo.root {
+            self.notice = "This message is for another repository. Go back to it to use the message.".into();
+            self.error = true;
+            return;
+        }
+        self.drop_ai_suggestion();
+        match suggestion.message {
+            AiMessage::Commit(summary, description) => (self.summary, self.description) = (summary, description),
+            AiMessage::Stash(message) => self.stash_message = message,
+        }
+        self.notice = "Using the AI's message".into();
+        self.error = false;
     }
 
     pub(crate) fn start_ai_generation(&mut self, title: &str) {
         self.ai_busy = true;
+        self.ai_title = title.into();
         self.notice = format!("{title} · {}", ai::PROCESSING_STATUS);
         self.error = false;
         self.ai_generation_toast = Some(self.push_toast(
@@ -166,10 +222,7 @@ impl App {
     }
 
     pub(crate) fn finish_ai_generation(&mut self, title: &str, error: Option<String>) {
-        self.ai_busy = false;
-        if let Some(id) = self.ai_generation_toast.take() {
-            self.toasts.retain(|toast| toast.id != id);
-        }
+        self.drop_ai_progress();
         self.error = error.is_some();
         self.notice = error.unwrap_or_else(|| title.into());
         if self.error {
@@ -199,12 +252,16 @@ impl App {
         let reporter: ai::StatusReporter = std::sync::Arc::new(move |phase| {
             let _ = status_tx.send(phase);
         });
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.ai_cancel = Some(cancelled.clone());
+        let stop = cancelled.clone();
         std::thread::spawn(move || {
+            ai::stop_when(stop);
             let res = work(reporter);
             let _ = result_tx.send(res);
         });
         cx.spawn(async move |app, cx| {
-            loop {
+            while !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                 let mut latest_status: Option<String> = None;
                 while let Ok(phase) = status_rx.try_recv() {
                     latest_status = Some(phase);
@@ -219,10 +276,7 @@ impl App {
                     Ok(res) => {
                         let _ = app.update(cx, |app, cx| {
                             if !origin_root.is_empty() && app.repo.root != origin_root {
-                                app.ai_busy = false;
-                                if let Some(id) = app.ai_generation_toast.take() {
-                                    app.toasts.retain(|t| t.id != id);
-                                }
+                                app.drop_ai_progress();
                             } else {
                                 on_done(app, res, cx);
                             }
@@ -233,10 +287,7 @@ impl App {
                     Err(mpsc::TryRecvError::Disconnected) => {
                         let _ = app.update(cx, |app, cx| {
                             if !origin_root.is_empty() && app.repo.root != origin_root {
-                                app.ai_busy = false;
-                                if let Some(id) = app.ai_generation_toast.take() {
-                                    app.toasts.retain(|t| t.id != id);
-                                }
+                                app.drop_ai_progress();
                             } else {
                                 on_done(app, Err("AI task ended unexpectedly.".into()), cx);
                             }
@@ -266,7 +317,7 @@ impl App {
             self.error = false;
             return;
         }
-        if self.ai_busy {
+        if self.ai_is_busy() {
             return;
         }
         let diff = git::run(&self.repo.root, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--"])
@@ -282,14 +333,20 @@ impl App {
         let instructions = ai::combine_instructions(&cfg.global_instructions, "");
         let prompt =
             ai::build_stash_message_prompt(&diff, &instructions, cfg.effective_max_prompt_chars());
+        let (saved_work, typed) = (self.saved_work(), self.stash_message.clone());
         self.spawn_ai_with_status(
             "Generating stash message…",
             move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
-            |app, res, _cx| match res {
+            move |app, res, _cx| match res {
                 Ok(raw) => {
                     let (summary, _) = ai::parse_tagged_response(&raw);
-                    app.stash_message = summary;
-                    app.finish_ai_generation("Generated stash message", None);
+                    let title = "Generated stash message";
+                    if (app.saved_work(), &app.stash_message) == (saved_work, &typed) {
+                        app.stash_message = summary;
+                        app.finish_ai_generation(title, None);
+                    } else {
+                        app.offer_ai_message(title, &summary, AiMessage::Stash(summary.clone()));
+                    }
                 }
                 Err(err) => {
                     app.finish_ai_generation("Could not generate stash message", Some(err));
@@ -310,7 +367,7 @@ impl App {
             self.error = false;
             return;
         }
-        if self.ai_busy {
+        if self.ai_is_busy() {
             return;
         }
         let staged = git::run(&self.repo.root, &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--"]).unwrap_or_default();
@@ -358,15 +415,20 @@ impl App {
             &instructions,
             cfg.effective_max_prompt_chars(),
         );
+        let (saved_work, typed) = (self.saved_work(), (self.summary.clone(), self.description.clone()));
         self.spawn_ai_with_status(
             "Generating commit message…",
             move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
-            |app, res, _cx| match res {
+            move |app, res, _cx| match res {
                 Ok(raw) => {
                     let (summary, body) = ai::parse_commit_message_response(&raw);
-                    app.summary = summary;
-                    app.description = body;
-                    app.finish_ai_generation("Generated commit message", None);
+                    let title = "Generated commit message";
+                    if (app.saved_work(), &app.summary, &app.description) == (saved_work, &typed.0, &typed.1) {
+                        (app.summary, app.description) = (summary, body);
+                        app.finish_ai_generation(title, None);
+                    } else {
+                        app.offer_ai_message(title, &summary, AiMessage::Commit(summary.clone(), body));
+                    }
                 }
                 Err(err) => {
                     app.finish_ai_generation("Could not generate commit message", Some(err));
@@ -387,7 +449,7 @@ impl App {
             self.error = false;
             return;
         }
-        if self.ai_busy {
+        if self.ai_is_busy() {
             return;
         }
         if self.selected.is_none() && self.selected_stash.is_some() {
@@ -470,7 +532,7 @@ impl App {
             self.error = false;
             return;
         }
-        if self.ai_busy {
+        if self.ai_is_busy() {
             return;
         }
         let Some((stash_ref, commit)) = self.selected_stash.clone() else {
@@ -551,7 +613,7 @@ impl App {
             self.error = false;
             return;
         }
-        if self.ai_busy {
+        if self.ai_is_busy() {
             return;
         }
         if self.repo.has_conflicts() {
@@ -674,7 +736,7 @@ impl App {
             self.error = false;
             return;
         }
-        if self.ai_busy {
+        if self.ai_is_busy() {
             return;
         }
         if let Some(op) = self.repo.pending_operation {
@@ -1044,7 +1106,7 @@ impl App {
     }
 
     pub(crate) fn explain_gitlab_mr_ai(&mut self, cx: &mut Context<Self>) {
-        if self.ai_busy {
+        if self.ai_is_busy() {
             return;
         }
         let Some(viewer) = self.gitlab_mr_viewer.as_ref() else {
@@ -1201,7 +1263,7 @@ impl App {
         load_diff: impl FnOnce(&str) -> Result<git::ReviewDiff, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if (require_repo && !self.real()) || self.ai_busy {
+        if (require_repo && !self.real()) || self.ai_is_busy() {
             return;
         }
         if !self.session.preferences.ai.enabled {

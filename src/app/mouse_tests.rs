@@ -1053,3 +1053,45 @@ fn a_long_model_list_can_be_filtered() {
     click(win, cx, "ai-model-chip-0");
     assert_eq!(model(cx), "claude/opus-5.6");
 }
+
+#[test]
+fn progress_and_suggestions_have_a_button() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let id = with(win, cx, |app| {
+        app.toasts.clear();
+        app.start_ai_generation("Working");
+        app.ai_cancel = Some(flag.clone());
+        app.ai_generation_toast.unwrap()
+    });
+    // The buttons also work above the preferences, where a connection is tested.
+    with(win, cx, App::open_preferences);
+    click(win, cx, &format!("toast-action-{id}"));
+    assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+    with(win, cx, |app| assert!(!app.ai_busy && app.toasts.is_empty()));
+
+    let id = with(win, cx, |app| {
+        app.settings = false;
+        let toast_id = app.push_toast(ToastVariant::Info, "Ready", "From AI", 60_000);
+        let message = AiMessage::Commit("From AI".into(), String::new());
+        app.ai_suggestion = Some(AiSuggestion { toast_id, root: app.repo.root.clone(), message });
+        toast_id
+    });
+    click(win, cx, &format!("toast-action-{id}"));
+    with(win, cx, |app| assert!(app.summary == "From AI" && app.toasts.is_empty()));
+}
+
+#[test]
+fn a_problem_with_the_settings_is_shown() {
+    let cx = &mut TestAppContext::single();
+    let session = |problem: &str| Session { load_problem: Some(problem.into()), ..Default::default() };
+    for (detached, shown) in [(false, 1), (true, 0)] {
+        let app = cx.new(|cx| App::from_session(cx, session("tab_size was reset"), None, None, detached));
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.toasts.iter().filter(|toast| toast.content.contains("tab_size")).count(), shown);
+            assert!(app.session.load_problem.is_none());
+        });
+    }
+}

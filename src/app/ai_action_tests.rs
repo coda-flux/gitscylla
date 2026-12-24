@@ -786,3 +786,191 @@ fn requests_leave_out_settings_that_models_refuse() {
     let error = ai::call_ai(&config(&server, ai::AiProvider::OpenRouter), "hi", None).unwrap_err();
     assert!(error.contains("may no longer be available"), "{error}");
 }
+
+/// A server that takes requests and never answers. Returns its address, and a signal for each dropped connection.
+pub(super) fn silent_server() -> (String, mpsc::Receiver<()>, mpsc::Receiver<()>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let ((asked, asks), (dropped, drops)) = (mpsc::channel(), mpsc::channel());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (mut stream, asked, dropped) = (stream.unwrap(), asked.clone(), dropped.clone());
+            std::thread::spawn(move || {
+                let mut buffer = [0; 65536];
+                let mut first = true;
+                while stream.read(&mut buffer).is_ok_and(|size| size > 0) {
+                    if std::mem::take(&mut first) {
+                        let _ = asked.send(());
+                    }
+                }
+                let _ = dropped.send(());
+            });
+        }
+    });
+    (url, asks, drops)
+}
+
+pub(super) const SOON: Duration = Duration::from_secs(8);
+
+#[test]
+fn a_running_request_can_be_cancelled() {
+    let (url, asks, drops) = silent_server();
+    let server = TestServer::with_routes(&[]);
+    reply(&server, "<summary>Second</summary>");
+    let repo = Fixture::new();
+    commit_file(&repo.root, "a.txt", "one\n", "one");
+    repo.write("a.txt", "two\n");
+    let cx = &mut TestAppContext::single();
+    let app = open(&repo, &server, cx);
+    let real = app.read_with(cx, |app, _| app.session.preferences.ai.endpoint.clone());
+    let actions: [fn(&mut App, &mut Context<App>); 3] =
+        [App::generate_commit_message_ai, App::test_ai_connection, |app, cx| app.review_commit_ai(0, cx)];
+    for action in actions {
+        app.update(cx, |app, cx| {
+            app.session.preferences.ai.endpoint = url.clone();
+            app.session.preferences.ai.timeout_secs = 60;
+            action(app, cx);
+            assert!(app.ai_busy && app.ai_generation_toast.is_some());
+        });
+        asks.recv_timeout(SOON).expect("the request was sent");
+        app.update(cx, |app, _| {
+            app.cancel_ai();
+            assert!(!app.ai_busy && app.ai_generation_toast.is_none() && !app.error && app.toasts.is_empty());
+            assert!(app.notice.contains("Cancelled"));
+        });
+        drops.recv_timeout(SOON).expect("the connection is closed, not just forgotten");
+    }
+
+    // The cancelled request does not disturb the next one.
+    ai(&app, cx, |app, cx| {
+        app.session.preferences.ai.endpoint = real;
+        app.generate_commit_message_ai(cx);
+    });
+    assert_ok(&app, cx);
+    app.update(cx, |app, _| {
+        assert_eq!(app.summary, "Second");
+        app.notice = "unchanged".into();
+        app.cancel_ai();
+        assert_eq!(app.notice, "unchanged", "nothing runs, so nothing is cancelled");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_running_coding_agent_can_be_cancelled() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = TestServer::with_routes(&[]);
+    let repo = Fixture::new();
+    commit_file(&repo.root, "a.txt", "one\n", "one");
+    repo.write("a.txt", "two\n");
+    let folder = tempfile::tempdir().unwrap();
+    let (tool, pid) = (folder.path().join("agent"), folder.path().join("pid"));
+    std::fs::write(&tool, format!("#!/bin/sh\necho $$ > '{0}.new'\nmv '{0}.new' '{0}'\nexec sleep 30\n", pid.display())).unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cx = &mut TestAppContext::single();
+    let app = open(&repo, &server, cx);
+    app.update(cx, |app, cx| {
+        let cfg = &mut app.session.preferences.ai;
+        cfg.select_provider(ai::AiProvider::CustomAgent);
+        cfg.agent_command = tool.to_string_lossy().into();
+        app.generate_commit_message_ai(cx);
+    });
+    let wait = |done: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + SOON;
+        while !done() {
+            assert!(std::time::Instant::now() < end, "took too long");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(&|| pid.exists());
+    let id = std::fs::read_to_string(&pid).unwrap();
+    let runs = || std::process::Command::new("kill").args(["-0", id.trim()]).output().unwrap().status.success();
+    assert!(runs());
+    app.update(cx, |app, _| app.cancel_ai());
+    wait(&|| !runs());
+}
+
+#[test]
+fn hidden_progress_comes_back_and_is_not_pushed_out() {
+    let (url, ..) = silent_server();
+    let server = TestServer::with_routes(&[]);
+    let repo = Fixture::new();
+    commit_file(&repo.root, "a.txt", "one\n", "one");
+    repo.write("a.txt", "two\n");
+    let cx = &mut TestAppContext::single();
+    let app = open(&repo, &server, cx);
+    app.update(cx, |app, cx| {
+        app.session.preferences.ai.endpoint = url;
+        app.generate_commit_message_ai(cx);
+        for number in 0..5 {
+            app.show_toast(ToastVariant::Success, format!("Other {number}"), "", 5000);
+        }
+        let shown = |app: &App| app.toasts.iter().any(|toast| Some(toast.id) == app.ai_generation_toast);
+        assert!(app.toasts.len() == 3 && shown(app));
+        app.toasts.clear();
+        app.explain_commit_ai(cx);
+        assert!(app.toasts.len() == 1 && shown(app));
+        assert_eq!(app.toasts[0].title, "Generating commit message…");
+        app.cancel_ai();
+        assert!(app.toasts.is_empty() && !app.ai_busy);
+    });
+}
+
+#[test]
+fn text_written_while_waiting_is_kept() {
+    let server = TestServer::with_routes(&[]);
+    reply(&server, "<summary>From AI</summary>\n<body>AI details</body>");
+    let repo = Fixture::new();
+    commit_file(&repo.root, "a.txt", "one\n", "one");
+    repo.write("a.txt", "two\n");
+    let cx = &mut TestAppContext::single();
+    let app = open(&repo, &server, cx);
+    let commit = |app: &App| (app.summary.clone(), app.description.clone());
+    let from_ai = ("From AI".to_string(), "AI details".to_string());
+
+    // Text from before the click is what the user asked to replace.
+    app.update(cx, |app, _| app.summary = "draft".into());
+    ai(&app, cx, |app, cx| app.generate_commit_message_ai(cx));
+    app.read_with(cx, |app, _| assert!(commit(app) == from_ai && app.ai_suggestion.is_none()));
+
+    ai(&app, cx, |app, cx| {
+        app.generate_commit_message_ai(cx);
+        app.description = "my reasons".into();
+    });
+    app.update(cx, |app, _| {
+        assert_eq!(app.description, "my reasons");
+        assert!(!app.error && !app.ai_busy && app.notice.contains("Your own text was kept"));
+        let [toast] = app.toasts.iter().filter(|toast| toast.content == "From AI").collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(toast.id, app.ai_suggestion.as_ref().unwrap().toast_id);
+        for _ in 0..5 {
+            app.show_toast(ToastVariant::Success, "Other", "", 5000);
+        }
+        assert!(app.toasts.iter().any(|toast| toast.content == "From AI"), "other messages must not push it out");
+        let root = std::mem::replace(&mut app.repo.root, "/another".into());
+        app.use_ai_suggestion();
+        assert!(app.error && app.description == "my reasons" && app.ai_suggestion.is_some());
+        app.repo.root = root;
+        app.use_ai_suggestion();
+        assert!(commit(app) == from_ai && app.ai_suggestion.is_none());
+        assert!(app.toasts.iter().all(|toast| toast.content != "From AI"));
+    });
+
+    ai(&app, cx, |app, cx| {
+        app.generate_stash_message_ai(cx);
+        app.stash_message = "my stash".into();
+    });
+    app.update(cx, |app, _| {
+        assert_eq!(app.stash_message, "my stash");
+        app.use_ai_suggestion();
+        assert_eq!(app.stash_message, "From AI");
+    });
+
+    // A commit made in the meantime leaves the message empty, but this one was written for that commit.
+    app.update(cx, |app, _| (app.summary, app.description) = Default::default());
+    ai(&app, cx, |app, cx| {
+        app.generate_commit_message_ai(cx);
+        repo.git(&["commit", "-qam", "two"]);
+    });
+    app.read_with(cx, |app, _| assert!(app.summary.is_empty() && app.ai_suggestion.is_some()));
+}

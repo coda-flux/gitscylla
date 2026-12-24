@@ -11,6 +11,7 @@ mod platform;
 mod review;
 mod syntax;
 mod terminal;
+mod session_load;
 #[cfg(test)]
 mod test_server;
 mod ui_metrics;
@@ -549,6 +550,20 @@ pub(crate) enum ToastVariant {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct AiSuggestion {
+    pub(crate) toast_id: u64,
+    root: String,
+    message: AiMessage,
+}
+
+/// A message that the AI wrote while the user was writing one too.
+#[derive(Clone, Debug)]
+pub(crate) enum AiMessage {
+    Commit(String, String),
+    Stash(String),
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct ToastNotification {
     pub(crate) id: u64,
     pub(crate) variant: ToastVariant,
@@ -935,7 +950,9 @@ impl SavedWindowBounds {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
 struct Session {
+    #[serde(default)]
     paths: Vec<String>,
+    #[serde(default)]
     active: String,
     #[serde(default)]
     open_tabs: Vec<String>,
@@ -961,6 +978,9 @@ struct Session {
     launchpad_pinned: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     launchpad_snoozed: Vec<String>,
+    /// What to tell the user about a settings file that could not be read.
+    #[serde(skip)]
+    load_problem: Option<String>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -979,13 +999,6 @@ impl SavedWorkspaceWindow {
 }
 
 impl Session {
-    fn load() -> Self {
-        std::fs::read_to_string(session_file_path())
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
-    }
-
     fn write(&self) {
         let path = session_file_path();
         let directory = path
@@ -1377,6 +1390,10 @@ struct App {
     diff_scroll_axis: Option<(bool, std::time::Instant)>,
     pending_diff_scroll: Option<gpui::ListOffset>,
     ai_busy: bool,
+    /// Stops the running AI request. Resolving a merge has its own.
+    ai_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ai_title: String,
+    ai_suggestion: Option<AiSuggestion>,
     ai_generation_toast: Option<u64>,
     ai_show_key: bool,
     ai_fetching_models: bool,
@@ -1706,6 +1723,9 @@ impl App {
             diff_scroll_axis: None,
             pending_diff_scroll: None,
             ai_busy: false,
+            ai_cancel: None,
+            ai_title: String::new(),
+            ai_suggestion: None,
             ai_generation_toast: None,
             ai_show_key: false,
             ai_fetching_models: false,
@@ -1785,6 +1805,9 @@ impl App {
             sync_retry_delay: SYNC_RETRY_MIN,
             manual_refresh_toast: false,
         };
+        if let Some(problem) = app.session.load_problem.take().filter(|_| !detached_window) {
+            app.push_toast(ToastVariant::Error, "Some settings were reset", problem, 120_000);
+        }
         app.prefs_initial_commits_text = app.session.preferences.initial_commits.to_string();
         app.prefs_ai_timeout_text = app
             .session
@@ -3752,7 +3775,10 @@ impl App {
             duration_ms,
         });
         if self.toasts.len() > 3 {
-            self.toasts.remove(0);
+            // One with a button is the only way to its action.
+            let offered = self.ai_suggestion.as_ref().map(|suggestion| suggestion.toast_id);
+            let plain = |toast: &ToastNotification| Some(toast.id) != self.ai_generation_toast && Some(toast.id) != offered;
+            self.toasts.remove(self.toasts.iter().position(plain).unwrap_or(0));
         }
         id
     }

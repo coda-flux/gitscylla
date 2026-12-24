@@ -64,7 +64,7 @@ impl App {
             self.error = false;
             return;
         }
-        if self.ai_busy {
+        if self.ai_is_busy() {
             self.notice = "Wait for the current AI request to finish first.".into();
             self.error = true;
             return;
@@ -100,6 +100,7 @@ impl App {
             })
         };
         std::thread::spawn(move || {
+            ai::stop_when(stop.clone());
             let _ = tx.send(resolve(&request, reporter, stop));
         });
         self.ai_merge.open = false;
@@ -109,12 +110,8 @@ impl App {
 
     pub(crate) fn cancel_ai_merge(&mut self) {
         if let Some(job) = self.ai_merge.job.take() {
-            // The request itself cannot be stopped, but its answer is dropped and nothing more is sent.
             job.cancelled.store(true, Ordering::Relaxed);
-            self.ai_busy = false;
-            if let Some(id) = self.ai_generation_toast.take() {
-                self.toasts.retain(|toast| toast.id != id);
-            }
+            self.drop_ai_progress();
             self.notice = "Cancelled. Nothing was changed.".into();
             self.error = false;
         }
