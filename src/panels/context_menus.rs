@@ -1,5 +1,26 @@
 use super::*;
 
+/// AI actions look the same in every menu.
+fn menu_text(text: &str) -> u32 {
+    if text.starts_with('✦') { AI } else { TEXT }
+}
+
+fn destructive_ref_action(name: &str) -> bool {
+    matches!(
+        name,
+        "Delete branch"
+            | "Force delete branch"
+            | "Delete remote branch"
+            | "Remove remote"
+            | "Delete tag"
+            | "Delete tag from remote"
+            | "Drop stash"
+            | "Clear all stashes"
+            | "Discard all changes"
+            | "Remove worktree"
+    )
+}
+
 fn ref_context_display_label(command: &str, target: &str, current: &str) -> String {
     match command {
         "Checkout branch" | "Checkout remote branch" => format!("Checkout {target}"),
@@ -56,67 +77,84 @@ impl App {
         let mut commands: Vec<&str> = match kind {
             "Branch actions" => vec![
                 "Checkout branch",
-                "Create branch here",
+                "-",
+                "Merge branch",
+                "Fast-forward current branch",
+                "Rebase onto branch",
+                "Interactive rebase onto branch",
+                "Compare against current branch",
+                "-",
                 "Push",
                 "Force push (with lease)",
                 "Set Upstream",
                 "Set upstream & push",
                 "Unset upstream",
-                "Compare against current branch",
-                "Fast-forward current branch",
+                "-",
+                "Create branch here",
+                "Create worktree from branch",
+                "Rename branch",
+                "Copy branch name",
+                "-",
                 pin_label,
                 solo_label,
                 hide_label,
-                "Copy branch name",
-                "Rename branch",
-                "Merge branch",
-                "Rebase onto branch",
-                "Interactive rebase onto branch",
-                "Create worktree from branch",
+                "-",
                 "Delete branch",
                 "Force delete branch",
             ],
             "Remote branch actions" => vec![
                 "Checkout remote branch",
-                "Create branch here",
-                "Compare against current branch",
+                "-",
                 "Merge remote branch",
                 "Rebase onto remote branch",
                 "Interactive rebase onto remote branch",
-                "Fetch remote",
-                "View remote in browser",
+                "Compare against current branch",
+                "-",
+                "Create branch here",
+                "Copy branch name",
                 "Copy link to branch on remote",
+                "-",
                 pin_label,
                 solo_label,
                 hide_label,
-                "Copy branch name",
+                "-",
+                "Fetch remote",
+                "View remote in browser",
                 "Edit remote URL",
+                "-",
                 "Delete remote branch",
                 "Remove remote",
             ],
             "Remote actions" => vec![
                 "Fetch remote",
                 "Prune remote",
+                "-",
                 "View remote in browser",
                 "Edit remote URL",
+                "-",
                 "Remove remote",
             ],
             "Tag actions" => vec![
                 "Checkout tag",
-                "Create branch from tag",
                 "Compare against current branch",
+                "Create branch from tag",
+                "-",
+                "Push tag",
                 "Copy tag name",
                 "Copy link to tag on remote",
-                "Push tag",
+                "-",
                 "Delete tag",
                 "Delete tag from remote",
             ],
             "Stash actions" => vec![
+                "Explain stash",
+                "-",
                 "Inspect stash",
                 "Apply stash",
                 "Pop stash",
                 "Create branch from stash",
                 "Edit stash message",
+                "-",
                 "Drop stash",
             ],
             "Worktree actions" => vec!["Open worktree", "Remove worktree"],
@@ -126,10 +164,15 @@ impl App {
                 "Sync submodule",
             ],
             "WIP actions" => vec![
+                "Review staged changes",
+                "Compose commits",
+                "-",
                 "Stage all changes",
                 "Unstage all changes",
-                "Create patch from uncommitted changes",
+                "-",
                 "Stash all changes",
+                "Create patch from uncommitted changes",
+                "-",
                 "Discard all changes",
             ],
             "Local section actions" => vec![
@@ -186,6 +229,9 @@ impl App {
         if already_maximized {
             commands.retain(|&c| c != "Maximize this section");
         }
+        if kind == "WIP actions" && !self.repo.files.iter().any(git::File::is_staged) {
+            commands.retain(|&c| !matches!(c, "Review staged changes" | "Compose commits"));
+        }
         if is_current_local {
             commands.retain(|&c| {
                 !matches!(
@@ -224,22 +270,19 @@ impl App {
                 .truncate(),
             )
             .child(gpui::div().h(px(1.)).my_1().mx_2().bg(rgb(0x343a46)));
+        // Leaving items out must not leave a line at the top or two in a row.
+        let mut after_item = false;
         for (idx, &name) in commands.iter().enumerate() {
+            if name == "-" {
+                if std::mem::take(&mut after_item) {
+                    col = col.child(gpui::div().h(px(1.)).flex_shrink_0().my_1().mx_2().bg(rgb(0x343a46)));
+                }
+                continue;
+            }
+            after_item = true;
             let val = value.clone();
             let display_label = ref_context_display_label(name, &value, current);
-            let destructive = matches!(
-                name,
-                "Delete branch"
-                    | "Force delete branch"
-                    | "Delete remote branch"
-                    | "Remove remote"
-                    | "Delete tag"
-                    | "Delete tag from remote"
-                    | "Drop stash"
-                    | "Clear all stashes"
-                    | "Discard all changes"
-                    | "Remove worktree"
-            );
+            let color = if destructive_ref_action(name) { DANGER } else { menu_text(&display_label) };
             col = col.child(
                 button(("rctx-item", idx), display_label, cx, move |app, _, cx| {
                     app.ref_menu = None;
@@ -553,7 +596,8 @@ impl App {
                 .h(px(26.))
                 .px_3()
                 .text_size(crate::tpx(12.5))
-                .text_color(rgb(if destructive { 0xe87b7b } else { TEXT })),
+                .flex_shrink_0()
+                .text_color(rgb(color)),
             );
         }
         col
@@ -601,6 +645,7 @@ impl App {
             cx: &Context<App>,
             run: impl Fn(&mut App, &mut gpui::Window, &mut Context<App>) + 'static,
         ) -> gpui::Stateful<Div> {
+            let color = menu_text(&text);
             button(btn_id, text, cx, move |app, window, cx| {
                 app.file_menu = None;
                 run(app, window, cx);
@@ -608,7 +653,8 @@ impl App {
             .h(px(26.))
             .px_3()
             .text_size(crate::tpx(12.5))
-            .text_color(rgb(TEXT))
+            .flex_shrink_0()
+            .text_color(rgb(color))
         }
         let p_diff = path.clone();
         let p_edit = path.clone();
@@ -624,13 +670,23 @@ impl App {
         let p_ign = git::literal_ignore_pattern(&path);
 
         column()
-            .w(px(250.))
+            .w(px(270.))
             .bg(rgb(0x22262e))
             .border_1()
             .border_color(rgb(0x3f4656))
             .rounded_lg()
             .shadow_lg()
             .py_2()
+            .when(is_wip && staged && self.real(), |col| {
+                let path = path.clone();
+                col.child(f_item(
+                    "fctx-review-staged",
+                    "✦ Review staged changes to this file".into(),
+                    cx,
+                    move |app, _, cx| app.review_staged_ai(Some(path.clone()), cx),
+                ))
+                .child(sep())
+            })
             .child(f_item(
                 "fctx-diff",
                 if is_dir {
@@ -661,19 +717,6 @@ impl App {
                     app.select_file(p_blame.clone(), staged);
                     app.toggle_blame();
                 }))
-            })
-            .when(is_wip && staged && self.real(), |col| {
-                let path = path.clone();
-                col.child(f_item(
-                    "fctx-review-staged",
-                    if self.ai_busy {
-                        "✦ AI request in progress…".into()
-                    } else {
-                        "✦ Review staged changes".into()
-                    },
-                    cx,
-                    move |app, _, cx| app.review_staged_ai(Some(path.clone()), cx),
-                ))
             })
             .when_some(commit_sha, |col, sha| {
                 col.child(sep()).child(f_item(
@@ -863,6 +906,7 @@ impl App {
         let sep = || {
             gpui::div()
                 .h(px(1.))
+                .flex_shrink_0()
                 .my_1()
                 .mx_2()
                 .bg(rgb(0x343a46))
@@ -882,7 +926,8 @@ impl App {
             .overflow_hidden()
             .text_size(crate::tpx(12.5))
             .text_color(rgb(TEXT))
-            .child(label(text, TEXT).flex_1().min_w_0().truncate())
+            .flex_shrink_0()
+            .child(label(text.clone(), menu_text(&text)).flex_1().min_w_0().truncate())
         }
 
         let id_co = id.clone();
@@ -899,6 +944,7 @@ impl App {
         let id_sha = id.clone();
         let id_wd = id.clone();
         let first_parent = commit.parents.first().cloned();
+        let has_parent = first_parent.is_some();
 
         column()
             .w(px(296.))
@@ -939,7 +985,6 @@ impl App {
                     d.extra = id_br.clone();
                 }
             }))
-            .child(sep())
             .child(ctx_item(
                 "ctx-worktree",
                 "Create worktree from this commit".into(),
@@ -951,7 +996,54 @@ impl App {
                     }
                 },
             ))
+            .child({
+                let tag_idx = menu.commit_index;
+                ctx_item("ctx-tag", "Create tag here".into(), cx, move |app, _, _| {
+                    app.select_commit(tag_idx);
+                    app.dialog("Create tag at commit", "");
+                })
+            })
+            .child({
+                let tag_idx = menu.commit_index;
+                ctx_item(
+                    "ctx-ann-tag",
+                    "Create annotated tag here".into(),
+                    cx,
+                    move |app, _, _| {
+                        app.select_commit(tag_idx);
+                        app.dialog("Create tag at commit", "");
+                        if let Some(d) = &mut app.dialog {
+                            d.extra = "Release tag".into();
+                        }
+                    },
+                )
+            })
             .child(sep())
+            .when(
+                self.real()
+                    && commit.refs.split(',').any(|r| {
+                        let t = r.trim();
+                        t == "HEAD" || t.starts_with("HEAD -> ")
+                    }),
+                |col| {
+                    col.child(ctx_item(
+                        "ctx-edit-msg",
+                        "Edit commit message".into(),
+                        cx,
+                        |app, _, _| {
+                            app.working_tree();
+                            if app.draft_before_amend.is_none() {
+                                app.toggle_amend();
+                            }
+                            if app.draft_before_amend.is_some() {
+                                app.editing = Some(Field::Summary);
+                                app.cursor = app.summary.len();
+                                app.selection_anchor = app.cursor;
+                            }
+                        },
+                    ))
+                },
+            )
             .child(ctx_item(
                 "ctx-cherry",
                 format!("Cherry-pick commit onto {branch}"),
@@ -974,6 +1066,14 @@ impl App {
                 cx,
                 move |app, _, _| {
                     app.open_interactive_rebase(&id_ir);
+                },
+            ))
+            .child(ctx_item(
+                "ctx-revert",
+                format!("Revert commit on {branch}"),
+                cx,
+                move |app, _, _| {
+                    app.dialog("Revert commit", &id_rv);
                 },
             ))
             .child(
@@ -1018,27 +1118,15 @@ impl App {
                         })),
                 )
             })
+            .child(sep())
             .child(ctx_item(
-                "ctx-revert",
-                format!("Revert commit on {branch}"),
+                "ctx-cmp-wd",
+                "Compare commit against working directory".into(),
                 cx,
                 move |app, _, _| {
-                    app.dialog("Revert commit", &id_rv);
+                    app.compare_commit_with_working_dir(&id_wd);
                 },
             ))
-            .when(first_parent.is_some(), |col| {
-                col.child(
-                    button("ctx-drop", "", cx, move |app, _, _| {
-                        app.commit_menu = None;
-                        app.dialog("Drop commit", &id_drop);
-                    })
-                    .h(px(26.))
-                    .px_3()
-                    .overflow_hidden()
-                    .text_size(crate::tpx(12.5))
-                    .child(label("Drop commit", 0xe87b7b).flex_1().min_w_0().truncate()),
-                )
-            })
             .when_some(first_parent, |col, parent_sha| {
                 col.child(ctx_item(
                     "ctx-go-parent",
@@ -1050,7 +1138,7 @@ impl App {
                 ))
             })
             .child(sep())
-            .child(ctx_item("ctx-copy-sha", "Copy commit sha".into(), cx, move |app, _, cx| {
+            .child(ctx_item("ctx-copy-sha", "Copy commit SHA".into(), cx, move |app, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(id_sha.clone()));
                 app.notice = "Commit SHA copied".into();
                 app.error = false;
@@ -1120,36 +1208,17 @@ impl App {
                     app.save_commit_archive(cx);
                 })
             })
-            .child(sep())
-            .child(ctx_item(
-                "ctx-cmp-wd",
-                "Compare commit against working directory".into(),
-                cx,
-                move |app, _, _| {
-                    app.compare_commit_with_working_dir(&id_wd);
-                },
-            ))
-            .child(sep())
-            .child({
-                let tag_idx = menu.commit_index;
-                ctx_item("ctx-tag", "Create tag here".into(), cx, move |app, _, _| {
-                    app.select_commit(tag_idx);
-                    app.dialog("Create tag at commit", "");
-                })
-            })
-            .child({
-                let tag_idx = menu.commit_index;
-                ctx_item(
-                    "ctx-ann-tag",
-                    "Create annotated tag here".into(),
-                    cx,
-                    move |app, _, _| {
-                        app.select_commit(tag_idx);
-                        app.dialog("Create tag at commit", "");
-                        if let Some(d) = &mut app.dialog {
-                            d.extra = "Release tag".into();
-                        }
-                    },
+            .when(has_parent, |col| {
+                col.child(sep()).child(
+                    button("ctx-drop", "", cx, move |app, _, _| {
+                        app.commit_menu = None;
+                        app.dialog("Drop commit", &id_drop);
+                    })
+                    .h(px(26.))
+                    .px_3()
+                    .overflow_hidden()
+                    .text_size(crate::tpx(12.5))
+                    .child(label("Drop commit", 0xe87b7b).flex_1().min_w_0().truncate()),
                 )
             })
     }

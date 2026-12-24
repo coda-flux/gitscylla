@@ -298,7 +298,7 @@ impl App {
                                 format!("{}\n\n{}", commit.subject, commit.body.trim())
                             };
                             hdr.child(
-                                button("copy-id", "Copy ID", cx, move |_, _, cx| {
+                                button("copy-id", "Copy SHA", cx, move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(id.clone()))
                                 })
                                 .px_1()
@@ -322,7 +322,9 @@ impl App {
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(0x414a5c)))
                                     .text_size(crate::tpx(11.))
-                                    .child("Actions")
+                                    .gap_1()
+                                    .child("More")
+                                    .child(icons::icon("icons/chevron-down.svg", 10., MUTED))
                                     .on_mouse_down(
                                         gpui::MouseButton::Left,
                                         cx.listener(|app, event: &gpui::MouseDownEvent, _, cx| {
