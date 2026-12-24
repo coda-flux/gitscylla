@@ -798,7 +798,8 @@ impl App {
                                 }
                             }
                         }
-                        "Merge branch" | "Rebase onto branch" if remote_branch_actions => {
+                        "Merge branch" if remote_branch_actions => app.confirm_remote_merge(&value),
+                        "Rebase onto branch" if remote_branch_actions => {
                             app.dialog(name, &format!("refs/remotes/{value}"));
                         }
                         "Compare with HEAD" => {

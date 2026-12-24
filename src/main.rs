@@ -2242,6 +2242,11 @@ impl App {
     }
 
     /// Starts at once unless merge commits would be lost, which needs a review.
+    pub(crate) fn confirm_remote_merge(&mut self, branch: &str) {
+        let name = git::merge_name(&self.repo.root, &Self::branch_ref(branch, true));
+        self.dialog("Merge branch", &name);
+    }
+
     pub(crate) fn rebase_onto(&mut self, reference: &str) {
         self.dialog("Rebase onto branch", reference);
         if self.dialog.as_ref().is_some_and(|dialog| dialog.preview.is_none()) {
