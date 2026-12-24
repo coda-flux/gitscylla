@@ -1098,17 +1098,17 @@ impl App {
             )
     }
 
-    pub(crate) fn doc_tab_view(&self, doc: crate::DocTab, cx: &Context<Self>) -> Div {
+    pub(crate) fn doc_tab_view(&self, doc: crate::DocTab, win_w: f32, cx: &Context<Self>) -> Div {
         let page = match doc {
             crate::DocTab::GitLabMr => self.gitlab_mr_modal(cx),
             crate::DocTab::GitLabPipeline => self.gitlab_pipeline_modal(cx),
             crate::DocTab::GitLabIssue => self.gitlab_issue_modal(cx),
-            crate::DocTab::AiResult => self.ai_result_view(cx),
+            crate::DocTab::AiResult => self.ai_result_view(win_w, cx),
         };
         row().flex_1().min_h_0().min_w_0().size_full().child(page)
     }
 
-    pub(crate) fn ai_result_view(&self, cx: &Context<Self>) -> Div {
+    fn ai_result_view(&self, win_w: f32, cx: &Context<Self>) -> Div {
         let Some(result) = self.ai_result_tab.as_ref() else {
             return column();
         };
@@ -1117,6 +1117,8 @@ impl App {
         let copy_text = text.clone();
         let window_title = title.clone();
         let window_text = text.clone();
+        let width = super::ai_result_width(self.session.preferences.ai_result_width, win_w);
+        let edge = |id, left| self.v_resize_handle(id, ResizeTarget::AiResult(left), width, cx).h_auto();
         column()
             .relative()
             .flex_1()
@@ -1190,17 +1192,25 @@ impl App {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .pr_1()
                     .child(
-                        column()
+                        // Not `row()`: the edges stretch to the height of the text.
+                        gpui::div()
+                            .flex()
                             .w_full()
-                            .min_w_0()
-                            .p_3()
-                            .rounded_md()
-                            .bg(rgb(0x1c1e24))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .child(review::render_markdown(&text)),
+                            .min_h_full()
+                            .flex_shrink_0()
+                            .justify_center()
+                            .child(edge("resize-ai-result-left", true))
+                            .child(
+                                column()
+                                    .id("ai-result-column")
+                                    .w(px(width))
+                                    .flex_shrink_0()
+                                    .p_4()
+                                    .bg(rgb(0x1c1e24))
+                                    .child(review::render_markdown(&text)),
+                            )
+                            .child(edge("resize-ai-result-right", false)),
                     ),
             )
     }

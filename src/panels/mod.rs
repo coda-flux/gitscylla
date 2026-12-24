@@ -12,6 +12,13 @@ use crate::workspace::{
 };
 use gpui::{prelude::*, px, rgb, ClipboardItem, Context, Div};
 
+/// How wide the AI result column is drawn: comfortable to read, and always inside the window.
+pub(crate) fn ai_result_width(wanted: f32, win_w: f32) -> f32 {
+    const MIN: f32 = 360.;
+    // The page padding and both drag edges.
+    wanted.clamp(MIN, (win_w - 40.).max(MIN))
+}
+
 #[derive(Clone)]
 pub(crate) enum PaletteEntry {
     Action(&'static str, fn(&mut App)),

@@ -1832,7 +1832,7 @@ impl Render for App {
         } else if self.merge.is_some() {
             self.merge_conflict_view(window, cx)
         } else if let Some(doc) = self.active_doc_tab() {
-            self.doc_tab_view(doc, cx)
+            self.doc_tab_view(doc, win_w, cx)
         } else if self.tab == "Launchpad" {
             self.launchpad_view(cx)
         } else if self.tab == "Repository Management" || !self.real() {
@@ -2049,6 +2049,14 @@ impl Render for App {
                     ResizeTarget::PrefsSidebar => {
                         let delta = f32::from(event.position.x) - start;
                         app.session.preferences.prefs_sidebar_width = (initial + delta).clamp(170., 360.);
+                    }
+                    ResizeTarget::AiResult(left) => {
+                        let moved = f32::from(event.position.x) - start;
+                        // The column is centred, so both edges move and the width changes twice as much.
+                        let delta = if left { -moved } else { moved } * 2.;
+                        let win_w = f32::from(window.viewport_size().width);
+                        app.session.preferences.ai_result_width =
+                            crate::panels::ai_result_width(initial + delta, win_w);
                     }
                     ResizeTarget::CommitBox => {
                         const MIN_PANE_H: f32 = 64.0;

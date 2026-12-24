@@ -390,6 +390,9 @@ pub(crate) fn normalized_graph_columns(order: &[GraphColumn]) -> Vec<GraphColumn
 fn default_prefs_sidebar_w() -> f32 {
     230.0
 }
+fn default_ai_result_w() -> f32 {
+    720.0
+}
 fn default_commit_box_h() -> f32 {
     142.0
 }
@@ -460,6 +463,8 @@ pub(crate) enum ResizeTarget {
     UnstagedFiles,
     StagedFiles,
     MergeOutput,
+    /// The AI result column. `true` is its left edge.
+    AiResult(bool),
     SidebarSection(&'static str, Option<&'static str>),
 }
 
@@ -661,6 +666,8 @@ pub(crate) struct Preferences {
     pub(crate) graph_col_order: Vec<GraphColumn>,
     #[serde(default = "default_prefs_sidebar_w")]
     pub(crate) prefs_sidebar_width: f32,
+    #[serde(default = "default_ai_result_w")]
+    pub(crate) ai_result_width: f32,
     #[serde(default = "default_commit_box_h")]
     pub(crate) commit_box_height: f32,
     #[serde(default = "default_unstaged_h")]
@@ -723,6 +730,7 @@ impl Default for Preferences {
             show_col_pipeline: true,
             graph_col_order: default_graph_col_order(),
             prefs_sidebar_width: default_prefs_sidebar_w(),
+            ai_result_width: default_ai_result_w(),
             commit_box_height: default_commit_box_h(),
             unstaged_height: default_unstaged_h(),
             staged_height: default_staged_h(),

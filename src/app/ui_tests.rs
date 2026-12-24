@@ -2,6 +2,7 @@
 
 use super::merge_tests::{confirm, diverged, resolve, stopped};
 use super::mouse_tests::{bounds, click};
+use super::panel_tests::drag;
 use super::window_tests::{keys, open, started, type_text, with};
 use crate::*;
 use git::ops_tests::commit_file;
@@ -189,4 +190,39 @@ fn the_diff_buttons_all_fit_in_a_narrow_window() {
         let place = bounds(win, cx, button).unwrap_or_else(|| panic!("{button}"));
         assert!(place.right() <= edge, "{button} ends at {:?}, the panel at {edge:?}", place.right());
     }
+}
+
+#[test]
+fn an_ai_explanation_is_a_centred_column_that_either_edge_resizes() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let text = "A long explanation that wraps. ".repeat(40);
+    with(win, cx, |app| app.open_ai_result_tab("Commit explanation", &text));
+    let column = |cx: &mut TestAppContext| {
+        with(win, cx, |_| {});
+        let found = bounds(win, cx, "ai-result-column").unwrap();
+        (f32::from(found.size.width), f32::from(found.center().x))
+    };
+    assert_eq!(column(cx), (720., 700.));
+    // Both edges stay under the mouse, so the width changes by twice the distance.
+    drag(win, cx, "resize-ai-result-right", (50., 0.));
+    assert_eq!(column(cx), (820., 700.));
+    drag(win, cx, "resize-ai-result-left", (30., 0.));
+    assert_eq!(column(cx), (760., 700.));
+    drag(win, cx, "resize-ai-result-left", (600., 0.));
+    assert_eq!(column(cx), (360., 700.));
+    drag(win, cx, "resize-ai-result-right", (900., 0.));
+    assert_eq!(column(cx), (1360., 700.));
+
+    // A smaller window narrows the column without forgetting the chosen width.
+    gpui::VisualTestContext::from_window(win.into(), cx).simulate_resize(gpui::size(px(1000.), px(650.)));
+    assert_eq!(column(cx), (960., 500.));
+    with(win, cx, |app| assert_eq!(app.session.preferences.ai_result_width, 1360.));
+    // Dragging starts from the width on screen.
+    drag(win, cx, "resize-ai-result-right", (-50., 0.));
+    assert_eq!(column(cx), (860., 500.));
+    // The edges reach the bottom even when the text is short.
+    let edge = bounds(win, cx, "resize-ai-result-left").unwrap();
+    assert!(f32::from(edge.size.height) > 400., "{edge:?}");
 }
