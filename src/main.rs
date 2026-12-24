@@ -1,4 +1,5 @@
 mod ai;
+mod ai_merge;
 mod app;
 mod fonts;
 mod git;
@@ -1224,6 +1225,7 @@ struct App {
     blame_scroll: gpui::UniformListScrollHandle,
     pub(crate) file_minimap_bounds: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     pub(crate) ai_compose: Option<AiComposeState>,
+    pub(crate) ai_merge: app::ai_merge_actions::AiMergeState,
     diff_scroll: ScrollHandle,
     editor_vscroll: ScrollHandle,
     editor_hscroll: ScrollHandle,
@@ -1547,6 +1549,7 @@ impl App {
             blame_scroll: gpui::UniformListScrollHandle::new(),
             file_minimap_bounds: std::rc::Rc::new(std::cell::Cell::new((0.0, 1.0))),
             ai_compose: None,
+            ai_merge: Default::default(),
             diff_scroll: ScrollHandle::new(),
             editor_vscroll: ScrollHandle::new(),
             editor_hscroll: ScrollHandle::new(),
@@ -5581,6 +5584,7 @@ pub(crate) enum Field {
     AiGlobalInstructions,
     AiCommitInstructions,
     AiExplainInstructions,
+    AiMergeGuidance,
     GitLabServerUrl,
     GitLabToken,
     RebaseReword(usize),

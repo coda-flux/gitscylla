@@ -75,6 +75,7 @@ impl App {
             Field::ConfigKey => Some(self.config_key_input.as_str()),
             Field::ConfigVal => Some(self.config_val_input.as_str()),
             Field::GrepQuery => Some(self.grep_query.as_str()),
+            Field::AiMergeGuidance => Some(self.ai_merge.guidance.as_str()),
             Field::FileFilter => Some(self.file_filter.as_str()),
             Field::StashMessage => Some(self.stash_message.as_str()),
             Field::UpstreamBranch => Some(self.upstream_branch_input.as_str()),
@@ -140,6 +141,7 @@ impl App {
             Field::ConfigKey => Some(&mut self.config_key_input),
             Field::ConfigVal => Some(&mut self.config_val_input),
             Field::GrepQuery => Some(&mut self.grep_query),
+            Field::AiMergeGuidance => Some(&mut self.ai_merge.guidance),
             Field::FileFilter => Some(&mut self.file_filter),
             Field::StashMessage => Some(&mut self.stash_message),
             Field::UpstreamBranch => Some(&mut self.upstream_branch_input),
@@ -984,6 +986,7 @@ impl App {
         // 1. Floating context menus, popovers, and toolbar dropdowns.
         let had_menu = self.commit_menu.take().is_some()
             | self.ai_compose.take().is_some()
+            | std::mem::take(&mut self.ai_merge.open)
             | self.file_menu.take().is_some()
             | self.ref_menu.take().is_some()
             | self.tab_menu.take().is_some()
@@ -1911,6 +1914,12 @@ impl App {
                     self.prefs_ai_max_prompt_text = parsed.to_string();
                     self.editing = None;
                     self.save();
+                    cx.notify();
+                    return false;
+                }
+                if !command && key.key == "enter" && field == Field::AiMergeGuidance {
+                    self.editing = None;
+                    self.ask_ai_merge_again();
                     cx.notify();
                     return false;
                 }

@@ -1,6 +1,7 @@
 //! Feature-focused `impl App` submodules split out of `main.rs`.
 
 mod ai_actions;
+pub(crate) mod ai_merge_actions;
 mod dialog_actions;
 mod file_editor;
 mod gitlab_actions;
@@ -9,6 +10,8 @@ mod tabs;
 
 #[cfg(test)]
 mod action_tests;
+#[cfg(test)]
+mod ai_merge_tests;
 #[cfg(test)]
 mod ai_action_tests;
 #[cfg(test)]

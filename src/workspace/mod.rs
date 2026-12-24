@@ -168,6 +168,9 @@ impl App {
                         {
                             cx.notify();
                         }
+                        if app.poll_ai_merge() {
+                            cx.notify();
+                        }
                         if app.poll_commit_signature() | app.poll_branch_filters() {
                             cx.notify();
                         }
@@ -438,6 +441,7 @@ impl App {
     pub(crate) fn has_focused_popup(&self) -> bool {
         self.has_modal_open()
             || self.ai_compose.is_some()
+            || self.ai_merge_open()
             || (self.repo_menu_open && !self.settings)
             || (self.branch_menu_open && !self.settings)
             || (self.pull_menu_open && !self.settings)
@@ -454,6 +458,7 @@ impl App {
             Some(Field::GitFlowName) => self.gitflow_open,
             Some(Field::ConfigKey | Field::ConfigVal) => self.git_config_entries.is_some(),
             Some(Field::GrepQuery) => self.grep_open,
+            Some(Field::AiMergeGuidance) => self.ai_merge_open(),
             Some(Field::RebaseReword(_)) => self.interactive_rebase.is_some(),
             Some(Field::Value | Field::Extra | Field::CloneRepoSearch) => self.dialog.is_some(),
             Some(Field::BranchSearch) => self.branch_menu_open && !self.settings,
@@ -481,7 +486,7 @@ impl App {
         }
     }
 
-    fn popup_backdrop(
+    pub(crate) fn popup_backdrop(
         &self,
         id: &'static str,
         track_focus: bool,
@@ -1914,6 +1919,8 @@ impl Render for App {
             Some("commit-menu-backdrop")
         } else if self.ai_compose.is_some() {
             Some("ai-compose-backdrop")
+        } else if self.ai_merge_open() {
+            Some("ai-merge-backdrop")
         } else if self.pull_menu_open && !self.settings {
             Some("pull-popover-backdrop")
         } else if self.branch_menu_open && !self.settings {
@@ -2495,6 +2502,7 @@ impl Render for App {
                     cx,
                 ))
             })
+            .children(self.ai_merge_modal(focused_floating_id == Some("ai-merge-backdrop"), window, cx))
             .when_some(self.commit_menu.clone(), |root, menu| {
                 let win_w = f32::from(window.viewport_size().width);
                 let win_h = f32::from(window.viewport_size().height);
@@ -3244,7 +3252,7 @@ impl Render for App {
     }
 }
 
-fn consume_popup_card_clicks<E: InteractiveElement>(el: E) -> E {
+pub(crate) fn consume_popup_card_clicks<E: InteractiveElement>(el: E) -> E {
     el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
         cx.stop_propagation();
     })

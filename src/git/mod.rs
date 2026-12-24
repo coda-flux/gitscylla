@@ -1,6 +1,8 @@
 mod binary;
 mod console;
+mod conflicts;
 mod undo;
+pub use conflicts::*;
 pub use undo::{guard_saved, put_back, save_file, save_index, Saved};
 pub use binary::*;
 pub use console::*;
@@ -753,8 +755,8 @@ impl SyncEngine {
         edit
     }
 
-    pub fn save(&self, root: &str) -> Result<(), String> {
-        use std::io::Write;
+    /// Refuses when the conflict or the file changed, or when the result still has markers.
+    pub fn check(&self, root: &str) -> Result<std::fs::Permissions, String> {
         if root != self.root || Self::stages(root, &self.path)? != self.stages {
             return Err("The conflict changed. Reopen the merge editor.".into());
         }
@@ -762,11 +764,17 @@ impl SyncEngine {
         if self.has_markers_of_size(size) || self.has_conflict_markers() {
             return Err("Conflict markers remain in the result".into());
         }
-        let full = Path::new(root).canonicalize().map_err(|e| e.to_string())?.join(&self.path);
         let (current, permissions) = Self::read(root, &self.path)?;
         if current != self.original {
             return Err("The file changed. Reopen the merge editor before saving.".into());
         }
+        Ok(permissions)
+    }
+
+    pub fn save(&self, root: &str) -> Result<(), String> {
+        use std::io::Write;
+        let permissions = self.check(root)?;
+        let full = Path::new(root).canonicalize().map_err(|e| e.to_string())?.join(&self.path);
         let out_text = restore_line_endings(&self.original, &self.text, self.eol);
         #[cfg(unix)]
         {

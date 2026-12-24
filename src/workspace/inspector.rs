@@ -926,12 +926,7 @@ impl App {
                                 row()
                                     .gap_2()
                                     .when(!conflicted, |buttons| {
-                                        buttons.child(simple("continue-operation", "Continue", cx, move |app| {
-                                            app.action(
-                                                &format!("Continue {name}"),
-                                                &["-c", "core.editor=true", operation.command(), "--continue"],
-                                            );
-                                        }))
+                                        buttons.child(simple("continue-operation", "Continue", cx, App::continue_operation))
                                     })
                                     .when(operation.can_skip(), |buttons| {
                                         buttons.child(simple("skip-operation", "Skip commit", cx, |app| {
@@ -1063,7 +1058,9 @@ impl App {
                                         .child(label(
                                             format!("Conflicted Files ({})", conflict_count + self.repo.non_utf8_conflicts),
                                             0xf59e0b,
-                                        )),
+                                        ))
+                                        .child(spacer())
+                                        .when(self.real(), |header| header.child(self.ai_merge_button("ai-merge", cx))),
                                 )
                                 .child(
                                     gpui::uniform_list(

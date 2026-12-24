@@ -724,6 +724,7 @@ impl App {
                             show_base,
                         ))
                     })
+                    .when(self.real(), |r| r.child(self.ai_merge_button("merge-ai", cx)))
                     .child(outlined(
                         simple("merge-all-ours", "All Current", cx, |app| {
                             if let Some(edit) = &mut app.merge {

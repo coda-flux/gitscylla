@@ -1,3 +1,4 @@
+mod ai_merge;
 mod context_menus;
 mod gitlab_views;
 mod launchpad;
