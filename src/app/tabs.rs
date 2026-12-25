@@ -140,6 +140,7 @@ impl App {
             WorkspaceTab::Document(doc) if self.doc_tab_is_open(*doc) => self.repo.root.clone(),
             _ => return,
         };
+        self.save_draft();
         let handle = if let Some((target, index)) = target {
             let accepted = target.update(cx, |app, target_window, cx| {
                 match &tab {

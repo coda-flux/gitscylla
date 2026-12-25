@@ -547,7 +547,7 @@ impl App {
             self.detect_gitlab_project(false);
             gitlab_changed = true;
         }
-        let changed = self.poll_external_diffs() || changed || gitlab_changed;
+        let changed = self.poll_external_diffs() | self.poll_fetch() || changed || gitlab_changed;
         let result = self
             .task
             .as_ref()
@@ -568,8 +568,13 @@ impl App {
                 undo_direction,
                 saved,
                 retry_ctx,
+                toast,
+                request,
+                aside,
                 ..
             } = self.task.take().unwrap();
+            self.toasts.retain(|shown| Some(shown.id) != toast);
+            let aside = aside.and_then(|aside| aside.try_recv().ok());
             let reload_failed = matches!(&r, Ok((_, Err(_))));
             let r = apply_history_result(
                 r,
@@ -592,6 +597,7 @@ impl App {
                     self.summary.clear();
                     self.description.clear();
                 }
+                self.save_draft();
             }
             let should_push_now = is_commit && std::mem::take(&mut self.push_after_commit);
             let log_detail = match &r {
@@ -654,9 +660,8 @@ impl App {
                                 self.session.active = self.repo.root.clone();
                                 return true;
                             }
-                            self.cancel_amend();
-                            self.undo_stack.clear();
-                            self.redo_stack.clear();
+                            self.park_repo();
+                            self.unpark_repo(&repo.root);
                             self.toolbar_prompt = None;
                             self.pending_intent_after_add_remote = None;
                             self.file_editor = None;
@@ -678,8 +683,6 @@ impl App {
                             self.commit_file_statuses.clear();
                             self.commit_file_stats.clear();
                             self.ai_compose = None;
-                            self.summary.clear();
-                            self.description.clear();
                             self.graph_cache = None;
                             if matches!(
                                 self.editing,
@@ -836,7 +839,10 @@ impl App {
                             "Remove worktree" => self.worktree_removed(),
                             _ => {}
                         }
-                        if should_push_now {
+                        if should_push_now && self.fetch.is_some() {
+                            self.push_after_fetch = Some((self.repo.root.clone(), self.repo.branch.clone()));
+                            self.push_toast(ToastVariant::Info, "Push is next", "It starts when the fetch is over.", 5_000);
+                        } else if should_push_now {
                             self.push_current_branch();
                         } else if label == "Add remote"
                             && self.pending_intent_after_add_remote.is_some()
@@ -876,7 +882,15 @@ impl App {
                         self.record_action_toast(&label, &cmd_copy, &out);
                     }
                 }
+                Err(e) if e == git::CANCELLED => {
+                    self.say_cancelled(&label, retry_ctx.as_ref().map_or(&[][..], |context| &context.args));
+                    if self.real() {
+                        self.bg_sync_rx = None;
+                        self.sync_retry_at = Some(std::time::Instant::now());
+                    }
+                }
                 Err(e) => {
+                    let offered = self.offer_to_set_changes_aside(request, &e);
                     if label == "Refresh" {
                         self.manual_refresh_toast = false;
                     }
@@ -907,16 +921,18 @@ impl App {
                             .collect::<Vec<_>>()
                             .join(" ")
                     };
-                    self.show_toast(
-                        ToastVariant::Error,
-                        err_title,
-                        if err_summary.is_empty() {
-                            e.clone()
-                        } else {
-                            err_summary
-                        },
-                        8_000,
-                    );
+                    if !offered {
+                        self.show_toast(
+                            ToastVariant::Error,
+                            err_title,
+                            if err_summary.is_empty() {
+                                e.clone()
+                            } else {
+                                err_summary
+                            },
+                            8_000,
+                        );
+                    }
                     if label == "Opening repository" {
                         self.session.active = self.repo.root.clone();
                         if !self.real() && self.in_repo_view() {
@@ -953,17 +969,7 @@ impl App {
                             if let Some(url) = git::extract_auth_url(&e) {
                                 ctx.url_hint = url;
                             }
-                            self.pending_auth_retry = Some(ctx);
-                            self.dialog = Some(Dialog {
-                                kind: "Git Credentials".into(),
-                                value: String::new(),
-                                extra: String::new(),
-                                save_credentials: true,
-                                ..Dialog::default()
-                            });
-                            self.editing = Some(Field::Value);
-                            self.cursor = 0;
-                            self.selection_anchor = 0;
+                            self.ask_for_credentials(ctx);
                         }
                     }
                     self.notice = if is_commit && !reload_failed { "Commit failed".into() } else { e };
@@ -996,6 +1002,9 @@ impl App {
                         _ => {}
                     }
                 }
+            }
+            if let Some(aside) = aside {
+                self.changes_were_set_aside(aside);
             }
             true
         } else {

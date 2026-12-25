@@ -3,8 +3,10 @@
 mod ai_actions;
 pub(crate) mod ai_merge_actions;
 mod dialog_actions;
+pub(crate) mod drafts;
 mod file_editor;
 mod gitlab_actions;
+pub(crate) mod network;
 mod poll;
 mod tabs;
 pub(crate) mod worktree_actions;
@@ -41,6 +43,8 @@ mod confirm_tests;
 mod mouse_tests;
 #[cfg(test)]
 mod worktree_tests;
+#[cfg(test)]
+mod workflow_tests;
 #[cfg(test)]
 mod navigation_tests;
 #[cfg(test)]

@@ -1484,6 +1484,9 @@ impl App {
                     self.selection_anchor = self.cursor;
                 }
                 "enter" if repo_shown && self.can_commit() => self.commit(),
+                "enter" if repo_shown && self.task.is_some() => {
+                    self.busy();
+                }
                 _ => break 'shortcut,
             }
             cx.stop_propagation();

@@ -26,7 +26,7 @@ pub(super) fn settle(win: Win, cx: &mut TestAppContext) {
     loop {
         cx.background_executor.advance_clock(Duration::from_millis(45));
         cx.run_until_parked();
-        if !with(win, cx, |app| app.task.is_some()) {
+        if !with(win, cx, |app| app.task.is_some() || app.fetch.is_some()) {
             return;
         }
         assert!(std::time::Instant::now() < deadline, "task did not finish");

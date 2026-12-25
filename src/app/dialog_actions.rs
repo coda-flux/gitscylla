@@ -4,7 +4,7 @@ use crate::*;
 
 impl App {
     pub(crate) fn toggle_amend(&mut self) {
-        if !self.real() || !self.repo.has_head || self.task.is_some() {
+        if !self.real() || !self.repo.has_head || self.busy() {
             return;
         }
         if self.draft_before_amend.is_some() {
@@ -117,7 +117,7 @@ impl App {
         self.action("Commit", &args);
     }
     pub(crate) fn confirm_dialog(&mut self) {
-        if self.task.is_some() {
+        if self.busy() {
             return;
         }
         self.sync_worktree_form();
@@ -129,6 +129,9 @@ impl App {
         }
         if d.worktree.is_some() {
             return self.add_worktree(d);
+        }
+        if let Some(request) = d.request {
+            return self.retry_with_changes_aside(request);
         }
         if let Some(patch) = d.patch {
             self.confirm_patch(&d.kind, patch);
@@ -574,8 +577,16 @@ impl App {
                     let undo_before = (is_open && self.repo.pending_operation.is_none())
                         .then(|| undo_point(&path))
                         .flatten();
+                    if self.blocked_by_fetch(&args_owned) {
+                        return;
+                    }
+                    let request = app::network::Request::new(&label, &path, &args_owned, pull_upstream.as_ref(), None);
+                    let toast = self.push_toast(ToastVariant::Loading, format!("{label}…"), "Signing in", 0);
+                    let cancel = git::Cancel::default();
+                    let watched = cancel.clone();
                     let (tx, rx) = mpsc::channel();
                     std::thread::spawn(move || {
+                        watched.watch_this_thread();
                         let result = (|| {
                             if args_owned.first().is_some_and(|arg| arg != "clone") && !git::is_own_git_repo_root(&path) {
                                 return Err("Reopen the repository before retrying.".into());
@@ -616,6 +627,10 @@ impl App {
                         undo_direction: 0,
                         saved: None,
                         retry_ctx: Some(ctx),
+                        toast: Some(toast),
+                        cancel: Some(cancel),
+                        request,
+                        aside: None,
                     });
                 }
             }
@@ -673,8 +688,13 @@ impl App {
                     pull_target: None,
                     pull_upstream: None,
                 });
+                let name = git::name(&dest);
+                let toast = self.push_toast(ToastVariant::Loading, "Cloning…", name, 0);
+                let cancel = git::Cancel::default();
+                let watched = cancel.clone();
                 let (tx, rx) = mpsc::channel();
                 std::thread::spawn(move || {
+                    watched.watch_this_thread();
                     let result = (|| {
                         let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
                         let output = git::run_network_action(&parent, &arg_refs)?;
@@ -691,6 +711,10 @@ impl App {
                     undo_direction: 0,
                     saved: None,
                     retry_ctx,
+                    toast: Some(toast),
+                    cancel: Some(cancel),
+                    request: None,
+                    aside: None,
                 });
             }
             _ => {}

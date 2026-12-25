@@ -159,7 +159,7 @@ impl RepoWatcher {
     /// `None` when the path cannot affect what the app shows.
     fn classify(&mut self, path: &Path) -> Option<Duration> {
         if let Some(rel) = relative_to(path, &self.git_dirs) {
-            if rel.ends_with(".lock") || rel.starts_with("lfs/tmp") {
+            if rel.ends_with(".lock") || rel.starts_with("lfs/tmp") || rel.ends_with(crate::git::DRAFT_FILE) {
                 return None;
             }
             if rel == "info/exclude" {

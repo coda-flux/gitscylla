@@ -151,7 +151,7 @@ fn shortcuts_act_on_the_repository() {
     assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "");
     assert_eq!(repo.read("a.txt"), "edited\n");
     keys(win, cx, "cmd-l");
-    with(win, cx, |app| assert!(app.task.as_ref().is_some_and(|task| task.label == "Fetch")));
+    with(win, cx, |app| assert!(app.fetch.is_some() && app.task.is_none()));
     settle(win, cx);
 
     let look = |cx: &mut TestAppContext| {

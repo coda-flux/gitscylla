@@ -2633,7 +2633,7 @@ impl App {
                 .when(commit_revertable, |row| {
                     row.child(outlined(
                         simple(("revert-hunk", hunk), "Revert Hunk", cx, move |app| {
-                            if app.task.is_some() {
+                            if app.busy() {
                                 return;
                             }
                             app.review_patch("Revert Hunk", Some(hunk), Vec::new());
@@ -2657,7 +2657,7 @@ impl App {
                                 .text_color(rgb(0xffffff))
                                 .child("Discard Hunk")
                                 .on_click(cx.listener(move |app, _, _, cx| {
-                                    if app.task.is_some() {
+                                    if app.busy() {
                                         return;
                                     }
                                     app.review_patch("Discard Hunk", Some(hunk), Vec::new());
@@ -2678,7 +2678,7 @@ impl App {
                             .text_color(rgb(0xffffff))
                             .child(action)
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                if app.task.is_some() {
+                                if app.busy() {
                                     return;
                                 }
                                 let result = app.current_action_diff().and_then(|current| {
@@ -3077,7 +3077,7 @@ impl App {
                                     .on_click(cx.listener(move |app, _, _, cx| {
                                         app.hovered_diff_line_btn = None;
                                         cx.notify();
-                                        if app.task.is_some() {
+                                        if app.busy() {
                                             return;
                                         }
                                         let res = app.current_action_diff().and_then(|current| {

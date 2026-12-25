@@ -1,7 +1,11 @@
+mod aside;
 mod binary;
 mod console;
 mod conflicts;
+mod network;
 mod undo;
+pub use aside::*;
+pub use network::{Cancel, CANCELLED};
 pub use conflicts::*;
 pub use undo::{guard_saved, put_back, save_file, save_index, Saved};
 pub use binary::*;
@@ -4510,8 +4514,10 @@ esac
 
 fn network_output(path: &str, args: &[&str], cmd: &mut Command) -> Result<String, String> {
     let started = std::time::Instant::now();
-    let out = cmd.output().map_err(|e| e.to_string());
-    let o = out?;
+    let operation = args.first().copied().unwrap_or_default();
+    let o = network::output(cmd, operation).inspect_err(|error| {
+        record_console(path, args, b"", error.as_bytes(), -1, started.elapsed().as_millis() as u64);
+    })?;
     record_console(
         path,
         args,
@@ -4594,6 +4600,8 @@ fn git_in_directory(path: &str) -> Command {
             "diff.mnemonicPrefix=false",
         ])
         .env("GIT_TERMINAL_PROMPT", "0")
+        // The app reads some of Git's messages, so they must be in English.
+        .env("LANGUAGE", "en")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true")
         .env_remove("VISUAL")

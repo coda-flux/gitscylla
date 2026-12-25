@@ -1149,9 +1149,18 @@ struct Task {
     /// Sent before the result, for actions that undo has to put back exactly.
     saved: Option<mpsc::Receiver<(git::Saved, git::Saved)>>,
     retry_ctx: Option<RetryContext>,
+    /// The toast that shows the progress of a network action.
+    toast: Option<u64>,
+    cancel: Option<git::Cancel>,
+    /// How to start this again if uncommitted changes were in the way.
+    request: Option<app::network::Request>,
+    /// Sent before the result, for actions that set changes aside.
+    aside: Option<mpsc::Receiver<git::Aside>>,
 }
 #[derive(Default)]
 struct Dialog {
+    /// What to start again with the uncommitted changes set aside.
+    request: Option<app::network::Request>,
     preview: Option<Result<String,String>>,
     patch: Option<preview::PatchReview>,
     push_args: Vec<String>,
@@ -1323,6 +1332,14 @@ struct App {
     commit_no_gpg_sign: bool,
     hooks_warning_dismissed: std::collections::HashSet<String>,
     push_after_commit: bool,
+    /// A repository and branch to push when the running fetch is over.
+    push_after_fetch: Option<(String, String)>,
+    fetch: Option<app::network::Fetch>,
+    changes: app::network::Changes,
+    /// Stashes to put back, by repository, once its unfinished operation is over.
+    set_aside: std::collections::HashMap<String, String>,
+    draft: app::drafts::SavedDraft,
+    parked: std::collections::HashMap<String, app::drafts::ParkedRepo>,
     commit_failure_output: String,
     toolbar_prompt: Option<ToolbarPrompt>,
     upstream_branch_input: String,
@@ -1668,6 +1685,12 @@ impl App {
             commit_no_gpg_sign: false,
             hooks_warning_dismissed: std::collections::HashSet::new(),
             push_after_commit: false,
+            push_after_fetch: None,
+            fetch: None,
+            changes: Default::default(),
+            set_aside: Default::default(),
+            draft: Default::default(),
+            parked: Default::default(),
             commit_failure_output: String::new(),
             toolbar_prompt: None,
             upstream_branch_input: String::new(),
@@ -1940,7 +1963,11 @@ impl App {
         pull_upstream: Option<git::PullUpstream>,
         interactive_rebase: Option<InteractiveRebaseState>,
     ) {
-        if self.task.is_some() {
+        let changes = std::mem::take(&mut self.changes);
+        if undo_direction == 0 && args.first().is_some_and(|arg| arg == "fetch") {
+            return self.start_fetch(label, path, args);
+        }
+        if self.busy() || self.blocked_by_fetch(&args) {
             return;
         }
         if path != self.repo.root && self.guard_draft() { return; }
@@ -1965,6 +1992,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.notice = label.into();
         self.error = false;
+        let next_toast = self.next_toast_id;
         match label {
             "Push" | "Force push (with lease)" | "Set upstream & push" => {
                 let remote = self.primary_remote();
@@ -1992,14 +2020,6 @@ impl App {
                     ToastVariant::Loading,
                     "Pulling…",
                     format!("{branch} from {remote}"),
-                    30_000,
-                );
-            }
-            "Fetch" | "Fetch All" | "Fetch remote" => {
-                self.show_toast(
-                    ToastVariant::Loading,
-                    "Fetching…",
-                    "Fetching latest changes from remote",
                     30_000,
                 );
             }
@@ -2069,11 +2089,28 @@ impl App {
             pull_target: pull_target.clone(),
             pull_upstream: pull_upstream.clone(),
         });
+        let toast = is_network_action.then(|| {
+            if self.next_toast_id > next_toast {
+                next_toast
+            } else {
+                self.push_toast(ToastVariant::Loading, format!("{label}…"), "", 0)
+            }
+        });
+        let cancel = is_network_action.then(git::Cancel::default);
+        let watched = cancel.clone();
+        let request = (undo_direction == 0 && matches!(changes, app::network::Changes::Leave))
+            .then(|| app::network::Request::new(label, &path, &args, pull_upstream.as_ref(), interactive_rebase.as_ref()))
+            .flatten();
+        let (aside_tx, aside_rx) = mpsc::channel();
+        let name = label.to_owned();
         let restore_file = label == "Restore file";
         let protect_staging = label.starts_with("Stage ")
             || label.starts_with("Unstage ")
             || matches!(label, "Restore file" | "Commit");
         std::thread::spawn(move || {
+            if let Some(cancel) = watched {
+                cancel.watch_this_thread();
+            }
             let result = (|| {
                 if existing_repo && !git::is_own_git_repo_root(&path) {
                     return Err("The repository moved or is unavailable. Reopen it before continuing.".into());
@@ -2139,7 +2176,8 @@ impl App {
                 if let Some(expected) = &pull_target {
                     git::guard_history_target(&path, expected)?;
                 }
-                let out = if let Some((target, head)) = put_back {
+                let set_aside = matches!(changes, app::network::Changes::SetAside);
+                let act = || Ok(if let Some((target, head)) = put_back {
                     git::put_back(&path, target, head)?;
                     String::new()
                 } else if discard_all {
@@ -2163,6 +2201,9 @@ impl App {
                     let operation = expected_operation.ok_or("There is no Git operation in progress.")?;
                     let flag = args.last().ok_or("Missing Git recovery action.")?;
                     git::run_operation_control(&path, operation, flag)?
+                } else if let app::network::Changes::PutBack(stash) = &changes {
+                    git::put_changes_back(&path, stash)?;
+                    String::new()
                 } else if args.is_empty() {
                     String::new()
                 } else {
@@ -2194,6 +2235,16 @@ impl App {
                         }
                     }
                     out
+                });
+                let out = if set_aside {
+                    let (out, aside) = git::with_changes_aside(&path, &name, act);
+                    if let Some(aside) = aside {
+                        let _ = aside_tx.send(aside);
+                    }
+                    out?
+                } else {
+                    let out: Result<String, String> = act();
+                    out?
                 };
                 let repo = if reload {
                     git::load_with_fingerprint(&path, limit).map(Some)
@@ -2213,6 +2264,10 @@ impl App {
             undo_direction,
             saved: Some(saved_rx),
             retry_ctx,
+            toast,
+            cancel,
+            request,
+            aside: Some(aside_rx),
         });
     }
 
@@ -2291,7 +2346,7 @@ impl App {
     }
 
     fn move_history(&mut self, redo: bool) {
-        if !self.real() || self.task.is_some() {
+        if !self.real() || self.busy() {
             return;
         }
         let (verb, direction, entry) = if redo {
@@ -2958,6 +3013,7 @@ impl App {
             if let Some(next_path) = next {
                 self.open(next_path);
             } else {
+                self.park_repo();
                 self.repo = git::Repo::default();
                 self.session.active.clear();
                 self.cancel_amend();
@@ -3010,6 +3066,7 @@ impl App {
     }
 
     fn save_closing_workspace(&mut self, window: &gpui::Window, last_workspace: bool) {
+        self.save_draft();
         self.capture_window_bounds(window);
         if self.detached_window && last_workspace {
             let mut session = Session::load();
@@ -3313,7 +3370,7 @@ impl App {
     }
 
     fn execute_interactive_rebase(&mut self) {
-        if !self.real() || self.task.is_some() {
+        if !self.real() || self.busy() {
             return;
         }
         if let Some(state) = &self.interactive_rebase {
@@ -3700,6 +3757,10 @@ impl App {
             undo_direction: 0,
             saved: None,
             retry_ctx: None,
+            toast: None,
+            cancel: None,
+            request: None,
+            aside: None,
         });
     }
 
@@ -3763,7 +3824,7 @@ impl App {
     }
 
     fn run_reviewed_action(&mut self, label: &str, args: &[&str]) {
-        if self.task.is_some() {
+        if args.first() != Some(&"fetch") && self.busy() {
             return;
         }
         if !self.real() {
@@ -3824,12 +3885,9 @@ impl App {
         content: impl Into<String>,
         duration_ms: u64,
     ) {
-        let gl_toast = self.gitlab_refresh_progress.as_ref().map(|p| p.toast_id);
-        self.toasts.retain(|t| {
-            t.variant != ToastVariant::Loading
-                || Some(t.id) == self.ai_generation_toast
-                || Some(t.id) == gl_toast
-        });
+        let mut toasts = std::mem::take(&mut self.toasts);
+        toasts.retain(|toast| toast.variant != ToastVariant::Loading || self.is_progress_toast(toast.id));
+        self.toasts = toasts;
         self.push_toast(variant, title, content, duration_ms);
     }
 
@@ -3853,7 +3911,7 @@ impl App {
         if self.toasts.len() > 3 {
             // One with a button is the only way to its action.
             let offered = self.ai_suggestion.as_ref().map(|suggestion| suggestion.toast_id);
-            let plain = |toast: &ToastNotification| Some(toast.id) != self.ai_generation_toast && Some(toast.id) != offered;
+            let plain = |toast: &ToastNotification| !self.is_progress_toast(toast.id) && Some(toast.id) != offered;
             self.toasts.remove(self.toasts.iter().position(plain).unwrap_or(0));
         }
         id
@@ -4416,7 +4474,7 @@ impl App {
     }
 
     pub(crate) fn submit_toolbar_prompt(&mut self) {
-        if !self.real() || self.task.is_some() {
+        if !self.real() || self.busy() {
             return;
         }
         let Some(ToolbarPrompt::SetUpstream {
@@ -5111,7 +5169,7 @@ impl App {
     }
 
     pub(crate) fn stage_file_or_empty_dir(&mut self, path: &str) {
-        if !self.real() || self.task.is_some() {
+        if !self.real() || self.busy() {
             return;
         }
         if path.ends_with('/') || git::is_empty_dir_path(&self.repo.root, path) {
@@ -5144,7 +5202,7 @@ impl App {
     }
 
     pub(crate) fn stage_all_changes_with_empty_dirs(&mut self) {
-        if !self.real() || self.task.is_some() {
+        if !self.real() || self.busy() {
             return;
         }
         if self.repo.has_conflicts() {
@@ -5170,7 +5228,7 @@ impl App {
     }
 
     pub(crate) fn create_gitkeep_in_dir(&mut self, path: &str, stage: bool) {
-        if !self.real() || self.task.is_some() {
+        if !self.real() || self.busy() {
             return;
         }
         match git::ensure_gitkeep_in_empty_dir(&self.repo.root, path) {
@@ -5915,6 +5973,7 @@ fn save_open_workspace_windows(cx: &mut gpui::App) {
         .filter_map(|window| window.downcast::<App>())
     {
         let _ = handle.update(cx, |app, window, _| {
+            app.save_draft();
             app.capture_window_bounds(window);
             if app.detached_window {
                 additional.push(app.session.workspace_window());

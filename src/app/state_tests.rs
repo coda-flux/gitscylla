@@ -48,7 +48,7 @@ fn wait_until(app: &gpui::Entity<App>, cx: &mut TestAppContext, what: &str, done
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         let finished = app.update(cx, |app, _| {
-            if app.task.is_some() {
+            if app.task.is_some() || app.fetch.is_some() {
                 app.poll();
             }
             app.poll_commit_signature();
@@ -69,7 +69,7 @@ pub(super) fn finish_task(app: &gpui::Entity<App>, cx: &mut TestAppContext) {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while app.update(cx, |app, _| {
         app.poll();
-        app.task.is_some()
+        app.task.is_some() || app.fetch.is_some()
     }) {
         assert!(std::time::Instant::now() < deadline, "task did not finish");
         std::thread::sleep(Duration::from_millis(10));

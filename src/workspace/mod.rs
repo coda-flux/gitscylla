@@ -218,12 +218,15 @@ impl App {
                             cx.notify();
                         }
                         if (app.task.is_some()
+                            || app.fetch.is_some()
                             || !app.toasts.is_empty()
                             || app.has_pending_gitlab_work())
                             && app.poll()
                         {
                             cx.notify();
                         }
+                        app.save_draft_regularly();
+                        app.put_back_changes_when_finished();
                         if app.poll_ai_merge() {
                             cx.notify();
                         }
@@ -314,7 +317,7 @@ impl App {
     }
 
     pub(crate) fn resolve_file(&mut self, path: String) {
-        if self.task.is_some() || self.guard_draft() {
+        if self.busy() || self.guard_draft() {
             return;
         }
         self.working_tree();
@@ -328,7 +331,7 @@ impl App {
     }
 
     pub(crate) fn resolve_conflict_side(&mut self, path: &str, use_theirs: bool) {
-        if !self.real() || self.task.is_some() {
+        if !self.real() || self.busy() {
             return;
         }
         match git::resolve_conflict_side(&self.repo.root, path, use_theirs) {
@@ -871,6 +874,7 @@ impl App {
             "Edit remote URL" => "Save URL",
             "Add worktree" => "Create Worktree",
             "Open worktree" => "Open Worktree",
+            "Uncommitted changes in the way" => "Stash, Continue & Restore",
             "Remove worktree" => "Remove Worktree",
             "Clean up missing worktrees" => "Clean Up",
             "Add submodule" => "Add Submodule",
@@ -1620,6 +1624,10 @@ impl App {
                                 "Delete tag {} from {}?", dialog.value, dialog.extra
                             ),
                             "Remove worktree" => "Remove this worktree?".into(),
+                            "Uncommitted changes in the way" => format!(
+                                "“{}” didn’t run, because it would affect files you have changed.\n\nGitScylla can stash your changes, run it again, and then restore them. If it stops at conflicts, your changes come back when you finish or abort it.",
+                                dialog.value
+                            ),
                             "Clean up missing worktrees" => "Clear Git's records of worktrees whose folders are gone?".into(),
                             "Open worktree" => {
                                 let branch = self.repo.worktrees.iter().find(|tree| tree.path == dialog.value).and_then(|tree| tree.branch.as_deref());
@@ -3086,7 +3094,9 @@ impl Render for App {
                 root.child(self.ui_tuner_popup(cx))
             })
             .when(!self.toasts.is_empty(), |root| {
-                let toasts = self.toasts.clone();
+                let mut toasts = self.toasts.clone();
+                // Anything running stays in the corner, so its Cancel button never moves.
+                toasts.sort_by_key(|toast| self.is_progress_toast(toast.id));
                 root.child(
                     column()
                         .id("notice-toast-container")
@@ -3125,6 +3135,7 @@ impl Render for App {
                             } else {
                                 None
                             };
+                            let cancellable = self.cancel_of_toast(tid).is_some_and(|cancel| !cancel.requested());
                             let remaining_frac = if is_loading || toast.duration_ms == 0 {
                                 None
                             } else {
@@ -3134,6 +3145,7 @@ impl Render for App {
                             };
                             div()
                                 .id(("notice-toast", tid as usize))
+                                .occlude() // A click must not reach the sidebar below.
                                 .relative()
                                 .flex()
                                 .w(px(352.))
@@ -3145,7 +3157,7 @@ impl Render for App {
                                 .border_1()
                                 .border_color(rgb(0x3a4252))
                                 .shadow_lg()
-                                .when(!is_error && action.is_none(), |card| {
+                                .when(!is_error && !self.is_progress_toast(tid) && action.is_none(), |card| {
                                     card.cursor_pointer().on_click(cx.listener(
                                         move |app, _, _, cx| {
                                             app.toasts.retain(|t| t.id != tid);
@@ -3206,6 +3218,19 @@ impl Render for App {
                                                     .child(toast.content),
                                             )
                                         })
+                                        .when(cancellable, |col| {
+                                            col.child(
+                                                row().child(
+                                                    outlined(
+                                                        simple(("toast-cancel", tid as usize), "Cancel", cx, move |app| {
+                                                            app.cancel_network_action(tid);
+                                                        }),
+                                                        false,
+                                                    )
+                                                    .text_size(crate::tpx(11.5)),
+                                                ),
+                                            )
+                                        })
                                         .when_some(action, |col, (name, run)| {
                                             col.child(
                                                 row().child(
@@ -3215,7 +3240,7 @@ impl Render for App {
                                             )
                                         }),
                                 )
-                                .child(
+                                .children(self.cancel_of_toast(tid).is_none().then(||
                                     div()
                                         .pt_1p5()
                                         .pr_2()
@@ -3235,7 +3260,7 @@ impl Render for App {
                                             .text_size(crate::tpx(11.))
                                             .text_color(rgb(MUTED)),
                                         ),
-                                )
+                                ))
                         })),
                 )
             })
