@@ -272,14 +272,19 @@ fn the_panel_can_be_searched_folded_copied_and_closed() {
     with(win, cx, |app| assert!(std::mem::replace(&mut app.ai_log_search, "log:".into()).is_empty()));
     assert!(bounds(win, cx, &format!("ai-log-prompt-{bolts}")).is_some());
 
-    // The progress notice stays above the log.
+    // Notices stay in their corner, whether the panel is open or not.
     let toast = with(win, cx, |app| {
         app.toasts.clear();
         app.push_toast(ToastVariant::Loading, "Working", "", 0)
     });
-    let notice = bounds(win, cx, &format!("notice-toast-{toast}")).unwrap();
-    assert!(notice.bottom() <= bounds(win, cx, "ai-log-screen").unwrap().origin.y);
-    with(win, cx, |app| app.toasts.clear());
+    let id = format!("notice-toast-{toast}");
+    let open = bounds(win, cx, &id).unwrap();
+    with(win, cx, |app| app.terminal_open = false);
+    assert_eq!(bounds(win, cx, &id).unwrap(), open);
+    with(win, cx, |app| {
+        app.toasts.clear();
+        app.terminal_open = true;
+    });
 
     // AI work also happens away from the graph, where the terminal has never been shown.
     with(win, cx, |app| app.settings = true);

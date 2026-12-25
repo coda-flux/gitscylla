@@ -3074,14 +3074,12 @@ impl Render for App {
             })
             .when(!self.toasts.is_empty(), |root| {
                 let toasts = self.toasts.clone();
-                // A running AI request must not hide its own log.
-                let above = if self.ai_log_open() { self.session.preferences.terminal_height.clamp(120., 520.) } else { 0. };
                 root.child(
                     column()
                         .id("notice-toast-container")
                         .absolute()
                         .left(px(16.))
-                        .bottom(px(36. + above))
+                        .bottom(px(36.))
                         .gap_2()
                         .children(toasts.into_iter().map(|toast| {
                             let tid = toast.id;
