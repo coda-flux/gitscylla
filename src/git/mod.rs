@@ -181,8 +181,32 @@ pub struct RepoSummary {
     pub wip_count: usize,
 }
 
+/// The tests start Git many thousands of times. On a Mac, /usr/bin/git only looks up the real Git and
+/// starts that, which takes as long again as Git itself.
+#[cfg(test)]
+fn git_program() -> &'static str {
+    static GIT: std::sync::LazyLock<String> = std::sync::LazyLock::new(find_git);
+    &GIT
+}
+#[cfg(not(test))]
+fn git_program() -> &'static str {
+    "git"
+}
+
+#[cfg(test)]
+fn find_git() -> String {
+    let first = |program: &str, args: &[&str]| {
+        let out = Command::new(program).args(args).output().ok().filter(|out| out.status.success())?;
+        Some(String::from_utf8(out.stdout).ok()?.lines().next()?.to_owned())
+    };
+    first("which", &["git"])
+        .filter(|path| path == "/usr/bin/git")
+        .and_then(|_| first("xcrun", &["-f", "git"]))
+        .unwrap_or_else(|| "git".into())
+}
+
 fn git_command() -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(git_program());
     // A desktop client launched by a hook or another Git process must use
     // the repository and index selected in its own window.
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",

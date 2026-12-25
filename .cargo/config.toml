@@ -1,2 +1,6 @@
 [future-incompat-report]
 frequency = "never"
+
+# The tests mostly wait for Git, which uses several cores itself: more threads only add load.
+[env]
+RUST_TEST_THREADS = "4"
