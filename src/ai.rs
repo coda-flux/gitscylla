@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use crate::ai_log;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -1293,9 +1294,11 @@ pub fn stop_when(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     STOP.set(flag);
 }
 
+pub const CANCELLED: &str = "The AI request was cancelled.";
+
 fn check_stopped() -> Result<(), String> {
     if STOP.with_borrow(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-        return Err("The AI request was cancelled.".into());
+        return Err(CANCELLED.into());
     }
     Ok(())
 }
@@ -1464,6 +1467,53 @@ fn post_json_curl(
     post_json_curl_streaming(url, headers, payload, timeout_secs, |_| {})
 }
 
+/// Logs the thinking of a reply that arrived in one piece, in the form of any provider.
+fn log_whole_thinking(body: &str) {
+    let Ok(reply) = serde_json::from_str::<serde_json::Value>(body.trim()) else { return };
+    let message = reply.pointer("/choices/0/message");
+    let mut thinking: Vec<&str> = message
+        .and_then(|message| message.get("reasoning_content").or_else(|| message.get("reasoning")))
+        .and_then(|text| text.as_str())
+        .into_iter()
+        .collect();
+    let blocks = reply.get("content").or_else(|| reply.pointer("/candidates/0/content/parts"));
+    for block in blocks.and_then(|blocks| blocks.as_array()).into_iter().flatten() {
+        if block["thought"] == true {
+            thinking.extend(block["text"].as_str());
+        } else {
+            thinking.extend(block["thinking"].as_str());
+        }
+    }
+    ai_log::add_thinking(ai_log::current(), &thinking.join("\n\n"));
+}
+
+/// Sends the request, and once more without the wish to see the thinking if it was refused with it.
+fn ask_to_see_thinking(
+    mut payload: serde_json::Value,
+    pointer: &str,
+    setting: &str,
+    value: serde_json::Value,
+    send: impl Fn(serde_json::Value) -> Result<String, String>,
+) -> Result<String, String> {
+    let plain = payload.clone();
+    if let Some(target) = payload.pointer_mut(pointer) {
+        target[setting] = value;
+    }
+    match send(payload) {
+        Err(error) if error.starts_with("AI server returned HTTP 400") => send(plain),
+        result => result,
+    }
+}
+
+/// Claude models from version 5 always think, but keep it to themselves unless asked. Asking costs nothing.
+/// Earlier ones would only start to think, and cost more, because of the setting.
+fn hides_its_thinking(model: &str) -> bool {
+    let mut parts = model.rsplit('/').next().unwrap_or(model).split('-');
+    parts.next() == Some("claude")
+        && parts.next().is_some_and(|family| !family.starts_with(|c: char| c.is_ascii_digit()))
+        && parts.next().and_then(|version| version.parse::<u32>().ok()).is_some_and(|version| (5..100).contains(&version))
+}
+
 fn retry_empty_ai_stream(
     cfg: &AiConfig,
     url: &str,
@@ -1478,6 +1528,7 @@ fn retry_empty_ai_stream(
         &payload.to_string(),
         cfg.effective_timeout_secs(),
     )?;
+    log_whole_thinking(&body);
     parse_response(&body)
 }
 
@@ -1488,9 +1539,30 @@ struct SseStreamTracker {
     saw_sse: bool,
     answer: String,
     stream_error: Option<String>,
+    /// The entry of the AI Log that shows this reply as it arrives.
+    log: Option<u64>,
 }
 
 impl SseStreamTracker {
+    fn new() -> Self {
+        Self { log: ai_log::current(), ..Self::default() }
+    }
+
+    fn think(&mut self, text: &str, status: Option<&StatusReporter>) {
+        if !text.is_empty() {
+            ai_log::add_thinking(self.log, text);
+            self.report_text(text, status);
+        }
+    }
+
+    fn reply(&mut self, text: &str, status: Option<&StatusReporter>) {
+        if !text.is_empty() {
+            self.answer.push_str(text);
+            ai_log::add_reply(self.log, text);
+            self.report_text(text, status);
+        }
+    }
+
     fn report_text(&mut self, text: &str, status: Option<&StatusReporter>) {
         self.streamed_chars += text.chars().count();
         report_thinking(status, self.streamed_chars);
@@ -1530,15 +1602,10 @@ impl SseStreamTracker {
                         .or_else(|| delta.get("reasoning"))
                         .and_then(|v| v.as_str())
                     {
-                        if !reasoning.is_empty() {
-                            self.report_text(reasoning, status);
-                        }
+                        self.think(reasoning, status);
                     }
                     if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
-                        if !content.is_empty() {
-                            self.answer.push_str(content);
-                            self.report_text(content, status);
-                        }
+                        self.reply(content, status);
                     }
                 }
             }
@@ -1575,17 +1642,12 @@ impl SseStreamTracker {
                         match delta.get("type").and_then(|v| v.as_str()) {
                             Some("thinking_delta") => {
                                 if let Some(thinking) = delta.get("thinking").and_then(|v| v.as_str()) {
-                                    if !thinking.is_empty() {
-                                        self.report_text(thinking, status);
-                                    }
+                                    self.think(thinking, status);
                                 }
                             }
                             Some("text_delta") => {
                                 if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
-                                    if !text.is_empty() {
-                                        self.answer.push_str(text);
-                                        self.report_text(text, status);
-                                    }
+                                    self.reply(text, status);
                                 }
                             }
                             _ => {}
@@ -1662,6 +1724,7 @@ pub fn parse_google_response(body: &str) -> Result<String, String> {
     {
         let combined: String = parts
             .iter()
+            .filter(|part| part["thought"] != true)
             .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
@@ -1743,7 +1806,7 @@ fn send_openai_compatible(
     payload: &serde_json::Value,
     status: Option<&StatusReporter>,
 ) -> Result<String, String> {
-    let tracker = std::sync::Arc::new(std::sync::Mutex::new(SseStreamTracker::default()));
+    let tracker = std::sync::Arc::new(std::sync::Mutex::new(SseStreamTracker::new()));
     let tracker_cb = tracker.clone();
     let status_cb = status.cloned();
     let body = post_json_curl_streaming(
@@ -1775,6 +1838,7 @@ fn send_openai_compatible(
     if empty_stream {
         return retry_empty_ai_stream(cfg, url, headers, payload.clone(), parse_openai_response);
     }
+    log_whole_thinking(&body);
     parse_openai_response(&body)
 }
 
@@ -1809,12 +1873,28 @@ fn call_anthropic(
         ("x-api-key", key),
         ("anthropic-version", "2023-06-01".to_string()),
     ];
-    let tracker = std::sync::Arc::new(std::sync::Mutex::new(SseStreamTracker::default()));
+    if hides_its_thinking(model) {
+        let shown = serde_json::json!({ "type": "adaptive", "display": "summarized" });
+        return ask_to_see_thinking(payload, "", "thinking", shown, |payload| {
+            send_anthropic(cfg, &url, &headers, payload, status)
+        });
+    }
+    send_anthropic(cfg, &url, &headers, payload, status)
+}
+
+fn send_anthropic(
+    cfg: &AiConfig,
+    url: &str,
+    headers: &[(&str, String)],
+    payload: serde_json::Value,
+    status: Option<&StatusReporter>,
+) -> Result<String, String> {
+    let tracker = std::sync::Arc::new(std::sync::Mutex::new(SseStreamTracker::new()));
     let tracker_cb = tracker.clone();
     let status_cb = status.cloned();
     let body = post_json_curl_streaming(
-        &url,
-        &headers,
+        url,
+        headers,
         &payload.to_string(),
         cfg.effective_timeout_secs(),
         move |chunk| {
@@ -1839,8 +1919,9 @@ fn call_anthropic(
         }
     }
     if empty_stream {
-        return retry_empty_ai_stream(cfg, &url, &headers, payload, parse_anthropic_response);
+        return retry_empty_ai_stream(cfg, url, headers, payload, parse_anthropic_response);
     }
+    log_whole_thinking(&body);
     parse_anthropic_response(&body)
 }
 
@@ -1866,11 +1947,14 @@ fn call_google(cfg: &AiConfig, prompt: &str) -> Result<String, String> {
         "generationConfig": {
             "maxOutputTokens": cfg.effective_max_tokens()
         }
-    })
-    .to_string();
+    });
     let headers = [("x-goog-api-key", key)];
-    let body = post_json_curl(&url, &headers, &payload, cfg.effective_timeout_secs())?;
-    parse_google_response(&body)
+    let shown = serde_json::json!({ "includeThoughts": true });
+    ask_to_see_thinking(payload, "/generationConfig", "thinkingConfig", shown, |payload| {
+        let body = post_json_curl(&url, &headers, &payload.to_string(), cfg.effective_timeout_secs())?;
+        log_whole_thinking(&body);
+        parse_google_response(&body)
+    })
 }
 
 fn wait_child_with_timeout(
@@ -1884,6 +1968,7 @@ fn wait_child_with_timeout(
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let status_out = status.cloned();
+    let log = ai_log::current();
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -1893,6 +1978,7 @@ fn wait_child_with_timeout(
                     break;
                 }
                 buf.extend_from_slice(&chunk[..n]);
+                ai_log::add_reply(log, &String::from_utf8_lossy(&chunk[..n]));
                 if status_out.is_some() {
                     report_thinking(status_out.as_ref(), String::from_utf8_lossy(&buf).chars().count());
                 }
@@ -1903,14 +1989,24 @@ fn wait_child_with_timeout(
     let err_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
+        let mut logged = 0;
+        // Agents report what they are doing here. Whole lines never split a character or a color code.
+        let mut log_lines = |buf: &[u8], end: usize| {
+            ai_log::add_thinking(log, &crate::gitlab::strip_ansi_codes(&String::from_utf8_lossy(&buf[logged..end])));
+            logged = end;
+        };
         if let Some(ref mut r) = stderr_pipe {
             while let Ok(n) = r.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
                 buf.extend_from_slice(&chunk[..n]);
+                if let Some(end) = chunk[..n].iter().rposition(|&byte| byte == b'\n') {
+                    log_lines(&buf, buf.len() - n + end + 1);
+                }
             }
         }
+        log_lines(&buf, buf.len());
         String::from_utf8_lossy(&buf).trim().to_string()
     });
     let started = std::time::Instant::now();
@@ -2091,7 +2187,9 @@ pub fn call_review_ai_with_status(
     if cfg.provider.is_agent() {
         if cfg.allow_agent_reviews {
             report_status(status.as_ref(), PROCESSING_STATUS);
-            return call_coding_agent(cfg, prompt, Some(repo_root), true, status.as_ref());
+            return ai_log::record(service_name(cfg), prompt, || {
+                call_coding_agent(cfg, prompt, Some(repo_root), true, status.as_ref())
+            });
         }
         return Err("AI review requires a tool-free API provider. To use your coding agent, enable Allow coding agents for AI reviews in Preferences → AI.".into());
     }
@@ -2111,7 +2209,7 @@ pub fn call_ai_with_status(
 ) -> Result<String, String> {
     let status_ref = status.as_ref();
     report_status(status_ref, PROCESSING_STATUS);
-    match cfg.provider {
+    ai_log::record(service_name(cfg), prompt, || match cfg.provider {
         AiProvider::Anthropic => call_anthropic(cfg, prompt, status_ref),
         AiProvider::Google => call_google(cfg, prompt),
         AiProvider::OpenAi | AiProvider::OpenRouter | AiProvider::OpenAiCompatible => {
@@ -2121,6 +2219,13 @@ pub fn call_ai_with_status(
         | AiProvider::CodexCli
         | AiProvider::AntigravityCli
         | AiProvider::CustomAgent => call_coding_agent(cfg, prompt, repo_root, false, status_ref),
+    })
+}
+
+fn service_name(cfg: &AiConfig) -> String {
+    match cfg.model.trim() {
+        "" => cfg.provider.label().into(),
+        model => format!("{} · {model}", cfg.provider.label()),
     }
 }
 

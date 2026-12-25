@@ -1,4 +1,5 @@
 mod ai;
+mod ai_log;
 mod ai_merge;
 mod app;
 mod fonts;
@@ -1292,9 +1293,14 @@ struct App {
     undo_stack: Vec<UndoEntry>,
     redo_stack: Vec<UndoEntry>,
     terminal_open: bool,
-    git_console_active: bool,
+    bottom_tab: BottomTab,
     last_console_version: u64,
     git_console_scroll: ScrollHandle,
+    last_ai_log_version: (u64, u64),
+    ai_log_scroll: ScrollHandle,
+    ai_log_search: String,
+    /// The parts of the log that are not in their usual state, open or closed.
+    ai_log_toggled: HashSet<(u64, ai_log::Part)>,
     terminals: Vec<terminal::PtyTerminal>,
     active_terminal: usize,
     commit_options_open: bool,
@@ -1631,9 +1637,13 @@ impl App {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             terminal_open: false,
-            git_console_active: false,
+            bottom_tab: BottomTab::Terminal,
             last_console_version: 0,
             git_console_scroll: ScrollHandle::new(),
+            last_ai_log_version: (0, 0),
+            ai_log_scroll: ScrollHandle::new(),
+            ai_log_search: String::new(),
+            ai_log_toggled: HashSet::new(),
             terminals: Vec::new(),
             active_terminal: 0,
             commit_options_open: false,
@@ -2352,7 +2362,7 @@ impl App {
             Ok(pty) => {
                 self.terminals.push(pty);
                 self.active_terminal = self.terminals.len() - 1;
-                self.git_console_active = false;
+                self.bottom_tab = BottomTab::Terminal;
                 self.terminal_open = true;
                 self.editing = Some(Field::Terminal);
             }
@@ -2393,7 +2403,7 @@ impl App {
                     self.active_terminal -= 1;
                 }
                 self.active_terminal = self.active_terminal.min(self.terminals.len() - 1);
-                if !self.git_console_active {
+                if self.bottom_tab == BottomTab::Terminal {
                     self.editing = Some(Field::Terminal);
                 }
             }
@@ -2402,13 +2412,27 @@ impl App {
 
     fn open_git_console(&mut self) {
         self.terminal_open = true;
-        self.git_console_active = true;
+        self.bottom_tab = BottomTab::GitConsole;
         // Newest command sits at the bottom, so opening the console starts there.
         self.git_console_scroll.scroll_to_bottom();
         self.last_console_version = git::console_version();
         if self.editing == Some(Field::Terminal) {
             self.editing = None;
         }
+    }
+
+    fn open_ai_log(&mut self) {
+        self.terminal_open = true;
+        self.bottom_tab = BottomTab::AiLog;
+        self.ai_log_scroll.scroll_to_bottom();
+        self.last_ai_log_version = ai_log::version();
+        if self.editing == Some(Field::Terminal) {
+            self.editing = None;
+        }
+    }
+
+    fn ai_log_open(&self) -> bool {
+        self.terminal_open && self.bottom_tab == BottomTab::AiLog
     }
 
     pub(crate) fn poll_bg_sync(&mut self) -> bool {
@@ -2683,14 +2707,27 @@ impl App {
             .get(self.active_terminal)
             .is_some_and(terminal::PtyTerminal::take_dirty);
         let ver = git::console_version();
-        let console_dirty = self.git_console_active && ver != self.last_console_version;
+        let console_dirty = self.bottom_tab == BottomTab::GitConsole && ver != self.last_console_version;
         if console_dirty {
             self.last_console_version = ver;
             if self.session.preferences.git_console_autoscroll {
                 self.git_console_scroll.scroll_to_bottom();
             }
         }
-        pty_dirty || console_dirty
+        let mut log_dirty = false;
+        if self.bottom_tab == BottomTab::AiLog {
+            let version = ai_log::version();
+            log_dirty = version != self.last_ai_log_version;
+            if log_dirty {
+                self.last_ai_log_version = version;
+                // Someone who scrolled up to read is not pulled back down by each new word.
+                let below = self.ai_log_scroll.max_offset().height + self.ai_log_scroll.offset().y;
+                if self.session.preferences.git_console_autoscroll && below < px(40.) {
+                    self.ai_log_scroll.scroll_to_bottom();
+                }
+            }
+        }
+        pty_dirty || console_dirty || log_dirty
     }
 
     fn show_launchpad(&mut self) {
@@ -5588,6 +5625,14 @@ impl FileEditState {
     }
 }
 
+/// What the panel at the bottom shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BottomTab {
+    Terminal,
+    GitConsole,
+    AiLog,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Field {
     Filter,
@@ -5608,6 +5653,7 @@ pub(crate) enum Field {
     CloneRepoSearch,
     LaunchpadSearch,
     ConsoleSearch,
+    AiLogSearch,
     FontSearch,
     Terminal,
     DefaultBranch,

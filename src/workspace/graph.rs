@@ -1505,7 +1505,7 @@ impl App {
                 )
             })
             .child(history)
-            .when(self.terminal_open, |col| col.child(self.terminal_panel(cx)))
+            .when(self.terminal_open, |col| col.child(self.terminal_panel(true, cx)))
     }
 
 }

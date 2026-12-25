@@ -623,7 +623,7 @@ fn status_bar_and_preferences_controls_change_and_keep_settings() {
     click(win, cx, "status-zoom");
     with(win, cx, |app| assert_eq!(app.session.preferences.zoom_percent, 100));
     click(win, cx, "status-git-console");
-    with(win, cx, |app| assert!(app.terminal_open && app.git_console_active && app.terminals.is_empty()));
+    with(win, cx, |app| assert!(app.terminal_open && app.bottom_tab == BottomTab::GitConsole && app.terminals.is_empty()));
     click(win, cx, "status-git-console");
     click(win, cx, "status-shortcuts");
     with(win, cx, |app| assert!(!app.terminal_open && app.shortcuts_open));

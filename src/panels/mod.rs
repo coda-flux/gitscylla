@@ -1,3 +1,4 @@
+mod ai_log;
 mod ai_merge;
 mod context_menus;
 mod gitlab_views;
@@ -10,7 +11,7 @@ use crate::workspace::{
     ai_button, button, checkbox, column, label, outlined, row, simple, spacer, AI, BACKGROUND, BORDER, DANGER, GREEN,
     HEADER, MUTED, PANEL, SELECTED, TEAL, TEXT,
 };
-use gpui::{prelude::*, px, rgb, ClipboardItem, Context, Div};
+use gpui::{prelude::*, px, rgb, ClipboardItem, Context, Div, Stateful};
 
 /// How wide the AI result column is drawn: comfortable to read, and always inside the window.
 pub(crate) fn ai_result_width(wanted: f32, win_w: f32) -> f32 {
@@ -137,6 +138,29 @@ pub(crate) fn fuzzy_match_score(query: &str, candidate: &str) -> Option<usize> {
         }
     }
     None
+}
+
+fn panel_tab(
+    id: &'static str,
+    text: String,
+    active: bool,
+    color: u32,
+    cx: &Context<App>,
+    open: fn(&mut App),
+) -> Div {
+    row()
+        .h(px(24.))
+        .px_2()
+        .rounded_sm()
+        .bg(rgb(if active { HEADER } else { PANEL }))
+        .border_b_2()
+        .border_color(rgb(if active { color } else { PANEL }))
+        .child(
+            simple(id, text, cx, open)
+                .px_1()
+                .text_size(crate::tpx(12.))
+                .text_color(rgb(if active { color } else { MUTED })),
+        )
 }
 
 impl App {
@@ -345,13 +369,64 @@ impl App {
             })
     }
 
-    pub(crate) fn terminal_panel(&self, cx: &Context<Self>) -> Div {
-        let focused = self.editing == Some(Field::Terminal) && !self.git_console_active;
+    fn panel_search(
+        &self,
+        field: Field,
+        hint: &'static str,
+        value: &str,
+        clear_id: &'static str,
+        clear: fn(&mut App),
+        cx: &Context<Self>,
+    ) -> Div {
+        let focused = self.editing == Some(field);
+        row()
+            .w(px(220.))
+            .h(px(22.))
+            .px_2()
+            .gap_1()
+            .rounded_sm()
+            .bg(rgb(BACKGROUND))
+            .border_1()
+            .border_color(rgb(if focused { 0x5b82c4 } else { BORDER }))
+            .text_size(crate::tpx(11.))
+            .child(self.borderless_input(field, hint, value, false, cx).flex_1().h_full())
+            .child(if value.is_empty() {
+                icons::icon("icons/search.svg", 11., MUTED).into_any_element()
+            } else {
+                simple(clear_id, "×", cx, clear).px_1().text_color(rgb(MUTED)).into_any_element()
+            })
+    }
+
+    /// One setting for every live list in this panel.
+    fn panel_autoscroll(&self, id: &'static str, cx: &Context<Self>) -> Stateful<Div> {
+        checkbox(id, self.session.preferences.git_console_autoscroll, "Auto-scroll", cx, |app| {
+            let on = !app.session.preferences.git_console_autoscroll;
+            app.session.preferences.git_console_autoscroll = on;
+            app.save();
+            if on {
+                app.git_console_scroll.scroll_to_bottom();
+                app.ai_log_scroll.scroll_to_bottom();
+            }
+        })
+        .text_size(crate::tpx(11.))
+        .mr_1()
+    }
+
+    /// The panel at the bottom. Away from the commit graph it has only the AI Log, since AI work happens everywhere.
+    pub(crate) fn terminal_panel(&self, on_graph: bool, cx: &Context<Self>) -> Div {
+        let on_terminal = self.bottom_tab == BottomTab::Terminal;
+        let on_console = self.bottom_tab == BottomTab::GitConsole;
+        let on_log = self.bottom_tab == BottomTab::AiLog;
+        let focused = self.editing == Some(Field::Terminal) && on_terminal;
+        let log_count = crate::ai_log::count();
+        let log_query = self.ai_log_search.trim().to_lowercase();
+        let mut log_entries = if on_log { crate::ai_log::entries() } else { Vec::new() };
+        log_entries.retain(|entry| entry.matches(&log_query));
         let all_console_entries = git::console_entries();
         let console_count = all_console_entries.len();
         let console_query = self.console_search.trim().to_lowercase();
         let console_filtering = !console_query.is_empty() || self.console_errors_only;
-        let console_entries: Vec<_> = if self.git_console_active {
+        let console_entries: Vec<_> = if on_console {
             all_console_entries
                 .into_iter()
                 .filter(|entry| git::console_entry_matches(entry, &console_query, self.console_errors_only))
@@ -360,7 +435,7 @@ impl App {
             Vec::new()
         };
         let console_shown = console_entries.len();
-        let rows = if self.git_console_active {
+        let rows = if !on_terminal {
             Vec::new()
         } else {
             self.terminals
@@ -382,8 +457,8 @@ impl App {
                     .bg(rgb(PANEL))
                     .border_b_1()
                     .border_color(rgb(BORDER))
-                    .children(self.terminals.iter().enumerate().map(|(idx, pty)| {
-                        let active = !self.git_console_active && idx == self.active_terminal;
+                    .children(self.terminals.iter().enumerate().filter(|_| on_graph).map(|(idx, pty)| {
+                        let active = on_terminal && idx == self.active_terminal;
                         row()
                             .h(px(24.))
                             .px_2()
@@ -392,7 +467,7 @@ impl App {
                             .bg(rgb(if active { HEADER } else { PANEL }))
                             .child(
                                 simple(("term-tab", idx), format!(">_ {}", pty.title), cx, move |app| {
-                                    app.git_console_active = false;
+                                    app.bottom_tab = BottomTab::Terminal;
                                     app.active_terminal = idx;
                                     app.editing = Some(Field::Terminal);
                                 })
@@ -407,32 +482,32 @@ impl App {
                                 .text_color(rgb(MUTED)),
                             )
                     }))
-                    .child(
-                        simple("term-new-tab", "+", cx, Self::spawn_terminal_tab)
-                            .text_color(rgb(MUTED)),
-                    )
-                    .child(
-                        row()
-                            .h(px(24.))
-                            .px_2()
-                            .rounded_sm()
-                            .bg(rgb(if self.git_console_active { HEADER } else { PANEL }))
-                            .border_b_2()
-                            .border_color(rgb(if self.git_console_active { TEAL } else { PANEL }))
-                            .child(
-                                simple(
-                                    "term-git-console-tab",
-                                    format!("Git Console ({console_count})"),
-                                    cx,
-                                    Self::open_git_console,
-                                )
-                                .px_1()
-                                .text_size(crate::tpx(12.))
-                                .text_color(rgb(if self.git_console_active { TEAL } else { MUTED })),
-                            ),
-                    )
+                    .when(on_graph, |bar| {
+                        bar.child(
+                            simple("term-new-tab", "+", cx, Self::spawn_terminal_tab)
+                                .text_color(rgb(MUTED)),
+                        )
+                        .child(panel_tab(
+                            "term-git-console-tab",
+                            format!("Git Console ({console_count})"),
+                            on_console,
+                            TEAL,
+                            cx,
+                            Self::open_git_console,
+                        ))
+                    })
+                    .when(self.session.preferences.ai.enabled || on_log, |bar| {
+                        bar.child(panel_tab(
+                            "term-ai-log-tab",
+                            format!("AI Log ({log_count})"),
+                            on_log,
+                            AI,
+                            cx,
+                            Self::open_ai_log,
+                        ))
+                    })
                     .child(spacer())
-                    .when(self.git_console_active, |bar| {
+                    .when(on_console, |bar| {
                         bar.child(
                             label(
                                 if console_filtering {
@@ -445,42 +520,14 @@ impl App {
                             .text_size(crate::tpx(11.))
                             .pr_2(),
                         )
-                        .child({
-                            let search_focused = self.editing == Some(Field::ConsoleSearch);
-                            row()
-                                .w(px(200.))
-                                .h(px(22.))
-                                .px_2()
-                                .gap_1()
-                                .rounded_sm()
-                                .bg(rgb(BACKGROUND))
-                                .border_1()
-                                .border_color(rgb(if search_focused { 0x5b82c4 } else { BORDER }))
-                                .text_size(crate::tpx(11.))
-                                .child(
-                                    self.borderless_input(
-                                        Field::ConsoleSearch,
-                                        "Search commands and output…",
-                                        &self.console_search,
-                                        false,
-                                        cx,
-                                    )
-                                    .flex_1()
-                                    .h_full(),
-                                )
-                                .when(self.console_search.is_empty(), |r| {
-                                    r.child(icons::icon("icons/search.svg", 11., MUTED))
-                                })
-                                .when(!self.console_search.is_empty(), |r| {
-                                    r.child(
-                                        simple("clear-console-search", "×", cx, |app| {
-                                            app.console_search.clear();
-                                        })
-                                        .px_1()
-                                        .text_color(rgb(MUTED)),
-                                    )
-                                })
-                        })
+                        .child(self.panel_search(
+                            Field::ConsoleSearch,
+                            "Search commands and output…",
+                            &self.console_search,
+                            "clear-console-search",
+                            |app| app.console_search.clear(),
+                            cx,
+                        ))
                         .child(
                             checkbox(
                                 "git-console-errors-only",
@@ -496,26 +543,32 @@ impl App {
                             )
                             .text_size(crate::tpx(11.)),
                         )
-                        .child(
-                            checkbox(
-                                "git-console-autoscroll",
-                                self.session.preferences.git_console_autoscroll,
-                                "Auto-scroll",
-                                cx,
-                                |app| {
-                                    let on = !app.session.preferences.git_console_autoscroll;
-                                    app.session.preferences.git_console_autoscroll = on;
-                                    app.save();
-                                    if on {
-                                        app.git_console_scroll.scroll_to_bottom();
-                                    }
+                        .child(self.panel_autoscroll("git-console-autoscroll", cx))
+                    })
+                    .when(on_log, |bar| {
+                        bar.child(
+                            label(
+                                if log_query.is_empty() {
+                                    "Kept until you quit · Newest at bottom".to_string()
+                                } else {
+                                    format!("{} of {log_count} · Newest at bottom", log_entries.len())
                                 },
+                                MUTED,
                             )
                             .text_size(crate::tpx(11.))
-                            .mr_1(),
+                            .pr_2(),
                         )
+                        .child(self.panel_search(
+                            Field::AiLogSearch,
+                            "Search the AI log…",
+                            &self.ai_log_search,
+                            "clear-ai-log-search",
+                            |app| app.ai_log_search.clear(),
+                            cx,
+                        ))
+                        .child(self.panel_autoscroll("ai-log-autoscroll", cx))
                     })
-                    .when(self.real() && !self.git_console_active, |bar| {
+                    .when(self.real() && on_terminal, |bar| {
                         bar.child(
                             simple("term-external", "External", cx, |app| {
                                 if let Err(err) = crate::platform::open_in_terminal(
@@ -532,14 +585,21 @@ impl App {
                     })
                     .child(
                         simple("term-clear", "", cx, |app| {
-                            if app.git_console_active {
-                                git::clear_console();
-                                app.last_console_version = git::console_version();
-                            } else {
-                                if let Some(pty) = app.terminals.get(app.active_terminal) {
-                                    pty.clear();
+                            match app.bottom_tab {
+                                BottomTab::GitConsole => {
+                                    git::clear_console();
+                                    app.last_console_version = git::console_version();
                                 }
-                                app.editing = Some(Field::Terminal);
+                                BottomTab::AiLog => {
+                                    crate::ai_log::clear();
+                                    app.ai_log_toggled.clear();
+                                }
+                                BottomTab::Terminal => {
+                                    if let Some(pty) = app.terminals.get(app.active_terminal) {
+                                        pty.clear();
+                                    }
+                                    app.editing = Some(Field::Terminal);
+                                }
                             }
                         })
                         .child(icons::icon("icons/trash.svg", 13., MUTED)),
@@ -554,7 +614,7 @@ impl App {
                         .text_color(rgb(MUTED)),
                     ),
             )
-            .when(self.git_console_active, |panel| {
+            .when(on_console, |panel| {
                 let z = self.zoom_scale();
                 panel.child(
                     column()
@@ -634,7 +694,8 @@ impl App {
                         })),
                 )
             })
-            .when(!self.git_console_active, |panel| {
+            .when(on_log, |panel| panel.child(self.ai_log_screen(log_entries, log_count, cx)))
+            .when(on_terminal, |panel| {
                 panel.child(
                     column()
                         .id("terminal-screen")

@@ -76,7 +76,7 @@ impl App {
     pub(crate) fn palette_items(&self) -> Vec<PaletteEntry> {
         let q = self.palette_query.trim().to_lowercase();
         type PaletteAction = (&'static str, fn(&mut App));
-        let actions: [PaletteAction; 35] = [
+        let actions: [PaletteAction; 36] = [
             ("Fetch All", |app| {
                 let args = PullMode::FetchAll.args(app.session.preferences.auto_prune);
                 app.action("Fetch", &args);
@@ -143,6 +143,7 @@ impl App {
             }),
             ("Toggle In-App Terminal", Self::open_or_toggle_terminal),
             ("Open Git Console (Live Commands)", Self::open_git_console),
+            ("Open AI Log (Prompts, Thinking and Replies)", Self::open_ai_log),
             ("Toggle Activity Log", |app| {
                 app.activity_open = !app.activity_open;
             }),

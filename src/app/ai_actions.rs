@@ -255,8 +255,10 @@ impl App {
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.ai_cancel = Some(cancelled.clone());
         let stop = cancelled.clone();
+        let name = title.to_owned();
         std::thread::spawn(move || {
             ai::stop_when(stop);
+            ai_log::set_title(&name);
             let res = work(reporter);
             let _ = result_tx.send(res);
         });

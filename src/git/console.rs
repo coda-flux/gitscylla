@@ -24,17 +24,6 @@ fn console_store() -> &'static std::sync::Mutex<std::collections::VecDeque<GitCo
     GIT_CONSOLE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
 }
 
-fn format_now_hms() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
-}
-
 fn format_console_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
@@ -93,7 +82,7 @@ pub(super) fn record_console(
     duration_ms: u64,
 ) {
     let entry = GitConsoleEntry {
-        timestamp: format_now_hms(),
+        timestamp: crate::platform::clock_time(),
         repo_name: name(path),
         command: format_git_cmdline(args),
         stdout: format_console_output(stdout),

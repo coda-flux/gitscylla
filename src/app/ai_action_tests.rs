@@ -769,7 +769,7 @@ fn requests_leave_out_settings_that_models_refuse() {
 
     let server = TestServer::start(vec![(200, r#"{"candidates":[{"content":{"parts":[{"text":"OK"}]}}]}"#.into())]);
     ai::call_ai(&config(&server, ai::AiProvider::Google), "hi", None).unwrap();
-    assert_eq!(sent(&server)[0]["generationConfig"], serde_json::json!({"maxOutputTokens": 16_384}));
+    assert_eq!(sent(&server)[0]["generationConfig"], serde_json::json!({"maxOutputTokens": 16_384, "thinkingConfig": {"includeThoughts": true}}));
 
     // Other services keep the usual settings until the model refuses them.
     let server = TestServer::start(vec![refuse("Use 'max_completion_tokens' instead."), refuse("'temperature' is not supported."), ok()]);

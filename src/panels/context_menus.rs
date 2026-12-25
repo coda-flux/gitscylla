@@ -1390,6 +1390,7 @@ impl App {
                     ),
                     "discard-all" => ("Discard All Changes…".into(), "Shows what will be lost before anything is removed".into()),
                     "status-git-console" => ("Git Console".into(), "See the Git commands GitScylla runs".into()),
+                    "status-ai-log" => ("AI Log".into(), "See what was sent to the AI, its thinking and its replies".into()),
                     "status-activity" => ("Activity Log".into(), "See what was done in this session".into()),
                     "status-ui-tuner" => ("Fonts & Sizes".into(), "Change fonts, text sizes and row heights".into()),
                     "status-shortcuts" => ("Keyboard Shortcuts".into(), "Show every shortcut".into()),

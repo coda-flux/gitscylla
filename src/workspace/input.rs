@@ -63,6 +63,7 @@ impl App {
             Field::CloneRepoSearch => self.dialog.as_ref().map(|d| d.clone_repo_search.as_str()),
             Field::LaunchpadSearch => Some(self.launchpad_search.as_str()),
             Field::ConsoleSearch => Some(self.console_search.as_str()),
+            Field::AiLogSearch => Some(self.ai_log_search.as_str()),
             Field::FontSearch => Some(self.font_search.as_str()),
             Field::Terminal => None,
             Field::DefaultBranch => Some(self.session.preferences.default_branch_name.as_str()),
@@ -130,6 +131,7 @@ impl App {
             Field::CloneRepoSearch => self.dialog.as_mut().map(|d| &mut d.clone_repo_search),
             Field::LaunchpadSearch => Some(&mut self.launchpad_search),
             Field::ConsoleSearch => Some(&mut self.console_search),
+            Field::AiLogSearch => Some(&mut self.ai_log_search),
             Field::FontSearch => Some(&mut self.font_search),
             Field::Terminal => None,
             Field::DefaultBranch => Some(&mut self.session.preferences.default_branch_name),
@@ -1068,6 +1070,7 @@ impl App {
                 }
                 Field::LaunchpadSearch => self.launchpad_search.clear(),
                 Field::ConsoleSearch => self.console_search.clear(),
+                Field::AiLogSearch => self.ai_log_search.clear(),
                 Field::FontSearch => self.font_search.clear(),
                 _ => {}
             }

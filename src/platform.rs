@@ -19,6 +19,25 @@ pub fn has_macos_traffic_lights() -> bool {
     cfg!(target_os = "macos")
 }
 
+/// The time of day where the user is.
+pub fn clock_time() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    #[cfg(unix)]
+    let (hour, minute, second) = {
+        let now = now as libc::time_t;
+        // SAFETY: `tm` is plain data, and both pointers are valid during the call.
+        let time = unsafe {
+            let mut time: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&now, &mut time);
+            time
+        };
+        (time.tm_hour, time.tm_min, time.tm_sec)
+    };
+    #[cfg(not(unix))]
+    let (hour, minute, second) = (now / 3600 % 24, now / 60 % 60, now % 60);
+    format!("{hour:02}:{minute:02}:{second:02}")
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {

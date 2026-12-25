@@ -101,6 +101,7 @@ impl App {
         };
         std::thread::spawn(move || {
             ai::stop_when(stop.clone());
+            crate::ai_log::set_title(TITLE);
             let _ = tx.send(resolve(&request, reporter, stop));
         });
         self.ai_merge.open = false;

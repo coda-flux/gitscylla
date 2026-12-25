@@ -1856,6 +1856,7 @@ impl Render for App {
             .preferences
             .inspector_width
             .clamp(260., (win_w * 0.55).max(320.));
+        let mut on_graph = false;
         let body = if self.settings {
             self.preferences_view(cx)
         } else if self.merge.is_some() {
@@ -1867,7 +1868,8 @@ impl Render for App {
         } else if self.tab == "Repository Management" || !self.real() {
             self.repo_management(cx)
         } else {
-            let main = if self.file.is_empty() {
+            on_graph = self.file.is_empty();
+            let main = if on_graph {
                 row()
                     .flex_1()
                     .min_w_0()
@@ -2261,6 +2263,7 @@ impl Render for App {
             )
             .child(self.toolbar(window, cx))
             .child(body)
+            .when(self.ai_log_open() && !on_graph, |root| root.child(self.terminal_panel(false, cx)))
             .when(self.activity_open, |root| {
                 root.child(self.activity_log_panel(cx))
             })
@@ -2293,7 +2296,7 @@ impl Render for App {
                     .child(spacer())
                     .child(
                         hinted(simple("status-git-console", "", cx, |app| {
-                            if app.terminal_open && app.git_console_active {
+                            if app.terminal_open && app.bottom_tab == BottomTab::GitConsole {
                                 app.terminal_open = false;
                             } else {
                                 app.open_git_console();
@@ -2302,12 +2305,27 @@ impl Render for App {
                         .child(icons::icon(
                             "icons/terminal.svg",
                             13.,
-                            if self.terminal_open && self.git_console_active {
+                            if self.terminal_open && self.bottom_tab == BottomTab::GitConsole {
                                 TEAL
                             } else {
                                 MUTED
                             },
                         )), "status-git-console", cx))
+                    .when(self.session.preferences.ai.enabled, |bar| {
+                        bar.child(
+                            hinted(simple("status-ai-log", "", cx, |app| {
+                                if app.ai_log_open() {
+                                    app.terminal_open = false;
+                                } else {
+                                    app.open_ai_log();
+                                }
+                            })
+                            .child(icons::icon(
+                                "icons/sparkle.svg",
+                                13.,
+                                if self.ai_log_open() { AI } else { MUTED },
+                            )), "status-ai-log", cx))
+                    })
                     .child(
                         hinted(simple("status-activity", "", cx, |app| {
                             app.activity_open = !app.activity_open;
@@ -2783,7 +2801,7 @@ impl Render for App {
                 },
                 |root, (target, left_x)| {
                     if let HoveredTab::Toolbar(
-                        "status-git-console" | "status-activity" | "status-ui-tuner" | "status-shortcuts" | "status-zoom",
+                        "status-git-console" | "status-ai-log" | "status-activity" | "status-ui-tuner" | "status-shortcuts" | "status-zoom",
                     ) = target {
                         let left = left_x.clamp(8., (win_w - 308.).max(8.));
                         return root.child(
@@ -3056,12 +3074,14 @@ impl Render for App {
             })
             .when(!self.toasts.is_empty(), |root| {
                 let toasts = self.toasts.clone();
+                // A running AI request must not hide its own log.
+                let above = if self.ai_log_open() { self.session.preferences.terminal_height.clamp(120., 520.) } else { 0. };
                 root.child(
                     column()
                         .id("notice-toast-container")
                         .absolute()
                         .left(px(16.))
-                        .bottom(px(36.))
+                        .bottom(px(36. + above))
                         .gap_2()
                         .children(toasts.into_iter().map(|toast| {
                             let tid = toast.id;
