@@ -358,3 +358,18 @@ fn other_repositories_are_read_in_the_background() {
         assert!(!app.repo_summaries.contains_key(&missing));
     });
 }
+
+#[test]
+fn a_shorter_interval_applies_at_once() {
+    let (repo, _bare) = with_origin();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, |app| {
+        app.session.preferences.auto_fetch_minutes = 60;
+        app.auto_fetch_due_in(Duration::from_secs(3600));
+        app.session.preferences.auto_fetch_minutes = 5;
+        app.auto_fetch_setting_changed();
+        app.poll_auto_fetch();
+        assert!(app.auto_fetch_wait().is_some_and(|wait| wait <= Duration::from_secs(5)));
+    });
+}

@@ -513,3 +513,51 @@ fn quitting_during_an_action_asks_first() {
     settle(win, cx);
     assert!(close(cx), "nothing is running any more");
 }
+
+#[test]
+fn changes_come_back_after_a_rebase_in_a_worktree_and_a_restart() {
+    for abort in [true, false] {
+        let repo = started();
+        commit_file(&repo.root, "b.txt", "b\n", "b");
+        repo.git(&["branch", "topic"]);
+        commit_file(&repo.root, "a.txt", "main\n", "main work");
+        let place = tempfile::tempdir().unwrap();
+        let tree = place.path().canonicalize().unwrap().join("tree").to_string_lossy().into_owned();
+        repo.git(&["worktree", "add", &tree, "topic"]);
+        commit_file(&tree, "a.txt", "topic\n", "topic work");
+        std::fs::write(format!("{tree}/b.txt"), "unfinished\n").unwrap();
+        let git = |args: &[&str]| git::run(&tree, args).unwrap().trim().to_owned();
+
+        let cx = &mut TestAppContext::single();
+        let win = open(cx, &[&tree]);
+        act(win, cx, |app| app.action("Rebase branch", &["rebase", "main"]));
+        accept(win, cx);
+        with(win, cx, |app| assert!(app.repo.set_aside.is_some() && app.repo.has_conflicts(), "{}", app.notice));
+        win.update(cx, |_, window, _| window.remove_window()).unwrap();
+
+        // The main folder has the same stash list, but it is not where the changes belong.
+        let main = open(cx, &[&repo.root]);
+        settle(main, cx);
+        with(main, cx, |app| assert!(app.repo.set_aside.is_none() && app.repo.stashes.len() == 1));
+        assert_eq!(status(&repo), "");
+
+        let win = open(cx, &[&tree]);
+        if abort {
+            act(win, cx, |app| {
+                app.dialog("Abort operation", "");
+                app.confirm_dialog();
+            });
+        } else {
+            std::fs::write(format!("{tree}/a.txt"), "both\n").unwrap();
+            git(&["add", "a.txt"]);
+            act(win, cx, |app| app.start("Refresh", app.repo.root.clone(), Vec::new(), true));
+            act(win, cx, App::continue_operation);
+        }
+        settle(win, cx);
+        settle(win, cx);
+        with(win, cx, |app| assert!(!app.error && app.repo.set_aside.is_none(), "{}", app.notice));
+        assert_eq!(git(&["status", "--porcelain"]), "M b.txt", "abort: {abort}");
+        assert_eq!(git(&["stash", "list"]), "");
+        assert_eq!(git(&["branch", "--show-current"]), "topic");
+    }
+}

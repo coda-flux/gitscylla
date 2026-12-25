@@ -119,6 +119,17 @@ impl App {
 
     #[cfg(test)]
     pub(crate) fn auto_fetch_now(&mut self) {
-        self.auto_fetch.due.insert(self.repo.root.clone(), (std::time::Instant::now(), 0));
+        self.auto_fetch_due_in(Duration::ZERO);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auto_fetch_due_in(&mut self, wait: Duration) {
+        self.auto_fetch.due.insert(self.repo.root.clone(), (std::time::Instant::now() + wait, 0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auto_fetch_wait(&self) -> Option<Duration> {
+        let (due, _) = self.auto_fetch.due.get(&self.repo.root)?;
+        Some(due.saturating_duration_since(std::time::Instant::now()))
     }
 }
