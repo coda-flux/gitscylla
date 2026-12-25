@@ -5,6 +5,8 @@ mod inspector;
 mod merge;
 pub(crate) mod text_input;
 mod toolbar;
+#[cfg(test)]
+pub(crate) use toolbar::worktree_row_text;
 
 use super::*;
 use gpui::{
@@ -514,7 +516,7 @@ impl App {
             Some(Field::GrepQuery) => self.grep_open,
             Some(Field::AiMergeGuidance) => self.ai_merge_open(),
             Some(Field::RebaseReword(_)) => self.interactive_rebase.is_some(),
-            Some(Field::Value | Field::Extra | Field::CloneRepoSearch) => self.dialog.is_some(),
+            Some(Field::Value | Field::Extra | Field::CloneRepoSearch | Field::WorktreeSearch) => self.dialog.is_some(),
             Some(Field::BranchSearch) => self.branch_menu_open && !self.settings,
             _ => false,
         }
@@ -649,7 +651,6 @@ impl App {
                 | "Create tag at commit"
                 | "Add remote"
                 | "Edit remote URL"
-                | "Add worktree"
                 | "Add submodule"
                 | "Add to .gitignore"
                 | "Save stash"
@@ -663,7 +664,6 @@ impl App {
             "Add remote"
                 | "Edit remote URL"
                 | "Clone repository"
-                | "Add worktree"
                 | "Add submodule"
                 | "Create tag"
                 | "Create tag at commit"
@@ -674,14 +674,12 @@ impl App {
             "Add remote"
                 | "Edit remote URL"
                 | "Clone repository"
-                | "Add worktree"
                 | "Add submodule"
                 | "Git Credentials"
         );
         let branch_actions = kind == "Branch actions";
         let remote_branch_actions = kind == "Remote branch actions";
         let tag_actions = kind == "Tag actions";
-        let worktree_actions = kind == "Worktree actions";
         let commit_actions = kind == "Commit actions";
         let stash_actions = kind == "Stash actions";
         let commit_failed = kind == "Commit Failed";
@@ -696,12 +694,13 @@ impl App {
             Vec::new()
         };
         let valid = !matches!(&dialog.preview, Some(Err(_))) && (!input || !dialog.value.trim().is_empty() || kind == "Save stash")
-            && (!extra_required || !dialog.extra.trim().is_empty());
+            && (!extra_required || !dialog.extra.trim().is_empty())
+            && dialog.worktree.as_ref().is_none_or(|form| form.problem.is_none())
+            && (!dialog.needs_force || dialog.force);
         let form = form.child(label(dialog.kind.clone(), TEXT).text_size(crate::tpx(18.)));
         if branch_actions
             || remote_branch_actions
             || tag_actions
-            || worktree_actions
             || commit_actions
             || stash_actions
         {
@@ -729,8 +728,6 @@ impl App {
                 ][..]
             } else if tag_actions {
                 &["Checkout tag", "Push tag", "Delete tag"][..]
-            } else if worktree_actions {
-                &["Open worktree", "Remove worktree"][..]
             } else if stash_actions {
                 &[
                     "Preview changes",
@@ -766,10 +763,6 @@ impl App {
                     let value = value.clone();
                     button(name, name, cx, move |app, _, cx| match name {
                         "Preview changes" => app.preview_stash(&value),
-                        "Open worktree" => {
-                            app.dialog = None;
-                            app.open(value.clone());
-                        }
                         "Solo branch" => {
                             app.dialog = None;
                             app.solo_branch(&value, remote_branch_actions);
@@ -876,7 +869,10 @@ impl App {
             "Merge branch" => "Merge Branch",
             "Add remote" => "Add Remote",
             "Edit remote URL" => "Save URL",
-            "Add worktree" => "Add Worktree",
+            "Add worktree" => "Create Worktree",
+            "Open worktree" => "Open Worktree",
+            "Remove worktree" => "Remove Worktree",
+            "Clean up missing worktrees" => "Clean Up",
             "Add submodule" => "Add Submodule",
             "Add to .gitignore" => "Add Pattern",
             "Discard unsaved edits" => "Discard Draft",
@@ -887,7 +883,7 @@ impl App {
             "Reset Hard" => "Reset Hard",
             _ => "Continue",
         };
-        let modal_w = if dialog.preview.is_some() { px(580.) } else if commit_failed {
+        let modal_w = if dialog.preview.is_some() || dialog.worktree.is_some() { px(580.) } else if commit_failed {
             px(700.)
         } else if kind == "Clone repository" {
             px(600.)
@@ -896,7 +892,6 @@ impl App {
             "Git Credentials"
                 | "Add remote"
                 | "Edit remote URL"
-                | "Add worktree"
                 | "Add submodule"
         ) || details {
             px(540.)
@@ -933,7 +928,6 @@ impl App {
             "Clone repository" => "Repository URL".to_string(),
             "Add submodule" => "Submodule repository URL".to_string(),
             "Git Credentials" => "Username".to_string(),
-            "Add worktree" => "Worktree folder path".to_string(),
             "Add to .gitignore" => "Ignore pattern".to_string(),
             "Save stash" => "Stash message (optional)".to_string(),
             "Edit stash message" => "Stash message".to_string(),
@@ -957,7 +951,6 @@ impl App {
             "Clone repository" => "Where to clone to",
             "Add submodule" => "Local path inside repository",
             "Git Credentials" => "Password or Personal Access Token",
-            "Add worktree" => "Branch or commit",
             "Create tag" | "Create tag at commit" => "Annotation message (optional)",
             _ => "Remote URL",
         };
@@ -1285,6 +1278,7 @@ impl App {
                     col.child(label(format!("Sign in to {url}"), MUTED).text_size(crate::tpx(12.)))
                 })
             })
+            .when_some(dialog.worktree.as_ref(), |col, form| col.child(self.worktree_form(dialog, form, cx)))
             .when(kind == "Create branch at commit", |col| {
                 let target_label = if let Some(b) = dialog.extra.strip_prefix("refs/heads/") {
                     format!("Starting from branch {b}")
@@ -1308,7 +1302,6 @@ impl App {
                             match kind {
                                 "Clone repository" => "https://… or git@host:user/repo.git",
                                 "Git Credentials" => "Enter username",
-                                "Add worktree" => "/path/to/worktree",
                                 "Add to .gitignore" => "e.g. *.log or dist/",
                                 "Save stash" => "Describe your stashed work…",
                                 "Merge branch" => "Branch name",
@@ -1395,8 +1388,6 @@ impl App {
                     "/path/to/destination"
                 } else if is_password {
                     "Enter password or token"
-                } else if kind == "Add worktree" {
-                    "Branch or commit to check out"
                 } else if matches!(kind, "Create tag" | "Create tag at commit") {
                     "Leave blank for lightweight tag"
                 } else {
@@ -1540,7 +1531,7 @@ impl App {
                         )),
                 )
             })
-            .when(!input, |col| {
+            .when(!input && dialog.worktree.is_none(), |col| {
                 col.child(
                     div()
                         .id("dialog-message")
@@ -1628,7 +1619,16 @@ impl App {
                             "Delete tag from remote" => format!(
                                 "Delete tag {} from {}?", dialog.value, dialog.extra
                             ),
-                            "Remove worktree" => format!("Remove worktree {}?", dialog.value),
+                            "Remove worktree" => "Remove this worktree?".into(),
+                            "Clean up missing worktrees" => "Clear Git's records of worktrees whose folders are gone?".into(),
+                            "Open worktree" => {
+                                let branch = self.repo.worktrees.iter().find(|tree| tree.path == dialog.value).and_then(|tree| tree.branch.as_deref());
+                                format!(
+                                    "{} is checked out in another worktree, and Git allows a branch in only one at a time.\n\n{}",
+                                    branch.unwrap_or("This branch"),
+                                    dialog.value
+                                )
+                            }
                             "Clear all stashes" => "Permanently delete all stashes?".into(),
                             "Restore file version" => format!(
                                 "Replace the staged and working copies of {} with the version from commit {}{}?",
@@ -1650,6 +1650,18 @@ impl App {
                 .child(column().id("impact-scroll").max_h(px(200.)).overflow_y_scroll()
                     .child(div().text_size(crate::tpx(12.)).text_color(rgb(TEXT)).whitespace_normal().child(message))))
         });
+        let body = body.when(dialog.needs_force, |body| {
+            body.child(
+                checkbox("worktree-force", dialog.force, "Delete it with everything listed above", cx, |app| {
+                    if let Some(dialog) = &mut app.dialog {
+                        dialog.force = !dialog.force;
+                    }
+                })
+                .mx_5()
+                .mb_3()
+                .debug_selector(|| "worktree-force".into()), // Only used by tests.
+            )
+        });
         let copy_text = if let Some(Ok(preview)) = &dialog.preview {
             Some(preview.clone())
         } else if commit_failed {
@@ -1657,7 +1669,7 @@ impl App {
                 row.spans.iter().map(|span| span.text.as_str()).collect::<String>()
             }).collect::<Vec<_>>().join("\n"))
         } else {
-            (!input && !dialog.value.trim().is_empty()).then(|| dialog.value.clone())
+            (!input && dialog.worktree.is_none() && !dialog.value.trim().is_empty()).then(|| dialog.value.clone())
         };
         let footer = row()
             .px_5()
@@ -1733,6 +1745,7 @@ impl App {
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drop_stale_composition();
+        self.sync_worktree_form();
         crate::set_render_zoom(self.zoom_scale());
         crate::set_render_review_font(self.session.preferences.ui_metrics.review_font);
         crate::set_render_fonts(&self.session.preferences.ui_metrics);

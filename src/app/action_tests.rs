@@ -505,24 +505,13 @@ fn discarding_uses_only_the_reviewed_contents() {
 }
 
 #[test]
-fn worktree_remote_and_ignore_dialogs_work() {
+fn remote_and_ignore_dialogs_work() {
     let (repo, first) = started();
     commit_file(&repo.root, "a.txt", "two\n", "two");
     repo.git(&["branch", "side"]);
     repo.write("debug.log", "x\n");
     let cx = &mut TestAppContext::single();
     let app = repo.open(cx);
-    let other = tempfile::tempdir().unwrap();
-    let tree = other.path().canonicalize().unwrap().join("tree");
-    let tree = tree.to_str().unwrap().to_string();
-    confirm(&app, cx, "Add worktree", &tree, |d| d.extra = "side".into());
-    assert_ok(&app, cx);
-    assert_eq!(git::head_sha(&tree), git::head_sha(&repo.root));
-    std::fs::write(std::path::Path::new(&tree).join("draft.txt"), "keep").unwrap();
-    confirm(&app, cx, "Remove worktree", &tree, |_| {});
-    app.read_with(cx, |app, _| assert!(app.error));
-    assert!(std::path::Path::new(&tree).join("draft.txt").exists(), "unsaved files are kept");
-
     confirm(&app, cx, "Add remote", "up", |d| d.extra = "/one".into());
     confirm(&app, cx, "Edit remote URL", "up", |d| d.extra = "/two".into());
     assert_eq!(repo.git(&["remote", "get-url", "up"]), "/two");

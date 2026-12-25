@@ -28,7 +28,7 @@ impl App {
         self.input_field_with_id(id.into(), field, placeholder, value, false, false, cx)
     }
 
-    pub(super) fn dialog_input(
+    pub(crate) fn dialog_input(
         &self,
         field: Field,
         placeholder: &'static str,
@@ -61,6 +61,7 @@ impl App {
             Field::DiffSearch => Some(self.diff_search.as_str()),
             Field::RepoSearch => Some(self.repo_search.as_str()),
             Field::CloneRepoSearch => self.dialog.as_ref().map(|d| d.clone_repo_search.as_str()),
+            Field::WorktreeSearch => self.dialog.as_ref()?.worktree.as_ref().map(|form| form.search.as_str()),
             Field::LaunchpadSearch => Some(self.launchpad_search.as_str()),
             Field::ConsoleSearch => Some(self.console_search.as_str()),
             Field::AiLogSearch => Some(self.ai_log_search.as_str()),
@@ -129,6 +130,7 @@ impl App {
             Field::DiffSearch => Some(&mut self.diff_search),
             Field::RepoSearch => Some(&mut self.repo_search),
             Field::CloneRepoSearch => self.dialog.as_mut().map(|d| &mut d.clone_repo_search),
+            Field::WorktreeSearch => self.dialog.as_mut()?.worktree.as_mut().map(|form| &mut form.search),
             Field::LaunchpadSearch => Some(&mut self.launchpad_search),
             Field::ConsoleSearch => Some(&mut self.console_search),
             Field::AiLogSearch => Some(&mut self.ai_log_search),
@@ -1724,6 +1726,14 @@ impl App {
                 cx.notify();
                 return false;
             }
+            if matches!(field, Field::Value | Field::Extra | Field::WorktreeSearch)
+                && !key.modifiers.platform
+                && !key.modifiers.control
+                && self.worktree_form_key(field, &key.key, key.modifiers.shift)
+            {
+                cx.notify();
+                return false;
+            }
             if matches!(field, Field::Value | Field::Extra)
                 && !key.modifiers.platform
                 && !key.modifiers.control
@@ -1734,7 +1744,6 @@ impl App {
                         "Add remote"
                             | "Edit remote URL"
                             | "Clone repository"
-                            | "Add worktree"
                             | "Add submodule"
                             | "Create tag"
                             | "Create tag at commit"
@@ -1745,7 +1754,6 @@ impl App {
                         "Add remote"
                             | "Edit remote URL"
                             | "Clone repository"
-                            | "Add worktree"
                             | "Add submodule"
                             | "Git Credentials"
                     );

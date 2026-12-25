@@ -7,6 +7,7 @@ mod file_editor;
 mod gitlab_actions;
 mod poll;
 mod tabs;
+pub(crate) mod worktree_actions;
 
 #[cfg(test)]
 mod action_tests;
@@ -38,6 +39,8 @@ mod view_tests;
 mod confirm_tests;
 #[cfg(test)]
 mod mouse_tests;
+#[cfg(test)]
+mod worktree_tests;
 #[cfg(test)]
 mod navigation_tests;
 #[cfg(test)]

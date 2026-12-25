@@ -98,7 +98,6 @@ fn branch_menu_items_act_on_the_chosen_branch() {
 
     for (item, expected) in [
         ("Rename branch", ("Rename branch", "topic", "topic")),
-        ("Create worktree from branch", ("Add worktree", "", "topic")),
         ("Create branch here", ("Create branch at commit", "", "refs/heads/topic")),
     ] {
         run(cx, item);
@@ -254,8 +253,9 @@ fn stash_and_section_menu_items_work() {
     }
 
     let place = tempfile::tempdir().unwrap();
-    let worktree = place.path().join("tree").to_string_lossy().into_owned();
+    let worktree = place.path().canonicalize().unwrap().join("tree").to_string_lossy().into_owned();
     repo.git(&["worktree", "add", &worktree, "main"]);
+    with(win, cx, |app| app.repo = git::load(&app.repo.root).unwrap());
     ref_menu(win, cx, "Worktree actions", &worktree, "Remove worktree");
     click(win, cx, "confirm");
     assert_ok(win, cx, "remove worktree");
@@ -361,10 +361,10 @@ fn commit_menu_items_act_on_the_clicked_commit() {
         let (opened, value, _) = dialog(win, cx);
         assert_eq!((opened.as_str(), &value), (kind, &second), "{item}");
     }
-    for item in ["ctx-branch", "ctx-worktree"] {
-        menu(cx, 1, item);
-        assert_eq!(dialog(win, cx).2, second, "{item}");
-    }
+    menu(cx, 1, "ctx-branch");
+    assert_eq!(dialog(win, cx).2, second);
+    menu(cx, 1, "ctx-worktree");
+    with(win, cx, |app| assert_eq!(app.dialog.as_ref().unwrap().worktree.as_ref().unwrap().start, second));
     menu(cx, 1, "ctx-go-parent");
     with(win, cx, |app| assert_eq!(app.selected, Some(2)));
     menu(cx, 1, "ctx-cmp-wd");

@@ -5,6 +5,7 @@ mod gitlab_views;
 mod launchpad;
 mod modals;
 mod preferences;
+mod worktree;
 
 use super::*;
 use crate::workspace::{

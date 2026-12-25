@@ -189,10 +189,15 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
                     value,
                 ])?,
             ),
-            "Remove worktree" => format!(
-                "Remove folder  {value}\n{}",
-                section("Local changes", status(value, None, false)?)
-            ),
+            "Remove worktree" => worktree_removal(root, value)?.text,
+            "Clean up missing worktrees" => {
+                let (out, err) = git_output(root, &["worktree", "prune", "--dry-run", "--verbose"])?;
+                let records = format!("{out}{err}");
+                if records.trim().is_empty() {
+                    return Err("There are no missing worktrees to clean up. Locked ones are skipped.".into());
+                }
+                format!("Only Git's records are cleared. No files or branches are deleted.\n\n{}", records.trim_end())
+            }
             "Remove remote" => section(
                 "Remove local tracking references only",
                 read(&[

@@ -2937,34 +2937,8 @@ pub fn run_interactive_rebase(
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Worktree {
-    pub path: String,
-    pub branch: Option<String>,
-}
-
-fn parse_worktrees(root: &str) -> Vec<Worktree> {
-    let Ok((out, _)) = git_bytes(root, &["worktree", "list", "--porcelain", "-z"]) else {
-        return vec![];
-    };
-    let mut entries = out.split(|&byte| byte == 0);
-    let mut worktrees = Vec::new();
-    while let Some(entry) = entries.next() {
-        let Some(path) = entry.strip_prefix(b"worktree ") else { continue };
-        let mut branch = None;
-        for field in entries.by_ref().take_while(|field| !field.is_empty()) {
-            if branch.is_none() {
-                if let Some(name) = field.strip_prefix(b"branch refs/heads/") {
-                    branch = std::str::from_utf8(name).ok().map(str::to_owned);
-                }
-            }
-        }
-        if let Ok(path) = std::str::from_utf8(path) {
-            worktrees.push(Worktree { path: path.to_owned(), branch });
-        }
-    }
-    worktrees
-}
+mod worktree;
+pub use worktree::*;
 
 pub fn parse_track_counts(track: &str) -> Option<(usize, usize)> {
     let mut ahead = 0usize;
@@ -5170,7 +5144,7 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
         tags: lines(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/tags"])?,
         stashes,
         stash_ids,
-        worktrees: parse_worktrees(&root),
+        worktrees: load_worktrees(&root),
         submodules: parse_submodules(&root),
         ignored_files,
         is_bisecting: is_bisecting(&root),

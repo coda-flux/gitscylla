@@ -55,6 +55,28 @@ impl TabDropLayout {
     }
 }
 
+/// The branch comes first, then anything unusual, then the folder unless it only repeats the branch.
+pub(crate) fn worktree_row_text(tree: &git::Worktree) -> String {
+    let commit: String = tree.head.chars().take(7).collect();
+    let mut parts = vec![match &tree.branch {
+        Some(branch) => branch.clone(),
+        None if tree.bare => "bare repository".into(),
+        None => format!("no branch, at {commit}"),
+    }];
+    let repeated = tree.branch.as_deref().is_some_and(|branch| {
+        crate::app::worktree_actions::worktree_folder_name(branch) == tree.name()
+    });
+    for (shown, text) in [(tree.missing, "missing"), (tree.locked.is_some(), "locked"), (tree.main, "main worktree")] {
+        if shown {
+            parts.push(text.into());
+        }
+    }
+    if !repeated && !tree.main {
+        parts.push(tree.name().to_owned());
+    }
+    parts.join("  ·  ")
+}
+
 impl App {
     pub(super) fn toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let name = if self.real() {
@@ -1533,7 +1555,16 @@ impl App {
                                         let mut items: Vec<gpui::AnyElement> = Vec::new();
                                         let filtered: Vec<String> = entries
                                             .into_iter()
-                                            .filter(|entry| entry.to_lowercase().contains(&filter))
+                                            .filter(|entry| {
+                                                entry.to_lowercase().contains(&filter)
+                                                    || group == "WORKTREES"
+                                                        && self.repo.worktrees.iter().any(|tree| {
+                                                            tree.path == *entry
+                                                                && tree.branch.as_ref().is_some_and(|branch| {
+                                                                    branch.to_lowercase().contains(&filter)
+                                                                })
+                                                        })
+                                            })
                                             .collect();
                                         let is_branch_group = group == "LOCAL" || group == "REMOTE";
                                         let build_ref_leaf = |index: usize,
@@ -1542,7 +1573,8 @@ impl App {
                                                               depth: usize| {
                                             let target = entry.clone();
                                             let is_current =
-                                                group == "LOCAL" && entry == self.repo.branch;
+                                                (group == "LOCAL" && entry == self.repo.branch)
+                                                    || (group == "WORKTREES" && entry == self.repo.root);
                                             let track_badge = if group == "LOCAL" {
                                                 self.repo.ahead_behind.get(&entry).map(|(a, b)| {
                                                     match (*a, *b) {
@@ -1576,8 +1608,7 @@ impl App {
                                             } else if group == "WORKTREES" {
                                                 self.repo.worktrees.iter()
                                                     .find(|worktree| worktree.path == entry)
-                                                    .and_then(|worktree| worktree.branch.as_deref())
-                                                    .map_or(leaf_name.clone(), |branch| format!("{leaf_name}  [{branch}]"))
+                                                    .map_or(leaf_name, worktree_row_text)
                                             } else {
                                                 leaf_name
                                             };
@@ -1613,7 +1644,7 @@ impl App {
                                                                 &target,
                                                             ),
                                                             "WORKTREES" => {
-                                                                app.dialog("Worktree actions", &target);
+                                                                app.open_worktree(&target);
                                                             }
                                                             _ => {}
                                                         }

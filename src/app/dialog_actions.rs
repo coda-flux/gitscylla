@@ -120,11 +120,15 @@ impl App {
         if self.task.is_some() {
             return;
         }
+        self.sync_worktree_form();
         let Some(d) = self.dialog.take() else { return };
         if d.repository.as_deref().is_some_and(|root| root != self.repo.root) {
             self.notice = "The active repository changed. Reopen the action and try again.".into();
             self.error = true;
             return;
+        }
+        if d.worktree.is_some() {
+            return self.add_worktree(d);
         }
         if let Some(patch) = d.patch {
             self.confirm_patch(&d.kind, patch);
@@ -163,7 +167,7 @@ impl App {
             }
         }
         let v = match d.kind.as_str() {
-            "Discard file changes" | "Restore file version" | "Remove worktree" => d.value.as_str(),
+            "Discard file changes" | "Restore file version" | "Remove worktree" | "Open worktree" => d.value.as_str(),
             _ => d.value.trim(),
         };
         match d.kind.as_str() {
@@ -315,11 +319,15 @@ impl App {
                     }
                 }
             }
-            "Add worktree" if !v.is_empty() && !d.extra.is_empty() => {
-                self.action("Add worktree", &["worktree", "add", "--", v, &d.extra])
+            "Open worktree" => self.open_worktree(v),
+            "Remove worktree" if d.needs_force && !d.force => {
+                self.notice = "Tick the box to delete the unsaved work in this worktree as well.".into();
+                self.error = true;
+                self.dialog = Some(d);
             }
-            "Remove worktree" if !v.is_empty() => {
-                self.action("Remove worktree", &["worktree", "remove", "--", v])
+            "Remove worktree" if !v.is_empty() => self.remove_worktree(v, d.force),
+            "Clean up missing worktrees" => {
+                self.action("Clean up missing worktrees", &["worktree", "prune", "--verbose"])
             }
             "Update submodule" if !v.is_empty() => self.action(
                 "Update submodule",

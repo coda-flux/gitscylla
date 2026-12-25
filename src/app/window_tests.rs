@@ -700,7 +700,7 @@ fn every_dialog_and_tool_can_be_drawn() {
         ("Add submodule", ""), ("Add to .gitignore", "a.txt"), ("Save stash", ""), ("Edit stash message", "stash@{0}"),
         ("Clone repository", ""), ("Clone repository", "https://example.com/a.git"), ("Merge branch", "feature/日本語"),
         ("Rebase onto branch", "feature/日本語"), ("Git Credentials", ""), ("Branch actions", "main"),
-        ("Remote branch actions", "origin/main"), ("Tag actions", "v1.0"), ("Worktree actions", "/tmp/x"), ("Commit actions", ""),
+        ("Remote branch actions", "origin/main"), ("Tag actions", "v1.0"), ("Remove worktree", "/tmp/x"), ("Open worktree", "/tmp/x"), ("Clean up missing worktrees", ""), ("Commit actions", ""),
         ("Stash actions", "stash@{0}"), ("Commit Failed", "\u{1b}[31mlint failed\u{1b}[0m\nüber"), ("Details", "text"),
         ("Reset Hard", "HEAD~1"), ("Reset Soft", "HEAD~1"), ("Discard all changes", ""), ("Discard file changes", "a.txt"),
         ("Discard unsaved edits", "draft"), ("Delete branch", "feature/日本語"), ("Force delete branch", "feature/日本語"),

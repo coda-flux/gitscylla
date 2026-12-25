@@ -449,6 +449,7 @@ pub(crate) enum PendingPick {
     OpenRepo,
     InitRepo,
     CloneDest,
+    WorktreeParent,
     ApplyPatch,
 }
 
@@ -987,6 +988,9 @@ struct Session {
     launchpad_pinned: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     launchpad_snoozed: Vec<String>,
+    /// Where each repository's new worktrees go, when that is not the usual place.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    worktree_folders: std::collections::BTreeMap<String, String>,
     /// What to tell the user about a settings file that could not be read.
     #[serde(skip)]
     load_problem: Option<String>,
@@ -1174,6 +1178,10 @@ struct Dialog {
     clone_branch: Option<String>,
     clone_source_tab: &'static str,
     clone_repo_search: String,
+    worktree: Option<app::worktree_actions::WorktreeForm>,
+    /// The worktree holds unsaved work, which Git only deletes when forced to.
+    needs_force: bool,
+    force: bool,
     clone_selected_project: Option<gitlab::GitLabProject>,
     save_credentials: bool,
     show_password: bool,
@@ -1213,6 +1221,9 @@ struct App {
     pending_auth_retry: Option<RetryContext>,
     dialog: Option<Dialog>,
     pending_pick: Option<PendingPick>,
+    /// The form of the worktree being created, in case it has to come back.
+    pending_worktree: Option<Dialog>,
+    removing_worktree: Option<String>,
     picker_active: bool,
     settings: bool,
     identity_name: String,
@@ -1551,6 +1562,8 @@ impl App {
             external_diffs: Vec::new(),
             pending_auth_retry: None,
             dialog: None,
+            pending_worktree: None,
+            removing_worktree: None,
             pending_pick: None,
             picker_active: false,
             settings: false,
@@ -3166,7 +3179,7 @@ impl App {
                 multiple: false,
                 prompt: Some("Initialize Repository".into()),
             },
-            PendingPick::CloneDest => gpui::PathPromptOptions {
+            PendingPick::CloneDest | PendingPick::WorktreeParent => gpui::PathPromptOptions {
                 files: false,
                 directories: true,
                 multiple: false,
@@ -3250,6 +3263,7 @@ impl App {
                                 dialog.extra = final_path.to_string_lossy().into();
                             }
                         }
+                        PendingPick::WorktreeParent => app.set_worktree_parent(path_str),
                         PendingPick::ApplyPatch => {
                             app.action("Apply patch", &["apply", "--", &path_str]);
                         }
@@ -3770,6 +3784,14 @@ impl App {
         } else {
             args.iter().map(|s| s.to_string()).collect()
         };
+        // Git refuses to check out a branch twice, so offer the worktree that has it.
+        if let ["switch", "--", branch] = args {
+            if let Some(tree) = self.worktree_using(branch) {
+                let kind = if tree.missing { "Remove worktree" } else { "Open worktree" };
+                let path = tree.path.clone();
+                return self.dialog(kind, &path);
+            }
+        }
         let mut actual = actual;
         if actual.first().is_some_and(|arg| arg == "stash") {
             if let Some((selector, commit)) = &self.selected_stash {
@@ -4166,6 +4188,11 @@ impl App {
     }
 
     fn dialog(&mut self, kind: &str, value: &str) {
+        if kind == "Add worktree" {
+            return self.open_worktree_form(value);
+        }
+        let removal = (kind == "Remove worktree").then(|| git::worktree_removal(&self.repo.root, value));
+        let needs_force = matches!(&removal, Some(Ok(removal)) if removal.needs_force);
         let value = if kind == "Discard all changes" {
             "Discard all staged, unstaged, and untracked changes in this repository? This cannot be undone."
         } else {
@@ -4197,7 +4224,6 @@ impl App {
                     | "Create tag at commit"
                     | "Add remote"
                     | "Edit remote URL"
-                    | "Add worktree"
                     | "Add submodule"
                     | "Add to .gitignore"
                     | "Save stash"
@@ -4246,7 +4272,11 @@ impl App {
         let discard_file_snapshot = (kind == "Discard file changes")
             .then(|| git::DiscardFileSnapshot::read(&self.repo.root, value));
         self.dialog = Some(Dialog {
-            preview: git::impact(&self.repo.root, kind, value),
+            preview: match removal {
+                Some(removal) => Some(removal.map(|removal| removal.text)),
+                None => git::impact(&self.repo.root, kind, value),
+            },
+            needs_force,
             history_target,
             pending_operation,
             tag_target,
@@ -5651,6 +5681,7 @@ pub(crate) enum Field {
     DiffSearch,
     RepoSearch,
     CloneRepoSearch,
+    WorktreeSearch,
     LaunchpadSearch,
     ConsoleSearch,
     AiLogSearch,

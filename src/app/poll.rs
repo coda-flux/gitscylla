@@ -831,6 +831,11 @@ impl App {
                         self.session.active = self.repo.root.clone();
                         self.save();
                         self.record_action_toast(&label, &cmd_copy, &out);
+                        match label.as_str() {
+                            "Add worktree" => self.worktree_added(),
+                            "Remove worktree" => self.worktree_removed(),
+                            _ => {}
+                        }
                         if should_push_now {
                             self.push_current_branch();
                         } else if label == "Add remote"
@@ -981,6 +986,14 @@ impl App {
                                 self.working_tree();
                             }
                         }
+                    }
+                    match label.as_str() {
+                        "Add worktree" => {
+                            let error = self.notice.clone();
+                            self.worktree_failed(&error);
+                        }
+                        "Remove worktree" => self.removing_worktree = None,
+                        _ => {}
                     }
                 }
             }

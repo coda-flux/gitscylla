@@ -74,6 +74,7 @@ impl App {
         let hide_label = if is_hidden { "Unhide branch" } else { "Hide branch" };
         let already_maximized =
             self.sidebar_sections.len() == 1 && self.sidebar_sections.contains(value.as_str());
+        let tree = self.repo.worktrees.iter().find(|tree| kind == "Worktree actions" && tree.path == value).cloned();
         let mut commands: Vec<&str> = match kind {
             "Branch actions" => vec![
                 "Checkout branch",
@@ -111,6 +112,7 @@ impl App {
                 "Compare against current branch",
                 "-",
                 "Create branch here",
+                "Create worktree from branch",
                 "Copy branch name",
                 "Copy link to branch on remote",
                 "-",
@@ -138,6 +140,7 @@ impl App {
                 "Checkout tag",
                 "Compare against current branch",
                 "Create branch from tag",
+                "Create worktree from tag",
                 "-",
                 "Push tag",
                 "Copy tag name",
@@ -157,7 +160,15 @@ impl App {
                 "-",
                 "Drop stash",
             ],
-            "Worktree actions" => vec!["Open worktree", "Remove worktree"],
+            "Worktree actions" => vec![
+                "Open worktree",
+                "-",
+                crate::platform::REVEAL_LABEL,
+                "Copy worktree path",
+                "-",
+                if tree.as_ref().is_some_and(|tree| tree.locked.is_some()) { "Unlock worktree" } else { "Lock worktree" },
+                "Remove worktree",
+            ],
             "Submodule actions" => vec![
                 "Open submodule",
                 "Update submodule",
@@ -216,6 +227,7 @@ impl App {
             ],
             "Worktrees section actions" => vec![
                 "Add worktree",
+                "Clean up missing worktrees",
                 "Maximize this section",
             ],
             _ => vec![],
@@ -225,6 +237,23 @@ impl App {
         } else {
             self.repo.branch.as_str()
         };
+        if let Some(tree) = &tree {
+            let here = tree.path == self.repo.root;
+            commands.retain(|&command| match command {
+                "Open worktree" => !here && !tree.bare && !tree.missing,
+                command if command == crate::platform::REVEAL_LABEL => !tree.missing,
+                "Remove worktree" | "Lock worktree" => !tree.main,
+                _ => true,
+            });
+        }
+        if kind == "Branch actions" && self.worktree_using(&value).is_some_and(|tree| !tree.missing) {
+            if let Some(item) = commands.iter_mut().find(|command| **command == "Create worktree from branch") {
+                *item = "Open worktree with this branch";
+            }
+        }
+        if !self.repo.worktrees.iter().any(|tree| tree.missing && tree.locked.is_none()) {
+            commands.retain(|&command| command != "Clean up missing worktrees");
+        }
         let is_current_local = kind == "Branch actions" && value == current;
         if already_maximized {
             commands.retain(|&c| c != "Maximize this section");
@@ -344,10 +373,7 @@ impl App {
                         }
                         "Interactive rebase onto branch" => app.open_interactive_rebase(&format!("refs/heads/{val}")),
                         "Create worktree from branch" => {
-                            app.dialog("Add worktree", "");
-                            if let Some(d) = &mut app.dialog {
-                                d.extra = val.clone();
-                            }
+                            app.open_worktree_form(&Self::branch_ref(&val, kind == "Remote branch actions"))
                         }
                         "Delete branch" => app.dialog("Delete branch", &val),
                         "Force delete branch" => {
@@ -518,7 +544,29 @@ impl App {
                                 d.extra = val.clone();
                             }
                         }
-                        "Open worktree" => app.open(val.clone()),
+                        "Create worktree from tag" => app.open_worktree_form(&format!("refs/tags/{val}")),
+                        "Open worktree with this branch" => {
+                            if let Some(path) = app.worktree_using(&val).map(|tree| tree.path.clone()) {
+                                app.open_worktree(&path);
+                            }
+                        }
+                        "Open worktree" => app.open_worktree(&val),
+                        "Lock worktree" => app.action(name, &["worktree", "lock", "--", &val]),
+                        "Unlock worktree" => app.action(name, &["worktree", "unlock", "--", &val]),
+                        "Copy worktree path" => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(val.clone()));
+                            app.notice = "Path copied".into();
+                            app.error = false;
+                        }
+                        crate::platform::REVEAL_LABEL => {
+                            #[cfg(target_os = "macos")]
+                            cx.reveal_path(std::path::Path::new(&val));
+                            #[cfg(not(target_os = "macos"))]
+                            if let Err(err) = crate::platform::reveal_in_file_manager(std::path::Path::new(&val)) {
+                                app.notice = format!("Could not show the folder: {err}");
+                                app.error = true;
+                            }
+                        }
                         "Remove worktree" => {
                             app.dialog("Remove worktree", &val)
                         }
@@ -988,10 +1036,7 @@ impl App {
                 "Create worktree from this commit".into(),
                 cx,
                 move |app, _, _| {
-                    app.dialog("Add worktree", "");
-                    if let Some(d) = &mut app.dialog {
-                        d.extra = id_wt.clone();
-                    }
+                    app.open_worktree_form(&id_wt);
                 },
             ))
             .child({
