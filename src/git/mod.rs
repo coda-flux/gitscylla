@@ -75,13 +75,18 @@ impl PendingOperation {
 }
 
 fn pending_operation(root: &str) -> Option<PendingOperation> {
-    let exists = |name| {
-        run(
-            root,
-            &["rev-parse", "--path-format=absolute", "--git-path", name],
-        )
-        .is_ok_and(|path| Path::new(path.trim_end_matches('\n')).exists())
-    };
+    const NAMES: [&str; 7] = [
+        "rebase-merge",
+        "rebase-apply/rebasing",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "MERGE_HEAD",
+        "rebase-apply/applying",
+        "sequencer/todo",
+    ];
+    let paths = git_state_paths(root, &NAMES).ok()?;
+    let path = |name: &str| &paths[NAMES.iter().position(|known| *known == name).unwrap()];
+    let exists = |name| path(name).exists();
     if exists("rebase-merge") || exists("rebase-apply/rebasing") {
         Some(PendingOperation::Rebase)
     } else if exists("CHERRY_PICK_HEAD") {
@@ -94,7 +99,7 @@ fn pending_operation(root: &str) -> Option<PendingOperation> {
         Some(PendingOperation::Patch)
     } else {
         // Between two of several picks or reverts, only the list of steps is left.
-        let steps = std::fs::read_to_string(git_state_path(root, "sequencer/todo").ok()?).ok()?;
+        let steps = std::fs::read_to_string(path("sequencer/todo")).ok()?;
         match steps.split_whitespace().next()? {
             "pick" => Some(PendingOperation::CherryPick),
             "revert" => Some(PendingOperation::Revert),
@@ -181,32 +186,50 @@ pub struct RepoSummary {
     pub wip_count: usize,
 }
 
-/// The tests start Git many thousands of times. On a Mac, /usr/bin/git only looks up the real Git and
-/// starts that, which takes as long again as Git itself.
-#[cfg(test)]
-fn git_program() -> &'static str {
-    static GIT: std::sync::LazyLock<String> = std::sync::LazyLock::new(find_git);
-    &GIT
-}
-#[cfg(not(test))]
-fn git_program() -> &'static str {
-    "git"
+/// The real Git behind Apple's /usr/bin/git, and the variables that one sets for it and its hooks.
+struct DirectGit {
+    program: std::path::PathBuf,
+    env: Vec<(&'static str, std::ffi::OsString)>,
 }
 
-#[cfg(test)]
-fn find_git() -> String {
-    let first = |program: &str, args: &[&str]| {
-        let out = Command::new(program).args(args).output().ok().filter(|out| out.status.success())?;
-        Some(String::from_utf8(out.stdout).ok()?.lines().next()?.to_owned())
-    };
-    first("which", &["git"])
-        .filter(|path| path == "/usr/bin/git")
-        .and_then(|_| first("xcrun", &["-f", "git"]))
-        .unwrap_or_else(|| "git".into())
+impl DirectGit {
+    /// On a Mac, /usr/bin/git looks up the real Git on every call, which takes as long again as Git
+    /// itself. This looks it up once. Any other Git is started as usual.
+    #[cfg(target_os = "macos")]
+    fn find() -> Option<Self> {
+        use std::os::unix::ffi::OsStringExt;
+        const NAMES: [&str; 4] = ["SDKROOT", "CPATH", "LIBRARY_PATH", "MANPATH"];
+        const LOOKUP: &str =
+            r#"printf '%s\0' "$(xcrun -f git)" "$SDKROOT" "$CPATH" "$LIBRARY_PATH" "$MANPATH""#;
+        let path = std::env::var_os("PATH")?;
+        let first = std::env::split_paths(&path).map(|dir| dir.join("git")).find(|git| git.is_file())?;
+        if first != Path::new("/usr/bin/git") {
+            return None;
+        }
+        let out = Command::new("/usr/bin/xcrun").args(["sh", "-c", LOOKUP]).output().ok()?;
+        let mut fields = out.stdout.split(|&byte| byte == 0).map(|field| std::ffi::OsString::from_vec(field.to_vec()));
+        let program = std::path::PathBuf::from(fields.next()?);
+        let env = NAMES.into_iter().zip(fields).filter(|(_, value)| !value.is_empty()).collect();
+        (out.status.success() && program.is_absolute()).then_some(Self { program, env })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn find() -> Option<Self> {
+        None
+    }
+
+    /// Apple's own is used again if the real one has moved, such as after an Xcode update.
+    fn command(git: Option<&Self>) -> Command {
+        let Some(git) = git.filter(|git| git.program.is_file()) else { return Command::new("git") };
+        let mut cmd = Command::new(&git.program);
+        cmd.envs(git.env.iter().map(|(name, value)| (name, value)));
+        cmd
+    }
 }
 
 fn git_command() -> Command {
-    let mut cmd = Command::new(git_program());
+    static GIT: std::sync::LazyLock<Option<DirectGit>> = std::sync::LazyLock::new(DirectGit::find);
+    let mut cmd = DirectGit::command(GIT.as_ref());
     // A desktop client launched by a hook or another Git process must use
     // the repository and index selected in its own window.
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
@@ -2051,6 +2074,19 @@ fn git_state_path(root: &str, name: &str) -> Result<std::path::PathBuf, String> 
         raw.pop();
     }
     Ok(std::path::PathBuf::from(os_string_from_git_path(raw)?))
+}
+
+/// Looks up several paths with one command.
+fn git_state_paths(root: &str, names: &[&str]) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut args = vec!["rev-parse", "--path-format=absolute"];
+    args.extend(names.iter().flat_map(|name| ["--git-path", name]));
+    let (raw, _) = git_bytes(root, &args)?;
+    let lines: Vec<_> = raw.strip_suffix(b"\n").unwrap_or(&raw).split(|&byte| byte == b'\n').collect();
+    // A folder's name can contain a line break.
+    if lines.len() != names.len() {
+        return names.iter().map(|name| git_state_path(root, name)).collect();
+    }
+    lines.into_iter().map(|line| Ok(os_string_from_git_path(line.to_vec())?.into())).collect()
 }
 
 /// The commit and branch that were current before an unfinished operation.

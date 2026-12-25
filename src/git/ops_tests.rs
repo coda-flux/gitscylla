@@ -2535,3 +2535,38 @@ fn git_errors_are_shown_without_confusing_advice() {
     assert!(failed("git: 'lfs' is not a git command. See 'git --help'.\n\nThe most similar command is\n\trefs\n").starts_with("Git LFS is not installed."));
     assert_eq!(failed("fatal: '/' is not valid\nhint: See this\nhint: Disable this message with \"git config set x\"\n"), "fatal: '/' is not valid\nhint: See this");
 }
+
+#[test]
+fn git_is_started_directly_and_the_usual_way_if_it_has_moved() {
+    let version = |mut cmd: Command| String::from_utf8(cmd.arg("--version").output().unwrap().stdout).unwrap();
+    let usual = version(Command::new("git"));
+    assert!(usual.starts_with("git version"));
+    assert_eq!(version(git_command()), usual);
+    let moved = DirectGit { program: "/nowhere/git".into(), env: Vec::new() };
+    assert_eq!(DirectGit::command(Some(&moved)).get_program(), "git");
+    assert_eq!(DirectGit::command(None).get_program(), "git");
+    // Hooks see the same variables either way.
+    let Some(direct) = DirectGit::find() else { return };
+    let seen = |mut cmd: Command| {
+        let show = r#"alias.show-vars=!printf '%s|' "$SDKROOT" "$CPATH" "$LIBRARY_PATH" "$MANPATH""#;
+        String::from_utf8(cmd.args(["-c", show, "show-vars"]).output().unwrap().stdout).unwrap()
+    };
+    assert_ne!(DirectGit::command(Some(&direct)).get_program(), "git");
+    assert_eq!(seen(DirectGit::command(Some(&direct))), seen(Command::new("git")));
+}
+
+#[test]
+fn unfinished_operations_are_found_in_a_folder_with_a_line_break() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["plain", "line\nbreak"] {
+        let root = dir.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        let root = root.to_str().unwrap();
+        run(root, &["init"]).unwrap();
+        assert_eq!(pending_operation(root), None);
+        std::fs::write(git_state_path(root, "REVERT_HEAD").unwrap(), "").unwrap();
+        assert_eq!(pending_operation(root), Some(PendingOperation::Revert), "{name:?}");
+        let names = ["index", "MERGE_MSG"];
+        assert_eq!(git_state_paths(root, &names).unwrap(), names.map(|name| git_state_path(root, name).unwrap()));
+    }
+}
