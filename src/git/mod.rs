@@ -654,6 +654,11 @@ impl ConflictEdit {
         self.has_markers_of_size(self.marker_size)
     }
 
+    /// The file as it was when the conflicts were read.
+    pub fn original(&self) -> &str {
+        &self.original
+    }
+
     pub fn next_hunk(&mut self) {
         let total = self.total_hunks();
         if total > 0 {
@@ -2259,6 +2264,17 @@ fn worktree_root(path: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "The repository path cannot be displayed as UTF-8.".into())
 }
 
+/// Why the repository at `path` cannot be opened.
+pub fn open_problem(path: &str) -> String {
+    if !Path::new(path).is_dir() {
+        return "The folder was not found.".into();
+    }
+    match worktree_root(path) {
+        Err(error) => error,
+        Ok(_) => "The folder is not a repository of its own.".into(),
+    }
+}
+
 pub fn is_own_git_repo_root(path: &str) -> bool {
     let Ok(top) = worktree_root(path) else { return false };
     Path::new(path).canonicalize().is_ok_and(|candidate| {
@@ -3013,7 +3029,7 @@ pub fn branch_exclusive_commit_ids(
         args.push("--exclude=HEAD");
     }
     args.extend(["--exclude=refs/stash", "--all", "--"]);
-    let out = run(root, &args)?;
+    let (out, _) = git_all_output(root, &args)?;
     Ok(out
         .lines()
         .map(|l| l.trim().to_string())
@@ -3356,7 +3372,7 @@ pub fn unset_local_config_entry(root: &str, key: &str, value: &str) -> Result<St
 }
 
 pub fn contributors(root: &str) -> Result<Vec<(usize, String)>, String> {
-    let out = run(root, &["shortlog", "-sn", "--all"])?;
+    let (out, _) = git_all_output(root, &["shortlog", "-sn", "--all"])?;
     Ok(out
         .lines()
         .filter_map(|line| {
@@ -4339,7 +4355,8 @@ pub fn file_blame_lines(
         &[
             "--literal-pathspecs",
             "blame",
-            "--line-porcelain",
+            // Describes each commit once, which is much shorter than --line-porcelain.
+            "--porcelain",
             resolved.trim_end(),
             "--",
             path,
@@ -4430,6 +4447,27 @@ fn git_output(path: &str, args: &[&str]) -> Result<(String, String), String> {
             String::from_utf8_lossy(&stderr).into_owned(),
         )
     })
+}
+
+/// Runs a command that uses `--all`, without the branches and tags whose commit is missing.
+/// Git gives up on the first of those, for example after a crash or an incomplete copy.
+fn git_all_output(root: &str, args: &[&str]) -> Result<(String, String), String> {
+    let mut damaged: Vec<String> = Vec::new();
+    loop {
+        let args: Vec<&str> = args
+            .iter()
+            .flat_map(|&arg| damaged.iter().map(String::as_str).filter(move |_| arg == "--all").chain([arg]))
+            .collect();
+        let error = match git_output(root, &args) {
+            Err(error) => error,
+            done => return done,
+        };
+        let name = error.lines().find_map(|line| line.strip_prefix("fatal: bad object ")).filter(|name| name.starts_with("refs/"));
+        match name.map(|name| format!("--exclude={name}")) {
+            Some(exclude) if damaged.len() < 100 && !damaged.contains(&exclude) => damaged.push(exclude),
+            _ => return Err(error),
+        }
+    }
 }
 
 static SELECTED_SSH_KEY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -4602,6 +4640,13 @@ fn git_bytes_with_index(
 }
 
 fn git_failure(status: std::process::ExitStatus, stdout: &str, stderr: &str) -> String {
+    if stderr.contains("'lfs' is not a git command") {
+        return "Git LFS is not installed. Install it from https://git-lfs.com, then try again.".into();
+    }
+    let stderr: String = stderr
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("hint: Disable this message with"))
+        .collect();
     let output = [stderr.trim_end(), stdout.trim_end()]
         .into_iter()
         .filter(|text| !text.is_empty())
@@ -4723,7 +4768,7 @@ pub fn history(root: &str, limit: usize) -> Result<(Vec<Commit>, bool), String> 
         args.push("HEAD");
     }
     args.push("--");
-    let (log, _) = git_output(root, &args)?;
+    let (log, _) = git_all_output(root, &args)?;
     let fields: Vec<_> = log.split_terminator('\0').collect();
     if fields.len() % 11 != 0 {
         return Err("Git returned an incomplete history record.".into());

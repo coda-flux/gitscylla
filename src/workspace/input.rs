@@ -1,3 +1,4 @@
+use super::code_text::{CodeText, FieldLayout};
 use super::text_input::{self, InputSpot};
 use super::*;
 
@@ -227,9 +228,7 @@ impl App {
                     if let Some(before) = before {
                         if editor.undo_stack.last().is_none_or(|(text, _)| text != &before) {
                             editor.undo_stack.push((before, cursor));
-                            if editor.undo_stack.len() > 200 {
-                                editor.undo_stack.remove(0);
-                            }
+                            editor.limit_undo();
                             editor.redo_stack.clear();
                         }
                     } else if editor.undo_stack.last().is_some_and(|(text, _)| text == &editor.text) {
@@ -250,7 +249,7 @@ impl App {
     }
 
     pub(super) fn text_index_from_position(
-        layout: &gpui::TextLayout,
+        layout: &FieldLayout,
         raw: &str,
         masked: bool,
         pos: gpui::Point<gpui::Pixels>,
@@ -258,9 +257,7 @@ impl App {
         if raw.is_empty() {
             return 0;
         }
-        let disp_idx = match layout.index_for_position(pos) {
-            Ok(i) | Err(i) => i,
-        };
+        let disp_idx = layout.index_for_position(pos);
         if masked {
             let char_ix = disp_idx / "•".len();
             raw.char_indices()
@@ -314,7 +311,7 @@ impl App {
         masked: bool,
         multiline: bool,
         scroll_handle: Option<ScrollHandle>,
-    ) -> (gpui::AnyElement, gpui::TextLayout) {
+    ) -> (gpui::AnyElement, FieldLayout) {
         let active = self.editing == Some(field);
         let raw_len = raw_value.len();
         let raw_cursor = raw_value.floor_char_boundary(self.cursor.min(raw_len));
@@ -367,7 +364,7 @@ impl App {
         if !highlights.is_empty() {
             styled = styled.with_highlights(highlights);
         }
-        let text_layout = styled.layout().clone();
+        let text_layout = FieldLayout::Plain(styled.layout().clone());
         if active && !masked {
             *self.active_text_layout.borrow_mut() = Some((field, text_layout.clone()));
         }
@@ -655,13 +652,13 @@ impl App {
             raw_value.to_string()
         };
 
-        let computed_highlights: Vec<(std::ops::Range<usize>, u32)>;
+        let computed_highlights: std::rc::Rc<syntax::DocumentColors>;
         let syntax_spans: &[(std::ops::Range<usize>, u32)] = if is_placeholder {
             &[]
         } else if let Some(cached) = cached_highlights {
             cached
         } else {
-            computed_highlights = syntax::highlight_document(raw_value, path);
+            computed_highlights = syntax::cached_document_colors(raw_value, path);
             &computed_highlights
         };
 
@@ -675,15 +672,6 @@ impl App {
             Some(range) => gpui::combine_highlights(merged, [(range, text_input::composing_style())]).collect(),
             None => merged,
         };
-        let mut styled = gpui::StyledText::new(display_text);
-        if !merged.is_empty() {
-            styled = styled.with_highlights(merged);
-        }
-        let text_layout = styled.layout().clone();
-        if active {
-            *self.active_text_layout.borrow_mut() = Some((field, text_layout.clone()));
-        }
-
         let target_idx = if active {
             raw_cursor
         } else if let Some(ref cm) = current_match {
@@ -691,6 +679,12 @@ impl App {
         } else {
             raw_cursor
         };
+        let styled = CodeText::new(display_text).highlights(merged).cursor(target_idx);
+        let text_layout = styled.layout();
+        if active {
+            *self.active_text_layout.borrow_mut() = Some((field, text_layout.clone()));
+        }
+
         let target_line_idx = raw_value[..target_idx]
             .bytes()
             .filter(|&b| b == b'\n')
@@ -2006,9 +2000,7 @@ impl App {
                         if let Some(editor) = self.file_editor.as_mut() {
                             if let Some((next_text, next_cur)) = editor.redo_stack.pop() {
                                 editor.undo_stack.push((editor.text.clone(), self.cursor));
-                                if editor.undo_stack.len() > 200 {
-                                    editor.undo_stack.remove(0);
-                                }
+                                editor.limit_undo();
                                 editor.text = next_text;
                                 editor.dirty = editor.text != editor.original;
                                 editor.preferred_col = None;
@@ -2053,9 +2045,7 @@ impl App {
                         if field == Field::FileEditor {
                             if let Some(editor) = self.file_editor.as_mut() {
                                 editor.undo_stack.push((before_snapshot, cursor));
-                                if editor.undo_stack.len() > 200 {
-                                    editor.undo_stack.remove(0);
-                                }
+                                editor.limit_undo();
                                 editor.redo_stack.clear();
                                 editor.dirty = editor.text != editor.original;
                                 editor.preferred_col = None;

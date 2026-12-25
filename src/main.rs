@@ -1277,10 +1277,15 @@ struct App {
     file_inspection: Option<(&'static str, Result<String, String>)>,
     file_history_state: Option<FileHistoryState>,
     blame_lines: Option<Result<Vec<git::BlameLine>, String>>,
+    /// A blame that is still being read. Until then `blame_lines` is empty.
+    blame_rx: Option<mpsc::Receiver<Result<Vec<git::BlameLine>, String>>>,
     comparison_hunk: Option<usize>,
     comparison_data: Option<std::rc::Rc<workspace::ComparisonData>>,
     graph_cache: Option<(String, usize, std::rc::Rc<workspace::GraphCache>)>,
     comparison_list: gpui::ListState,
+    /// Shows the lines of a whole file or its blame when they wrap.
+    wrapped_list: gpui::ListState,
+    shown_text: std::cell::RefCell<Option<std::rc::Rc<workspace::ShownText>>>,
     history_scroll: gpui::UniformListScrollHandle,
     file_view_scroll: gpui::UniformListScrollHandle,
     blame_scroll: gpui::UniformListScrollHandle,
@@ -1293,6 +1298,9 @@ struct App {
     editor_reveal_cursor: std::rc::Rc<std::cell::Cell<bool>>,
     whitespace_diff: Option<Result<String, String>>,
     merge: Option<git::ConflictEdit>,
+    merge_list: gpui::ListState,
+    merge_output_scroll: ScrollHandle,
+    merge_rows: std::cell::RefCell<Option<std::rc::Rc<workspace::MergeRows>>>,
     merge_expand_context: bool,
     merge_wrap_lines: bool,
     merge_show_base: bool,
@@ -1423,8 +1431,8 @@ struct App {
     staging_resize_next_initial: Option<f32>,
     working_files_height: std::rc::Rc<std::cell::Cell<f32>>,
     commit_resize_wf_initial: f32,
-    dragging_text: Option<(Field, gpui::TextLayout, bool)>,
-    active_text_layout: std::rc::Rc<std::cell::RefCell<Option<(Field, gpui::TextLayout)>>>,
+    dragging_text: Option<(Field, workspace::code_text::FieldLayout, bool)>,
+    active_text_layout: std::rc::Rc<std::cell::RefCell<Option<(Field, workspace::code_text::FieldLayout)>>>,
     input_spot: std::rc::Rc<std::cell::RefCell<Option<workspace::text_input::InputSpot>>>,
     composition: Option<workspace::text_input::Composition>,
     summary_scroll: ScrollHandle,
@@ -1628,10 +1636,13 @@ impl App {
             file_inspection: None,
             file_history_state: None,
             blame_lines: None,
+            blame_rx: None,
             comparison_hunk: None,
             comparison_data: None,
             graph_cache: None,
             comparison_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.)),
+            wrapped_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.)),
+            shown_text: Default::default(),
             history_scroll: gpui::UniformListScrollHandle::new(),
             file_view_scroll: gpui::UniformListScrollHandle::new(),
             blame_scroll: gpui::UniformListScrollHandle::new(),
@@ -1644,6 +1655,9 @@ impl App {
             editor_reveal_cursor: std::rc::Rc::new(std::cell::Cell::new(false)),
             whitespace_diff: None,
             merge: None,
+            merge_output_scroll: ScrollHandle::new(),
+            merge_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.)),
+            merge_rows: std::cell::RefCell::new(None),
             merge_expand_context: false,
             merge_wrap_lines: false,
             merge_show_base: true,
@@ -1912,7 +1926,22 @@ impl App {
             !p.is_empty()
                 && git::is_own_git_repo_root(p)
         };
-        app.session.open_tabs.retain(|p| is_git_dir(p));
+        let mut lost: Vec<String> = Vec::new();
+        app.session.open_tabs.retain(|p| {
+            let keep = is_git_dir(p);
+            if !keep && !p.is_empty() {
+                lost.push(p.clone());
+            }
+            keep
+        });
+        if app.session.preferences.remember_tabs && !lost.is_empty() {
+            let reasons: Vec<_> = lost
+                .iter()
+                .map(|path| format!("{path}: {}", git::open_problem(path).lines().next().unwrap_or_default()))
+                .collect();
+            let title = if lost.len() == 1 { "Could not reopen a repository" } else { "Could not reopen some repositories" };
+            app.push_toast(ToastVariant::Error, title, reasons.join("\n"), 15000);
+        }
         if !detached_window && !app.session.preferences.remember_tabs {
             app.session.open_tabs.clear();
             app.session.active.clear();
@@ -4731,17 +4760,19 @@ impl App {
                 self.selected = None;
                 return;
             };
-            self.diff = git::run(
-                &self.repo.root,
-                &["show", "--format=fuller", "--stat", &c.id],
-            )
-            .unwrap_or_default();
-            self.commit_files =
-                git::commit_paths(&self.repo.root, &c.id, false).unwrap_or_default();
-            self.commit_file_statuses =
-                git::commit_file_statuses(&self.repo.root, &c.id).unwrap_or_default();
-            self.commit_file_stats =
-                git::commit_file_numstat(&self.repo.root, &c.id).unwrap_or_default();
+            // Counting the changed lines of a very large commit takes a while.
+            let (root, id) = (self.repo.root.as_str(), c.id.as_str());
+            let (diff, files, statuses, stats) = std::thread::scope(|scope| {
+                let diff = scope.spawn(|| git::run(root, &["show", "--format=fuller", "--stat", id]));
+                let files = scope.spawn(|| git::commit_paths(root, id, false));
+                let statuses = scope.spawn(|| git::commit_file_statuses(root, id));
+                let stats = git::commit_file_numstat(root, id);
+                (diff.join(), files.join(), statuses.join(), stats)
+            });
+            self.diff = diff.ok().and_then(Result::ok).unwrap_or_default();
+            self.commit_files = files.ok().and_then(Result::ok).unwrap_or_default();
+            self.commit_file_statuses = statuses.ok().and_then(Result::ok).unwrap_or_default();
+            self.commit_file_stats = stats.unwrap_or_default();
         } else {
             self.diff = self
                 .repo
@@ -5011,6 +5042,7 @@ impl App {
     }
 
     fn refresh_blame_lines(&mut self) {
+        self.blame_rx = None;
         if !self.real() || self.file.is_empty() {
             return;
         }
@@ -5039,7 +5071,35 @@ impl App {
             }
             "HEAD".to_string()
         };
-        self.blame_lines = Some(git::file_blame_lines(&self.repo.root, &rev, self.active_file_path()));
+        // Git reads the file's whole history, which can take a while.
+        let (root, path) = (self.repo.root.clone(), self.active_file_path().to_owned());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(git::file_blame_lines(&root, &rev, &path)));
+        // Most answers come at once, and are shown without a message in between.
+        let wait = Duration::from_millis(if cfg!(test) { 10_000 } else { 100 });
+        match rx.recv_timeout(wait) {
+            Ok(lines) => self.blame_lines = Some(lines),
+            Err(_) => {
+                self.blame_lines = Some(Ok(Vec::new()));
+                self.blame_rx = Some(rx);
+            }
+        }
+    }
+
+    /// Shows a blame that took longer, unless it was closed in the meantime.
+    pub(crate) fn poll_blame(&mut self) -> bool {
+        if self.blame_lines.is_none() {
+            self.blame_rx = None;
+        }
+        let Some(rx) = &self.blame_rx else { return false };
+        let lines = match rx.try_recv() {
+            Ok(lines) => lines,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Blame stopped unexpectedly.".into()),
+        };
+        self.blame_rx = None;
+        self.blame_lines = Some(lines);
+        true
     }
 
     fn build_binary_file_info(&self, bytes_hint: Option<&[u8]>) -> git::BinaryFileInfo {
@@ -5672,10 +5732,20 @@ impl FileEditState {
             return;
         }
         self.undo_stack.push((self.text.clone(), cursor));
-        if self.undo_stack.len() > 200 {
-            self.undo_stack.remove(0);
-        }
+        self.limit_undo();
         self.redo_stack.clear();
+    }
+
+    /// Each step holds the whole text, so a large file keeps fewer of them.
+    pub(crate) fn limit_undo(&mut self) {
+        const MAX_BYTES: usize = 64 << 20;
+        let mut bytes = 0;
+        let fit = self.undo_stack.iter().rev().take(200).take_while(|(text, _)| {
+            bytes += text.len();
+            bytes <= MAX_BYTES
+        });
+        let kept = fit.count().max(self.undo_stack.len().min(10));
+        self.undo_stack.drain(..self.undo_stack.len() - kept);
     }
 
     pub(crate) fn recompute_matches(&mut self, near_cursor: usize) {

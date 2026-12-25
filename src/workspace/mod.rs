@@ -1,4 +1,7 @@
+pub(crate) mod code_text;
 mod diff;
+pub(crate) use diff::ShownText;
+pub(crate) use merge::MergeRows;
 mod graph;
 mod input;
 mod inspector;
@@ -236,7 +239,7 @@ impl App {
                         if app.poll_branch_cleanup() {
                             cx.notify();
                         }
-                        if app.poll_repo_summaries() {
+                        if app.poll_repo_summaries() | app.poll_blame() {
                             cx.notify();
                         }
                         app.put_back_changes_when_finished();
@@ -335,7 +338,10 @@ impl App {
         }
         self.working_tree();
         match git::ConflictEdit::open(&self.repo.root, path) {
-            Ok(edit) => self.merge = Some(edit),
+            Ok(edit) => {
+                self.merge = Some(edit);
+                self.merge_output_scroll.set_offset(Default::default());
+            }
             Err(error) => {
                 self.notice = format!("{error} Try the external merge tool.");
                 self.error = true;
@@ -539,7 +545,7 @@ impl App {
         }
     }
 
-    pub(crate) fn handle_popup_text_drag_move(
+    pub(crate) fn drag_text(
         &mut self,
         event: &gpui::MouseMoveEvent,
         cx: &mut Context<Self>,
@@ -550,7 +556,11 @@ impl App {
                 return;
             }
             if let Some(text) = self.field_text(field) {
-                let idx = Self::text_index_from_position(&layout, text, masked, event.position);
+                // The text can have been scrolled since the drag began.
+                let current = self.active_text_layout.borrow();
+                let layout = current.as_ref().filter(|(shown, _)| *shown == field && !masked).map_or(&layout, |(_, l)| l);
+                let idx = Self::text_index_from_position(layout, text, masked, event.position);
+                drop(current);
                 if self.cursor != idx {
                     self.cursor = idx;
                     cx.notify();
@@ -592,7 +602,7 @@ impl App {
                 cx.stop_propagation();
             })
             .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, _, cx| {
-                app.handle_popup_text_drag_move(event, cx);
+                app.drag_text(event, cx);
                 cx.stop_propagation();
             }))
             .on_mouse_up(
@@ -1834,13 +1844,11 @@ impl Render for App {
                 .flatten()
                 .max()
                 .unwrap_or(rows.len());
-            let max_line_chars = rows
+            let shown = rows
                 .iter()
                 .flat_map(|(a, b)| [a.as_ref().map(|c| c.1.as_ref()), b.as_ref().map(|c| c.1.as_ref())])
-                .flatten()
-                .map(|s| syntax::expand_tabs(s, self.session.preferences.tab_size).chars().count())
-                .max()
-                .unwrap_or(0);
+                .flatten();
+            let max_line_chars = syntax::widest_line(shown, self.session.preferences.tab_size);
             let mut ruler_spans: Vec<(usize, usize, bool, bool)> = Vec::new();
             for (idx, (l, r)) in rows.iter().enumerate() {
                 let has_del = l.as_ref().is_some_and(|c| c.2);
@@ -2032,23 +2040,8 @@ impl Render for App {
                     cx.notify();
                     return;
                 }
-                if let Some((field, layout, masked)) = app.dragging_text.clone() {
-                    if event.pressed_button != Some(gpui::MouseButton::Left) {
-                        app.dragging_text = None;
-                        return;
-                    }
-                    if let Some(text) = app.field_text(field) {
-                        let idx = Self::text_index_from_position(
-                            &layout,
-                            text,
-                            masked,
-                            event.position,
-                        );
-                        if app.cursor != idx {
-                            app.cursor = idx;
-                            cx.notify();
-                        }
-                    }
+                if app.dragging_text.is_some() {
+                    app.drag_text(event, cx);
                     return;
                 }
                 // The button can be released outside the window, where nothing reports it.
@@ -3305,7 +3298,7 @@ impl Render for App {
                     })
                     .on_mouse_move(cx.listener(|app, event: &gpui::MouseMoveEvent, window, cx| {
                         if !app.handle_tuner_mouse_move(event, window, cx) {
-                            app.handle_popup_text_drag_move(event, cx);
+                            app.drag_text(event, cx);
                         }
                         cx.stop_propagation();
                     }))

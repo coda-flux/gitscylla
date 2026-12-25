@@ -94,6 +94,22 @@ pub fn highlight_document(text: &str, path: &str) -> Vec<(Range<usize>, u32)> {
     out
 }
 
+pub type DocumentColors = Vec<(Range<usize>, u32)>;
+
+/// The colours of the document drawn last, so that moving the cursor does not work them out again.
+pub fn cached_document_colors(text: &str, path: &str) -> std::rc::Rc<DocumentColors> {
+    type Last = Option<(String, String, std::rc::Rc<DocumentColors>)>;
+    thread_local!(static LAST: std::cell::RefCell<Last> = const { std::cell::RefCell::new(None) });
+    LAST.with_borrow_mut(|last| match last {
+        Some((old_path, old_text, colors)) if old_path == path && old_text == text => colors.clone(),
+        _ => {
+            let colors = std::rc::Rc::new(highlight_document(text, path));
+            *last = Some((path.into(), text.into(), colors.clone()));
+            colors
+        }
+    })
+}
+
 pub fn merge_syntax_and_selection(
     syntax: &[(Range<usize>, u32)],
     selection: Option<Range<usize>>,
@@ -257,14 +273,23 @@ pub fn merge_editor_highlights(
     out
 }
 
+/// Drawing a line takes longer the longer it is, so the rest of a line is only counted.
+/// Minified files often keep all their text on one line.
+const MAX_SHOWN_CHARS: usize = 10_000;
+
+/// A line as it is shown: with spaces for tabs, and without the end of a very long line.
 pub fn expand_tabs(text: &str, tab_size: usize) -> String {
     let width = tab_size.clamp(1, 16);
-    if !text.contains('\t') {
+    if text.len() <= MAX_SHOWN_CHARS && !text.contains('\t') {
         return text.to_string();
     }
-    let mut out = String::with_capacity(text.len() + 8);
+    let mut out = String::with_capacity(text.len().min(MAX_SHOWN_CHARS) + 40);
     let mut col = 0usize;
-    for ch in text.chars() {
+    for (at, ch) in text.char_indices() {
+        if col >= MAX_SHOWN_CHARS {
+            out.push_str(&format!(" … {} more characters", text[at..].chars().count()));
+            break;
+        }
         if ch == '\t' {
             let spaces = width - (col % width);
             for _ in 0..spaces {
@@ -277,6 +302,19 @@ pub fn expand_tabs(text: &str, tab_size: usize) -> String {
         }
     }
     out
+}
+
+/// The length of the longest line, as `expand_tabs` shows them.
+pub fn widest_line<'a>(lines: impl Iterator<Item = &'a str>, tab_size: usize) -> usize {
+    let mut widest = 0;
+    for line in lines {
+        // A tab takes at most 16 columns, and most lines are too short to matter.
+        if line.len().saturating_mul(16) > widest {
+            let plain = line.len() <= MAX_SHOWN_CHARS && line.is_ascii() && !line.contains('\t');
+            widest = widest.max(if plain { line.len() } else { expand_tabs(line, tab_size).chars().count() });
+        }
+    }
+    widest
 }
 
 pub fn intraline_diff_ranges(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
@@ -381,14 +419,19 @@ pub fn styled_line_with_state_and_bg(
     points.dedup();
 
     let mut merged: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    // Both lists are in order, so each span is visited once.
+    let mut next = 0;
     for win in points.windows(2) {
         let (a, b) = (win[0], win[1]);
         if a >= b {
             continue;
         }
+        while spans.get(next).is_some_and(|(r, _)| r.end <= a) {
+            next += 1;
+        }
         let fg = spans
-            .iter()
-            .find(|(r, _)| r.start <= a && b <= r.end)
+            .get(next)
+            .filter(|(r, _)| r.start <= a && b <= r.end)
             .map(|(_, c)| rgb(*c).into());
         let bg = (bg_range.start <= a && b <= bg_range.end).then(|| rgb(bg_color).into());
         if fg.is_some() || bg.is_some() {
@@ -1377,5 +1420,19 @@ mod tests {
                 assert_eq!(cut(&old, &was), cut(&new, &now), "{old} {new}");
             }
         }
+    }
+
+    #[test]
+    fn the_end_of_a_very_long_line_is_only_counted() {
+        let text = "é=1;".repeat(400_000);
+        let shown = expand_tabs(&text, 4);
+        assert!(shown.starts_with("é=1;é") && shown.ends_with(" … 1590000 more characters"), "{}", shown.len());
+        assert_eq!(expand_tabs(&"a".repeat(MAX_SHOWN_CHARS), 4).len(), MAX_SHOWN_CHARS);
+        assert_eq!(widest_line(["a\tb", "long line", &text].into_iter(), 4), shown.chars().count());
+        assert_eq!(widest_line(["a\t\tb", "seven c"].into_iter(), 4), 9);
+        // Marking the changed part takes one pass over the colors.
+        let started = std::time::Instant::now();
+        styled_line_with_state_and_bg("var a=1;".repeat(50_000), "a.js", true, &mut HighlightState::Normal, Some((8..80_000, 0xff)));
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }

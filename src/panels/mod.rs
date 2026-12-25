@@ -148,6 +148,29 @@ pub(crate) fn fuzzy_match_score(query: &str, candidate: &str) -> Option<usize> {
     None
 }
 
+/// A scrolling list that is only as tall as its rows need. Only the rows on screen are drawn.
+fn short_list<R: IntoElement + 'static>(
+    id: &'static str,
+    count: usize,
+    row_h: f32,
+    max_h: f32,
+    cx: &Context<App>,
+    draw: impl Fn(&App, usize, &Context<App>) -> R + 'static,
+) -> gpui::UniformList {
+    gpui::uniform_list(
+        id,
+        count,
+        cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+            range
+                .map(|index| gpui::div().h(px(row_h)).w_full().child(draw(app, index, cx)))
+                .collect::<Vec<_>>()
+        }),
+    )
+    .w_full()
+    .flex_shrink_0()
+    .h(px((count as f32 * row_h).min(max_h)))
+}
+
 fn panel_tab(
     id: &'static str,
     text: String,
@@ -227,13 +250,9 @@ impl App {
                     }),
             )
             .child(
-                column()
-                    .id("branch-popover-list")
-                    .max_h(px(250.))
-                    .overflow_y_scroll()
-                    .gap_1()
-                    .children(branches.into_iter().enumerate().map(|(idx, branch)| {
-                        let active = branch == self.repo.branch;
+                short_list("branch-popover-list", branches.len(), 29., 250., cx, move |app, idx, cx| {
+                        let branch = &branches[idx];
+                        let active = *branch == app.repo.branch;
                         let target = branch.clone();
                         simple(
                             ("branch-switch", idx),
@@ -257,12 +276,12 @@ impl App {
                             12.,
                             if active { 0xd8f5dc } else { MUTED },
                         ))
-                        .child(label(branch, if active { 0xd8f5dc } else { TEXT }).truncate())
-                    }))
-                    .when(self.repo.branches.is_empty(), |list| {
-                        list.child(label("No local branches", MUTED).px_2().py_1())
+                        .child(label(branch.clone(), if active { 0xd8f5dc } else { TEXT }).truncate())
                     }),
             )
+            .when(self.repo.branches.is_empty(), |list| {
+                list.child(label("No local branches", MUTED).px_2().py_1())
+            })
     }
 
     pub(crate) fn pull_popover(&self, cx: &Context<Self>) -> Div {

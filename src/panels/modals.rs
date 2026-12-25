@@ -801,12 +801,8 @@ impl App {
             )
             .child(label("Contributors (All Branches)", MUTED).text_size(crate::tpx(12.)))
             .child(
-                column()
-                    .id("stats-contributors")
-                    .max_h(px(240.))
-                    .overflow_y_scroll()
-                    .gap_1()
-                    .children(contributors.iter().map(|(count, author)| {
+                super::short_list("stats-contributors", contributors.len(), 30., 240., cx, |app, index, _| {
+                        let (count, author) = &app.stats_contributors.as_ref().unwrap()[index];
                         row()
                             .h(px(26.))
                             .px_2()
@@ -814,7 +810,7 @@ impl App {
                             .border_color(rgb(0x2d323c))
                             .child(label(author.clone(), TEXT).flex_1())
                             .child(label(format!("{count} commits"), GREEN).text_size(crate::tpx(12.)))
-                    })),
+                    }),
             )
     }
 
@@ -1120,14 +1116,8 @@ impl App {
                     )),
             )
             .child(
-                column()
-                    .id("gitconfig-list")
-                    .max_h(px(380.))
-                    .overflow_y_scroll()
-                    .gap_1()
-                    .font_family(crate::code_font())
-                    .text_size(crate::tpx(12.))
-                    .children(entries.iter().enumerate().map(|(idx, (k, v))| {
+                super::short_list("gitconfig-list", entries.len(), 30., 380., cx, |app, idx, cx| {
+                        let (k, v) = &app.git_config_entries.as_ref().unwrap()[idx];
                         let key_unset = k.clone();
                         let val_unset = v.clone();
                         row()
@@ -1161,7 +1151,9 @@ impl App {
                                 })
                                 .text_color(rgb(0xe87b7b)),
                             )
-                    })),
+                    })
+                    .font_family(crate::code_font())
+                    .text_size(crate::tpx(12.)),
             )
     }
 

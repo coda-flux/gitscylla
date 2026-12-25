@@ -132,7 +132,8 @@ fn typing_starts_at_the_beginning_of_a_field_that_shows_its_hint() {
     with(win, cx, |_| {});
     with(win, cx, |app| {
         let shown = app.active_text_layout.borrow();
-        assert_eq!(shown.as_ref().unwrap().1.text(), "Description", "the hint stays until something is typed");
+        let crate::workspace::code_text::FieldLayout::Plain(hint) = &shown.as_ref().unwrap().1 else { panic!() };
+        assert_eq!(hint.text(), "Description", "the hint stays until something is typed");
     });
     keys(win, cx, "right down end");
     type_text(win, cx, "why");

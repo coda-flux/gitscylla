@@ -2508,3 +2508,30 @@ fn credentials_go_only_to_the_server_that_asked() {
         assert!(run_with_credentials(&root, &["ls-remote", "--", &other_url], user, password, false, url).is_err());
     }
 }
+
+#[test]
+fn a_damaged_branch_does_not_hide_the_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    commit_file(&root, "a.txt", "a\n", "one");
+    run(&root, &["branch", "other"]).unwrap();
+    for (n, name) in ["broken", "also broken é".replace(' ', "-").as_str()].iter().enumerate() {
+        std::fs::write(dir.path().join(".git/refs/heads").join(name), format!("{:040}\n", n + 1)).unwrap();
+    }
+    let repo = load(&root).unwrap();
+    assert_eq!(repo.commits.len(), 1);
+    assert_eq!(repo.branches, ["also-broken-é", "broken", "main", "other"]);
+    assert_eq!(contributors(&root).unwrap().len(), 1);
+    assert!(branch_exclusive_commit_ids(&root, "refs/heads/other", 10).unwrap().is_empty());
+    // The damaged branches can be removed again.
+    run(&root, &["branch", "-D", "--", "broken", "also-broken-é"]).unwrap();
+    assert_eq!(load(&root).unwrap().branches, ["main", "other"]);
+}
+
+#[test]
+fn git_errors_are_shown_without_confusing_advice() {
+    use std::os::unix::process::ExitStatusExt;
+    let failed = |text: &str| git_failure(std::process::ExitStatus::from_raw(256), "", text);
+    assert!(failed("git: 'lfs' is not a git command. See 'git --help'.\n\nThe most similar command is\n\trefs\n").starts_with("Git LFS is not installed."));
+    assert_eq!(failed("fatal: '/' is not valid\nhint: See this\nhint: Disable this message with \"git config set x\"\n"), "fatal: '/' is not valid\nhint: See this");
+}

@@ -865,3 +865,163 @@ fn a_real_conflict_and_an_empty_workspace_can_be_drawn() {
     draw(win, cx, "no repository");
     with(win, cx, |app| assert!(!app.real()));
 }
+
+#[test]
+fn a_very_long_file_wraps_without_drawing_all_of_it() {
+    let repo = started();
+    let text: String = (0..60_000).map(|n| format!("row {n}\n")).collect();
+    commit_file(&repo.root, "long.txt", &text, "long");
+    commit_file(&repo.root, "app.min.js", &"var a=1;".repeat(100_000), "minified");
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let started = std::time::Instant::now();
+    for path in ["app.min.js", "long.txt"] {
+        for wrap in [false, true] {
+            with(win, cx, |app| {
+                app.session.preferences.word_wrap = wrap;
+                app.select_commit(if path == "long.txt" { 1 } else { 0 });
+                app.select_file(path.into(), false);
+            });
+            with(win, cx, |app| {
+                app.file_view = true;
+                app.show_selected_file();
+            });
+            with(win, cx, |app| app.toggle_blame());
+            with(win, cx, |app| {
+                assert!(app.blame_lines.as_ref().unwrap().is_ok());
+                app.toggle_blame();
+            });
+        }
+    }
+    assert!(started.elapsed() < Duration::from_secs(40), "{:?}", started.elapsed());
+
+    // Search moves to its match in a wrapped file too.
+    with(win, cx, |app| {
+        app.file_view = true;
+        app.show_selected_file();
+    });
+    with(win, cx, |app| {
+        app.diff_search = "row 45678".into();
+        app.jump_diff_search(true);
+        assert_eq!(app.wrapped_list.logical_scroll_top().item_ix, 45_678);
+        // The place is kept when the file changes.
+        app.file_contents = Some(Ok(format!("{text}one more")));
+    });
+    with(win, cx, |app| assert_eq!(app.wrapped_list.logical_scroll_top().item_ix, 45_678));
+}
+
+#[test]
+fn a_slow_blame_appears_when_it_is_ready_unless_it_was_closed() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    for close in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        with(win, cx, |app| {
+            app.file = "a.txt".into();
+            app.blame_lines = Some(Ok(Vec::new()));
+            app.blame_rx = Some(rx);
+        });
+        with(win, cx, |app| {
+            assert!(!app.poll_blame());
+            if close {
+                app.toggle_blame();
+            }
+        });
+        let _ = tx.send(git::file_blame_lines(&repo.root, "HEAD", "a.txt"));
+        with(win, cx, |app| {
+            assert_eq!(app.poll_blame(), !close);
+            assert!(app.blame_rx.is_none());
+            assert_eq!(app.blame_lines.as_ref().map(|lines| lines.as_ref().unwrap().len()), (!close).then_some(1));
+        });
+    }
+}
+
+#[test]
+fn a_repository_that_cannot_be_reopened_is_explained() {
+    let (good, bad) = (started(), started());
+    bad.write(".git/config", "[core\nbad");
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&good.root, &bad.root, "/no/such/folder"]);
+    with(win, cx, |app| {
+        assert_eq!(app.session.open_tabs, std::slice::from_ref(&good.root));
+        let toast = app.toasts.iter().find(|toast| toast.title.contains("reopen")).expect("a message");
+        assert!(toast.content.contains("bad config") && toast.content.contains("/no/such/folder: The folder was not found."), "{}", toast.content);
+    });
+}
+
+#[test]
+fn a_long_conflicted_file_draws_only_what_is_shown_and_jumps_to_each_conflict() {
+    let repo = started();
+    let text = |side: &str| -> String {
+        (0..3000).map(|n| if n % 1000 == 500 { format!("{side} {n}\n") } else { format!("line {n}\n") }).collect()
+    };
+    repo.write("long.txt", &text("base"));
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "base"]);
+    repo.git(&["switch", "-c", "other"]);
+    repo.write("long.txt", &text("theirs"));
+    repo.git(&["commit", "-am", "theirs"]);
+    repo.git(&["switch", "main"]);
+    repo.write("long.txt", &text("ours"));
+    repo.git(&["commit", "-am", "ours"]);
+    assert!(git::run(&repo.root, &["merge", "other"]).is_err());
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, |app| {
+        app.merge_expand_context = true;
+        app.resolve_file("long.txt".into());
+    });
+    with(win, cx, |app| assert_eq!(app.merge_list.logical_scroll_top().item_ix, 0));
+    let mut places = Vec::new();
+    for _ in 0..2 {
+        crate::app::mouse_tests::click(win, cx, "merge-next-hunk");
+        places.push(with(win, cx, |app| app.merge_list.logical_scroll_top().item_ix));
+    }
+    assert!(places[0] > 1400 && places[1] > places[0] + 900, "{places:?}");
+    crate::app::mouse_tests::click(win, cx, "hunk-ours-5");
+    with(win, cx, |app| {
+        assert_eq!(app.merge_list.logical_scroll_top().item_ix, places[1], "choosing a side does not scroll");
+        assert!(app.merge.as_ref().unwrap().text.contains("ours 2500"));
+        app.merge_expand_context = false;
+    });
+    with(win, cx, |app| assert!(app.merge_list.logical_scroll_top().item_ix < 40));
+    crate::app::mouse_tests::click(win, cx, "hunk-theirs-5");
+    // The output follows the cursor.
+    with(win, cx, |app| app.editing = Some(Field::Merge));
+    keys(win, cx, "cmd-down");
+    with(win, cx, |_| {});
+    with(win, cx, |app| assert!(app.merge_output_scroll.offset().y < px(-10_000.)));
+}
+
+#[test]
+fn a_long_file_is_edited_where_it_is_clicked() {
+    let repo = started();
+    repo.write("long.txt", &(0..20_000).map(|n| format!("row {n}\n")).collect::<String>());
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, |app| app.open_file_editor("long.txt".into()));
+    keys(win, cx, "cmd-down");
+    with(win, cx, |_| {});
+    let line_of = |app: &App, cursor: usize| app.file_editor.as_ref().unwrap().text[..cursor].matches('\n').count();
+    let end = with(win, cx, |app| {
+        assert!(app.editor_vscroll.offset().y < px(-100_000.), "the end is scrolled into view");
+        app.cursor
+    });
+    let (place, height) = with(win, cx, |app| {
+        assert_eq!(line_of(app, end), 20_000);
+        let layout = app.active_text_layout.borrow();
+        let layout = &layout.as_ref().unwrap().1;
+        assert!(layout.position_for_index(0).is_none(), "the start is not laid out");
+        (layout.position_for_index(end).unwrap(), layout.line_height())
+    });
+    let at = gpui::point(place.x + px(12.), place.y - height * 2.5);
+    let mut window = gpui::VisualTestContext::from_window(win.into(), cx);
+    window.simulate_click(at, Default::default());
+    type_text(win, cx, "!");
+    with(win, cx, |app| {
+        assert_eq!(line_of(app, app.cursor), 19_997);
+        let text = &app.file_editor.as_ref().unwrap().text;
+        assert!(text.lines().nth(19_997).unwrap().contains('!') && text.matches('!').count() == 1);
+    });
+}

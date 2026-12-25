@@ -173,3 +173,92 @@ fn repeated_lines_are_changed_in_the_right_place() {
         (seed..seed + 3).for_each(|seed| check(step, seed, true));
     }
 }
+
+/// A file of some length and the same file after edits that are far enough apart for several hunks.
+fn long_edit(random: &mut Random, repeated: bool, ending: &str) -> (String, String) {
+    let mut fresh = 0;
+    let mut line = |random: &mut Random| {
+        fresh += 1;
+        let text = if repeated { ["", "}", "x", "-- y", "++ z", "@@ -1 +1 @@", " é", "\tz "][random.below(8)].to_string() } else { format!("line {fresh}") };
+        format!("{text}{ending}")
+    };
+    let old: Vec<_> = (0..random.below(60)).map(|_| line(random)).collect();
+    let mut new = Vec::new();
+    for text in &old {
+        match random.below(24) {
+            0 => {}
+            1 => new.push(line(random)),
+            2 => new.extend([line(random), text.clone()]),
+            _ => new.push(text.clone()),
+        }
+    }
+    if random.below(4) == 0 {
+        new.push(line(random));
+    }
+    let finish = |lines: Vec<String>, random: &mut Random| {
+        let mut text = lines.concat();
+        if random.below(6) == 0 {
+            text.truncate(text.trim_end_matches(['\r', '\n']).len());
+        }
+        text
+    };
+    (finish(old, random), finish(new, random))
+}
+
+/// Uses the hunks of a file one at a time, in any order, until none are left.
+fn check_hunks(step: Step, seed: u64) {
+    let mut random = Random(seed);
+    let dir = tempfile::tempdir().unwrap();
+    let root = init_repo(&dir);
+    run(&root, &["config", "core.autocrlf", "false"]).unwrap();
+    let file = dir.path().join("f.txt");
+    for round in 0..8 {
+        let repeated = random.below(2) == 0;
+        let ending = if random.below(3) == 0 { "\r\n" } else { "\n" };
+        let (old, new) = long_edit(&mut random, repeated, ending);
+        std::fs::write(&file, &old).unwrap();
+        run(&root, &["add", "f.txt"]).unwrap();
+        run(&root, &["commit", "--allow-empty", "-m", "base"]).unwrap();
+        std::fs::write(&file, &new).unwrap();
+        if step == Step::Unstage {
+            run(&root, &["add", "f.txt"]).unwrap();
+        }
+        let mut before = usize::MAX;
+        loop {
+            let mut args = vec!["diff", "--no-renames", "--no-ext-diff", "--no-color"];
+            if step == Step::Unstage {
+                args.push("--cached");
+            }
+            let diff = git_output(&root, &args).unwrap().0;
+            let hunks = diff.split_terminator('\n').filter(|line| line.starts_with("@@ -")).count();
+            let what = format!("{step:?} seed {seed} round {round}\n{diff}");
+            assert!(hunks < before, "a hunk was not used\n{what}");
+            before = hunks;
+            if hunks == 0 {
+                break;
+            }
+            let index = random.below(hunks);
+            match step {
+                Step::Stage => apply_hunk(&root, &diff, index, false),
+                Step::Unstage => apply_hunk(&root, &diff, index, true),
+                Step::Discard => discard_hunk(&root, &diff, index),
+            }
+            .unwrap_or_else(|error| panic!("{error}\nhunk {index} of {what}"));
+        }
+        let index = git_output(&root, &["show", ":f.txt"]).unwrap().0;
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        let (left, right) = match step {
+            Step::Stage => (&new, &new),
+            Step::Unstage => (&old, &new),
+            Step::Discard => (&old, &old),
+        };
+        assert!(index == *left && on_disk == *right, "{step:?} seed {seed} round {round}\n{old:?}\n{new:?}\n{index:?}\n{on_disk:?}");
+    }
+}
+
+#[test]
+fn random_hunks_are_used_one_at_a_time() {
+    for (step, first) in [(Step::Stage, 1000), (Step::Unstage, 2000), (Step::Discard, 3000)] {
+        (first..first + 2).for_each(|seed| check_hunks(step, seed));
+    }
+}

@@ -77,6 +77,12 @@ pub(crate) fn worktree_row_text(tree: &git::Worktree) -> String {
     parts.join("  ·  ")
 }
 
+/// One row in a section of the sidebar.
+enum SidebarRow {
+    Tree(FileTreeRow),
+    Remote(String),
+}
+
 impl App {
     pub(super) fn toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let name = if self.real() {
@@ -1308,6 +1314,355 @@ impl App {
             }))
     }
 
+    fn sidebar_row(&self, group: &'static str, index: usize, row: &SidebarRow, cx: &Context<Self>) -> Div {
+        match row {
+            SidebarRow::Remote(name) => self.sidebar_remote(index, name, cx),
+            SidebarRow::Tree(FileTreeRow::File { path, name, depth, orig_index }) => {
+                self.sidebar_leaf(group, *orig_index, path.clone(), name.clone(), *depth, cx)
+            }
+            SidebarRow::Tree(folder) => self.sidebar_folder(group, index, folder.clone(), cx),
+        }
+    }
+
+    /// A branch, tag, stash, submodule, or worktree.
+    fn sidebar_leaf(&self, group: &'static str, index: usize, entry: String, leaf_name: String, depth: usize, cx: &Context<Self>) -> Div {
+        let is_branch_group = matches!(group, "LOCAL" | "REMOTE");
+        let target = entry.clone();
+        let is_current =
+            (group == "LOCAL" && entry == self.repo.branch)
+                || (group == "WORKTREES" && entry == self.repo.root);
+        let track_badge = if group == "LOCAL" {
+            self.repo.ahead_behind.get(&entry).map(|(a, b)| {
+                match (*a, *b) {
+                    (a, 0) => format!("  ↑{a}"),
+                    (0, b) => format!("  ↓{b}"),
+                    (a, b) => format!("  ↑{a} ↓{b}"),
+                }
+            })
+        } else {
+            None
+        };
+        let is_soloed = is_branch_group
+            && self
+                .solo_branch
+                .as_ref()
+                .is_some_and(|(b, _)| b == &entry);
+        let is_hidden = is_branch_group
+            && self.hidden_branches.contains_key(&entry);
+        let state_suffix = if is_soloed {
+            "  ◎"
+        } else if is_hidden {
+            "  ⊘"
+        } else {
+            ""
+        };
+        let display_text = if is_branch_group {
+            format!(
+                "{leaf_name}{}{state_suffix}",
+                track_badge.as_deref().unwrap_or("")
+            )
+        } else if group == "WORKTREES" {
+            self.repo.worktrees.iter()
+                .find(|worktree| worktree.path == entry)
+                .map_or(leaf_name, worktree_row_text)
+        } else {
+            leaf_name
+        };
+        let target_dbl = target.clone();
+        let target_rclick = target.clone();
+        row()
+            .h(px(self.session.preferences.ui_metrics.sidebar_row_h))
+            .w_full()
+            .flex_shrink_0()
+            .pl_2()
+            .when(is_current, |item| item.bg(rgb(0x364939)))
+            .children(Self::tree_indent_guides(depth))
+            .child(
+                simple((group, index), "", cx, move |app| {
+                    match group {
+                        "LOCAL" | "REMOTE" | "TAGS" => {
+                            let folder = match group {
+                                "LOCAL" => "heads",
+                                "REMOTE" => "remotes",
+                                _ => "tags",
+                            };
+                            app.jump_to_ref(&format!("refs/{folder}/{target}"));
+                        }
+                        "STASHES" => {
+                            let stash_ref = target
+                                .split(':')
+                                .next()
+                                .unwrap_or(&target);
+                            app.select_stash(stash_ref);
+                        }
+                        "SUBMODULES" => app.dialog(
+                            "Update submodule",
+                            &target,
+                        ),
+                        "WORKTREES" => {
+                            app.open_worktree(&target);
+                        }
+                        _ => {}
+                    }
+                })
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .px_1p5()
+                .gap_1p5()
+                .when(is_current, |r| {
+                    r.child(label("✓", GREEN).text_size(crate::tpx(11.)))
+                })
+                .when(is_branch_group, |r| {
+                    r.child(icons::icon(
+                        "icons/branch.svg",
+                        12.,
+                        if is_current {
+                            TEXT
+                        } else if is_hidden {
+                            0x6b7280
+                        } else {
+                            MUTED
+                        },
+                    ))
+                })
+                .child(
+                    label(
+                        display_text,
+                        if is_current {
+                            0xdff7e3
+                        } else if is_hidden {
+                            MUTED
+                        } else {
+                            TEXT
+                        },
+                    )
+                    .truncate(),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                        let x = f32::from(event.position.x);
+                        let y = f32::from(event.position.y) + 6.;
+                        app.commit_menu = None;
+                        app.file_menu = None;
+                        app.tab_menu = None;
+                        match group {
+                            "LOCAL" => {
+                                app.ref_menu = Some(RefContextMenu {
+                                    kind: "Branch actions",
+                                    value: target_rclick.clone(),
+                                    x,
+                                    y,
+                                });
+                            }
+                            "REMOTE" => {
+                                app.ref_menu = Some(RefContextMenu {
+                                    kind: "Remote branch actions",
+                                    value: target_rclick.clone(),
+                                    x,
+                                    y,
+                                });
+                            }
+                            "TAGS" => {
+                                app.ref_menu = Some(RefContextMenu {
+                                    kind: "Tag actions",
+                                    value: target_rclick.clone(),
+                                    x,
+                                    y,
+                                });
+                            }
+                            "STASHES" => {
+                                app.ref_menu = Some(RefContextMenu {
+                                    kind: "Stash actions",
+                                    value: target_rclick
+                                        .split(':')
+                                        .next()
+                                        .unwrap_or(&target_rclick)
+                                        .to_string(),
+                                    x,
+                                    y,
+                                });
+                            }
+                            "SUBMODULES" => {
+                                app.ref_menu = Some(RefContextMenu {
+                                    kind: "Submodule actions",
+                                    value: target_rclick.clone(),
+                                    x,
+                                    y,
+                                });
+                            }
+                            "WORKTREES" => {
+                                app.ref_menu = Some(RefContextMenu {
+                                    kind: "Worktree actions",
+                                    value: target_rclick.clone(),
+                                    x,
+                                    y,
+                                });
+                            }
+                            _ => {}
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
+                        if group == "LOCAL"
+                            && event.click_count >= 2
+                            && app.real()
+                            && app.repo.branch != target_dbl
+                        {
+                            app.dialog = None;
+                            app.action("Checkout branch", &["switch", "--", &target_dbl]);
+                            cx.notify();
+                        } else if group == "REMOTE"
+                            && event.click_count >= 2
+                            && app.real()
+                        {
+                            app.dialog = None;
+                            app.checkout_remote_branch(&target_dbl);
+                            cx.notify();
+                        } else if group == "TAGS"
+                            && event.click_count >= 2
+                            && app.real()
+                        {
+                            app.dialog = None;
+                            let tag_ref = format!("refs/tags/{target_dbl}");
+                            app.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
+                            cx.notify();
+                        }
+                    }),
+                ),
+            )
+    }
+
+    /// A remote without any fetched branches.
+    fn sidebar_remote(&self, r_idx: usize, remote_name: &str, cx: &Context<Self>) -> Div {
+        let remote_name = remote_name.to_owned();
+        let r_ctx = remote_name.clone();
+        let r_fetch = remote_name.clone();
+        row()
+            .h(px(self.session.preferences.ui_metrics.sidebar_row_h))
+            .w_full()
+            .flex_shrink_0()
+            .pl_3()
+            .pr_2()
+            .hover(|s| s.bg(rgb(0x2b313e)))
+            .child(
+                simple(("sb-remote-only", r_idx), "", cx, move |app| {
+                    app.action("Fetch remote", &["fetch", "--", &r_fetch]);
+                })
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .gap_1p5()
+                .on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                        app.commit_menu = None;
+                        app.file_menu = None;
+                        app.tab_menu = None;
+                        app.ref_menu = Some(RefContextMenu {
+                            kind: "Remote actions",
+                            value: r_ctx.clone(),
+                            x: f32::from(ev.position.x),
+                            y: f32::from(ev.position.y) + 6.,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .child(icons::icon("icons/cloud.svg", 13., MUTED))
+                .child(
+                    label(remote_name.clone(), TEXT)
+                        .text_size(crate::tpx(12.))
+                        .truncate()
+                        .flex_1(),
+                ),
+            )
+    }
+
+    fn sidebar_folder(&self, group: &'static str, row_idx: usize, folder: FileTreeRow, cx: &Context<Self>) -> Div {
+        let FileTreeRow::Folder { key, full_path, label: folder_label, depth, file_count, collapsed } = folder else {
+            return div();
+        };
+        let dir_id = if group == "LOCAL" { "sb-local-dir" } else { "sb-remote-dir" };
+        let toggle_key = key.clone();
+        let is_top_remote =
+            group == "REMOTE" && depth == 0;
+        let remote_name = full_path
+            .split('/')
+            .next()
+            .unwrap_or(&full_path)
+            .to_string();
+        row()
+            .h(px(self.session.preferences.ui_metrics.sidebar_row_h))
+            .w_full()
+            .flex_shrink_0()
+            .pl_2()
+            .pr_2()
+            .hover(|s| s.bg(rgb(0x2b313e)))
+            .children(Self::tree_indent_guides(depth))
+            .child(
+                simple((dir_id, row_idx), "", cx, move |app| {
+                    if !app.collapsed_tree_folders.remove(&toggle_key) {
+                        app.collapsed_tree_folders.insert(toggle_key.clone());
+                    }
+                })
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .px_1()
+                .gap_1p5()
+                .when(is_top_remote, |btn| {
+                    btn.on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
+                            app.commit_menu = None;
+                            app.file_menu = None;
+                            app.tab_menu = None;
+                            app.ref_menu = Some(RefContextMenu {
+                                kind: "Remote actions",
+                                value: remote_name.clone(),
+                                x: f32::from(ev.position.x),
+                                y: f32::from(ev.position.y) + 6.,
+                            });
+                            cx.notify();
+                        }),
+                    )
+                })
+                .child(icons::icon(
+                    if collapsed {
+                        "icons/chevron-right.svg"
+                    } else {
+                        "icons/chevron-down.svg"
+                    },
+                    11.,
+                    MUTED,
+                ))
+                .child(icons::icon(
+                    if is_top_remote {
+                        "icons/cloud.svg"
+                    } else {
+                        "icons/folder.svg"
+                    },
+                    12.,
+                    0x8ea4c8,
+                ))
+                .child(
+                    label(folder_label, MUTED)
+                        .text_size(crate::tpx(11.5))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(
+                    label(file_count.to_string(), MUTED)
+                        .text_size(crate::tpx(10.5)),
+                ),
+            )
+    }
+
     pub(super) fn sidebar(&self, cx: &Context<Self>) -> Div {
         let has_remote_branches = !self.repo.remote_branches.is_empty();
         let remote_entries = if has_remote_branches {
@@ -1548,7 +1903,6 @@ impl App {
                                             ),
                                     )
                                     .when(open, |section| {
-                                        let mut items: Vec<gpui::AnyElement> = Vec::new();
                                         let filtered: Vec<String> = entries
                                             .into_iter()
                                             .filter(|entry| {
@@ -1562,395 +1916,21 @@ impl App {
                                                         })
                                             })
                                             .collect();
-                                        let is_branch_group = group == "LOCAL" || group == "REMOTE";
-                                        let build_ref_leaf = |index: usize,
-                                                              entry: String,
-                                                              leaf_name: String,
-                                                              depth: usize| {
-                                            let target = entry.clone();
-                                            let is_current =
-                                                (group == "LOCAL" && entry == self.repo.branch)
-                                                    || (group == "WORKTREES" && entry == self.repo.root);
-                                            let track_badge = if group == "LOCAL" {
-                                                self.repo.ahead_behind.get(&entry).map(|(a, b)| {
-                                                    match (*a, *b) {
-                                                        (a, 0) => format!("  ↑{a}"),
-                                                        (0, b) => format!("  ↓{b}"),
-                                                        (a, b) => format!("  ↑{a} ↓{b}"),
-                                                    }
-                                                })
-                                            } else {
-                                                None
-                                            };
-                                            let is_soloed = is_branch_group
-                                                && self
-                                                    .solo_branch
-                                                    .as_ref()
-                                                    .is_some_and(|(b, _)| b == &entry);
-                                            let is_hidden = is_branch_group
-                                                && self.hidden_branches.contains_key(&entry);
-                                            let state_suffix = if is_soloed {
-                                                "  ◎"
-                                            } else if is_hidden {
-                                                "  ⊘"
-                                            } else {
-                                                ""
-                                            };
-                                            let display_text = if is_branch_group {
-                                                format!(
-                                                    "{leaf_name}{}{state_suffix}",
-                                                    track_badge.as_deref().unwrap_or("")
-                                                )
-                                            } else if group == "WORKTREES" {
-                                                self.repo.worktrees.iter()
-                                                    .find(|worktree| worktree.path == entry)
-                                                    .map_or(leaf_name, worktree_row_text)
-                                            } else {
-                                                leaf_name
-                                            };
-                                            let target_dbl = target.clone();
-                                            let target_rclick = target.clone();
-                                            row()
-                                                .h(px(self.session.preferences.ui_metrics.sidebar_row_h))
-                                                .w_full()
-                                                .flex_shrink_0()
-                                                .pl_2()
-                                                .when(is_current, |item| item.bg(rgb(0x364939)))
-                                                .children(Self::tree_indent_guides(depth))
-                                                .child(
-                                                    simple((group, index), "", cx, move |app| {
-                                                        match group {
-                                                            "LOCAL" | "REMOTE" | "TAGS" => {
-                                                                let folder = match group {
-                                                                    "LOCAL" => "heads",
-                                                                    "REMOTE" => "remotes",
-                                                                    _ => "tags",
-                                                                };
-                                                                app.jump_to_ref(&format!("refs/{folder}/{target}"));
-                                                            }
-                                                            "STASHES" => {
-                                                                let stash_ref = target
-                                                                    .split(':')
-                                                                    .next()
-                                                                    .unwrap_or(&target);
-                                                                app.select_stash(stash_ref);
-                                                            }
-                                                            "SUBMODULES" => app.dialog(
-                                                                "Update submodule",
-                                                                &target,
-                                                            ),
-                                                            "WORKTREES" => {
-                                                                app.open_worktree(&target);
-                                                            }
-                                                            _ => {}
-                                                        }
-                                                    })
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .h_full()
-                                                    .px_1p5()
-                                                    .gap_1p5()
-                                                    .when(is_current, |r| {
-                                                        r.child(label("✓", GREEN).text_size(crate::tpx(11.)))
-                                                    })
-                                                    .when(is_branch_group, |r| {
-                                                        r.child(icons::icon(
-                                                            "icons/branch.svg",
-                                                            12.,
-                                                            if is_current {
-                                                                TEXT
-                                                            } else if is_hidden {
-                                                                0x6b7280
-                                                            } else {
-                                                                MUTED
-                                                            },
-                                                        ))
-                                                    })
-                                                    .child(
-                                                        label(
-                                                            display_text,
-                                                            if is_current {
-                                                                0xdff7e3
-                                                            } else if is_hidden {
-                                                                MUTED
-                                                            } else {
-                                                                TEXT
-                                                            },
-                                                        )
-                                                        .truncate(),
-                                                    )
-                                                    .on_mouse_down(
-                                                        gpui::MouseButton::Right,
-                                                        cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
-                                                            let x = f32::from(event.position.x);
-                                                            let y = f32::from(event.position.y) + 6.;
-                                                            app.commit_menu = None;
-                                                            app.file_menu = None;
-                                                            app.tab_menu = None;
-                                                            match group {
-                                                                "LOCAL" => {
-                                                                    app.ref_menu = Some(RefContextMenu {
-                                                                        kind: "Branch actions",
-                                                                        value: target_rclick.clone(),
-                                                                        x,
-                                                                        y,
-                                                                    });
-                                                                }
-                                                                "REMOTE" => {
-                                                                    app.ref_menu = Some(RefContextMenu {
-                                                                        kind: "Remote branch actions",
-                                                                        value: target_rclick.clone(),
-                                                                        x,
-                                                                        y,
-                                                                    });
-                                                                }
-                                                                "TAGS" => {
-                                                                    app.ref_menu = Some(RefContextMenu {
-                                                                        kind: "Tag actions",
-                                                                        value: target_rclick.clone(),
-                                                                        x,
-                                                                        y,
-                                                                    });
-                                                                }
-                                                                "STASHES" => {
-                                                                    app.ref_menu = Some(RefContextMenu {
-                                                                        kind: "Stash actions",
-                                                                        value: target_rclick
-                                                                            .split(':')
-                                                                            .next()
-                                                                            .unwrap_or(&target_rclick)
-                                                                            .to_string(),
-                                                                        x,
-                                                                        y,
-                                                                    });
-                                                                }
-                                                                "SUBMODULES" => {
-                                                                    app.ref_menu = Some(RefContextMenu {
-                                                                        kind: "Submodule actions",
-                                                                        value: target_rclick.clone(),
-                                                                        x,
-                                                                        y,
-                                                                    });
-                                                                }
-                                                                "WORKTREES" => {
-                                                                    app.ref_menu = Some(RefContextMenu {
-                                                                        kind: "Worktree actions",
-                                                                        value: target_rclick.clone(),
-                                                                        x,
-                                                                        y,
-                                                                    });
-                                                                }
-                                                                _ => {}
-                                                            }
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                    .on_mouse_down(
-                                                        gpui::MouseButton::Left,
-                                                        cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
-                                                            if group == "LOCAL"
-                                                                && event.click_count >= 2
-                                                                && app.real()
-                                                                && app.repo.branch != target_dbl
-                                                            {
-                                                                app.dialog = None;
-                                                                app.action("Checkout branch", &["switch", "--", &target_dbl]);
-                                                                cx.notify();
-                                                            } else if group == "REMOTE"
-                                                                && event.click_count >= 2
-                                                                && app.real()
-                                                            {
-                                                                app.dialog = None;
-                                                                app.checkout_remote_branch(&target_dbl);
-                                                                cx.notify();
-                                                            } else if group == "TAGS"
-                                                                && event.click_count >= 2
-                                                                && app.real()
-                                                            {
-                                                                app.dialog = None;
-                                                                let tag_ref = format!("refs/tags/{target_dbl}");
-                                                                app.action("Checkout tag", &["switch", "--detach", "--", &tag_ref]);
-                                                                cx.notify();
-                                                            }
-                                                        }),
-                                                    ),
-                                                )
-                                                .into_any_element()
-                                        };
-                                        if group == "REMOTE" && !has_remote_branches {
-                                            for (r_idx, remote_name) in filtered.iter().enumerate() {
-                                                let r_ctx = remote_name.clone();
-                                                let r_fetch = remote_name.clone();
-                                                items.push(
-                                                    row()
-                                                        .h(px(25.))
-                                                        .w_full()
-                                                        .flex_shrink_0()
-                                                        .pl_3()
-                                                        .pr_2()
-                                                        .hover(|s| s.bg(rgb(0x2b313e)))
-                                                        .child(
-                                                            simple(("sb-remote-only", r_idx), "", cx, move |app| {
-                                                                app.action("Fetch remote", &["fetch", "--", &r_fetch]);
-                                                            })
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .h_full()
-                                                            .gap_1p5()
-                                                            .on_mouse_down(
-                                                                gpui::MouseButton::Right,
-                                                                cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
-                                                                    app.commit_menu = None;
-                                                                    app.file_menu = None;
-                                                                    app.tab_menu = None;
-                                                                    app.ref_menu = Some(RefContextMenu {
-                                                                        kind: "Remote actions",
-                                                                        value: r_ctx.clone(),
-                                                                        x: f32::from(ev.position.x),
-                                                                        y: f32::from(ev.position.y) + 6.,
-                                                                    });
-                                                                    cx.notify();
-                                                                }),
-                                                            )
-                                                            .child(icons::icon("icons/cloud.svg", 13., MUTED))
-                                                            .child(
-                                                                label(remote_name.clone(), TEXT)
-                                                                    .text_size(crate::tpx(12.))
-                                                                    .truncate()
-                                                                    .flex_1(),
-                                                            ),
-                                                        )
-                                                        .into_any_element(),
-                                                );
-                                            }
-                                        } else if is_branch_group {
-                                            let path_refs: Vec<&str> =
-                                                filtered.iter().map(String::as_str).collect();
-                                            let scope = if group == "LOCAL" {
-                                                "sb-local"
-                                            } else {
-                                                "sb-remote"
-                                            };
-                                            let dir_id = if group == "LOCAL" {
-                                                "sb-local-dir"
-                                            } else {
-                                                "sb-remote-dir"
-                                            };
-                                            let tree_rows = flatten_file_tree(
-                                                &path_refs,
-                                                scope,
-                                                &self.collapsed_tree_folders,
-                                                false,
-                                            );
-                                            for (row_idx, trow) in tree_rows.into_iter().enumerate() {
-                                                match trow {
-                                                    FileTreeRow::Folder {
-                                                        key,
-                                                        full_path,
-                                                        label: folder_label,
-                                                        depth,
-                                                        file_count,
-                                                        collapsed,
-                                                    } => {
-                                                        let toggle_key = key.clone();
-                                                        let is_top_remote =
-                                                            group == "REMOTE" && depth == 0;
-                                                        let remote_name = full_path
-                                                            .split('/')
-                                                            .next()
-                                                            .unwrap_or(&full_path)
-                                                            .to_string();
-                                                        items.push(
-                                                            row()
-                                                                .h(px(25.))
-                                                                .w_full()
-                                                                .flex_shrink_0()
-                                                                .pl_2()
-                                                                .pr_2()
-                                                                .hover(|s| s.bg(rgb(0x2b313e)))
-                                                                .children(Self::tree_indent_guides(depth))
-                                                                .child(
-                                                                    simple((dir_id, row_idx), "", cx, move |app| {
-                                                                        if !app.collapsed_tree_folders.remove(&toggle_key) {
-                                                                            app.collapsed_tree_folders.insert(toggle_key.clone());
-                                                                        }
-                                                                    })
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .h_full()
-                                                                    .px_1()
-                                                                    .gap_1p5()
-                                                                    .when(is_top_remote, |btn| {
-                                                                        btn.on_mouse_down(
-                                                                            gpui::MouseButton::Right,
-                                                                            cx.listener(move |app, ev: &gpui::MouseDownEvent, _, cx| {
-                                                                                app.commit_menu = None;
-                                                                                app.file_menu = None;
-                                                                                app.tab_menu = None;
-                                                                                app.ref_menu = Some(RefContextMenu {
-                                                                                    kind: "Remote actions",
-                                                                                    value: remote_name.clone(),
-                                                                                    x: f32::from(ev.position.x),
-                                                                                    y: f32::from(ev.position.y) + 6.,
-                                                                                });
-                                                                                cx.notify();
-                                                                            }),
-                                                                        )
-                                                                    })
-                                                                    .child(icons::icon(
-                                                                        if collapsed {
-                                                                            "icons/chevron-right.svg"
-                                                                        } else {
-                                                                            "icons/chevron-down.svg"
-                                                                        },
-                                                                        11.,
-                                                                        MUTED,
-                                                                    ))
-                                                                    .child(icons::icon(
-                                                                        if is_top_remote {
-                                                                            "icons/cloud.svg"
-                                                                        } else {
-                                                                            "icons/folder.svg"
-                                                                        },
-                                                                        12.,
-                                                                        0x8ea4c8,
-                                                                    ))
-                                                                    .child(
-                                                                        label(folder_label, MUTED)
-                                                                            .text_size(crate::tpx(11.5))
-                                                                            .flex_1()
-                                                                            .min_w_0()
-                                                                            .truncate(),
-                                                                    )
-                                                                    .child(
-                                                                        label(file_count.to_string(), MUTED)
-                                                                            .text_size(crate::tpx(10.5)),
-                                                                    ),
-                                                                )
-                                                                .into_any_element(),
-                                                        );
-                                                    }
-                                                    FileTreeRow::File {
-                                                        path,
-                                                        name,
-                                                        depth,
-                                                        orig_index,
-                                                    } => {
-                                                        items.push(build_ref_leaf(
-                                                            orig_index,
-                                                            path,
-                                                            name,
-                                                            depth,
-                                                        ));
-                                                    }
-                                                }
-                                            }
+                                        let rows = std::rc::Rc::new(if group == "REMOTE" && !has_remote_branches {
+                                            filtered.into_iter().map(SidebarRow::Remote).collect::<Vec<_>>()
+                                        } else if matches!(group, "LOCAL" | "REMOTE") {
+                                            let paths: Vec<&str> = filtered.iter().map(String::as_str).collect();
+                                            let scope = if group == "LOCAL" { "sb-local" } else { "sb-remote" };
+                                            flatten_file_tree(&paths, scope, &self.collapsed_tree_folders, false)
+                                                .into_iter()
+                                                .map(SidebarRow::Tree)
+                                                .collect()
                                         } else {
-                                            for (index, entry) in filtered.into_iter().enumerate() {
-                                                let leaf = entry.clone();
-                                                items.push(build_ref_leaf(index, entry, leaf, 0));
-                                            }
-                                        }
+                                            let leaf = |(orig_index, entry): (usize, String)| {
+                                                SidebarRow::Tree(FileTreeRow::File { name: entry.clone(), path: entry, depth: 0, orig_index })
+                                            };
+                                            filtered.into_iter().enumerate().map(leaf).collect()
+                                        });
                                         let next_paired = next_open_idx.and_then(|ni| {
                                             if Some(ni) == last_open_idx {
                                                 None
@@ -1964,12 +1944,16 @@ impl App {
                                             .max(SIDEBAR_SECTION_MIN_HEIGHT);
                                         section
                                             .child(
-                                                column()
-                                                    .id(("sec-body", sec_idx))
-                                                    .flex_1()
-                                                    .min_h_0()
-                                                    .overflow_y_scroll()
-                                                    .children(items),
+                                                // Only the rows on screen are drawn: there can be thousands of branches.
+                                                gpui::uniform_list(
+                                                    ("sec-body", sec_idx),
+                                                    rows.len(),
+                                                    cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                                                        range.map(|index| app.sidebar_row(group, index, &rows[index], cx)).collect::<Vec<_>>()
+                                                    }),
+                                                )
+                                                .flex_1()
+                                                .min_h_0(),
                                             )
                                             .when(!is_last_open, |s| {
                                                 s.child(

@@ -1,6 +1,206 @@
 use super::*;
 use crate::app::ai_merge_actions::count;
 
+/// The text of a whole file or its blame, prepared once instead of for every frame.
+pub(crate) struct ShownText {
+    file: String,
+    options: (usize, bool, bool),
+    lines: Vec<String>,
+    /// How to color each line, given what the lines before it left open.
+    states: Vec<syntax::HighlightState>,
+    minimap: std::rc::Rc<Vec<MinimapLine>>,
+    widest: usize,
+    /// The first and last time that a line was changed, for blame.
+    times: (i64, i64),
+}
+
+impl App {
+    /// The lines of the blame or file on screen.
+    fn shown_text(&self) -> std::rc::Rc<ShownText> {
+        if let Some(Ok(lines)) = &self.blame_lines {
+            let times = lines.iter().map(|line| line.timestamp);
+            let times = (times.clone().min().unwrap_or(0), times.max().unwrap_or(0));
+            return self.prepare_text(lines.iter().map(|line| line.text.as_str()), times);
+        }
+        let result = self
+            .file_inspection
+            .as_ref()
+            .map(|(_, result)| result)
+            .or(self.file_contents.as_ref().filter(|_| self.file_view));
+        let text = result.map_or("", |result| result.as_ref().unwrap_or_else(|error| error));
+        self.prepare_text(text.lines(), (0, 0))
+    }
+
+    fn prepare_text<'a>(&self, lines: impl Iterator<Item = &'a str> + Clone, times: (i64, i64)) -> std::rc::Rc<ShownText> {
+        let prefs = &self.session.preferences;
+        let color = prefs.syntax_highlighting && self.file_inspection.is_none();
+        let options = (prefs.tab_size, color, prefs.show_minimap);
+        let mut saved = self.shown_text.borrow_mut();
+        if let Some(text) = &*saved {
+            if text.file == self.file
+                && text.options == options
+                && text.times == times
+                && text.lines.iter().map(String::as_str).eq(lines.clone())
+            {
+                return text.clone();
+            }
+        }
+        let mut state = syntax::HighlightState::Normal;
+        let mut states = Vec::new();
+        let mut minimap = Vec::new();
+        for line in lines.clone() {
+            states.push(state);
+            if prefs.show_minimap {
+                let spans = minimap_syntax_spans(line, &self.file, prefs.tab_size, color, &mut state);
+                minimap.push(MinimapLine { spans, kind: 0 });
+            } else if color {
+                let _ = syntax::highlight_line_with_state(line, &self.file, &mut state);
+            }
+        }
+        let text = std::rc::Rc::new(ShownText {
+            file: self.file.clone(),
+            options,
+            widest: syntax::widest_line(lines.clone(), prefs.tab_size),
+            lines: lines.map(str::to_owned).collect(),
+            states,
+            minimap: std::rc::Rc::new(minimap),
+            times,
+        });
+        // The same file keeps its place when its text changes.
+        let place = self.wrapped_list.logical_scroll_top();
+        self.wrapped_list.reset(text.lines.len());
+        if saved.as_ref().is_some_and(|old| old.file == text.file) && place.item_ix < text.lines.len() {
+            self.wrapped_list.scroll_to(place);
+        }
+        *saved = Some(text.clone());
+        text
+    }
+
+    /// The text of one line, which wraps or scrolls sideways.
+    fn code_text(&self, shown: &ShownText, index: usize) -> Div {
+        let (tab_size, color, _) = shown.options;
+        let text = syntax::expand_tabs(&shown.lines[index], tab_size);
+        let mut state = shown.states[index];
+        let text = div()
+            .text_color(rgb(TEXT))
+            .when(!self.session.preferences.word_wrap, |text| text.ml(px(-self.diff_hscroll)).whitespace_nowrap())
+            .child(syntax::styled_line_with_state(text, &self.file, color, &mut state));
+        div().flex_1().min_w_0().overflow_hidden().child(text)
+    }
+
+    fn code_row(&self, index: usize, height: f32) -> Div {
+        let found = self.diff_search_open && self.diff_search_match == Some(index);
+        row()
+            .w_full()
+            .when(self.session.preferences.word_wrap, |row| row.min_h(px(height)))
+            .when(!self.session.preferences.word_wrap, |row| row.h(px(height)).overflow_hidden())
+            .when(found, |row| row.border_l_2().border_color(rgb(0xf5c542)))
+    }
+
+    fn file_row(&self, shown: &ShownText, index: usize) -> Div {
+        let zoom = self.zoom_scale();
+        let metrics = &self.session.preferences.ui_metrics;
+        let numbers = self.session.preferences.show_line_numbers && self.file_view && self.file_inspection.is_none();
+        let number_w = line_num_col_width(shown.lines.len(), metrics.diff_font / 13.0 * zoom);
+        self.code_row(index, (metrics.diff_line_h * zoom).round().max(12.0))
+            .when(numbers, |row| {
+                row.child(
+                    label((index + 1).to_string(), MUTED)
+                        .w(px(number_w))
+                        .flex_none()
+                        .text_right()
+                        .pr_2()
+                        .whitespace_nowrap()
+                        .overflow_hidden(),
+                )
+            })
+            .child(div().w(px((10.0 * zoom).round().max(8.0))).flex_none())
+            .child(self.code_text(shown, index))
+    }
+
+    fn blame_row(&self, shown: &ShownText, index: usize, cx: &Context<Self>) -> Div {
+        let Some(Ok(lines)) = &self.blame_lines else { return div() };
+        let Some(line) = lines.get(index) else { return div() };
+        let zoom = self.zoom_scale();
+        let first_in_group = index == 0 || lines[index - 1].sha != line.sha;
+        let (oldest, newest) = shown.times;
+        let age = ((line.timestamp - oldest) as f64 / (newest - oldest).max(1) as f64).clamp(0.0, 1.0);
+        let age_color = if age >= 0.85 {
+            0xf5c542
+        } else if age >= 0.65 {
+            0xe08a3c
+        } else if age >= 0.40 {
+            0x2fa4b8
+        } else if age >= 0.15 {
+            0x4b6a88
+        } else {
+            0x2d3544
+        };
+        let summary = if !first_in_group {
+            String::new()
+        } else if line.summary.chars().count() > 28 {
+            format!("{}…", line.summary.chars().take(27).collect::<String>())
+        } else {
+            line.summary.clone()
+        };
+        let sha = line.sha.clone();
+        let avatar = first_in_group.then(|| {
+            div()
+                .size(px(14.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgb(0xf0f2f5))
+                .child(identicon_avatar(&line.author, 14., true))
+        });
+        let gutter = row()
+            .id(("blame-gutter", index))
+            .w(px((334.0 * zoom).round().max(240.0)))
+            .when(!self.session.preferences.word_wrap, |gutter| gutter.h_full())
+            .flex_none()
+            .gap_2()
+            .pr_2()
+            .border_r(px(3.))
+            .border_color(rgb(age_color))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x252c39)))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |app, _, _, cx| {
+                    app.jump_to_blame_commit(&sha);
+                    cx.notify();
+                }),
+            )
+            .child(div().w(px(16.)).flex_none().flex().items_center().justify_center().children(avatar))
+            .child(
+                label(line.line_no.to_string(), MUTED)
+                    .w(px(line_num_col_width(lines.len(), zoom)))
+                    .flex_none()
+                    .text_right()
+                    .whitespace_nowrap()
+                    .overflow_hidden(),
+            )
+            .child(
+                label(summary, TEXT)
+                    .flex_1()
+                    .text_size(px(11.0 * zoom))
+                    .overflow_hidden()
+                    .whitespace_nowrap(),
+            )
+            .child(
+                label(if first_in_group { line.date.clone() } else { String::new() }, MUTED)
+                    .w(px((74.0 * zoom).round().max(56.0)))
+                    .text_size(px(11.0 * zoom))
+                    .flex_none()
+                    .text_right(),
+            );
+        self.code_row(index, (20.0 * zoom).round().max(13.0))
+            .px_2()
+            .bg(rgb(BACKGROUND))
+            .child(gutter)
+            .child(self.code_text(shown, index).pl_3())
+    }
+}
+
 impl App {
     pub(super) fn jump_diff_hunk(&mut self, forward: bool) {
         let Some(data) = self.comparison_data.as_ref() else {
@@ -24,7 +224,7 @@ impl App {
         self.comparison_list.scroll_to_item_at_fraction(row, 2. / 3.);
     }
 
-    pub(super) fn jump_diff_search(&mut self, forward: bool) {
+    pub(crate) fn jump_diff_search(&mut self, forward: bool) {
         let query = self.diff_search.trim().to_lowercase();
         if query.is_empty() {
             self.diff_search_match = None;
@@ -92,7 +292,9 @@ impl App {
             None => *matches.last().unwrap(),
         };
         self.diff_search_match = Some(target);
-        if self.blame_lines.is_some() {
+        if self.session.preferences.word_wrap && (self.blame_lines.is_some() || self.file_view) {
+            self.wrapped_list.scroll_to(gpui::ListOffset { item_ix: target, offset_in_item: px(0.) });
+        } else if self.blame_lines.is_some() {
             self.blame_scroll
                 .scroll_to_item(target, gpui::ScrollStrategy::Center);
         } else if self.file_view {
@@ -438,7 +640,6 @@ impl App {
             ));
         let code_zoom = self.zoom_scale();
         let code_font = self.session.preferences.ui_metrics.diff_font * code_zoom;
-        let code_font_scale = (self.session.preferences.ui_metrics.diff_font / 13.0) * code_zoom;
         let code_row_h = (self.session.preferences.ui_metrics.diff_line_h * code_zoom)
             .round()
             .max(12.0);
@@ -455,502 +656,64 @@ impl App {
             .as_ref()
             .map(|(_, result)| result)
             .or(self.file_contents.as_ref().filter(|_| self.file_view));
-        let show_nums = self.session.preferences.show_line_numbers;
         let wrap = self.session.preferences.word_wrap;
-        let syntax = self.session.preferences.syntax_highlighting && self.file_inspection.is_none();
-        let content = if let Some(blame_res) = &self.blame_lines {
-            let syntax_on = self.session.preferences.syntax_highlighting;
-            match blame_res {
-                Ok(lines) if !wrap => {
-                    let total_lines = lines.len();
-                    let min_ts = lines.iter().map(|b| b.timestamp).min().unwrap_or(0);
-                    let max_ts = lines.iter().map(|b| b.timestamp).max().unwrap_or(0);
-                    let ts_span = (max_ts - min_ts).max(1) as f64;
-                    let blame_row_h = (20.0 * code_zoom).round().max(13.0);
-                    let num_w = line_num_col_width(total_lines, code_zoom);
-                    let blame_list = gpui::uniform_list(
-                        "blame-list",
-                        total_lines,
-                        cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
-                            let Some(Ok(lines)) = &app.blame_lines else {
-                                return Vec::new();
-                            };
-                            let tab_sz = app.session.preferences.tab_size;
-                            let mut out = Vec::with_capacity(range.len());
-                            for idx in range {
-                                let Some(bl) = lines.get(idx) else {
-                                    continue;
-                                };
-                                let first_in_group = idx == 0
-                                    || lines.get(idx - 1).is_none_or(|prev| prev.sha != bl.sha);
-                                let age_ratio =
-                                    ((bl.timestamp - min_ts) as f64 / ts_span).clamp(0.0, 1.0);
-                                let age_bar_color = if age_ratio >= 0.85 {
-                                    0xf5c542
-                                } else if age_ratio >= 0.65 {
-                                    0xe08a3c
-                                } else if age_ratio >= 0.40 {
-                                    0x2fa4b8
-                                } else if age_ratio >= 0.15 {
-                                    0x4b6a88
-                                } else {
-                                    0x2d3544
-                                };
-                                let mut hl_state = syntax::HighlightState::Normal;
-                                let styled = syntax::styled_line_with_state(
-                                    syntax::expand_tabs(&bl.text, tab_sz),
-                                    &app.file,
-                                    syntax_on,
-                                    &mut hl_state,
-                                );
-                                let summary_trunc: String = if bl.summary.chars().count() > 28 {
-                                    format!("{}…", bl.summary.chars().take(27).collect::<String>())
-                                } else {
-                                    bl.summary.clone()
-                                };
-                                let blame_sha = bl.sha.clone();
-                                let is_search_hit =
-                                    app.diff_search_open && app.diff_search_match == Some(idx);
-                                out.push(
-                                    row()
-                                        .h(px(blame_row_h))
-                                        .w_full()
-                                        .overflow_hidden()
-                                        .px_2()
-                                        .bg(rgb(BACKGROUND))
-                                        .when(is_search_hit, |r| {
-                                            r.border_l_2().border_color(rgb(0xf5c542))
-                                        })
-                                        .child(
-                                            row()
-                                                .id(("blame-gutter", idx))
-                                                .w(px((334.0 * code_zoom).round().max(240.0)))
-                                                .h_full()
-                                                .flex_none()
-                                                .gap_2()
-                                                .pr_2()
-                                                .border_r(px(3.))
-                                                .border_color(rgb(age_bar_color))
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(rgb(0x252c39)))
-                                                .on_mouse_down(
-                                                    gpui::MouseButton::Left,
-                                                    cx.listener(move |app, _, _, cx| {
-                                                        app.jump_to_blame_commit(&blame_sha);
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(16.))
-                                                        .flex_none()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .when(first_in_group, |d| {
-                                                            d.child(
-                                                                div()
-                                                                    .size(px(14.))
-                                                                    .rounded_full()
-                                                                    .overflow_hidden()
-                                                                    .bg(rgb(0xf0f2f5))
-                                                                    .child(identicon_avatar(
-                                                                        &bl.author,
-                                                                        14.,
-                                                                        true,
-                                                                    )),
-                                                            )
-                                                        }),
-                                                )
-                                                .child(
-                                                    label(bl.line_no.to_string(), MUTED)
-                                                        .w(px(num_w))
-                                                        .flex_none()
-                                                        .text_right()
-                                                        .whitespace_nowrap()
-                                                        .overflow_hidden(),
-                                                )
-                                                .child(
-                                                    label(
-                                                        if first_in_group {
-                                                            summary_trunc
-                                                        } else {
-                                                            String::new()
-                                                        },
-                                                        TEXT,
-                                                    )
-                                                    .flex_1()
-                                                    .text_size(px(11.0 * code_zoom))
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap(),
-                                                )
-                                                .child(
-                                                    label(
-                                                        if first_in_group {
-                                                            bl.date.clone()
-                                                        } else {
-                                                            String::new()
-                                                        },
-                                                        MUTED,
-                                                    )
-                                                    .w(px((74.0 * code_zoom).round().max(56.0)))
-                                                    .text_size(px(11.0 * code_zoom))
-                                                    .flex_none()
-                                                    .text_right(),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .pl_3()
-                                                .child(
-                                                    div()
-                                                        .ml(px(-app.diff_hscroll))
-                                                        .text_color(rgb(TEXT))
-                                                        .whitespace_nowrap()
-                                                        .child(styled),
-                                                ),
-                                        )
-                                        .into_any_element(),
-                                );
-                            }
-                            out
-                        }),
-                    )
-                    .track_scroll(self.blame_scroll.clone())
-                    .flex_1()
-                    .h_full()
-                    .min_h_0()
-                    .font_family(crate::code_font())
-                    .text_size(crate::tpx(code_font));
-                    if self.session.preferences.show_minimap && total_lines > 0 {
-                        let tab_sz = self.session.preferences.tab_size;
-                        let mut mm_state = syntax::HighlightState::Normal;
-                        let mm_lines = std::rc::Rc::new(
-                            lines
-                                .iter()
-                                .map(|bl| MinimapLine {
-                                    spans: minimap_syntax_spans(
-                                        &bl.text,
-                                        &self.file,
-                                        tab_sz,
-                                        syntax_on,
-                                        &mut mm_state,
-                                    ),
-                                    kind: 0,
-                                })
-                                .collect::<Vec<_>>(),
-                        );
-                        let minimap = self.file_code_minimap(
-                            "blame-minimap",
-                            mm_lines,
-                            self.blame_scroll.clone(),
-                            blame_row_h,
-                            cx,
-                        );
-                        row()
-                            .flex_1()
-                            .h_full()
-                            .min_h_0()
-                            .child(blame_list)
-                            .child(minimap)
+        let failed = match (&self.blame_lines, inspection) {
+            (Some(Err(error)), _) => Some(error.clone()),
+            _ => None,
+        };
+        let content = if let Some(error) = failed {
+            content.child(label(error, 0xe87b7b).px_3()).into_any_element()
+        } else if self.blame_rx.is_some() {
+            content.child(label("Reading the history of this file…", MUTED).px_3()).into_any_element()
+        } else if self.blame_lines.is_some() || inspection.is_some() {
+            let blame = self.blame_lines.is_some();
+            let shown = self.shown_text();
+            let total_lines = shown.lines.len();
+            let (list_id, minimap_id, scroll, row_h) = if blame {
+                ("blame-list", "blame-minimap", self.blame_scroll.clone(), (20.0 * code_zoom).round().max(13.0))
+            } else {
+                ("file-view-list", "file-minimap", self.file_view_scroll.clone(), code_row_h)
+            };
+            let draw = move |app: &Self, shown: &ShownText, index: usize, cx: &Context<Self>| {
+                if blame { app.blame_row(shown, index, cx) } else { app.file_row(shown, index) }
+            };
+            // Only the lines on screen are drawn, however long the file is.
+            if wrap {
+                let entity = cx.entity();
+                gpui::list(self.wrapped_list.clone(), move |index, _, cx| {
+                    entity.update(cx, |app, cx| {
+                        draw(app, &shown, index, cx)
+                            .w_full()
+                            .font_family(crate::code_font())
+                            .text_size(crate::tpx(code_font))
                             .into_any_element()
-                    } else {
-                        blame_list.into_any_element()
-                    }
-                }
-                Ok(lines) => {
-                    let mut hl_state = syntax::HighlightState::Normal;
-                    let mut prev_sha = "";
-                    let min_ts = lines.iter().map(|b| b.timestamp).min().unwrap_or(0);
-                    let max_ts = lines.iter().map(|b| b.timestamp).max().unwrap_or(0);
-                    let ts_span = (max_ts - min_ts).max(1) as f64;
-                    let mut rows_el = Vec::with_capacity(lines.len());
-                    for bl in lines {
-                        let first_in_group = bl.sha.as_str() != prev_sha;
-                        prev_sha = bl.sha.as_str();
-                        let age_ratio = ((bl.timestamp - min_ts) as f64 / ts_span).clamp(0.0, 1.0);
-                        let age_bar_color = if age_ratio >= 0.85 {
-                            0xf5c542
-                        } else if age_ratio >= 0.65 {
-                            0xe08a3c
-                        } else if age_ratio >= 0.40 {
-                            0x2fa4b8
-                        } else if age_ratio >= 0.15 {
-                            0x4b6a88
-                        } else {
-                            0x2d3544
-                        };
-                        let tab_sz = self.session.preferences.tab_size;
-                        let styled = syntax::styled_line_with_state(
-                            syntax::expand_tabs(&bl.text, tab_sz),
-                            &self.file,
-                            syntax_on,
-                            &mut hl_state,
-                        );
-                        let summary_trunc: String = if bl.summary.chars().count() > 28 {
-                            format!("{}…", bl.summary.chars().take(27).collect::<String>())
-                        } else {
-                            bl.summary.clone()
-                        };
-                        let blame_sha = bl.sha.clone();
-                        let blame_idx = rows_el.len();
-                        rows_el.push(
-                            row()
-                                .min_h(px((20.0 * code_zoom).round().max(13.0)))
-                                .px_2()
-                                .bg(rgb(BACKGROUND))
-                                .child(
-                                    row()
-                                        .id(("blame-gutter", blame_idx))
-                                        .w(px((334.0 * code_zoom).round().max(240.0)))
-                                        .flex_none()
-                                        .gap_2()
-                                        .pr_2()
-                                        .border_r(px(3.))
-                                        .border_color(rgb(age_bar_color))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0x252c39)))
-                                        .on_mouse_down(
-                                            gpui::MouseButton::Left,
-                                            cx.listener(move |app, _, _, cx| {
-                                                app.jump_to_blame_commit(&blame_sha);
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(16.))
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .when(first_in_group, |d| {
-                                                    d.child(
-                                                        div()
-                                                            .size(px(14.))
-                                                            .rounded_full()
-                                                            .overflow_hidden()
-                                                            .bg(rgb(0xf0f2f5))
-                                                            .child(identicon_avatar(
-                                                                &bl.author,
-                                                                14.,
-                                                                true,
-                                                            )),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            label(bl.line_no.to_string(), MUTED)
-                                                .w(px(line_num_col_width(lines.len(), code_zoom)))
-                                                .flex_none()
-                                                .text_right()
-                                                .whitespace_nowrap()
-                                                .overflow_hidden(),
-                                        )
-                                        .child(
-                                            label(
-                                                if first_in_group {
-                                                    summary_trunc
-                                                } else {
-                                                    String::new()
-                                                },
-                                                TEXT,
-                                            )
-                                            .flex_1()
-                                            .text_size(px(11.0 * code_zoom))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap(),
-                                        )
-                                        .child(
-                                            label(
-                                                if first_in_group {
-                                                    bl.date.clone()
-                                                } else {
-                                                    String::new()
-                                                },
-                                                MUTED,
-                                            )
-                                            .w(px((74.0 * code_zoom).round().max(56.0)))
-                                            .text_size(px(11.0 * code_zoom))
-                                            .flex_none()
-                                            .text_right(),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .pl_3()
-                                        .text_color(rgb(TEXT))
-                                        .when(!wrap, |l| l.whitespace_nowrap())
-                                        .child(styled),
-                                ),
-                        );
-                    }
-                    content.children(rows_el).into_any_element()
-                }
-                Err(err) => content
-                    .child(label(err.clone(), 0xe87b7b).px_3())
-                    .into_any_element(),
-            }
-        } else if let Some(result) = inspection {
-            if !wrap {
-                let text = result.as_ref().unwrap_or_else(|error| error);
-                let lines: std::rc::Rc<Vec<String>> =
-                    std::rc::Rc::new(text.lines().map(str::to_string).collect());
-                let total_lines = lines.len();
-                let file_num_w = line_num_col_width(total_lines, code_font_scale);
-                let show_file_nums = show_nums && self.file_view && self.file_inspection.is_none();
-                let file_list = gpui::uniform_list(
-                    "file-view-list",
+                    })
+                })
+                .flex_1()
+                .h_full()
+                .min_h_0()
+                .into_any_element()
+            } else {
+                let lines = shown.clone();
+                let list = gpui::uniform_list(
+                    list_id,
                     total_lines,
-                    cx.processor(move |app, range: std::ops::Range<usize>, _, _| {
-                        let tab_sz = app.session.preferences.tab_size;
-                        let mut out = Vec::with_capacity(range.len());
-                        for idx in range {
-                            let Some(line) = lines.get(idx) else {
-                                continue;
-                            };
-                            let mut hl_state = syntax::HighlightState::Normal;
-                            let styled = syntax::styled_line_with_state(
-                                syntax::expand_tabs(line, tab_sz),
-                                &app.file,
-                                syntax,
-                                &mut hl_state,
-                            );
-                            let is_search_hit =
-                                app.diff_search_open && app.diff_search_match == Some(idx);
-                            out.push(
-                                row()
-                                    .h(px(code_row_h))
-                                    .w_full()
-                                    .overflow_hidden()
-                                    .when(is_search_hit, |r| {
-                                        r.border_l_2().border_color(rgb(0xf5c542))
-                                    })
-                                    .when(show_file_nums, |r| {
-                                        r.child(
-                                            label((idx + 1).to_string(), MUTED)
-                                                .w(px(file_num_w))
-                                                .flex_none()
-                                                .text_right()
-                                                .pr_2()
-                                                .whitespace_nowrap()
-                                                .overflow_hidden(),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .w(px((10.0 * code_zoom).round().max(8.0)))
-                                            .flex_none(),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .ml(px(-app.diff_hscroll))
-                                                    .text_color(rgb(TEXT))
-                                                    .whitespace_nowrap()
-                                                    .child(styled),
-                                            ),
-                                    )
-                                    .into_any_element(),
-                            );
-                        }
-                        out
+                    cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                        range.map(|index| draw(app, &lines, index, cx).into_any_element()).collect::<Vec<_>>()
                     }),
                 )
-                .track_scroll(self.file_view_scroll.clone())
+                .track_scroll(scroll.clone())
                 .flex_1()
                 .h_full()
                 .min_h_0()
                 .font_family(crate::code_font())
                 .text_size(crate::tpx(code_font));
                 if self.session.preferences.show_minimap && total_lines > 0 {
-                    let tab_sz = self.session.preferences.tab_size;
-                    let mut mm_state = syntax::HighlightState::Normal;
-                    let mm_lines = std::rc::Rc::new(
-                        text.lines()
-                            .map(|line| MinimapLine {
-                                spans: minimap_syntax_spans(
-                                    line,
-                                    &self.file,
-                                    tab_sz,
-                                    syntax,
-                                    &mut mm_state,
-                                ),
-                                kind: 0,
-                            })
-                            .collect::<Vec<_>>(),
-                    );
-                    let minimap = self.file_code_minimap(
-                        "file-minimap",
-                        mm_lines,
-                        self.file_view_scroll.clone(),
-                        code_row_h,
-                        cx,
-                    );
-                    row()
-                        .flex_1()
-                        .h_full()
-                        .min_h_0()
-                        .child(file_list)
-                        .child(minimap)
-                        .into_any_element()
+                    let minimap = self.file_code_minimap(minimap_id, shown.minimap.clone(), scroll, row_h, cx);
+                    row().flex_1().h_full().min_h_0().child(list).child(minimap).into_any_element()
                 } else {
-                    file_list.into_any_element()
+                    list.into_any_element()
                 }
-            } else {
-                content
-                    .children(
-                        {
-                            let mut hl_state = syntax::HighlightState::Normal;
-                            let text = result.as_ref().unwrap_or_else(|error| error);
-                            let line_count = text.lines().count();
-                            let file_num_w = line_num_col_width(line_count, code_font_scale);
-                            text.lines()
-                                .enumerate()
-                                .map(move |(idx, line)| {
-                                    let styled = syntax::styled_line_with_state(
-                                        syntax::expand_tabs(line, self.session.preferences.tab_size),
-                                        &self.file,
-                                        syntax,
-                                        &mut hl_state,
-                                    );
-                                    row()
-                                        .min_h(px(code_row_h))
-                                        .when(show_nums && self.file_view && self.file_inspection.is_none(), |r| {
-                                            r.child(
-                                                label((idx + 1).to_string(), MUTED)
-                                                    .w(px(file_num_w))
-                                                    .flex_none()
-                                                    .text_right()
-                                                    .pr_2()
-                                                    .whitespace_nowrap()
-                                                    .overflow_hidden(),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .w(px((10.0 * code_zoom).round().max(8.0)))
-                                                .flex_none(),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_color(rgb(TEXT))
-                                                .child(styled),
-                                        )
-                                })
-                                .collect::<Vec<_>>()
-                        },
-                    )
-                    .into_any_element()
             }
         } else if let Some(bin) = &self.binary_file {
             let size_summary = match (bin.old_size, bin.new_size) {
@@ -2148,7 +1911,7 @@ impl App {
                                             .border_color(rgb(BORDER))
                                             .text_color(rgb(MUTED))
                                             .whitespace_nowrap()
-                                            .child(gutter_text),
+                                            .child(code_text::CodeText::new(gutter_text)),
                                     )
                                     .child(
                                         div()
@@ -2325,24 +2088,8 @@ impl App {
                                         )
                                     })
                                     .child({
-                                        let tab_sz = self.session.preferences.tab_size;
-                                        let max_chars = if let Some(Ok(lines)) = &self.blame_lines {
-                                            lines
-                                                .iter()
-                                                .map(|b| syntax::expand_tabs(&b.text, tab_sz).chars().count())
-                                                .max()
-                                                .unwrap_or(0)
-                                        } else if self.file_view {
-                                            self.file_contents
-                                                .as_ref()
-                                                .and_then(|r| r.as_ref().ok())
-                                                .map(|t| {
-                                                    t.lines()
-                                                        .map(|l| syntax::expand_tabs(l, tab_sz).chars().count())
-                                                        .max()
-                                                        .unwrap_or(0)
-                                                })
-                                                .unwrap_or(0)
+                                        let max_chars = if self.blame_lines.is_some() || self.file_view {
+                                            self.shown_text().widest
                                         } else {
                                             data.max_line_chars
                                         };

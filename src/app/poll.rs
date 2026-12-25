@@ -587,7 +587,9 @@ impl App {
                 &mut self.redo_stack,
             );
             let r = r.map_err(|error| {
-                if reload_failed {
+                if reload_failed && label == "Opening repository" {
+                    format!("Could not open the repository: {error}")
+                } else if reload_failed {
                     format!("{label} succeeded, but repository refresh failed: {error}")
                 } else {
                     error

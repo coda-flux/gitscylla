@@ -18,7 +18,7 @@ pub(crate) struct Composition {
 pub(crate) struct InputSpot {
     pub(super) field: Field,
     /// Missing for hidden and empty text.
-    pub(super) layout: Option<gpui::TextLayout>,
+    pub(super) layout: Option<code_text::FieldLayout>,
     pub(super) caret: Bounds<Pixels>,
 }
 
