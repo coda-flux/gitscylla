@@ -2,6 +2,17 @@
 
 use crate::*;
 
+/// Where the user is with quitting while Git is working.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Quit {
+    #[default]
+    No,
+    /// The user has just agreed to it.
+    Agreed,
+    /// Quitting has started. Another window can still stop it, but this action needs no second answer.
+    Started,
+}
+
 impl App {
     pub(crate) fn guard_draft(&mut self) -> bool {
         let Some(editor) = self.file_editor.as_ref().filter(|ed| ed.dirty) else {
@@ -9,6 +20,18 @@ impl App {
         };
         let message = format!("{} has unsaved edits. Cancel to keep editing, or discard the draft. Then retry your action.", editor.path);
         self.dialog("Discard unsaved edits", &message);
+        true
+    }
+
+    /// Asks before quitting while Git is changing the repository.
+    pub(crate) fn guard_quit(&mut self) -> bool {
+        if self.guard_draft() {
+            return true;
+        }
+        let asks = self.quit == Quit::No;
+        let Some(task) = self.task.as_ref().filter(|task| asks && !task.only_reads()) else { return false };
+        let message = format!("“{}” is still running. Quitting now could leave it half done.", task.label);
+        self.dialog("Quit while Git is working", &message);
         true
     }
 

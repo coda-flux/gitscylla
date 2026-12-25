@@ -749,9 +749,17 @@ fn hiding_all_branches_can_be_reversed_and_empty_folders_can_be_staged() {
     std::fs::create_dir(repo.dir.path().join("empty")).unwrap();
     let cx = &mut TestAppContext::single();
     let app = repo.open(cx);
+    let tip = repo.git(&["commit-tree", "-p", "side", "-m", "Side", "side^{tree}"]);
+    repo.git(&["update-ref", "refs/heads/side", &tip]);
+    app.update(cx, |app, _| app.hide_all_branches(false));
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while app.update(cx, |app, _| !app.poll_branch_filters()) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     app.update(cx, |app, _| {
-        app.hide_all_branches(false);
         assert_eq!(app.hidden_branches.len(), 2);
+        assert!(app.hidden_branches["side"].contains(&tip));
         app.show_all_branches(false);
         assert!(app.hidden_branches.is_empty());
     });

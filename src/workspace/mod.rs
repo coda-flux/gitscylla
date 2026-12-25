@@ -225,9 +225,18 @@ impl App {
                         {
                             cx.notify();
                         }
+                        if app.quit == crate::app::file_editor::Quit::Agreed {
+                            app.quit = crate::app::file_editor::Quit::Started;
+                            cx.dispatch_action(&crate::menu::Quit);
+                        } else if app.task.is_none() {
+                            app.quit = Default::default();
+                        }
                         app.save_draft_regularly();
                         app.poll_auto_fetch();
                         if app.poll_branch_cleanup() {
+                            cx.notify();
+                        }
+                        if app.poll_repo_summaries() {
                             cx.notify();
                         }
                         app.put_back_changes_when_finished();
@@ -855,6 +864,7 @@ impl App {
             kind,
             "Reset Hard"
                 | "Discard unsaved edits"
+                | "Quit while Git is working"
                 | "Discard all changes"
                 | "Discard file changes"
                 | "Abort conflicted changes"
@@ -888,6 +898,7 @@ impl App {
             "Add submodule" => "Add Submodule",
             "Add to .gitignore" => "Add Pattern",
             "Discard unsaved edits" => "Discard Draft",
+            "Quit while Git is working" => "Quit Anyway",
             "Discard all changes" => "Discard All",
             "Discard file changes" | "Abort conflicted changes" => "Discard Changes",
             "Rebase onto branch" | "Pull (rebase)" if dialog.preview.is_some() => "Rebase Anyway",

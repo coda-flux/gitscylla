@@ -1,12 +1,13 @@
 //! Feature-focused `impl App` submodules split out of `main.rs`.
 
-mod ai_actions;
+pub(crate) mod ai_actions;
 pub(crate) mod auto_fetch;
 pub(crate) mod branch_cleanup;
 pub(crate) mod ai_merge_actions;
 mod dialog_actions;
 pub(crate) mod drafts;
-mod file_editor;
+pub(crate) mod file_editor;
+pub(crate) mod repo_summaries;
 mod gitlab_actions;
 pub(crate) mod network;
 mod poll;

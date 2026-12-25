@@ -276,8 +276,7 @@ impl App {
             git::Aside::PutBack => {
                 self.push_toast(ToastVariant::Info, "Your changes are back", "They were set aside and restored.", 5_000);
             }
-            git::Aside::Waiting(stash) => {
-                self.set_aside.insert(self.repo.root.clone(), stash);
+            git::Aside::Waiting => {
                 self.push_toast(
                     ToastVariant::Info,
                     "Your changes are in a stash",
@@ -296,15 +295,26 @@ impl App {
 
     /// Puts changes back once the operation they were set aside for is over.
     pub(crate) fn put_back_changes_when_finished(&mut self) {
-        if self.set_aside.is_empty()
+        if self.repo.set_aside.is_none()
             || self.task.is_some()
             || self.repo.pending_operation.is_some()
             || self.repo.has_conflicts()
         {
             return;
         }
-        if let Some(stash) = self.set_aside.remove(&self.repo.root) {
-            self.changes = Changes::PutBack(stash);
+        if let Some(aside) = self.repo.set_aside.take() {
+            if !aside.branches.contains(&self.repo.branch) {
+                // The operation ended elsewhere, and the user has moved on.
+                git::forget_changes_set_aside(&self.repo.root);
+                self.push_toast(
+                    ToastVariant::Info,
+                    "You still have changes in a stash",
+                    format!("They were set aside on {}. Apply the stash there to get them back.", aside.branches.join(" or ")),
+                    20_000,
+                );
+                return;
+            }
+            self.changes = Changes::PutBack(aside.stash);
             self.start("Restore your changes", self.repo.root.clone(), Vec::new(), true);
         }
     }

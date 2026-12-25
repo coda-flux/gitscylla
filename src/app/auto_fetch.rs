@@ -95,6 +95,14 @@ impl App {
         }
     }
 
+    /// Applies a new interval now, not after the old one has passed.
+    pub(crate) fn auto_fetch_setting_changed(&mut self) {
+        if self.session.preferences.auto_fetch_minutes == 0 {
+            self.stop_auto_fetch();
+        }
+        self.auto_fetch.due.clear();
+    }
+
     /// Stops an automatic fetch, because the user wants to do something with a remote.
     pub(crate) fn stop_auto_fetch(&mut self) {
         let Some(running) = self.auto_fetch.running.take() else { return };

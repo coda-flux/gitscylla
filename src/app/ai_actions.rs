@@ -2,6 +2,16 @@
 
 use crate::*;
 
+type CommittedDeltas = HashMap<String, Vec<(isize, isize)>>;
+
+/// Composed commits that are being made.
+pub(crate) struct Split {
+    rx: mpsc::Receiver<(Result<String, String>, CommittedDeltas)>,
+    before: Option<((String, String), git::Saved)>,
+    /// The only commit to make, or all of them.
+    single: Option<ai::ComposedCommit>,
+}
+
 impl App {
     /// Switches the provider and loads its models with its own key.
     pub(crate) fn choose_ai_provider(&mut self, provider: ai::AiProvider, cx: &mut Context<Self>) {
@@ -935,21 +945,77 @@ impl App {
             .into_iter()
             .map(|c| (c.summary, c.body, c.hunks))
             .collect();
-        match git::apply_composed_hunk_commits_with_state(
-            &self.repo.root,
-            &state.hunks,
-            &groups,
-            state.recompose_head,
-            self.commit_no_verify,
-            false,
-            &mut committed_deltas,
-        ) {
-            Ok(n) => {
-                let msg = if state.recompose_head {
+        let (root, hunks, recompose, no_verify) =
+            (self.repo.root.clone(), state.hunks, state.recompose_head, self.commit_no_verify);
+        self.start_split(before, None, move || {
+            let result = git::apply_composed_hunk_commits_with_state(
+                &root, &hunks, &groups, recompose, no_verify, false, &mut committed_deltas,
+            );
+            let message = result.map(|n| {
+                if recompose {
                     format!("Recomposed HEAD into {n} commit(s)")
                 } else {
                     format!("Created {n} composed commit(s)")
-                };
+                }
+            });
+            (message, committed_deltas)
+        });
+    }
+
+    /// Makes the commits of a split in the background, because commit hooks can take long.
+    fn start_split(
+        &mut self,
+        before: Option<((String, String), git::Saved)>,
+        single: Option<ai::ComposedCommit>,
+        act: impl FnOnce() -> (Result<String, String>, CommittedDeltas) + Send + 'static,
+    ) {
+        let toast = self.push_toast(ToastVariant::Loading, "Creating commits…", "", 0);
+        let (tx, rx) = mpsc::channel();
+        let (split_tx, split_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _task = tx; // The task is over when this is dropped.
+            let _ = split_tx.send(act());
+        });
+        self.notice = "Creating commits".into();
+        self.error = false;
+        self.task = Some(Task {
+            rx,
+            label: "Create composed commits".into(),
+            command: "git commit".into(),
+            history_only: false,
+            undo_before: None,
+            undo_direction: 0,
+            saved: None,
+            retry_ctx: None,
+            toast: Some(toast),
+            cancel: None,
+            request: None,
+            aside: None,
+            split: Some(Split { rx: split_rx, before, single }),
+        });
+    }
+
+    /// Picks up the result of a split. The refresh that follows is an ordinary task.
+    pub(crate) fn poll_split(&mut self) -> bool {
+        let Some(split) = self.task.as_ref().and_then(|task| task.split.as_ref()) else { return false };
+        let (result, deltas) = match split.rx.try_recv() {
+            Ok((result, deltas)) => (result, Some(deltas)),
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => (Err("Git operation stopped unexpectedly".into()), None),
+        };
+        let Some(task) = self.task.take() else { return false };
+        self.toasts.retain(|shown| Some(shown.id) != task.toast);
+        let Some(Split { before, single, .. }) = task.split else { return false };
+        match single {
+            None => self.split_finished(result, before),
+            Some(commit) => self.single_split_finished(result, deltas, before, commit),
+        }
+        true
+    }
+
+    fn split_finished(&mut self, result: Result<String, String>, before: Option<((String, String), git::Saved)>) {
+        match result {
+            Ok(msg) => {
                 self.show_toast(ToastVariant::Success, "AI Commit Compose", msg.clone(), 4500);
                 self.start(&msg, self.repo.root.clone(), Vec::new(), true);
                 self.record_split(before);
@@ -970,11 +1036,45 @@ impl App {
         }
     }
 
+    fn single_split_finished(
+        &mut self,
+        result: Result<String, String>,
+        deltas: Option<CommittedDeltas>,
+        before: Option<((String, String), git::Saved)>,
+        commit: ai::ComposedCommit,
+    ) {
+        match result {
+            Ok(msg) => {
+                self.show_toast(ToastVariant::Success, "Commit created", msg.clone(), 4000);
+                // The plan may have been closed in the meantime.
+                if let Some(state) = &mut self.ai_compose {
+                    state.commits.retain(|planned| planned.hunks != commit.hunks);
+                    state.expected_head = git::head_sha(&self.repo.root);
+                    state.committed_deltas = deltas.unwrap_or_default();
+                    let remaining = state.commits.len();
+                    state.subtitle = format!(
+                        "{remaining} composed commit(s) remaining. Commit individually or apply all remaining below."
+                    );
+                    if remaining == 0 {
+                        self.ai_compose = None;
+                    }
+                }
+                self.start(&msg, self.repo.root.clone(), Vec::new(), true);
+                self.record_split(before);
+            }
+            Err(err) => {
+                self.show_toast(ToastVariant::Error, "Commit failed", err.clone(), 7000);
+                self.notice = err;
+                self.error = true;
+            }
+        }
+    }
+
     pub(crate) fn apply_ai_compose_single(&mut self, index: usize) {
         if !self.real() || self.task.is_some() {
             return;
         }
-        let Some(mut state) = self.ai_compose.take() else {
+        let Some(state) = self.ai_compose.take() else {
             return;
         };
         if !state.can_apply || state.recompose_head || index >= state.commits.len() {
@@ -1012,42 +1112,15 @@ impl App {
         let groups = vec![(target.summary.clone(), target.body.clone(), target.hunks.clone())];
         let before = self.before_split();
         let keep_remaining_staged = state.commits.len() > 1;
-        match git::apply_composed_hunk_commits_with_state(
-            &self.repo.root,
-            &state.hunks,
-            &groups,
-            false,
-            self.commit_no_verify,
-            keep_remaining_staged,
-            &mut state.committed_deltas,
-        ) {
-            Ok(_) => {
-                state.commits.remove(index);
-                state.expected_head = git::head_sha(&self.repo.root);
-                let remaining = state.commits.len();
-                let msg = format!("Committed \"{}\"", target.summary);
-                self.show_toast(ToastVariant::Success, "Commit created", msg.clone(), 4000);
-                if remaining > 0 {
-                    state.subtitle = format!(
-                        "{remaining} composed commit(s) remaining. Commit individually or apply all remaining below."
-                    );
-                    self.ai_compose = Some(state);
-                }
-                self.start(&msg, self.repo.root.clone(), Vec::new(), true);
-                self.record_split(before);
-            }
-            Err(err) => {
-                self.ai_compose = Some(state);
-                self.show_toast(
-                    ToastVariant::Error,
-                    "Commit failed",
-                    err.clone(),
-                    7000,
-                );
-                self.notice = err;
-                self.error = true;
-            }
-        }
+        let (root, hunks, no_verify) = (self.repo.root.clone(), state.hunks.clone(), self.commit_no_verify);
+        let mut committed_deltas = state.committed_deltas.clone();
+        self.ai_compose = Some(state);
+        self.start_split(before, Some(target.clone()), move || {
+            let result = git::apply_composed_hunk_commits_with_state(
+                &root, &hunks, &groups, false, no_verify, keep_remaining_staged, &mut committed_deltas,
+            );
+            (result.map(|_| format!("Committed \"{}\"", target.summary)), committed_deltas)
+        });
     }
 
     pub(crate) fn review_selected_commit_ai(&mut self, cx: &mut Context<Self>) {

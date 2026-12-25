@@ -548,9 +548,13 @@ impl App {
             gitlab_changed = true;
         }
         let changed = self.poll_external_diffs() | self.poll_fetch() || changed || gitlab_changed;
+        if self.poll_split() {
+            return true;
+        }
         let result = self
             .task
             .as_ref()
+            .filter(|task| task.split.is_none())
             .map(|task| task.rx.try_recv())
             .and_then(|result| match result {
                 Ok(result) => Some(result),

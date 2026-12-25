@@ -1,17 +1,39 @@
 //! The list of branches that are finished with.
 
 use crate::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::Arc;
+
+/// Branches checked, branches to check, and whether to stop.
+#[derive(Clone, Default)]
+struct Progress(Arc<(AtomicUsize, AtomicUsize, AtomicBool)>);
 
 pub(crate) struct BranchCleanup {
     pub(crate) root: String,
     rx: Option<mpsc::Receiver<Result<git::FinishedBranches, String>>>,
     pub(crate) found: Result<git::FinishedBranches, String>,
     pub(crate) selected: HashSet<String>,
+    progress: Progress,
+    shown: usize,
+}
+
+impl Drop for BranchCleanup {
+    fn drop(&mut self) {
+        self.progress.0 .2.store(true, Relaxed);
+    }
 }
 
 impl BranchCleanup {
     pub(crate) fn is_checking(&self) -> bool {
         self.rx.is_some()
+    }
+
+    /// Says how far the check is, once there is something to say.
+    pub(crate) fn checking_text(&self) -> String {
+        match self.progress.0 .1.load(Relaxed) {
+            0 => "Checking…".into(),
+            total => format!("Checked {} of {total} branches…", self.shown),
+        }
     }
 
     pub(crate) fn chosen(&self) -> Vec<&git::FinishedBranch> {
@@ -31,12 +53,19 @@ impl App {
         let preferred = self.session.preferences.default_branch_name.trim().to_owned();
         let (tx, rx) = mpsc::channel();
         let path = root.clone();
+        let progress = Progress::default();
+        let report = progress.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(git::finished_branches(&path, &remote, &preferred));
+            let _ = tx.send(git::finished_branches(&path, &remote, &preferred, |done, total| {
+                let (checked, all, stop) = &*report.0;
+                all.store(total, Relaxed);
+                checked.fetch_max(done, Relaxed);
+                !stop.load(Relaxed)
+            }));
         });
         self.editing = None;
         self.branch_cleanup =
-            Some(BranchCleanup { root, rx: Some(rx), found: Ok(Default::default()), selected: HashSet::new() });
+            Some(BranchCleanup { root, rx: Some(rx), found: Ok(Default::default()), selected: HashSet::new(), progress, shown: 0 });
     }
 
     pub(crate) fn poll_branch_cleanup(&mut self) -> bool {
@@ -48,7 +77,10 @@ impl App {
         let Some(rx) = &cleanup.rx else { return false };
         cleanup.found = match rx.try_recv() {
             Ok(found) => found,
-            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Empty) => {
+                let checked = cleanup.progress.0 .0.load(Relaxed);
+                return std::mem::replace(&mut cleanup.shown, checked) != checked;
+            }
             Err(mpsc::TryRecvError::Disconnected) => Err("The check stopped unexpectedly.".into()),
         };
         cleanup.rx = None;

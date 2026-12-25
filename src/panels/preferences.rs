@@ -1728,9 +1728,7 @@ impl App {
                                             simple(("pref-auto-fetch", minutes as usize), text, cx, move |app| {
                                                 app.session.preferences.auto_fetch_minutes = minutes;
                                                 app.save();
-                                                if minutes == 0 {
-                                                    app.stop_auto_fetch();
-                                                }
+                                                app.auto_fetch_setting_changed();
                                             }),
                                             prefs.auto_fetch_minutes == minutes,
                                         )

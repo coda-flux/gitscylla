@@ -246,9 +246,9 @@ fn reverted_work_is_not_called_finished() {
     let (repo, _bare) = with_origin();
     repo.git(&["merge", "--squash", "topic"]);
     repo.git(&["commit", "-m", "squashed"]);
-    assert_eq!(git::finished_branches(&repo.root, "none", "main").unwrap().branches.len(), 1);
+    assert_eq!(git::finished_branches(&repo.root, "none", "main", |_, _| true).unwrap().branches.len(), 1);
     repo.git(&["revert", "--no-edit", "HEAD"]);
-    assert!(git::finished_branches(&repo.root, "none", "main").unwrap().branches.is_empty());
+    assert!(git::finished_branches(&repo.root, "none", "main", |_, _| true).unwrap().branches.is_empty());
 }
 
 /// Types into the palette and runs its first entry.
@@ -331,4 +331,30 @@ fn the_palette_merges_rebases_and_opens_branches_and_worktrees() {
     palette(win, cx, "side-tree");
     settle(win, cx);
     with(win, cx, |app| assert_eq!(app.repo.root, tree));
+}
+
+#[test]
+fn other_repositories_are_read_in_the_background() {
+    let (here, other) = (started(), started());
+    other.write("a.txt", "changed\n");
+    let missing = here.dir.path().join("gone").to_string_lossy().into_owned();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&here.root]);
+    let paths = vec![other.root.clone(), missing.clone()];
+    with(win, cx, |app| {
+        app.check_repo_summaries(paths.clone());
+        app.check_repo_summaries(paths);
+        assert!(app.is_checking_summary(&other.root) && !app.repo_summaries.contains_key(&other.root));
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while with(win, cx, |app| app.is_checking_summary(&missing)) {
+        cx.background_executor.advance_clock(Duration::from_millis(45));
+        cx.run_until_parked();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    with(win, cx, |app| {
+        assert_eq!(app.repo_summaries[&other.root].wip_count, 1);
+        assert!(!app.repo_summaries.contains_key(&missing));
+    });
 }

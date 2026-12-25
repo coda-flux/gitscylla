@@ -1165,7 +1165,17 @@ struct Task {
     request: Option<app::network::Request>,
     /// Sent before the result, for actions that set changes aside.
     aside: Option<mpsc::Receiver<git::Aside>>,
+    /// Composed commits that are being made. They have a result of their own.
+    split: Option<app::ai_actions::Split>,
 }
+
+impl Task {
+    /// Whether this only reads the repository, so that stopping it is harmless.
+    fn only_reads(&self) -> bool {
+        self.history_only || matches!(self.label.as_str(), "Refresh" | "Reload" | "Reload graph" | "Opening repository")
+    }
+}
+
 #[derive(Default)]
 struct Dialog {
     /// What to start again with the uncommitted changes set aside.
@@ -1307,6 +1317,7 @@ struct App {
     console_search: String,
     console_errors_only: bool,
     repo_summaries: HashMap<String, git::RepoSummary>,
+    summary_checks: app::repo_summaries::SummaryChecks,
     sidebar_collapsed: bool,
     inspector_collapsed: bool,
     sidebar_sections: HashSet<&'static str>,
@@ -1347,8 +1358,7 @@ struct App {
     auto_fetch: app::auto_fetch::AutoFetch,
     branch_cleanup: Option<app::branch_cleanup::BranchCleanup>,
     changes: app::network::Changes,
-    /// Stashes to put back, by repository, once its unfinished operation is over.
-    set_aside: std::collections::HashMap<String, String>,
+    quit: app::file_editor::Quit,
     draft: app::drafts::SavedDraft,
     parked: std::collections::HashMap<String, app::drafts::ParkedRepo>,
     commit_failure_output: String,
@@ -1658,6 +1668,7 @@ impl App {
             console_search: String::new(),
             console_errors_only: false,
             repo_summaries: HashMap::new(),
+            summary_checks: Default::default(),
             sidebar_collapsed: false,
             inspector_collapsed: false,
             sidebar_sections: HashSet::from(["LOCAL", "REMOTE"]),
@@ -1701,7 +1712,7 @@ impl App {
             auto_fetch: Default::default(),
             branch_cleanup: None,
             changes: Default::default(),
-            set_aside: Default::default(),
+            quit: Default::default(),
             draft: Default::default(),
             parked: Default::default(),
             commit_failure_output: String::new(),
@@ -2218,7 +2229,7 @@ impl App {
                     let flag = args.last().ok_or("Missing Git recovery action.")?;
                     git::run_operation_control(&path, operation, flag)?
                 } else if let app::network::Changes::PutBack(stash) = &changes {
-                    git::put_changes_back(&path, stash)?;
+                    git::put_back_changes_set_aside(&path, stash)?;
                     String::new()
                 } else if args.is_empty() {
                     String::new()
@@ -2284,6 +2295,7 @@ impl App {
             cancel,
             request,
             aside: Some(aside_rx),
+            split: None,
         });
     }
 
@@ -2989,12 +3001,7 @@ impl App {
                 all_paths.push(p.clone());
             }
         }
-        for path in all_paths {
-            if std::path::Path::new(&path).exists() {
-                self.repo_summaries
-                    .insert(path.clone(), git::repo_summary(&path));
-            }
-        }
+        self.check_repo_summaries(all_paths);
     }
 
     /// True when the open repository can't be left yet: a draft is unsaved or a Git action is running.
@@ -3513,15 +3520,13 @@ impl App {
         } else {
             self.repo.branches.clone()
         };
-        let limit = self.repo.commits.len().max(2000);
-        let mut count = 0usize;
+        let count = branches.len();
         for branch in branches {
-            if let Ok(ids) = git::branch_exclusive_commit_ids(&self.repo.root, &Self::branch_ref(&branch, remote), limit) {
-                self.branch_filter_refs.insert(branch.clone(), Self::branch_ref(&branch, remote));
-                self.hidden_branches.insert(branch, ids);
-                count += 1;
-            }
+            self.branch_filter_refs.insert(branch.clone(), Self::branch_ref(&branch, remote));
+            self.hidden_branches.entry(branch).or_default();
         }
+        // Finding the commits takes a while when there are many branches.
+        self.refresh_branch_filters();
         self.notice = format!(
             "Hid {} {} branch{}",
             count,
@@ -3777,6 +3782,7 @@ impl App {
             cancel: None,
             request: None,
             aside: None,
+            split: None,
         });
     }
 
@@ -5803,7 +5809,7 @@ pub(crate) enum Field {
 
 #[cfg(target_os = "macos")]
 fn set_macos_app_icon() {
-    use std::ffi::{c_char, c_void, CString};
+    use std::ffi::{c_char, c_void};
     #[link(name = "objc")]
     #[link(name = "AppKit", kind = "framework")]
     extern "C" {
@@ -5817,15 +5823,11 @@ fn set_macos_app_icon() {
             std::mem::transmute(objc_msgSend as *const c_void);
         let msg1: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const c_void);
-        let msg1_cstr: extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
-            std::mem::transmute(objc_msgSend as *const c_void);
         let msg2_bytes: extern "C" fn(*mut c_void, *mut c_void, *const c_void, usize) -> *mut c_void =
             std::mem::transmute(objc_msgSend as *const c_void);
         let msg_void0: extern "C" fn(*mut c_void, *mut c_void) =
             std::mem::transmute(objc_msgSend as *const c_void);
         let msg_void1: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        let msg_set_file_icon: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, usize) -> bool =
             std::mem::transmute(objc_msgSend as *const c_void);
 
         let ns_data_cls = objc_getClass(c"NSData".as_ptr());
@@ -5854,29 +5856,6 @@ fn set_macos_app_icon() {
             let dock_tile = msg0(ns_app, sel_registerName(c"dockTile".as_ptr()));
             if !dock_tile.is_null() {
                 msg_void0(dock_tile, sel_registerName(c"display".as_ptr()));
-            }
-        }
-
-        // Also stamp the icon onto the executable file itself so Finder/Dock/Cmd-Tab cache it.
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Ok(c_path) = CString::new(exe_path.to_string_lossy().as_bytes()) {
-                let ns_str_cls = objc_getClass(c"NSString".as_ptr());
-                let ns_path = msg1_cstr(
-                    ns_str_cls,
-                    sel_registerName(c"stringWithUTF8String:".as_ptr()),
-                    c_path.as_ptr(),
-                );
-                let ws_cls = objc_getClass(c"NSWorkspace".as_ptr());
-                let ws = msg0(ws_cls, sel_registerName(c"sharedWorkspace".as_ptr()));
-                if !ns_path.is_null() && !ws.is_null() {
-                    let _ = msg_set_file_icon(
-                        ws,
-                        sel_registerName(c"setIcon:forFile:options:".as_ptr()),
-                        image,
-                        ns_path,
-                        0,
-                    );
-                }
             }
         }
     }
@@ -5978,7 +5957,9 @@ fn open_workspace_window(
                         .filter(|handle| handle.downcast::<App>().is_some())
                         .count() == 1;
                     close_entity.update(cx, |app, cx| {
-                        if app.guard_draft() { cx.notify(); return false; }
+                        // Git goes on in the background unless this closes the app.
+                        let stay = if last_workspace { app.guard_quit() } else { app.guard_draft() };
+                        if stay { cx.notify(); return false; }
                         app.save_closing_workspace(window, last_workspace);
                         true
                     })

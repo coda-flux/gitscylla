@@ -703,7 +703,7 @@ fn every_dialog_and_tool_can_be_drawn() {
         ("Remote branch actions", "origin/main"), ("Tag actions", "v1.0"), ("Remove worktree", "/tmp/x"), ("Open worktree", "/tmp/x"), ("Clean up missing worktrees", ""), ("Commit actions", ""),
         ("Stash actions", "stash@{0}"), ("Commit Failed", "\u{1b}[31mlint failed\u{1b}[0m\nüber"), ("Details", "text"),
         ("Reset Hard", "HEAD~1"), ("Reset Soft", "HEAD~1"), ("Discard all changes", ""), ("Discard file changes", "a.txt"),
-        ("Discard unsaved edits", "draft"), ("Delete branch", "feature/日本語"), ("Force delete branch", "feature/日本語"),
+        ("Discard unsaved edits", "draft"), ("Quit while Git is working", "“Merge” is still running."), ("Delete branch", "feature/日本語"), ("Force delete branch", "feature/日本語"),
         ("Delete tag", "v1.0"), ("Drop stash", "stash@{0}"), ("Pop stash", "stash@{0}"), ("Clear all stashes", ""),
         ("Cherry-pick commit", "HEAD"), ("Revert commit", "HEAD"), ("Drop commit", "HEAD"), ("Commit without Git hooks", ""),
     ];

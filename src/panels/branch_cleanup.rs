@@ -87,7 +87,7 @@ impl App {
                     .when(found.branches.is_empty(), |list| {
                         let (text, color) = match problem {
                             Some(problem) => (problem, 0xff8888),
-                            None if checking => ("Checking…".into(), MUTED),
+                            None if checking => (cleanup.checking_text(), MUTED),
                             None => ("Nothing to clean up.".into(), MUTED),
                         };
                         list.child(small(text, color).p_2().whitespace_normal())

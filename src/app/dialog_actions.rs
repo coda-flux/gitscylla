@@ -117,6 +117,11 @@ impl App {
         self.action("Commit", &args);
     }
     pub(crate) fn confirm_dialog(&mut self) {
+        if self.dialog.as_ref().is_some_and(|dialog| dialog.kind == "Quit while Git is working") {
+            self.dialog = None;
+            self.quit = app::file_editor::Quit::Agreed;
+            return;
+        }
         if self.busy() {
             return;
         }
@@ -632,6 +637,7 @@ impl App {
                         cancel: Some(cancel),
                         request,
                         aside: None,
+                        split: None,
                     });
                 }
             }
@@ -716,6 +722,7 @@ impl App {
                     cancel: Some(cancel),
                     request: None,
                     aside: None,
+                    split: None,
                 });
             }
             _ => {}

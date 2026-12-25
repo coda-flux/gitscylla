@@ -402,6 +402,8 @@ fn composed_commits_can_be_made_one_at_a_time() {
     repo.write(".git/hooks/pre-commit", "#!/bin/sh\necho lint failed >&2\nexit 1\n");
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     app.update(cx, |app, _| app.apply_ai_compose_single(1));
+    app.read_with(cx, |app, _| assert!(app.task.is_some(), "hooks must not freeze the window"));
+    finish_task(&app, cx);
     assert_refused(&app, cx, "lint failed");
     app.read_with(cx, |app, _| assert_eq!(app.ai_compose.as_ref().unwrap().commits.len(), 2));
     assert_eq!(repo.git(&["write-tree"]), staged);

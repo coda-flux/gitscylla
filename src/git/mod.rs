@@ -146,6 +146,8 @@ pub struct Repo {
     pub tags: Vec<String>,
     pub stashes: Vec<String>,
     pub stash_ids: Vec<String>,
+    /// Changes to put back when the current operation is over.
+    pub set_aside: Option<SetAside>,
     pub worktrees: Vec<Worktree>,
     pub submodules: Vec<String>,
     pub ignored_files: Vec<String>,
@@ -5178,6 +5180,7 @@ pub fn load_with_history(path: &str, limit: usize) -> Result<Repo, String> {
         remotes: lines(&["remote", "-v"])?,
         tags: lines(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/tags"])?,
         stashes,
+        set_aside: changes_set_aside(&root, &stash_ids),
         stash_ids,
         worktrees: load_worktrees(&root),
         submodules: parse_submodules(&root),

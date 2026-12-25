@@ -1,6 +1,7 @@
 //! Finding local branches that are finished with, and deleting them.
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FinishedBranch {
@@ -48,7 +49,13 @@ fn main_branches(root: &str, remote: &str, preferred: &str) -> Vec<String> {
 
 /// Lists branches that are merged, or whose branch on the server is gone.
 /// Leaves out the main branch and every branch that is checked out somewhere.
-pub fn finished_branches(root: &str, remote: &str, preferred: &str) -> Result<FinishedBranches, String> {
+/// `progress` gets the number of branches checked and the total, and returns false to stop early.
+pub fn finished_branches(
+    root: &str,
+    remote: &str,
+    preferred: &str,
+    progress: impl Fn(usize, usize) -> bool + Sync,
+) -> Result<FinishedBranches, String> {
     let mut bases = main_branches(root, remote, preferred);
     if bases.is_empty() {
         bases.push("HEAD".into());
@@ -71,13 +78,15 @@ pub fn finished_branches(root: &str, remote: &str, preferred: &str) -> Result<Fi
         .filter_map(|base| git_output(root, &["rev-parse", &format!("{base}^{{tree}}")]).ok())
         .map(|(tree, _)| tree.trim().to_owned())
         .collect();
-    let mut branches = Vec::new();
-    for line in list.lines() {
-        let [name, tip, track, age, subject] = line.splitn(5, '\0').collect::<Vec<_>>()[..] else { continue };
-        let is_main = name == preferred || bases.iter().any(|base| *base == format!("refs/heads/{name}"));
-        if is_main || in_use.iter().any(|used| used == name) {
-            continue;
-        }
+    let candidates: Vec<[&str; 5]> = list
+        .lines()
+        .filter_map(|line| line.splitn(5, '\0').collect::<Vec<_>>().try_into().ok())
+        .filter(|[name, ..]: &[&str; 5]| {
+            let is_main = *name == preferred || bases.iter().any(|base| *base == format!("refs/heads/{name}"));
+            !is_main && !in_use.iter().any(|used| used == name)
+        })
+        .collect();
+    let check = |[name, tip, track, age, subject]: [&str; 5]| -> Result<Option<FinishedBranch>, String> {
         let mut args = vec!["rev-list", "--count", tip, "--not"];
         args.extend(bases.iter().map(String::as_str));
         args.push("--");
@@ -89,18 +98,39 @@ pub fn finished_branches(root: &str, remote: &str, preferred: &str) -> Result<Fi
                     .is_ok_and(|(merged, _)| merged.lines().next() == Some(tree))
             });
         let gone = track == "gone";
-        if gone || unique == 0 || included {
-            branches.push(FinishedBranch {
-                name: name.into(),
-                tip: tip.into(),
-                subject: subject.into(),
-                age: age.into(),
-                gone,
-                unique,
-                included,
-            });
+        Ok((gone || unique == 0 || included).then(|| FinishedBranch {
+            name: name.into(),
+            tip: tip.into(),
+            subject: subject.into(),
+            age: age.into(),
+            gone,
+            unique,
+            included,
+        }))
+    };
+    // Each check starts Git, which can take a while in a long history, so several run at once.
+    let workers = std::thread::available_parallelism().map_or(4, usize::from).min(8).min(candidates.len());
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let work = || -> Result<Vec<(usize, FinishedBranch)>, String> {
+        let mut found = Vec::new();
+        while let Some((index, &candidate)) = Some(next.fetch_add(1, Relaxed)).and_then(|i| Some((i, candidates.get(i)?))) {
+            if let Some(branch) = check(candidate).inspect_err(|_| next.store(candidates.len(), Relaxed))? {
+                found.push((index, branch));
+            }
+            if !progress(done.fetch_add(1, Relaxed) + 1, candidates.len()) {
+                next.store(candidates.len(), Relaxed);
+            }
         }
-    }
+        Ok(found)
+    };
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+        threads.into_iter().map(|thread| thread.join().unwrap_or_else(|_| Err("The check stopped unexpectedly.".into()))).collect()
+    });
+    let mut found = results.into_iter().collect::<Result<Vec<_>, _>>()?.concat();
+    found.sort_by_key(|(index, _)| *index);
+    let mut branches: Vec<_> = found.into_iter().map(|(_, branch)| branch).collect();
     branches.sort_by_key(|branch| (!branch.gone, !branch.is_safe()));
     Ok(FinishedBranches { base: short(&bases[0]), branches })
 }

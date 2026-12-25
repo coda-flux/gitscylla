@@ -269,12 +269,8 @@ impl App {
                             .when(!selected, |t| t.hover(|s| s.bg(rgb(0x262b35))))
                             .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
                                 if *hovered {
-                                    if app.repo.root != hover_path
-                                        && !hover_path.is_empty()
-                                        && !app.repo_summaries.contains_key(&hover_path)
-                                    {
-                                        app.repo_summaries
-                                            .insert(hover_path.clone(), git::repo_summary(&hover_path));
+                                    if app.repo.root != hover_path && !hover_path.is_empty() {
+                                        app.check_repo_summaries(vec![hover_path.clone()]);
                                     }
                                     app.hovered_tab =
                                         Some((HoveredTab::Repo(hover_path.clone()), est_left));

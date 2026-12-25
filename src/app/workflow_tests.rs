@@ -187,7 +187,7 @@ fn changes_that_conflict_with_the_new_branch_stay_in_the_stash() {
     with(win, cx, |app| {
         assert!(app.error && app.notice.contains("stash@{0}"), "{}", app.notice);
         assert!(app.repo.has_conflicts());
-        assert!(app.set_aside.is_empty());
+        assert!(app.repo.set_aside.is_none());
     });
     assert_eq!(repo.git(&["show", "stash@{0}:a.txt"]), "mine");
 }
@@ -204,7 +204,7 @@ fn changes_come_back_after_a_conflicted_merge_is_over() {
         act(win, cx, |app| app.action("Merge branch", &["merge", "--no-edit", "--", "topic"]));
         accept(win, cx);
         with(win, cx, |app| {
-            assert!(app.repo.has_conflicts() && app.set_aside.len() == 1, "{}", app.notice);
+            assert!(app.repo.has_conflicts() && app.repo.set_aside.is_some(), "{}", app.notice);
             assert!(has_toast(app, "Your changes are in a stash"));
         });
         assert!(repo.git(&["stash", "list"]).contains("GitScylla: before Merge branch"));
@@ -220,7 +220,7 @@ fn changes_come_back_after_a_conflicted_merge_is_over() {
             act(win, cx, App::continue_operation);
         }
         settle(win, cx);
-        with(win, cx, |app| assert!(!app.error && app.set_aside.is_empty(), "{}", app.notice));
+        with(win, cx, |app| assert!(!app.error && app.repo.set_aside.is_none(), "{}", app.notice));
         assert_eq!(status(&repo), CHANGES, "abort: {abort}");
         assert_eq!(repo.git(&["stash", "list"]), "");
         assert_eq!(repo.read("a.txt"), if abort { "main\n" } else { "both\n" });
@@ -400,4 +400,116 @@ fn the_cancel_message_stays_in_the_corner_and_blocks_clicks_below_it() {
         app.cancel_network_action(running);
     });
     settle(win, cx);
+}
+
+/// A merge that stopped at a conflict, with the changes from `with_changes` set aside.
+fn stopped_merge(cx: &mut TestAppContext) -> Fixture {
+    let repo = with_changes("topic\n");
+    repo.git(&["stash", "-u"]);
+    commit_file(&repo.root, "a.txt", "main\n", "main work");
+    repo.git(&["stash", "pop", "--index"]);
+    let win = open(cx, &[&repo.root]);
+    act(win, cx, |app| app.action("Merge branch", &["merge", "--no-edit", "--", "topic"]));
+    accept(win, cx);
+    with(win, cx, |app| assert!(app.repo.set_aside.is_some()));
+    win.update(cx, |_, window, _| window.remove_window()).unwrap();
+    repo
+}
+
+#[test]
+fn changes_come_back_after_a_restart() {
+    for finished_elsewhere in [false, true] {
+        let cx = &mut TestAppContext::single();
+        let repo = stopped_merge(cx);
+        if finished_elsewhere {
+            repo.git(&["merge", "--abort"]);
+        }
+        let win = open(cx, &[&repo.root]);
+        if !finished_elsewhere {
+            with(win, cx, |app| assert!(app.repo.set_aside.is_some() && app.repo.has_conflicts()));
+            act(win, cx, |app| {
+                app.dialog("Abort operation", "");
+                app.confirm_dialog();
+            });
+        }
+        settle(win, cx);
+        settle(win, cx);
+        assert_eq!(status(&repo), CHANGES, "finished elsewhere: {finished_elsewhere}");
+        assert_eq!(repo.git(&["stash", "list"]), "");
+        with(win, cx, |app| assert!(app.repo.set_aside.is_none() && !app.error, "{}", app.notice));
+        // A second window that is a moment late has nothing left to do.
+        assert_eq!(git::put_back_changes_set_aside(&repo.root, "already restored"), Ok(()));
+        assert_eq!(status(&repo), CHANGES);
+    }
+}
+
+#[test]
+fn changes_are_not_put_on_another_branch_after_a_restart() {
+    let cx = &mut TestAppContext::single();
+    let repo = stopped_merge(cx);
+    repo.git(&["merge", "--abort"]);
+    repo.git(&["switch", "topic"]);
+    let win = open(cx, &[&repo.root]);
+    settle(win, cx);
+    settle(win, cx);
+    with(win, cx, |app| assert!(has_toast(app, "You still have changes in a stash")));
+    assert_eq!(status(&repo), "?? new.txt");
+    assert!(repo.git(&["stash", "list"]).contains("GitScylla: before Merge branch"));
+    // It is only said once.
+    let again = open(cx, &[&repo.root]);
+    settle(again, cx);
+    with(again, cx, |app| assert!(!has_toast(app, "You still have changes in a stash")));
+}
+
+#[test]
+fn a_reload_ignores_changes_that_are_still_set_aside() {
+    let repo = with_changes("topic\n");
+    let ids = || git::load(&repo.root).unwrap().stash_ids;
+    let (result, aside) = git::with_changes_aside(&repo.root, "Test", || {
+        assert_eq!(ids().len(), 1);
+        assert_eq!(git::changes_set_aside(&repo.root, &ids()), None);
+        let (nested, _) = git::with_changes_aside(&repo.root, "Second", || Ok(String::new()));
+        assert!(nested.unwrap_err().contains("already setting changes aside"));
+        Ok(String::new())
+    });
+    assert!(result.is_ok());
+    assert_eq!(aside, Some(git::Aside::PutBack));
+    assert_eq!(status(&repo), CHANGES);
+    assert!(!repo.dir.path().join(".git/GITSCYLLA_ASIDE").exists());
+}
+
+#[test]
+fn quitting_during_an_action_asks_first() {
+    const QUIT: &str = "Quit while Git is working";
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let kind = |cx: &mut TestAppContext| with(win, cx, |app| app.dialog.as_ref().map(|dialog| dialog.kind.clone()));
+    let close = |cx: &mut TestAppContext| VisualTestContext::from_window(win.into(), cx).simulate_close();
+    // Reading the repository can stop at any time.
+    with(win, cx, |app| app.start("Refresh", app.repo.root.clone(), Vec::new(), true));
+    assert!(close(cx));
+    settle(win, cx);
+
+    with(win, cx, |app| app.action("Create branch", &["switch", "-c", "slow"]));
+    assert!(!close(cx));
+    assert_eq!(kind(cx).as_deref(), Some(QUIT));
+    keys(win, cx, "enter");
+    assert_eq!(kind(cx).as_deref(), Some(QUIT), "Enter must not quit");
+    with(win, cx, |app| {
+        app.confirm_dialog();
+        assert!(app.dialog.is_none() && app.quit == app::file_editor::Quit::Agreed);
+        assert!(!app.guard_quit(), "the answer counts");
+        // Another window may ask as well, and then quitting starts again.
+        assert!(!app.guard_quit(), "this action needs no second answer");
+    });
+    settle(win, cx);
+    with(win, cx, |app| {
+        assert!(app.quit == app::file_editor::Quit::No);
+        app.action("Create branch", &["switch", "-c", "slower"]);
+        assert!(app.guard_quit(), "the next action asks again");
+        app.dialog = None;
+    });
+    settle(win, cx);
+    assert!(close(cx), "nothing is running any more");
 }

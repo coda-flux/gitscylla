@@ -1470,16 +1470,18 @@ impl App {
                     })
                     .unwrap_or_else(|| path.clone());
                 let (branch, wip_count) = if self.repo.root == *path && self.real() {
-                    (self.repo.branch.clone(), self.repo.change_count())
+                    (self.repo.branch.clone(), Some(self.repo.change_count()))
                 } else if let Some(sum) = self.repo_summaries.get(path) {
-                    (sum.branch.clone(), sum.wip_count)
+                    (sum.branch.clone(), Some(sum.wip_count))
                 } else {
-                    ("HEAD".into(), 0)
+                    ("…".into(), None)
                 };
                 let status_text = match wip_count {
-                    0 => "Working tree clean".to_string(),
-                    1 => "1 uncommitted change".to_string(),
-                    n => format!("{n} uncommitted changes"),
+                    None if self.is_checking_summary(path) => "Checking…".to_string(),
+                    None => "Folder not found".to_string(),
+                    Some(0) => "Working tree clean".to_string(),
+                    Some(1) => "1 uncommitted change".to_string(),
+                    Some(n) => format!("{n} uncommitted changes"),
                 };
                 card.child(
                     row()
@@ -1529,7 +1531,7 @@ impl App {
                         .child(
                             label(
                                 status_text,
-                                if wip_count > 0 { GREEN } else { MUTED },
+                                if wip_count > Some(0) { GREEN } else { MUTED },
                             )
                             .text_size(crate::tpx(11.))
                             .whitespace_nowrap(),

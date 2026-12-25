@@ -1783,7 +1783,7 @@ impl App {
                         }
                         let valid = (!dialog.value.trim().is_empty() || dialog.kind == "Save stash")
                             && (!extra_required || !dialog.extra.trim().is_empty());
-                        if valid && dialog.kind != "Discard unsaved edits" {
+                        if valid && !matches!(dialog.kind.as_str(), "Discard unsaved edits" | "Quit while Git is working") {
                             self.confirm_dialog();
                             cx.notify();
                             return false;
