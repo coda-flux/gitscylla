@@ -1389,6 +1389,7 @@ struct App {
     graph_columns_open: bool,
     reflog_entries: Option<Vec<(String, String, String)>>,
     interactive_rebase: Option<InteractiveRebaseState>,
+    rebase_list: gpui::ListState,
     solo_branch: Option<(String, HashSet<String>)>,
     pinned_branch: Option<(String, String)>,
     hidden_branches: HashMap<String, HashSet<String>>,
@@ -1749,6 +1750,7 @@ impl App {
             graph_columns_open: false,
             reflog_entries: None,
             interactive_rebase: None,
+            rebase_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.)),
             solo_branch: None,
             pinned_branch: None,
             hidden_branches: HashMap::new(),
@@ -3397,6 +3399,7 @@ impl App {
         })();
         match context {
             Ok((base, target, commits, merges)) if !commits.is_empty() => {
+                self.rebase_list.reset(commits.len());
                 self.interactive_rebase = Some(InteractiveRebaseState {
                     base, target, merges, root: self.repo.root.clone(),
                     steps: commits

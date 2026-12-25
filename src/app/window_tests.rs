@@ -1025,3 +1025,39 @@ fn a_long_file_is_edited_where_it_is_clicked() {
         assert!(text.lines().nth(19_997).unwrap().contains('!') && text.matches('!').count() == 1);
     });
 }
+
+#[test]
+fn a_long_interactive_rebase_draws_only_the_commits_on_screen() {
+    use crate::app::mouse_tests::{bounds, click};
+    let repo = started();
+    let base = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    for n in 0..60 {
+        repo.git(&["commit", "--allow-empty", "-m", &format!("step {n}")]);
+    }
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, |app| app.open_interactive_rebase(&base));
+    with(win, cx, |_| {});
+    assert!(bounds(win, cx, "ireb-act-0").is_some() && bounds(win, cx, "ireb-act-50").is_none());
+    let subject = |app: &App, at: usize| app.interactive_rebase.as_ref().unwrap().steps[at].subject.clone();
+    let first = with(win, cx, |app| {
+        app.rebase_list.scroll_to(gpui::ListOffset { item_ix: 50, offset_in_item: px(0.) });
+        subject(app, 50)
+    });
+    // Buttons act on the commit they are next to, and the list stays where it is.
+    click(win, cx, "ireb-dn-50");
+    click(win, cx, "ireb-act-51");
+    type_text(win, cx, " again");
+    with(win, cx, |app| {
+        assert_eq!(subject(app, 51), first);
+        let step = &app.interactive_rebase.as_ref().unwrap().steps[51];
+        assert_eq!((step.action, step.new_message.as_str()), ("reword", format!("{first} again").as_str()));
+        assert_eq!(app.rebase_list.logical_scroll_top().item_ix, 50);
+    });
+    let (row, next) = (bounds(win, cx, "ireb-act-51").unwrap(), bounds(win, cx, "ireb-act-52").unwrap());
+    assert!(next.top() - row.top() > px(60.), "the new subject has its own line");
+    // Opening it again starts at the top.
+    click(win, cx, "cancel-irebase");
+    with(win, cx, |app| app.open_interactive_rebase(&base));
+    with(win, cx, |app| assert_eq!(app.rebase_list.logical_scroll_top().item_ix, 0));
+}

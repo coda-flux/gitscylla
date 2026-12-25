@@ -3,6 +3,9 @@ use super::*;
 /// A palette command, and whether it can be used now.
 type RepoAction = (&'static str, bool, fn(&mut App));
 
+/// The height of a commit in the interactive rebase, and of the line for its new subject.
+const REBASE_ROW_H: f32 = 36.;
+
 impl App {
     pub(crate) fn shortcuts_modal(&self, cx: &Context<Self>) -> Div {
         let bindings = [
@@ -577,12 +580,133 @@ impl App {
             )
     }
 
+    fn rebase_step_row(&self, idx: usize, cx: &Context<Self>) -> Div {
+        let Some((step, count)) =
+            self.interactive_rebase.as_ref().and_then(|state| Some((state.steps.get(idx)?, state.steps.len())))
+        else {
+            return gpui::div();
+        };
+        let action_color = match step.action {
+            "pick" => GREEN,
+            "reword" => TEAL,
+            "squash" | "fixup" => 0xf0c674,
+            "drop" => 0xfa9f99,
+            _ => TEXT,
+        };
+        let is_reword = step.action == "reword";
+        let row_h = REBASE_ROW_H - 4.;
+        let step_view = column()
+            .bg(rgb(BACKGROUND))
+            .rounded_sm()
+            .child(
+                row()
+                    .h(px(row_h))
+                    .px_2()
+                    .gap_2()
+                    .child(outlined(
+                        simple(("ireb-act", idx), step.action, cx, move |app| {
+                            if let Some(st) = &mut app.interactive_rebase {
+                                if let Some(s) = st.steps.get_mut(idx) {
+                                    s.action = match s.action {
+                                        "pick" => "reword",
+                                        "reword" => "squash",
+                                        "squash" => "fixup",
+                                        "fixup" => "drop",
+                                        _ => "pick",
+                                    };
+                                    if s.action == "reword" {
+                                        app.editing = Some(Field::RebaseReword(idx));
+                                        app.cursor = s.new_message.len();
+                                        app.selection_anchor = app.cursor;
+                                    } else if app.editing == Some(Field::RebaseReword(idx)) {
+                                        app.editing = None;
+                                    }
+                                }
+                            }
+                        })
+                        .w(px(68.))
+                        .justify_center()
+                        .text_color(rgb(action_color)),
+                        false,
+                    ))
+                    .child(
+                        label(step.sha.chars().take(7).collect::<String>(), TEAL)
+                            .font_family(crate::code_font())
+                            .text_size(crate::tpx(12.))
+                            .w(px(64.)),
+                    )
+                    .child(label(step.subject.clone(), TEXT).flex_1().truncate())
+                    .when(idx > 0, |r| {
+                        r.child(simple(("ireb-up", idx), "↑", cx, move |app| {
+                            if let Some(st) = &mut app.interactive_rebase {
+                                if idx < st.steps.len() {
+                                    st.steps.swap(idx, idx - 1);
+                                    if app.editing == Some(Field::RebaseReword(idx)) {
+                                        app.editing = Some(Field::RebaseReword(idx - 1));
+                                    } else if app.editing == Some(Field::RebaseReword(idx - 1)) {
+                                        app.editing = Some(Field::RebaseReword(idx));
+                                    }
+                                }
+                            }
+                        }))
+                    })
+                    .when(idx + 1 < count, |r| {
+                        r.child(simple(("ireb-dn", idx), "↓", cx, move |app| {
+                            if let Some(st) = &mut app.interactive_rebase {
+                                if idx + 1 < st.steps.len() {
+                                    st.steps.swap(idx, idx + 1);
+                                    if app.editing == Some(Field::RebaseReword(idx)) {
+                                        app.editing = Some(Field::RebaseReword(idx + 1));
+                                    } else if app.editing == Some(Field::RebaseReword(idx + 1)) {
+                                        app.editing = Some(Field::RebaseReword(idx));
+                                    }
+                                }
+                            }
+                        }))
+                    }),
+            )
+            .when(is_reword, |col| {
+                col.child(
+                    row()
+                        .h(px(REBASE_ROW_H))
+                        .px_2()
+                        .pb_1()
+                        .gap_2()
+                        .child(
+                            label("New subject:", MUTED)
+                                .text_size(crate::tpx(11.))
+                                .w(px(84.)),
+                        )
+                        .child(
+                            self.input_with_id(
+                                ("ireb-reword-msg", idx),
+                                Field::RebaseReword(idx),
+                                "Replacement subject",
+                                &step.new_message,
+                                cx,
+                            )
+                            .flex_1(),
+                        )
+                        .child(
+                            label("Any description is kept", MUTED)
+                                .text_size(crate::tpx(11.)),
+                        ),
+                )
+            });
+        gpui::div().w_full().pb_1().child(step_view)
+    }
+
     pub(crate) fn interactive_rebase_modal(&self, cx: &Context<Self>) -> Div {
         let Some(state) = &self.interactive_rebase else {
             return column();
         };
         let short_base: String = state.base.chars().take(7).collect();
         let count = state.steps.len();
+        if self.rebase_list.item_count() != count {
+            self.rebase_list.reset(count);
+        }
+        let rows = count + state.steps.iter().filter(|step| step.action == "reword").count();
+        let entity = cx.entity();
         column()
             .w(px(680.))
             .max_h(px(540.))
@@ -624,118 +748,13 @@ impl App {
                 )
             })
             .child(
-                column()
-                    .id("irebase-list")
-                    .max_h(px(360.))
-                    .overflow_y_scroll()
-                    .gap_1()
-                    .children(state.steps.iter().enumerate().map(|(idx, step)| {
-                        let action_color = match step.action {
-                            "pick" => GREEN,
-                            "reword" => TEAL,
-                            "squash" | "fixup" => 0xf0c674,
-                            "drop" => 0xfa9f99,
-                            _ => TEXT,
-                        };
-                        let is_reword = step.action == "reword";
-                        column()
-                            .bg(rgb(BACKGROUND))
-                            .rounded_sm()
-                            .child(
-                                row()
-                                    .h(px(32.))
-                                    .px_2()
-                                    .gap_2()
-                                    .child(outlined(
-                                        simple(("ireb-act", idx), step.action, cx, move |app| {
-                                            if let Some(st) = &mut app.interactive_rebase {
-                                                if let Some(s) = st.steps.get_mut(idx) {
-                                                    s.action = match s.action {
-                                                        "pick" => "reword",
-                                                        "reword" => "squash",
-                                                        "squash" => "fixup",
-                                                        "fixup" => "drop",
-                                                        _ => "pick",
-                                                    };
-                                                    if s.action == "reword" {
-                                                        app.editing = Some(Field::RebaseReword(idx));
-                                                        app.cursor = s.new_message.len();
-                                                        app.selection_anchor = app.cursor;
-                                                    } else if app.editing == Some(Field::RebaseReword(idx)) {
-                                                        app.editing = None;
-                                                    }
-                                                }
-                                            }
-                                        })
-                                        .w(px(68.))
-                                        .justify_center()
-                                        .text_color(rgb(action_color)),
-                                        false,
-                                    ))
-                                    .child(
-                                        label(step.sha.chars().take(7).collect::<String>(), TEAL)
-                                            .font_family(crate::code_font())
-                                            .text_size(crate::tpx(12.))
-                                            .w(px(64.)),
-                                    )
-                                    .child(label(step.subject.clone(), TEXT).flex_1().truncate())
-                                    .when(idx > 0, |r| {
-                                        r.child(simple(("ireb-up", idx), "↑", cx, move |app| {
-                                            if let Some(st) = &mut app.interactive_rebase {
-                                                if idx < st.steps.len() {
-                                                    st.steps.swap(idx, idx - 1);
-                                                    if app.editing == Some(Field::RebaseReword(idx)) {
-                                                        app.editing = Some(Field::RebaseReword(idx - 1));
-                                                    } else if app.editing == Some(Field::RebaseReword(idx - 1)) {
-                                                        app.editing = Some(Field::RebaseReword(idx));
-                                                    }
-                                                }
-                                            }
-                                        }))
-                                    })
-                                    .when(idx + 1 < count, |r| {
-                                        r.child(simple(("ireb-dn", idx), "↓", cx, move |app| {
-                                            if let Some(st) = &mut app.interactive_rebase {
-                                                if idx + 1 < st.steps.len() {
-                                                    st.steps.swap(idx, idx + 1);
-                                                    if app.editing == Some(Field::RebaseReword(idx)) {
-                                                        app.editing = Some(Field::RebaseReword(idx + 1));
-                                                    } else if app.editing == Some(Field::RebaseReword(idx + 1)) {
-                                                        app.editing = Some(Field::RebaseReword(idx));
-                                                    }
-                                                }
-                                            }
-                                        }))
-                                    }),
-                            )
-                            .when(is_reword, |col| {
-                                col.child(
-                                    row()
-                                        .px_2()
-                                        .pb_2()
-                                        .gap_2()
-                                        .child(
-                                            label("New subject:", MUTED)
-                                                .text_size(crate::tpx(11.))
-                                                .w(px(84.)),
-                                        )
-                                        .child(
-                                            self.input_with_id(
-                                                ("ireb-reword-msg", idx),
-                                                Field::RebaseReword(idx),
-                                                "Replacement subject",
-                                                &step.new_message,
-                                                cx,
-                                            )
-                                            .flex_1(),
-                                        )
-                                        .child(
-                                            label("Any description is kept", MUTED)
-                                                .text_size(crate::tpx(11.)),
-                                        ),
-                                )
-                            })
-                    })),
+                // Only the commits on screen are drawn: a branch can have thousands.
+                gpui::list(self.rebase_list.clone(), move |index, _, cx| {
+                    entity.update(cx, |app, cx| app.rebase_step_row(index, cx).into_any_element())
+                })
+                .w_full()
+                .flex_shrink_0()
+                .h(px((rows as f32 * REBASE_ROW_H).min(360.))),
             )
             .child(
                 row()
