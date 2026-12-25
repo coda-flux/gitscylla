@@ -1061,3 +1061,33 @@ fn a_long_interactive_rebase_draws_only_the_commits_on_screen() {
     with(win, cx, |app| app.open_interactive_rebase(&base));
     with(win, cx, |app| assert_eq!(app.rebase_list.logical_scroll_top().item_ix, 0));
 }
+
+#[test]
+fn slow_line_counts_appear_later_unless_something_else_was_selected() {
+    let repo = started();
+    repo.write("a.txt", "one\ntwo\n");
+    repo.git(&["commit", "-am", "more"]);
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    for (switch, expected) in [(false, Some((7, 0))), (true, None)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        with(win, cx, |app| {
+            app.select_commit(0);
+            assert_eq!(app.commit_files, ["a.txt"]);
+            app.commit_file_stats.clear();
+            app.stats_rx = Some((app.shown_changes(), rx));
+        });
+        with(win, cx, |app| {
+            assert!(!app.poll_changed_lines() && app.stats_rx.is_some());
+            if switch {
+                app.working_tree();
+                app.commit_file_stats.clear();
+            }
+        });
+        let _ = tx.send(Ok([("a.txt".to_owned(), (7, 0))].into()));
+        with(win, cx, |app| {
+            assert!(app.poll_changed_lines() && app.stats_rx.is_none());
+            assert_eq!(app.commit_file_stats.get("a.txt").copied(), expected);
+        });
+    }
+}

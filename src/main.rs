@@ -491,6 +491,10 @@ pub(crate) struct RebaseStep {
     pub(crate) new_message: String,
 }
 
+/// The added and removed lines of each file.
+type LineCounts = HashMap<String, (usize, usize)>;
+type ShownChanges = (String, Option<String>, Option<String>, Option<String>);
+
 #[derive(Clone, Debug)]
 pub(crate) struct InteractiveRebaseState {
     root: String,
@@ -1261,7 +1265,9 @@ struct App {
     tab: String,
     commit_files: Vec<String>,
     commit_file_statuses: HashMap<String, char>,
-    commit_file_stats: HashMap<String, (usize, usize)>,
+    commit_file_stats: LineCounts,
+    /// Line counts that are still being made, and what they are for.
+    stats_rx: Option<(ShownChanges, mpsc::Receiver<Result<LineCounts, String>>)>,
     all_commit_files: Option<Vec<String>>,
     show_all_commit_files: bool,
     reverse_file_order: bool,
@@ -1622,6 +1628,7 @@ impl App {
             commit_files: vec![],
             commit_file_statuses: HashMap::new(),
             commit_file_stats: HashMap::new(),
+            stats_rx: None,
             all_commit_files: None,
             show_all_commit_files: false,
             reverse_file_order: false,
@@ -4763,19 +4770,20 @@ impl App {
                 self.selected = None;
                 return;
             };
-            // Counting the changed lines of a very large commit takes a while.
-            let (root, id) = (self.repo.root.as_str(), c.id.as_str());
-            let (diff, files, statuses, stats) = std::thread::scope(|scope| {
-                let diff = scope.spawn(|| git::run(root, &["show", "--format=fuller", "--stat", id]));
-                let files = scope.spawn(|| git::commit_paths(root, id, false));
-                let statuses = scope.spawn(|| git::commit_file_statuses(root, id));
-                let stats = git::commit_file_numstat(root, id);
-                (diff.join(), files.join(), statuses.join(), stats)
+            let (root, id) = (self.repo.root.clone(), c.id.clone());
+            self.diff.clear();
+            let counting = self.count_changed_lines({
+                let id = id.clone();
+                move |root| git::commit_file_numstat(root, &id)
             });
-            self.diff = diff.ok().and_then(Result::ok).unwrap_or_default();
+            let (files, statuses) = std::thread::scope(|scope| {
+                let files = scope.spawn(|| git::commit_paths(&root, &id, false));
+                let statuses = git::commit_file_statuses(&root, &id);
+                (files.join(), statuses)
+            });
             self.commit_files = files.ok().and_then(Result::ok).unwrap_or_default();
-            self.commit_file_statuses = statuses.ok().and_then(Result::ok).unwrap_or_default();
-            self.commit_file_stats = stats.unwrap_or_default();
+            self.commit_file_statuses = statuses.unwrap_or_default();
+            self.show_changed_lines(counting);
         } else {
             self.diff = self
                 .repo
@@ -4788,6 +4796,51 @@ impl App {
             self.commit_file_stats.clear();
         }
     }
+    /// Counts the added and removed lines of each file. That takes seconds for a commit with
+    /// tens of thousands of files.
+    fn count_changed_lines(
+        &mut self,
+        count: impl FnOnce(&str) -> Result<LineCounts, String> + Send + 'static,
+    ) -> mpsc::Receiver<Result<LineCounts, String>> {
+        self.commit_file_stats.clear();
+        self.stats_rx = None;
+        let root = self.repo.root.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(count(&root)));
+        rx
+    }
+
+    /// Most counts are ready at once. The others are shown later, without holding up the file list.
+    fn show_changed_lines(&mut self, counting: mpsc::Receiver<Result<LineCounts, String>>) {
+        let wait = Duration::from_millis(if cfg!(test) { 10_000 } else { 60 });
+        match counting.recv_timeout(wait) {
+            Err(mpsc::RecvTimeoutError::Timeout) => self.stats_rx = Some((self.shown_changes(), counting)),
+            counts => self.commit_file_stats = counts.ok().and_then(Result::ok).unwrap_or_default(),
+        }
+    }
+
+    /// What the list of changed files belongs to: the repository, the commit, and what it is compared with.
+    fn shown_changes(&self) -> ShownChanges {
+        let id = |index: Option<usize>| Some(self.repo.commits.get(index?)?.id.clone());
+        let stash = self.selected_stash.as_ref().map(|(_, commit)| commit.id.clone());
+        (self.repo.root.clone(), id(self.selected), id(self.compare_commit), stash)
+    }
+
+    /// Shows counts that took longer, unless something else was selected in the meantime.
+    pub(crate) fn poll_changed_lines(&mut self) -> bool {
+        let Some((owner, rx)) = &self.stats_rx else { return false };
+        let counts = match rx.try_recv() {
+            _ if *owner != self.shown_changes() => None,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            counts => counts.ok().and_then(Result::ok),
+        };
+        self.stats_rx = None;
+        if let Some(counts) = counts {
+            self.commit_file_stats = counts;
+        }
+        true
+    }
+
     fn toggle_all_commit_files(&mut self) {
         if self.show_all_commit_files {
             self.show_all_commit_files = false;
@@ -4846,8 +4899,9 @@ impl App {
             Ok((paths, statuses)) => {
                 self.commit_files = paths;
                 self.commit_file_statuses = statuses;
-                self.commit_file_stats =
-                    git::diff_file_numstat(&self.repo.root, &base_id, &head_id).unwrap_or_default();
+                let ids = (base_id.clone(), head_id.clone());
+                let counting = self.count_changed_lines(move |root| git::diff_file_numstat(root, &ids.0, &ids.1));
+                self.show_changed_lines(counting);
                 self.notice = format!(
                     "Comparing {} ↔ {} ({} changed files)",
                     &base_id[..base_id.len().min(7)],
@@ -4888,8 +4942,10 @@ impl App {
                     git::stash_paths_and_statuses(&self.repo.root, &commit.id).unwrap_or_default();
                 self.commit_files = paths;
                 self.commit_file_statuses = statuses;
-                self.commit_file_stats = git::stash_file_numstat(&self.repo.root, &commit.id).unwrap_or_default();
+                let id = commit.id.clone();
                 self.selected_stash = Some((stash_ref.to_string(), commit));
+                let counting = self.count_changed_lines(move |root| git::stash_file_numstat(root, &id));
+                self.show_changed_lines(counting);
                 self.diff.clear();
             }
             Err(error) => {

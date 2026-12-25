@@ -563,6 +563,9 @@ impl App {
                                     added == 0 && modified == 0 && deleted == 0 && renamed == 0,
                                     |r| r.child(label("0 changed files", MUTED).text_size(crate::tpx(12.))),
                                 )
+                                .when(self.stats_rx.is_some(), |r| {
+                                    r.child(label("Counting changed lines…", MUTED).text_size(crate::tpx(12.)))
+                                })
                                 .when(total_ins > 0 || total_del > 0, |r| {
                                     r.child(
                                         row()

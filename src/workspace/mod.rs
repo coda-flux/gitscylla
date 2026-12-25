@@ -239,7 +239,7 @@ impl App {
                         if app.poll_branch_cleanup() {
                             cx.notify();
                         }
-                        if app.poll_repo_summaries() | app.poll_blame() {
+                        if app.poll_repo_summaries() | app.poll_blame() | app.poll_changed_lines() {
                             cx.notify();
                         }
                         app.put_back_changes_when_finished();
