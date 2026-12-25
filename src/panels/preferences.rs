@@ -1718,13 +1718,32 @@ impl App {
                         .gap_4()
                         .child(label("Automatic Fetch", TEXT).w(px(220.)).flex_shrink_0())
                         .child(
-                            column().flex_1().min_w_0().gap_1().child(label("Off", TEXT)).child(
-                                label(
-                                    "GitScylla only contacts Git remotes when you ask it to. Connected GitLab accounts have separate refresh settings.",
-                                    MUTED,
-                                )
-                                .text_size(crate::tpx(11.)),
-                            ),
+                            column()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(row().gap_2().children([(0, "Off"), (5, "5 min"), (10, "10 min"), (30, "30 min"), (60, "1 hour")].map(
+                                    |(minutes, text)| {
+                                        outlined(
+                                            simple(("pref-auto-fetch", minutes as usize), text, cx, move |app| {
+                                                app.session.preferences.auto_fetch_minutes = minutes;
+                                                app.save();
+                                                if minutes == 0 {
+                                                    app.stop_auto_fetch();
+                                                }
+                                            }),
+                                            prefs.auto_fetch_minutes == minutes,
+                                        )
+                                    },
+                                )))
+                                .child(
+                                    label(
+                                        "Keeps the open repository's remote branches up to date. It changes none of your files or branches, and never asks for a password. When off, GitScylla only contacts Git remotes when you ask it to.",
+                                        MUTED,
+                                    )
+                                    .whitespace_normal()
+                                    .text_size(crate::tpx(11.)),
+                                ),
                         ),
                 )
                 .child(

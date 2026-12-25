@@ -580,6 +580,7 @@ impl App {
                     if self.blocked_by_fetch(&args_owned) {
                         return;
                     }
+                    self.stop_auto_fetch();
                     let request = app::network::Request::new(&label, &path, &args_owned, pull_upstream.as_ref(), None);
                     let toast = self.push_toast(ToastVariant::Loading, format!("{label}…"), "Signing in", 0);
                     let cancel = git::Cancel::default();

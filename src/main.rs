@@ -235,6 +235,11 @@ const SYNC_RETRY_MAX: Duration = Duration::from_secs(60);
 fn default_true() -> bool {
     true
 }
+
+/// Off in tests, where a fetch would start at a random moment.
+fn default_auto_fetch() -> u32 {
+    if cfg!(test) { 0 } else { 10 }
+}
 fn default_branch() -> String {
     "main".into()
 }
@@ -586,6 +591,9 @@ pub(crate) struct Preferences {
     skip_confirmations: std::collections::BTreeSet<String>,
     #[serde(default = "default_true")]
     pub(crate) auto_prune: bool,
+    /// 0 turns automatic fetching off.
+    #[serde(default = "default_auto_fetch")]
+    pub(crate) auto_fetch_minutes: u32,
     #[serde(default = "default_true")]
     pub(crate) auto_update_submodules: bool,
     #[serde(default = "default_branch")]
@@ -691,6 +699,7 @@ impl Default for Preferences {
         Self {
             skip_confirmations: Default::default(),
             auto_prune: true,
+            auto_fetch_minutes: default_auto_fetch(),
             auto_update_submodules: true,
             default_branch_name: default_branch(),
             show_all_commits: false,
@@ -1335,6 +1344,8 @@ struct App {
     /// A repository and branch to push when the running fetch is over.
     push_after_fetch: Option<(String, String)>,
     fetch: Option<app::network::Fetch>,
+    auto_fetch: app::auto_fetch::AutoFetch,
+    branch_cleanup: Option<app::branch_cleanup::BranchCleanup>,
     changes: app::network::Changes,
     /// Stashes to put back, by repository, once its unfinished operation is over.
     set_aside: std::collections::HashMap<String, String>,
@@ -1687,6 +1698,8 @@ impl App {
             push_after_commit: false,
             push_after_fetch: None,
             fetch: None,
+            auto_fetch: Default::default(),
+            branch_cleanup: None,
             changes: Default::default(),
             set_aside: Default::default(),
             draft: Default::default(),
@@ -1971,6 +1984,9 @@ impl App {
             return;
         }
         if path != self.repo.root && self.guard_draft() { return; }
+        if app::network::uses_remotes(&args) {
+            self.stop_auto_fetch();
+        }
         let is_operation_recovery = self.repo.pending_operation.is_some()
             || matches!(
                 label,
@@ -4086,6 +4102,15 @@ impl App {
                     format!("Deleted: {target}"),
                     format!("{label} completed"),
                     4_000,
+                );
+            }
+            "Delete branches" => {
+                let deleted = command.split_whitespace().count().saturating_sub(4);
+                self.show_toast(
+                    ToastVariant::Success,
+                    if deleted == 1 { "Deleted 1 branch".into() } else { format!("Deleted {deleted} branches") },
+                    "The Git Console lists their last commits.",
+                    6_000,
                 );
             }
             "Rename branch" => {

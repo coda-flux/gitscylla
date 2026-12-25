@@ -188,6 +188,7 @@ impl App {
             ],
             "Local section actions" => vec![
                 "Create branch",
+                "Clean up branches",
                 "Hide all local branches",
                 "Show all local branches",
                 "Maximize this section",
@@ -587,6 +588,7 @@ impl App {
                         "Stash all changes" => app.dialog("Save stash", ""),
                         "Discard all changes" => app.dialog("Discard all changes", ""),
                         "Create branch" => app.dialog("Create branch", ""),
+                        "Clean up branches" => app.open_branch_cleanup(),
                         "Hide all local branches" => app.hide_all_branches(false),
                         "Show all local branches" => app.show_all_branches(false),
                         "Fetch all remotes" => {

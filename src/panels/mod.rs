@@ -1,5 +1,6 @@
 mod ai_log;
 mod ai_merge;
+mod branch_cleanup;
 mod context_menus;
 mod gitlab_views;
 mod launchpad;
@@ -26,6 +27,12 @@ pub(crate) enum PaletteEntry {
     Action(&'static str, fn(&mut App)),
     Ai(&'static str, fn(&mut App, &mut Context<App>)),
     Branch(String),
+    RemoteBranch(String),
+    /// A branch and whether it is on a remote.
+    Merge(String, bool),
+    Rebase(String, bool),
+    /// A name and a folder.
+    Worktree(String, String),
     Tag(String),
     Stash(String, String),
     File(String, bool),

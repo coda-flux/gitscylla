@@ -226,6 +226,10 @@ impl App {
                             cx.notify();
                         }
                         app.save_draft_regularly();
+                        app.poll_auto_fetch();
+                        if app.poll_branch_cleanup() {
+                            cx.notify();
+                        }
                         app.put_back_changes_when_finished();
                         if app.poll_ai_merge() {
                             cx.notify();
@@ -491,6 +495,7 @@ impl App {
             || self.bisect_open
             || self.git_config_entries.is_some()
             || self.grep_open
+            || self.branch_cleanup.is_some()
             || self.actions_open
             || self.dialog.is_some()
     }
@@ -638,6 +643,9 @@ impl App {
         }
         if self.grep_open {
             return Some(self.grep_modal(cx));
+        }
+        if let Some(cleanup) = &self.branch_cleanup {
+            return Some(self.branch_cleanup_modal(cleanup, cx));
         }
         if self.actions_open {
             return Some(self.actions_modal(cx));
@@ -1965,7 +1973,10 @@ impl Render for App {
                 self.editing = None;
             }
         } else if self.modal_focus.is_focused(window) {
-            self.editing = None;
+            // What closed the popup may have moved the cursor to a field on the page.
+            if !matches!(self.editing, Some(Field::Summary)) {
+                self.editing = None;
+            }
             self.focus.focus(window);
         }
         crate::menu::attach_workspace_actions(

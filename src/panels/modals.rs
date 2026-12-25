@@ -1,5 +1,8 @@
 use super::*;
 
+/// A palette command, and whether it can be used now.
+type RepoAction = (&'static str, bool, fn(&mut App));
+
 impl App {
     pub(crate) fn shortcuts_modal(&self, cx: &Context<Self>) -> Div {
         let bindings = [
@@ -197,6 +200,35 @@ impl App {
                 ranked.push((score, 0, PaletteEntry::Action(name, run)));
             }
         }
+        for (name, usable, run) in self.palette_repo_actions() {
+            if let Some(score) = fuzzy_match_score(&q, name).filter(|_| usable) {
+                ranked.push((score, 0, PaletteEntry::Action(name, run)));
+            }
+        }
+        // “merge” or “rebase” and part of a name lists the branches to do that with.
+        let entry: Option<fn(String, bool) -> PaletteEntry> = match q.split_once(' ') {
+            Some(("merge", _)) => Some(PaletteEntry::Merge),
+            Some(("rebase", _)) => Some(PaletteEntry::Rebase),
+            _ => None,
+        };
+        if let Some(entry) = entry.filter(|_| self.real()) {
+            let wanted = q.split_once(' ').map_or("", |(_, name)| name.trim());
+            let local = self.repo.branches.iter().filter(|branch| **branch != self.repo.branch).map(|branch| (branch, false));
+            for (branch, remote) in local.chain(self.repo.remote_branches.iter().map(|branch| (branch, true))) {
+                if let Some(score) = fuzzy_match_score(wanted, branch) {
+                    ranked.push((score, usize::from(remote), entry(branch.clone(), remote)));
+                }
+            }
+        }
+        for tree in self.repo.worktrees.iter().filter(|tree| tree.path != self.repo.root && !tree.bare && !tree.missing) {
+            let title = match &tree.branch {
+                Some(branch) if branch != tree.name() => format!("Open worktree {} ({branch})", tree.name()),
+                _ => format!("Open worktree {}", tree.name()),
+            };
+            if let Some(score) = fuzzy_match_score(&q, &title) {
+                ranked.push((score, 2, PaletteEntry::Worktree(title, tree.path.clone())));
+            }
+        }
         for branch in &self.repo.branches {
             if let Some(score) = fuzzy_match_score(&q, branch) {
                 ranked.push((score, 1, PaletteEntry::Branch(branch.clone())));
@@ -214,6 +246,11 @@ impl App {
             }
         }
         if !q.is_empty() {
+            for branch in &self.repo.remote_branches {
+                if let Some(score) = fuzzy_match_score(&q, branch) {
+                    ranked.push((score, 2, PaletteEntry::RemoteBranch(branch.clone())));
+                }
+            }
             for f in &self.repo.files {
                 if let Some(score) = fuzzy_match_score(&q, &f.path) {
                     ranked.push((score, 4, PaletteEntry::File(f.path.clone(), f.is_staged())));
@@ -243,6 +280,77 @@ impl App {
         ranked.into_iter().take(60).map(|(_, _, entry)| entry).collect()
     }
 
+    /// Commands that only make sense in some states of the repository.
+    fn palette_repo_actions(&self) -> Vec<RepoAction> {
+        let real = self.real();
+        let files = &self.repo.files;
+        let staged = real && files.iter().any(git::File::is_staged);
+        let unstaged = real && files.iter().any(git::File::is_unstaged);
+        let paused = real && self.repo.pending_operation.is_some();
+        let amending = self.draft_before_amend.is_some();
+        let branches = real && !paused && self.repo.has_head;
+        vec![
+            ("Commit Staged Changes", staged && !paused, |app| {
+                if app.can_commit() || app.busy() {
+                    app.commit();
+                } else {
+                    app.write_commit_message();
+                }
+            }),
+            ("Commit and Push", staged && !paused, |app| {
+                if app.can_commit() || app.busy() {
+                    app.commit_and_push();
+                } else {
+                    app.write_commit_message();
+                }
+            }),
+            ("Amend Previous Commit", branches && !amending, |app| {
+                app.toggle_amend();
+                if app.draft_before_amend.is_some() {
+                    app.write_commit_message();
+                }
+            }),
+            ("Stop Amending", real && amending, Self::toggle_amend),
+            ("Stage All Changes", unstaged, Self::stage_all_changes_with_empty_dirs),
+            ("Unstage All Changes", staged, |app| app.action("Unstage all", &["reset", "--mixed", "HEAD"])),
+            ("Discard All Changes…", staged || unstaged, |app| app.dialog("Discard all changes", "")),
+            ("Merge Branch…", branches, |app| app.open_palette_with("merge ")),
+            ("Rebase Current Branch…", branches && !self.is_detached_head(), |app| app.open_palette_with("rebase ")),
+            ("Continue Operation (merge, rebase, cherry-pick…)", paused && !self.repo.has_conflicts(), Self::continue_operation),
+            ("Abort Operation…", paused, |app| {
+                app.dialog("Abort operation", "Abort this operation and discard any changes made while resolving conflicts?")
+            }),
+            ("Resolve Conflicts", real && self.repo.has_conflicts(), Self::resolve),
+            ("Undo Last Git Action", real && !self.undo_stack.is_empty(), Self::perform_undo),
+            ("Redo Last Git Action", real && !self.redo_stack.is_empty(), Self::perform_redo),
+            ("Clean Up Branches…", real, Self::open_branch_cleanup),
+            ("Create Worktree…", real, |app| app.dialog("Add worktree", "")),
+            ("Add Remote…", real, |app| app.dialog("Add remote", "")),
+            ("Clone Repository…", true, |app| app.dialog("Clone repository", "")),
+            ("Open Repository…", true, Self::pick_open),
+        ]
+    }
+
+    fn open_palette_with(&mut self, query: &str) {
+        self.palette_open = true;
+        self.palette_query = query.into();
+        self.palette_selected = 0;
+        self.editing = Some(Field::PaletteQuery);
+        self.cursor = query.len();
+        self.selection_anchor = self.cursor;
+    }
+
+    /// Shows the commit box with the cursor in it.
+    pub(crate) fn write_commit_message(&mut self) {
+        self.settings = false;
+        self.inspector_collapsed = false;
+        self.stash_tab_active = false;
+        self.working_tree();
+        self.editing = Some(Field::Summary);
+        self.cursor = self.summary.len();
+        self.selection_anchor = self.cursor;
+    }
+
     pub(crate) fn run_palette_entry(&mut self, entry: PaletteEntry, cx: &mut Context<Self>) {
         self.palette_open = false;
         self.palette_query.clear();
@@ -258,6 +366,11 @@ impl App {
                     self.action("Checkout branch", &["switch", "--", &branch]);
                 }
             }
+            PaletteEntry::RemoteBranch(branch) => self.checkout_remote_branch(&branch),
+            PaletteEntry::Merge(branch, true) => self.confirm_remote_merge(&branch),
+            PaletteEntry::Merge(branch, false) => self.dialog("Merge branch", &branch),
+            PaletteEntry::Rebase(branch, remote) => self.rebase_onto(&Self::branch_ref(&branch, remote)),
+            PaletteEntry::Worktree(_, path) => self.open_worktree(&path),
             PaletteEntry::Tag(tag) => {
                 let tag_label = format!("tag: {tag}");
                 if let Some(idx) = self.repo.commits.iter().position(|c| {
@@ -351,6 +464,10 @@ impl App {
                             PaletteEntry::Action(name, _) => ("Command", (*name).to_string(), TEXT),
                             PaletteEntry::Ai(name, _) => ("Command", (*name).to_string(), AI),
                             PaletteEntry::Branch(b) => ("Branch", format!("Switch to {b}"), TEAL),
+                            PaletteEntry::RemoteBranch(b) => ("Remote", format!("Checkout {b}"), TEAL),
+                            PaletteEntry::Merge(b, _) => ("Merge", format!("Merge {b} into {}", self.repo.branch), TEAL),
+                            PaletteEntry::Rebase(b, _) => ("Rebase", format!("Rebase {} onto {b}", self.repo.branch), TEAL),
+                            PaletteEntry::Worktree(title, _) => ("Worktree", title.clone(), GREEN),
                             PaletteEntry::Tag(t) => ("Tag", format!("Jump to tag {t}"), 0xe0b25c),
                             PaletteEntry::Stash(_, label_str) => {
                                 ("Stash", format!("Inspect {label_str}"), 0xb48ead)

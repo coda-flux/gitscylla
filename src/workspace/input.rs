@@ -974,6 +974,7 @@ impl App {
                 || std::mem::take(&mut self.bisect_open)
                 || self.git_config_entries.take().is_some()
                 || std::mem::take(&mut self.grep_open)
+                || self.branch_cleanup.take().is_some()
                 || std::mem::take(&mut self.actions_open)
                 || {
                     if self
@@ -1476,12 +1477,7 @@ impl App {
                 "y" | "Y" if repo_shown && self.editing.is_none() => self.perform_redo(),
                 "z" | "Z" if repo_shown && self.editing.is_none() => self.perform_undo(),
                 "m" | "M" if key.modifiers.shift && self.dialog.is_none() && self.real() => {
-                    self.working_tree();
-                    self.inspector_collapsed = false;
-                    self.stash_tab_active = false;
-                    self.editing = Some(Field::Summary);
-                    self.cursor = self.summary.len();
-                    self.selection_anchor = self.cursor;
+                    self.write_commit_message();
                 }
                 "enter" if repo_shown && self.can_commit() => self.commit(),
                 "enter" if repo_shown && self.task.is_some() => {

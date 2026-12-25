@@ -62,6 +62,11 @@ fn updates_remote_branches(args: &[String]) -> bool {
         || (word(0) == "lfs" && matches!(word(1), "fetch" | "pull" | "push"))
 }
 
+/// Whether an automatic fetch would get in the way of the action.
+pub(crate) fn uses_remotes(args: &[String]) -> bool {
+    updates_remote_branches(args) || args.first().is_some_and(|arg| arg == "remote")
+}
+
 impl App {
     /// True while a Git action runs that others have to wait for. Tells the user which one.
     pub(crate) fn busy(&mut self) -> bool {
@@ -117,6 +122,7 @@ impl App {
         if args_of_task.is_some_and(|args| updates_remote_branches(args)) && self.busy() {
             return;
         }
+        self.stop_auto_fetch();
         let context = RetryContext {
             label: label.into(),
             path: path.clone(),
@@ -176,6 +182,9 @@ impl App {
             // Even a failed fetch may have updated some branches.
             self.bg_sync_rx = None;
             self.sync_retry_at = Some(std::time::Instant::now());
+        }
+        if here && self.branch_cleanup.is_some() {
+            self.open_branch_cleanup();
         }
         let push_next = self.push_after_fetch.take().filter(|(root, _)| *root == self.repo.root);
         match result {

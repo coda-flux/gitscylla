@@ -1,5 +1,6 @@
 mod aside;
 mod binary;
+mod cleanup;
 mod console;
 mod conflicts;
 mod network;
@@ -9,6 +10,7 @@ pub use network::{Cancel, CANCELLED};
 pub use conflicts::*;
 pub use undo::{guard_saved, put_back, save_file, save_index, Saved};
 pub use binary::*;
+pub use cleanup::*;
 pub use console::*;
 
 use std::{
@@ -3472,6 +3474,31 @@ fn network_command(path: &str, args: &[&str], config: &[&str]) -> Result<Command
 pub fn run_network_action(path: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = network_command(path, args, &[])?;
     network_output(path, args, &mut cmd)
+}
+
+/// Fetches without ever asking the user for anything.
+pub fn fetch_quietly(path: &str, args: &[&str]) -> Result<String, String> {
+    if !is_own_git_repo_root(path) {
+        return Err("The repository moved or is unavailable.".into());
+    }
+    let mut cmd = network_command(path, args, &["-c", "core.askPass=", "-c", "credential.interactive=false"])?;
+    cmd.env("GIT_ASKPASS", "").env("SSH_ASKPASS", "").env("SSH_ASKPASS_REQUIRE", "never").env("GCM_INTERACTIVE", "never");
+    network_output(path, args, &mut cmd)
+}
+
+/// How long ago anything last fetched into this repository.
+pub fn last_fetch(root: &str) -> Option<std::time::Duration> {
+    // A fetch that failed leaves this file empty.
+    let files = git_dirs(root)?.into_iter().filter_map(|dir| dir.join("FETCH_HEAD").metadata().ok());
+    files.filter(|file| file.len() > 0).filter_map(|file| file.modified().ok()).max()?.elapsed().ok()
+}
+
+/// Whether a server refused access, rather than being out of reach.
+pub fn was_refused(error: &str) -> bool {
+    needs_http_auth(error)
+        || ["Permission denied (", "Host key verification failed", "Repository not found", "returned error: 403"]
+            .iter()
+            .any(|text| error.contains(text))
 }
 
 pub fn guard_staging_conflicts(root: &str, paths: &[&str]) -> Result<(), String> {
