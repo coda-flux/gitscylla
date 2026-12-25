@@ -1,5 +1,5 @@
 //! Text for the code editor. Only the lines on screen are laid out, so a file with tens of thousands
-//! of lines is as quick to edit as a short one.
+//! of lines is as quick to edit as a short one. A very long line is laid out in pieces, for the same reason.
 
 use super::*;
 use gpui::{
@@ -55,11 +55,65 @@ struct Painted {
     /// The offset at which each line starts.
     starts: Vec<usize>,
     /// The lines that were laid out, in order: those on screen, and those around the cursor.
-    lines: Vec<(usize, ShapedLine)>,
+    lines: Vec<(usize, Line)>,
+}
+
+/// How many bytes of a long line are laid out together.
+const PIECE: usize = 2048;
+
+/// Part of a line. Most lines have only one.
+struct Piece {
+    start: usize,
+    len: usize,
+    x: Pixels,
+    width: Pixels,
+    /// Missing off screen, where every character is known to be equally wide.
+    shape: Option<ShapedLine>,
+}
+
+struct Line(Vec<Piece>);
+
+impl Line {
+    fn width(&self) -> Pixels {
+        self.0.last().map_or(px(0.), |piece| piece.x + piece.width)
+    }
+
+    fn x_for_index(&self, index: usize) -> Pixels {
+        let at = self.0.partition_point(|piece| piece.start <= index).saturating_sub(1);
+        let Some(piece) = self.0.get(at) else { return px(0.) };
+        let within = (index - piece.start).min(piece.len);
+        piece.x
+            + match &piece.shape {
+                Some(shape) => shape.x_for_index(within),
+                None => piece.width * (within as f32 / piece.len as f32),
+            }
+    }
+
+    fn index_for_x(&self, x: Pixels) -> usize {
+        if x < px(0.) {
+            return 0;
+        }
+        let at = self.0.partition_point(|piece| piece.x <= x).saturating_sub(1);
+        let Some(piece) = self.0.get(at) else { return 0 };
+        let within = x - piece.x;
+        piece.start
+            + match &piece.shape {
+                Some(shape) => shape.index_for_x(within).unwrap_or(piece.len),
+                None => ((within / piece.width * piece.len as f32) as usize).min(piece.len),
+            }
+    }
+}
+
+/// Where a piece of a long line ends. Characters that are drawn together stay together if possible.
+fn piece_end(line: &str, start: usize) -> usize {
+    let end = line.floor_char_boundary(start + PIECE);
+    let bytes = line.as_bytes();
+    let plain = |at: &usize| *at >= line.len() || bytes[*at - 1].is_ascii() && bytes[*at].is_ascii();
+    (end..end + 256).find(plain).unwrap_or(end).min(line.len())
 }
 
 impl Painted {
-    fn line(&self, number: usize) -> Option<&ShapedLine> {
+    fn line(&self, number: usize) -> Option<&Line> {
         let at = self.lines.binary_search_by_key(&number, |(number, _)| *number).ok()?;
         Some(&self.lines[at].1)
     }
@@ -84,12 +138,7 @@ impl Painted {
             return self.len;
         };
         let x = position.x - self.bounds.left();
-        start
-            + self.line(number).map_or(0, |line| match line.index_for_x(x) {
-                Some(index) => index,
-                None if x < px(0.) => 0,
-                None => line.len(),
-            })
+        start + self.line(number).map_or(0, |line| line.index_for_x(x))
     }
 }
 
@@ -161,16 +210,45 @@ impl CodeText {
         if done < range.end {
             runs.push(style.to_run(range.end - done));
         }
-        let size = style.font_size.to_pixels(window.rem_size());
-        window.text_system().shape_line(self.text[range].to_owned().into(), size, &runs, None)
+        shape(&self.text[range], &runs, style, window)
     }
+
+    /// Lays out a line. Of a long one, only the pieces between these two edges, and those whose
+    /// width cannot be known without it.
+    fn line(&self, range: Range<usize>, shown: Range<Pixels>, style: &TextStyle, window: &Window) -> Line {
+        if range.len() <= PIECE {
+            let len = range.len();
+            let shape = self.shape(range, style, window);
+            return Line(vec![Piece { start: 0, len, x: px(0.), width: shape.width, shape: Some(shape) }]);
+        }
+        let average = |text: &str| shape(text, &[style.to_run(text.len())], style, window).width / text.len() as f32;
+        let (narrow, wide) = (average(&"i".repeat(64)), average(&"W".repeat(64)));
+        let same_width = (narrow - wide).abs() < px(0.001);
+        let text = &self.text[range.clone()];
+        let (mut pieces, mut start, mut x) = (Vec::with_capacity(text.len() / PIECE + 1), 0, px(0.));
+        while start < text.len() {
+            let end = piece_end(text, start);
+            let known = same_width && text.as_bytes()[start..end].iter().all(|byte| matches!(byte, b' '..=b'~'));
+            let width = narrow * (end - start) as f32;
+            let shape = (!known || x < shown.end && x + width > shown.start)
+                .then(|| self.shape(range.start + start..range.start + end, style, window));
+            let width = shape.as_ref().map_or(width, |shape| shape.width);
+            pieces.push(Piece { start, len: end - start, x, width, shape });
+            (start, x) = (end, x + width);
+        }
+        Line(pieces)
+    }
+}
+
+fn shape(text: &str, runs: &[gpui::TextRun], style: &TextStyle, window: &Window) -> ShapedLine {
+    let size = style.font_size.to_pixels(window.rem_size());
+    window.text_system().shape_line(text.to_owned().into(), size, runs, None)
 }
 
 pub(crate) struct Measured {
     starts: Vec<usize>,
     style: TextStyle,
     line_height: Pixels,
-    widest: (usize, ShapedLine),
 }
 
 impl IntoElement for CodeText {
@@ -206,10 +284,10 @@ impl Element for CodeText {
         let starts = line_starts(&self.text);
         let range = |number| line_range(&starts, self.text.len(), number);
         let widest = (0..starts.len()).max_by_key(|&number| columns(&self.text[range(number)])).unwrap_or(0);
-        let line = self.shape(range(widest), &style, window);
-        let size = gpui::size(line.width.ceil(), line_height * starts.len() as f32);
+        let line = self.line(range(widest), px(0.)..px(0.), &style, window);
+        let size = gpui::size(line.width().ceil(), line_height * starts.len() as f32);
         let id = window.request_measured_layout(Style::default(), move |_, _: gpui::Size<AvailableSpace>, _, _| size);
-        (id, Some(Measured { starts, style, line_height, widest: (widest, line) }))
+        (id, Some(Measured { starts, style, line_height }))
     }
 
     fn prepaint(
@@ -221,7 +299,7 @@ impl Element for CodeText {
         window: &mut Window,
         _: &mut gpui::App,
     ) {
-        let Some(Measured { starts, style, line_height, widest }) = measured.take() else {
+        let Some(Measured { starts, style, line_height }) = measured.take() else {
             return;
         };
         let shown = window.content_mask().bounds;
@@ -236,8 +314,8 @@ impl Element for CodeText {
         let lines = wanted
             .into_iter()
             .map(|number| {
-                let shape = || self.shape(line_range(&starts, len, number), &style, window);
-                (number, if number == widest.0 { widest.1.clone() } else { shape() })
+                let shown = shown.left() - bounds.left()..shown.right() - bounds.left();
+                (number, self.line(line_range(&starts, len, number), shown, &style, window))
             })
             .collect();
         self.layout.0.replace(Some(Painted { bounds, line_height, len, starts, lines }));
@@ -255,9 +333,11 @@ impl Element for CodeText {
     ) {
         if let Some(painted) = self.layout.0.borrow().as_ref() {
             for (number, line) in &painted.lines {
-                let origin = gpui::point(painted.bounds.left(), painted.top(*number));
-                let _ = line.paint_background(origin, painted.line_height, window, cx);
-                let _ = line.paint(origin, painted.line_height, window, cx);
+                for (x, shape) in line.0.iter().filter_map(|piece| Some((piece.x, piece.shape.as_ref()?))) {
+                    let origin = gpui::point(painted.bounds.left() + x, painted.top(*number));
+                    let _ = shape.paint_background(origin, painted.line_height, window, cx);
+                    let _ = shape.paint(origin, painted.line_height, window, cx);
+                }
             }
         }
     }

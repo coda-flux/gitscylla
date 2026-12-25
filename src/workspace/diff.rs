@@ -1918,6 +1918,8 @@ impl App {
                                             .id("in-app-file-editor-hscroll")
                                             .flex_1()
                                             .min_w_0()
+                                            // As a flex item the text is as wide as its longest line.
+                                            .flex()
                                             .overflow_x_scroll()
                                             .track_scroll(&self.editor_hscroll)
                                             .p_2()

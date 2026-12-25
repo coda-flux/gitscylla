@@ -968,6 +968,8 @@ impl App {
                             .flex_1()
                             .min_h_0()
                             .p_2()
+                            .flex()
+                            .items_start()
                             .overflow_scroll()
                             .track_scroll(&self.merge_output_scroll)
                             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())

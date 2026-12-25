@@ -991,7 +991,15 @@ fn a_long_conflicted_file_draws_only_what_is_shown_and_jumps_to_each_conflict() 
     with(win, cx, |app| app.editing = Some(Field::Merge));
     keys(win, cx, "cmd-down");
     with(win, cx, |_| {});
-    with(win, cx, |app| assert!(app.merge_output_scroll.offset().y < px(-10_000.)));
+    with(win, cx, |app| {
+        assert!(app.merge_output_scroll.offset().y < px(-10_000.));
+        let edit = app.merge.as_mut().unwrap();
+        edit.text = "wide ".repeat(400);
+        app.cursor = edit.text.len();
+        app.reveal_cursor.set(true);
+    });
+    with(win, cx, |_| {});
+    with(win, cx, |app| assert!(app.merge_output_scroll.offset().x < px(-5_000.), "it scrolls sideways too"));
 }
 
 #[test]
@@ -1090,4 +1098,42 @@ fn slow_line_counts_appear_later_unless_something_else_was_selected() {
             assert_eq!(app.commit_file_stats.get("a.txt").copied(), expected);
         });
     }
+}
+
+#[test]
+fn a_very_long_line_is_laid_out_in_pieces_that_fit_together() {
+    let repo = started();
+    // The accented and wide characters fall around the places where the line is cut.
+    let line = format!("{}é日本e\u{301}👩‍👩‍👧 {}\tend", "var a=1;".repeat(255), "let b = 2; é".repeat(3000));
+    repo.write("long.js", &format!("{line}\nshort\n"));
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, |app| app.open_file_editor("long.js".into()));
+    keys(win, cx, "end");
+    with(win, cx, |_| {});
+    let end = with(win, cx, |app| {
+        assert_eq!(app.cursor, line.len());
+        assert!(app.editor_hscroll.offset().x < px(-10_000.), "the end is scrolled into view");
+        let layout = app.active_text_layout.borrow();
+        let layout = &layout.as_ref().unwrap().1;
+        let place = |index: usize| layout.position_for_index(index).unwrap();
+        let mut last = place(0).x;
+        for (index, _) in line.char_indices().skip(1) {
+            let x = place(index).x;
+            assert!(x >= last && x - last < px(60.), "{index}: {last:?} {x:?}");
+            // Clicking just right of a character's edge finds that character.
+            if line.as_bytes()[index].is_ascii_alphanumeric() && line.as_bytes()[index - 1].is_ascii() {
+                let found = layout.index_for_position(gpui::point(x + px(1.), place(0).y + px(2.)));
+                assert!(found == index, "{found} {index}");
+            }
+            last = x;
+        }
+        place(line.len())
+    });
+    gpui::VisualTestContext::from_window(win.into(), cx).simulate_click(end + gpui::point(px(-1.), px(4.)), Default::default());
+    type_text(win, cx, "!");
+    with(win, cx, |app| {
+        let text = &app.file_editor.as_ref().unwrap().text;
+        assert!(text.starts_with(&line[..line.len() - 1]) && text.contains("en!d"), "{}", &text[line.len() - 5..]);
+    });
 }

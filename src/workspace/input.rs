@@ -704,6 +704,7 @@ impl App {
         div()
             .id(("code-editor-surface", surface_id))
             .relative()
+            .flex_shrink_0()
             .min_w_full()
             .min_h_full()
             .pb_6()
