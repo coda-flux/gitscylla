@@ -1,6 +1,6 @@
 //! Setting uncommitted changes aside while Git changes the files, and the saved commit message.
 
-use super::{current_branch, git_bytes, git_state_path, guard_history_operation, run};
+use super::{current_branch, git_bytes, git_state_path, guard_history_operation, guard_stash, guard_unstash, run};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
@@ -130,7 +130,10 @@ pub fn with_changes_aside(
     let set_aside = || -> Result<Option<String>, String> {
         guard_history_operation(root)?;
         let before = stashes(root)?;
-        run(root, &["stash", "push", "--no-include-untracked", "--message", &format!("GitScylla: before {label}")])?;
+        let message = format!("GitScylla: before {label}");
+        let args = ["stash", "push", "--no-include-untracked", "--message", &message];
+        guard_stash(root, &args)?;
+        run(root, &args)?;
         let after = stashes(root)?;
         Ok(after.first().filter(|_| after.len() > before.len()).cloned())
     };
@@ -172,7 +175,8 @@ fn put_changes_back(root: &str, stash: &str) -> Result<(), String> {
         .position(|id| id == stash)
         .ok_or("The stash with your changes is no longer in the list.")?;
     let name = format!("stash@{{{index}}}");
-    run(root, &["stash", "pop", "--index", &name])
+    guard_unstash(root, &["stash", "pop", &name])
+        .and_then(|()| run(root, &["stash", "pop", "--index", &name]))
         .or_else(|error| {
             // Git stops before changing any file when only the staging can't be repeated.
             if error.contains("--index") && !stopped_halfway(root) {

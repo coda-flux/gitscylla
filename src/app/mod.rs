@@ -59,6 +59,8 @@ mod panel_tests;
 mod ui_tests;
 #[cfg(test)]
 mod upkeep_tests;
+#[cfg(test)]
+mod loss_tests;
 
 #[cfg(test)]
 mod ai_ask_tests;

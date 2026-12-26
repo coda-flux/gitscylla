@@ -2456,6 +2456,13 @@ impl App {
                             .map_or(&[][..], |separator| &args[separator + 1..]);
                         git::guard_staging_conflicts(&path, paths)?;
                     }
+                    if args.starts_with(&["stash", "push"]) {
+                        git::guard_stash(&path, &args)?;
+                    } else if let ["switch", .., target] = args[..] {
+                        git::guard_switch(&path, target)?;
+                    } else if matches!(args[..], ["stash", "apply" | "pop" | "branch", ..]) {
+                        git::guard_unstash(&path, &args)?;
+                    }
                     let restored = args.last().filter(|_| restore_file);
                     let before = restored.map(|file| git::save_file(&path, file)).transpose()?;
                     let out = if matches!(args.first(), Some(&("fetch" | "pull" | "push" | "submodule")))

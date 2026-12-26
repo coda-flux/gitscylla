@@ -6,6 +6,7 @@ mod console;
 mod conflicts;
 mod hand_edits;
 mod network;
+mod pull;
 mod undo;
 pub use aside::*;
 pub use ask::*;
@@ -1563,9 +1564,13 @@ pub fn guard_restore(root: &str, revision: &str, path: &str) -> Result<(), Strin
         return Err(format!("{path} does not exist in this version."));
     }
     let is_submodule = entry.split(' ').nth(1) == Some("commit");
-    let full = Path::new(root).join(path);
+    guard_place(root, path, is_submodule)
+}
+
+/// Git deletes a folder that is where a file belongs, and a file that is where its folder belongs.
+fn guard_place(root: &str, path: &str, is_submodule: bool) -> Result<(), String> {
     guard_parents(root, path)?;
-    if !is_submodule && full.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+    if !is_submodule && Path::new(root).join(path).symlink_metadata().is_ok_and(|found| found.is_dir()) {
         return Err(format!("{path} is now a folder. Move it away before restoring the file."));
     }
     Ok(())
@@ -1594,11 +1599,100 @@ pub fn renamed_version(root: &str, revision: &str, old_path: &str, path: &str) -
     Ok(String::from_utf8_lossy(&tree).trim().to_owned())
 }
 
+/// `git stash` saves the files at the paths it knows. When a file has taken the place of a tracked
+/// folder, or a folder that of a tracked file, it deletes what is there without saving it.
+pub fn guard_stash(root: &str, args: &[&str]) -> Result<(), String> {
+    if args.contains(&"--staged") || staged_review_head(root)?.is_none() {
+        return Ok(());
+    }
+    let untracked_too = args.iter().any(|arg| matches!(*arg, "-u" | "--include-untracked"));
+    guard_replaced(root, untracked_too)
+        .map_err(|error| format!("{error} Move or delete it, or commit your changes instead."))
+}
+
+fn guard_replaced(root: &str, ignored_only: bool) -> Result<(), String> {
+    guard_repositories(root, "HEAD")?;
+    guard_history_obstructions(root, "HEAD", ignored_only, STASH, false)
+}
+
+const STASH: &str = "Stashing";
+
+/// Where `target` has a file, Git deletes a submodule or another repository that is there now,
+/// with its history and everything unsaved in it.
+pub fn guard_repositories(root: &str, target: &str) -> Result<(), String> {
+    let (changes, _) = git_bytes(root, &["diff-index", "--raw", "--no-renames", "--ignore-submodules=all", "-z", target, "--"])?;
+    let mut fields = changes.split(|byte| *byte == 0);
+    while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
+        let modes: Vec<&[u8]> = change.split(|byte| *byte == b' ').take(2).collect();
+        if let [b":100644" | b":100755" | b":120000", b"160000"] = modes[..] {
+            let path = os_string_from_git_path(path.to_vec())?;
+            // One that isn't checked out is an empty folder.
+            if Path::new(root).join(&path).read_dir().is_ok_and(|mut entries| entries.next().is_some()) {
+                let path = path.to_string_lossy();
+                return Err(format!("This would delete the repository in {path}, with everything in it. Move it away first."));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Git replaces ignored files when it takes changes out of a stash.
+pub fn guard_unstash(root: &str, args: &[&str]) -> Result<(), String> {
+    let stash = args.iter().rev().find(|arg| arg.starts_with("stash@{")).unwrap_or(&"stash@{0}");
+    let base = format!("{stash}^1");
+    let (mut paths, _) = git_bytes(root, &["diff", "--name-only", "--no-renames", "--diff-filter=AMT", "-z", &base, stash, "--"])?;
+    if args.get(1) == Some(&"branch") {
+        // This checks out the commit the stash was made on first.
+        paths.extend(git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", &base, "--"])?.0);
+    }
+    guard_paths(root, &paths, true, "The stash")
+}
+
+/// Moving to `target` keeps uncommitted changes, or Git refuses. But it drops staged ones without a
+/// word when either commit has a file where their folder is, or a folder where the file is.
+pub fn guard_move(root: &str, target: &str) -> Result<(), String> {
+    use std::collections::HashSet;
+    fn folders(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+        path.iter().enumerate().filter(|(_, byte)| **byte == b'/').map(|(at, _)| &path[..at])
+    }
+    guard_repositories(root, target)?;
+    let (staged, _) = git_bytes(root, &["diff", "--cached", "--name-only", "--no-renames", "--diff-filter=AMT", "-z", "--"])?;
+    let staged: HashSet<&[u8]> = staged.split(|byte| *byte == 0).filter(|path| !path.is_empty()).collect();
+    let head = head_sha(root);
+    if staged.is_empty() || head.as_deref() == Some(target) {
+        return Ok(());
+    }
+    let mut tree = Vec::new();
+    for commit in [Some(target), head.as_deref()].into_iter().flatten() {
+        tree.extend(git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", commit, "--"])?.0);
+    }
+    let files: HashSet<&[u8]> = tree.split(|byte| *byte == 0).filter(|path| !path.is_empty()).collect();
+    let folder_taken = staged.iter().find(|path| folders(path).any(|folder| files.contains(folder)));
+    let taken = folder_taken.or_else(|| files.iter().flat_map(|file| folders(file)).find_map(|folder| staged.get(folder)));
+    match taken {
+        Some(path) => Err(format!(
+            "Your local changes would be overwritten by this. They put {} where a commit has a file or folder of the same name. Commit or stash them first.",
+            String::from_utf8_lossy(path)
+        )),
+        None => Ok(()),
+    }
+}
+
+/// A new branch starts here, so its name isn't found and there is nothing to check.
+pub fn guard_switch(root: &str, target: &str) -> Result<(), String> {
+    let branch = format!("refs/heads/{target}");
+    let target = if head_of_ref(root, &branch).is_some() { &branch } else { target };
+    match git_output(root, &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{target}^{{commit}}")]) {
+        Ok((commit, _)) => guard_move(root, commit.trim_end()),
+        Err(_) => Ok(()),
+    }
+}
+
 pub fn guard_reset_obstructions(root: &str, target: &str, ignored_only: bool) -> Result<(), String> {
+    guard_repositories(root, target)?;
     guard_history_obstructions(root, target, ignored_only, "Reset", false)
 }
 
-#[cfg(unix)]
 fn guard_history_obstructions(
     root: &str,
     target: &str,
@@ -1606,6 +1700,22 @@ fn guard_history_obstructions(
     operation: &str,
     replay: bool,
 ) -> Result<(), String> {
+    let (tree, _) = git_output(root, &["rev-parse", "--verify", "--end-of-options", &format!("{target}^{{tree}}")])?;
+    let (mut tracked, _) = git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", tree.trim_end(), "--"])?;
+    if replay {
+        let range = format!("{target}..HEAD");
+        let (paths, _) = git_bytes(root, &[
+            "log", "--format=", "--name-only", "-z", "--no-renames",
+            "--diff-filter=AMT", "--no-merges", "--end-of-options", &range, "--",
+        ])?;
+        tracked.extend(paths);
+    }
+    guard_paths(root, &tracked, ignored_only, operation)
+}
+
+/// Refuses if a file that Git doesn't keep is at, below or above one of these paths.
+#[cfg(unix)]
+fn guard_paths(root: &str, tracked: &[u8], ignored_only: bool, operation: &str) -> Result<(), String> {
     use std::collections::{HashMap, HashSet};
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
@@ -1617,24 +1727,16 @@ fn guard_history_obstructions(
     if ignored.is_empty() {
         return Ok(());
     }
-    let (tree, _) = git_output(root, &["rev-parse", "--verify", "--end-of-options", &format!("{target}^{{tree}}")])?;
-    let (mut tracked, _) = git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", tree.trim_end(), "--"])?;
-    if replay {
-        let range = format!("{target}..HEAD");
-        let (paths, _) = git_bytes(root, &[
-            "log", "--format=", "--name-only", "-z", "--no-renames",
-            "--diff-filter=AMT", "--no-merges", "--end-of-options", &range, "--",
-        ])?;
-        tracked.extend(paths);
-    }
     let tracked: HashSet<_> = tracked.split(|byte| *byte == 0).filter(|path| !path.is_empty()).collect();
     let root = Path::new(root);
+    // The tracked path itself is stashed, even if it is no longer staged.
+    let stashed = |path: &[u8]| operation == STASH && tracked.contains(path);
     let kind = if ignored_only { "ignored" } else { "untracked" };
     let obstruction = |path: &Path| format!("{operation} would overwrite the {kind} path {}.", path.display());
     let mut visited = HashSet::new();
     let mut ignored_identities = HashMap::new();
     let mut ignored_leaves = HashMap::new();
-    for path in ignored.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
+    for path in ignored.split(|byte| *byte == 0).filter(|path| !path.is_empty() && !stashed(path)) {
         let path = Path::new(OsStr::from_bytes(path.strip_suffix(b"/").unwrap_or(path)));
         if let Ok(metadata) = root.join(path).symlink_metadata() {
             ignored_leaves.insert((metadata.dev(), metadata.ino()), path);
@@ -1682,13 +1784,7 @@ fn guard_history_obstructions(
 }
 
 #[cfg(not(unix))]
-fn guard_history_obstructions(
-    root: &str,
-    target: &str,
-    ignored_only: bool,
-    operation: &str,
-    replay: bool,
-) -> Result<(), String> {
+fn guard_paths(root: &str, tracked: &[u8], ignored_only: bool, operation: &str) -> Result<(), String> {
     use std::collections::HashSet;
 
     let mut args = vec!["ls-files", "--others", "-z"];
@@ -1698,16 +1794,6 @@ fn guard_history_obstructions(
     let (ignored, _) = git_bytes(root, &args)?;
     if ignored.is_empty() {
         return Ok(());
-    }
-    let (tree, _) = git_output(root, &["rev-parse", "--verify", "--end-of-options", &format!("{target}^{{tree}}")])?;
-    let (mut tracked, _) = git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", tree.trim_end(), "--"])?;
-    if replay {
-        let range = format!("{target}..HEAD");
-        let (paths, _) = git_bytes(root, &[
-            "log", "--format=", "--name-only", "-z", "--no-renames",
-            "--diff-filter=AMT", "--no-merges", "--end-of-options", &range, "--",
-        ])?;
-        tracked.extend(paths);
     }
     let tracked: HashSet<String> = tracked
         .split(|byte| *byte == 0)
@@ -1721,6 +1807,10 @@ fn guard_history_obstructions(
             continue;
         };
         let path = Path::new(s);
+        // The tracked path itself is stashed, even if it is no longer staged.
+        if operation == STASH && tracked.contains(&s.to_ascii_lowercase()) {
+            continue;
+        }
         for ancestor in path.ancestors().take_while(|a| !a.as_os_str().is_empty()) {
             let norm = ancestor.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
             if tracked.contains(&norm) {
@@ -1922,6 +2012,9 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
     match *command {
         "merge" => {
             guard_history_obstructions(root, revision, true, "Merge", false)?;
+            if run(root, &["merge-base", "--is-ancestor", "HEAD", revision]).is_ok() {
+                guard_move(root, revision)?;
+            }
             // Git's merge abort may be unable to restore pre-existing edits.
             if !options.contains(&"--ff-only") {
                 let (changes, _) = git_bytes(root, &["status", "--porcelain", "-uno", "--ignore-submodules=none"])?;
@@ -1949,6 +2042,7 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
         }
         "rebase" => {
             guard_history_obstructions(root, revision, true, "Rebase", true)?;
+            guard_repositories(root, revision)?;
             let mut args = vec!["-c", "submodule.recurse=false", "rebase", "--merge"];
             args.extend_from_slice(&options[..options.len() - 1]);
             args.push(revision);
@@ -2162,6 +2256,12 @@ pub fn run_operation_control(
     }
     if pending_operation(root) != Some(operation) {
         return Err("The Git operation changed. Review the repository and try again.".into());
+    }
+    if flag == "--abort" {
+        if let Some((start, _)) = operation_start(root, operation) {
+            // Whatever isn't ignored was listed before the user agreed.
+            guard_history_obstructions(root, &start, true, "Aborting", false)?;
+        }
     }
     let mut comment = PRIVATE_COMMENT_CHAR;
     if flag == "--continue" {
@@ -2736,6 +2836,8 @@ pub fn discard_file(root: &str, path: &str, untracked: bool) -> Result<String, S
         }
         Ok(output)
     } else {
+        let (entry, _) = git_bytes(root, &["--literal-pathspecs", "ls-files", "--stage", "--", path])?;
+        guard_place(root, path, entry.starts_with(b"160000 "))?;
         run(root, &["--literal-pathspecs", "restore", "--no-recurse-submodules", "--", path])
     }
 }
@@ -2881,6 +2983,7 @@ pub fn run_interactive_rebase(
         return Err("Reopen the repository before rebasing.".into());
     }
     guard_history_obstructions(root, base, true, "Rebase", true)?;
+    guard_repositories(root, base)?;
     let directory = private_git_tempdir()?;
     let todo_path = directory.path().join("todo");
     let expected_path = directory.path().join("expected");
@@ -3462,6 +3565,22 @@ fn parse_submodules(root: &str) -> Vec<String> {
 // Desktop actions name the refs they intend to touch. Keep repository
 // defaults from extending those actions to tags, submodules, or local refs.
 fn network_command(path: &str, args: &[&str], config: &[&str]) -> Result<Command, String> {
+    let mut cmd = network_config(path, args, config)?;
+    if let Some((operation, rest)) = args.split_first() {
+        cmd.arg(operation);
+        match *operation {
+            "push" => { cmd.args(["--no-follow-tags", "--recurse-submodules=no"]); }
+            "pull" => { cmd.args(["--no-autostash", "--no-recurse-submodules"]); }
+            "fetch" => { cmd.arg("--no-recurse-submodules"); }
+            _ => {}
+        }
+        cmd.args(rest);
+    }
+    Ok(cmd)
+}
+
+/// Git with the settings for this network action, but without the action itself.
+fn network_config(path: &str, args: &[&str], config: &[&str]) -> Result<Command, String> {
     let mut cmd = git_in_directory(path);
     let operation = args.first().copied().unwrap_or("");
     let is_remote_prune = operation == "remote" && args.get(1) == Some(&"prune");
@@ -3535,20 +3654,13 @@ fn network_command(path: &str, args: &[&str], config: &[&str]) -> Result<Command
     if operation == "submodule" {
         cmd.arg("--literal-pathspecs");
     }
-    if let Some((operation, rest)) = args.split_first() {
-        cmd.arg(operation);
-        match *operation {
-            "push" => { cmd.args(["--no-follow-tags", "--recurse-submodules=no"]); }
-            "pull" => { cmd.args(["--no-autostash", "--no-recurse-submodules"]); }
-            "fetch" => { cmd.arg("--no-recurse-submodules"); }
-            _ => {}
-        }
-        cmd.args(rest);
-    }
     Ok(cmd)
 }
 
 pub fn run_network_action(path: &str, args: &[&str]) -> Result<String, String> {
+    if args.first() == Some(&"pull") {
+        return pull::pull(path, args, &[], |_| {});
+    }
     let mut cmd = network_command(path, args, &[])?;
     network_output(path, args, &mut cmd)
 }
@@ -4631,11 +4743,17 @@ esac
         #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         config.extend(["-c", "credential.helper=libsecret"]);
     }
+    let sign_in = |cmd: &mut Command| {
+        cmd.env("GIT_ASKPASS", &script_path)
+            .env("GITSCYLLA_ORIGIN", &origin)
+            .env("GITSCYLLA_USER", username)
+            .env("GITSCYLLA_PASS", password);
+    };
+    if args.first() == Some(&"pull") {
+        return pull::pull(path, args, &config, sign_in);
+    }
     let mut cmd = network_command(path, args, &config)?;
-    cmd.env("GIT_ASKPASS", &script_path)
-        .env("GITSCYLLA_ORIGIN", origin)
-        .env("GITSCYLLA_USER", username)
-        .env("GITSCYLLA_PASS", password);
+    sign_in(&mut cmd);
     network_output(path, args, &mut cmd)
 }
 
