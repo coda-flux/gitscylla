@@ -491,6 +491,25 @@ pub(crate) struct RebaseStep {
     pub(crate) new_message: String,
 }
 
+/// The file, line number and text of each match.
+type GrepResults = Vec<(String, usize, String)>;
+
+struct PendingHistory {
+    owner: ShownChanges,
+    file: String,
+    /// The commit to show, if not the latest.
+    jump: Option<String>,
+    rx: mpsc::Receiver<Result<Vec<git::FileHistoryEntry>, String>>,
+}
+
+/// Runs something that is usually quick, but can take seconds in a very large repository. The answer
+/// is waited for only briefly, so that most appear without a message in between.
+fn soon<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> Result<T, mpsc::Receiver<T>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(run()));
+    rx.recv_timeout(Duration::from_millis(if cfg!(test) { 10_000 } else { 100 })).map_err(|_| rx)
+}
+
 /// The added and removed lines of each file.
 type LineCounts = HashMap<String, (usize, usize)>;
 type ShownChanges = (String, Option<String>, Option<String>, Option<String>);
@@ -1285,6 +1304,8 @@ struct App {
     blame_lines: Option<Result<Vec<git::BlameLine>, String>>,
     /// A blame that is still being read. Until then `blame_lines` is empty.
     blame_rx: Option<mpsc::Receiver<Result<Vec<git::BlameLine>, String>>>,
+    /// A file's history that is still being read.
+    history_rx: Option<PendingHistory>,
     comparison_hunk: Option<usize>,
     comparison_data: Option<std::rc::Rc<workspace::ComparisonData>>,
     graph_cache: Option<(String, usize, std::rc::Rc<workspace::GraphCache>)>,
@@ -1430,9 +1451,13 @@ struct App {
     detached_window: bool,
     grep_open: bool,
     grep_query: String,
-    grep_results: Vec<(String, usize, String)>,
+    grep_results: GrepResults,
     /// The text of the last search in the repository's files.
     grep_searched: Option<String>,
+    /// The repository the results are from.
+    grep_root: String,
+    /// A search that is still running, and what for.
+    grep_rx: Option<(String, mpsc::Receiver<Result<GrepResults, String>>)>,
     file_filter: String,
     resizing: Option<(ResizeTarget, f32, f32)>,
     staging_resize_next_initial: Option<f32>,
@@ -1645,6 +1670,7 @@ impl App {
             file_history_state: None,
             blame_lines: None,
             blame_rx: None,
+            history_rx: None,
             comparison_hunk: None,
             comparison_data: None,
             graph_cache: None,
@@ -1793,6 +1819,8 @@ impl App {
             grep_query: String::new(),
             grep_results: Vec::new(),
             grep_searched: None,
+            grep_root: String::new(),
+            grep_rx: None,
             file_filter: String::new(),
             resizing: None,
             staging_resize_next_initial: None,
@@ -3650,6 +3678,12 @@ impl App {
             self.notice = "Open a repository to search files".into();
             return;
         }
+        if self.grep_root != self.repo.root {
+            self.grep_root = self.repo.root.clone();
+            self.grep_results.clear();
+            self.grep_searched = None;
+            self.grep_rx = None;
+        }
         self.grep_open = true;
         self.editing = Some(Field::GrepQuery);
         self.cursor = self.grep_query.len();
@@ -3660,10 +3694,24 @@ impl App {
         if !self.real() {
             return;
         }
-        match git::grep_files(&self.repo.root, &self.grep_query) {
+        let (root, query) = (self.repo.root.clone(), self.grep_query.clone());
+        if self.grep_rx.as_ref().is_some_and(|(running, _)| *running == query) {
+            return;
+        }
+        self.grep_root = root.clone();
+        self.grep_rx = None;
+        let search = query.clone();
+        match soon(move || git::grep_files(&root, &search)) {
+            Ok(results) => self.show_grep_results(query, results),
+            Err(rx) => self.grep_rx = Some((query, rx)),
+        }
+    }
+
+    fn show_grep_results(&mut self, query: String, results: Result<GrepResults, String>) {
+        match results {
             Ok(results) => {
                 self.grep_results = results;
-                self.grep_searched = Some(self.grep_query.clone()).filter(|query| !query.trim().is_empty());
+                self.grep_searched = Some(query).filter(|query| !query.trim().is_empty());
                 self.error = false;
             }
             Err(err) => {
@@ -3671,6 +3719,23 @@ impl App {
                 self.error = true;
             }
         }
+    }
+
+    /// Shows the results of a search that took longer, unless it was closed in the meantime.
+    pub(crate) fn poll_grep(&mut self) -> bool {
+        let Some((_, rx)) = &self.grep_rx else { return false };
+        let results = match rx.try_recv() {
+            _ if !self.grep_open || self.grep_root != self.repo.root => {
+                self.grep_rx = None;
+                return true;
+            }
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Ok(results) => results,
+            Err(mpsc::TryRecvError::Disconnected) => Err("The search stopped unexpectedly.".into()),
+        };
+        let (query, _) = self.grep_rx.take().unwrap();
+        self.show_grep_results(query, results);
+        true
     }
 
     fn open_git_config(&mut self) {
@@ -5005,6 +5070,10 @@ impl App {
     }
 
     pub(crate) fn open_file_history(&mut self) {
+        // Choosing it again while it is being read cancels it.
+        if self.history_rx.take().is_some() {
+            return;
+        }
         if self.file_history_state.is_some() {
             self.file_history_state = None;
             self.blame_lines = None;
@@ -5029,7 +5098,43 @@ impl App {
             }
             "HEAD".into()
         };
-        match git::file_history_entries(&self.repo.root, &rev, &self.file) {
+        let (root, file) = (self.repo.root.clone(), self.file.clone());
+        match soon(move || git::file_history_entries(&root, &rev, &file)) {
+            Ok(entries) => self.show_file_history(entries),
+            Err(rx) => {
+                let (owner, file) = (self.shown_changes(), self.file.clone());
+                self.history_rx = Some(PendingHistory { owner, file, jump: None, rx });
+            }
+        }
+    }
+
+    /// Shows a history that took longer, unless something else was opened in the meantime.
+    pub(crate) fn poll_file_history(&mut self) -> bool {
+        let Some(pending) = &self.history_rx else { return false };
+        let moved_on = pending.file != self.file
+            || pending.owner != self.shown_changes()
+            || self.file_history_state.is_some()
+            || self.file_editor.is_some()
+            || self.merge.is_some();
+        let entries = match pending.rx.try_recv() {
+            _ if moved_on => {
+                self.history_rx = None;
+                return true;
+            }
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Ok(entries) => entries,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Reading the history stopped unexpectedly.".into()),
+        };
+        let jump = self.history_rx.take().and_then(|pending| pending.jump);
+        self.show_file_history(entries);
+        if let Some(sha) = jump {
+            self.show_blame_commit(&sha);
+        }
+        true
+    }
+
+    fn show_file_history(&mut self, entries: Result<Vec<git::FileHistoryEntry>, String>) {
+        match entries {
             Ok(entries) if !entries.is_empty() => {
                 self.file_inspection = None;
                 self.file_history_state = Some(FileHistoryState {
@@ -5059,8 +5164,18 @@ impl App {
             return;
         }
         if self.file_history_state.is_none() {
-            self.open_file_history();
+            if self.history_rx.is_none() {
+                self.open_file_history();
+            }
+            if let Some(pending) = &mut self.history_rx {
+                pending.jump = Some(sha.to_owned());
+                return;
+            }
         }
+        self.show_blame_commit(sha);
+    }
+
+    fn show_blame_commit(&mut self, sha: &str) {
         if let Some(hist) = &mut self.file_history_state {
             if let Some(idx) = hist.entries.iter().position(|e| e.sha == sha) {
                 hist.selected_idx = idx;
@@ -5132,13 +5247,9 @@ impl App {
         };
         // Git reads the file's whole history, which can take a while.
         let (root, path) = (self.repo.root.clone(), self.active_file_path().to_owned());
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || tx.send(git::file_blame_lines(&root, &rev, &path)));
-        // Most answers come at once, and are shown without a message in between.
-        let wait = Duration::from_millis(if cfg!(test) { 10_000 } else { 100 });
-        match rx.recv_timeout(wait) {
+        match soon(move || git::file_blame_lines(&root, &rev, &path)) {
             Ok(lines) => self.blame_lines = Some(lines),
-            Err(_) => {
+            Err(rx) => {
                 self.blame_lines = Some(Ok(Vec::new()));
                 self.blame_rx = Some(rx);
             }

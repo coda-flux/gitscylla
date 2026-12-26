@@ -1212,10 +1212,14 @@ impl App {
                         true,
                     )),
             )
-            .when_some(self.grep_searched.as_ref(), |modal, query| {
+            .when_some(self.grep_rx.as_ref(), |modal, (query, _)| {
+                modal.child(label(format!("Searching for “{query}”…"), MUTED).text_size(crate::tpx(11.)).truncate())
+            })
+            .when_some(self.grep_searched.as_ref().filter(|_| self.grep_rx.is_none()), |modal, query| {
                 let found = match self.grep_results.len() {
                     0 => format!("No matches for “{query}”"),
                     1 => format!("1 match for “{query}”"),
+                    crate::git::MAX_GREP_RESULTS => format!("First {} matches for “{query}”", self.grep_results.len()),
                     many => format!("{many} matches for “{query}”"),
                 };
                 modal.child(label(found, MUTED).text_size(crate::tpx(11.)).truncate())

@@ -3365,6 +3365,9 @@ fn is_bisecting(root: &str) -> bool {
         .is_ok_and(|p| Path::new(p.trim_end_matches('\n')).exists())
 }
 
+/// Longer lists of search results are cut off here.
+pub const MAX_GREP_RESULTS: usize = 100;
+
 pub fn grep_files(root: &str, query: &str) -> Result<Vec<(String, usize, String)>, String> {
     let q = query.trim();
     if q.is_empty() {
@@ -3380,7 +3383,7 @@ pub fn grep_files(root: &str, query: &str) -> Result<Vec<(String, usize, String)
     }
     let mut records = out.stdout.as_slice();
     let mut hits = Vec::new();
-    while !records.is_empty() && hits.len() < 100 {
+    while !records.is_empty() && hits.len() < MAX_GREP_RESULTS {
         let mut field = |delimiter| {
             let end = records.iter().position(|byte| *byte == delimiter)?;
             let value = &records[..end];

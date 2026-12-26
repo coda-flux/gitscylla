@@ -455,8 +455,8 @@ impl App {
                 self.blame_lines.is_some(),
             ))
             .child(outlined(
-                simple("history-toggle", "History", cx, |app| app.open_file_history()),
-                self.file_history_state.is_some(),
+                simple("history-toggle", if self.history_rx.is_some() { "Loading history…" } else { "History" }, cx, |app| app.open_file_history()),
+                self.file_history_state.is_some() || self.history_rx.is_some(),
             ))
             .when(!data.hunks.is_empty(), |bar| {
                 let text = match self.comparison_hunk {

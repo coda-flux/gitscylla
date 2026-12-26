@@ -1137,3 +1137,85 @@ fn a_very_long_line_is_laid_out_in_pieces_that_fit_together() {
         assert!(text.starts_with(&line[..line.len() - 1]) && text.contains("en!d"), "{}", &text[line.len() - 5..]);
     });
 }
+
+#[test]
+fn a_slow_search_shows_its_results_later_unless_it_was_closed() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let hit = || vec![("a.txt".to_string(), 1, "one".to_string())];
+    for close in [true, false] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        with(win, cx, |app| {
+            app.open_grep();
+            app.grep_rx = Some(("one".into(), rx));
+        });
+        with(win, cx, |app| {
+            assert!(!app.poll_grep());
+            // Searching for the same again does not start another.
+            app.grep_query = "one".into();
+            app.run_grep();
+            assert!(app.grep_rx.is_some() && app.grep_results.is_empty());
+            app.grep_open = !close;
+        });
+        let _ = tx.send(Ok(hit()));
+        with(win, cx, |app| {
+            assert!(app.poll_grep() && app.grep_rx.is_none());
+            assert_eq!(app.grep_results, if close { vec![] } else { hit() });
+            assert_eq!(app.grep_searched.is_some(), !close);
+        });
+    }
+    // The results of another repository are not offered.
+    with(win, cx, |app| {
+        app.grep_root = "/elsewhere".into();
+        app.open_grep();
+        assert!(app.grep_results.is_empty() && app.grep_searched.is_none());
+    });
+}
+
+#[test]
+fn a_slow_file_history_opens_later_unless_something_else_was_opened() {
+    let repo = started();
+    repo.write("a.txt", "one\ntwo\n");
+    repo.git(&["commit", "-am", "more"]);
+    repo.write("b.txt", "other\n");
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let entries = git::file_history_entries(&repo.root, "HEAD", "a.txt").unwrap();
+    assert_eq!(entries.len(), 2);
+    let first = entries[1].sha.clone();
+    for what in ["wait", "jump", "cancel", "other file", "edit"] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        with(win, cx, |app| {
+            app.file_history_state = None;
+            app.file_editor = None;
+            app.select_commit(0);
+            app.select_file("a.txt".into(), false);
+            let (owner, file) = (app.shown_changes(), app.file.clone());
+            app.history_rx = Some(PendingHistory { owner, file, jump: None, rx });
+            assert!(!app.poll_file_history());
+        });
+        with(win, cx, |app| match what {
+            "jump" => app.jump_to_blame_commit(&first),
+            "cancel" => app.open_file_history(),
+            "other file" => {
+                app.working_tree();
+                app.select_file("b.txt".into(), false);
+            }
+            "edit" => app.open_file_editor("a.txt".into()),
+            _ => {}
+        });
+        let _ = tx.send(Ok(entries.clone()));
+        with(win, cx, |app| {
+            app.poll_file_history();
+            assert!(app.history_rx.is_none(), "{what}");
+            let shown = app.file_history_state.as_ref().map(|history| history.selected_idx);
+            let expected = match what {
+                "wait" => Some(0),
+                "jump" => Some(1),
+                _ => None,
+            };
+            assert_eq!(shown, expected, "{what}");
+        });
+    }
+}
