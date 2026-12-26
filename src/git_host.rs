@@ -218,17 +218,21 @@ impl Account {
         by_host!(self, fetch_merge_request_discussions(project.id, iid), fetch_discussions(&project.path, iid))
     }
 
-    pub fn changes(&self, project: &ProjectRef, iid: u64) -> Result<Vec<GitLabMrChange>, String> {
+    pub fn changes(&self, project: &ProjectRef, iid: u64) -> Result<Listing<GitLabMrChange>, String> {
         by_host!(self, fetch_merge_request_changes(project.id, iid), fetch_changes(&project.path, iid))
     }
 
-    pub fn commit_messages(&self, project: &ProjectRef, iid: u64) -> Result<Vec<String>, String> {
+    pub fn commit_messages(&self, project: &ProjectRef, iid: u64) -> Result<Listing<String>, String> {
         by_host!(self, fetch_mr_commit_messages(project.id, iid), fetch_commit_messages(&project.path, iid))
     }
 
     /// GitHub cannot list only what changed since a time, so it always returns its newest runs.
     pub fn pipelines(&self, project: &ProjectRef, updated_after: Option<&str>) -> Result<Listing<GitLabPipeline>, String> {
         by_host!(self, fetch_pipelines(project.id, updated_after), fetch_runs(&project.path))
+    }
+
+    pub fn pipeline(&self, project: &ProjectRef, id: u64) -> Result<GitLabPipeline, String> {
+        by_host!(self, fetch_pipeline(project.id, id), fetch_run(&project.path, id))
     }
 
     pub fn jobs(&self, project: &ProjectRef, pipeline: u64) -> Result<Vec<GitLabJob>, String> {

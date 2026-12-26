@@ -432,7 +432,8 @@ impl App {
             }),
             error: None,
             active_tab: "Changes",
-            changes: Some(sample_changes),
+            changes: Some(Listing::new(sample_changes, false)),
+            shown_rows: HashMap::new(),
             changes_error: None,
             changes_rx: None,
         });

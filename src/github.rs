@@ -674,7 +674,11 @@ pub fn fetch_discussions(server_url: &str, token: &str, path: &str, number: u64)
     fetch_pull_request_detail(server_url, token, path, number).map(|detail| detail.discussions)
 }
 
-pub fn fetch_changes(server_url: &str, token: &str, path: &str, number: u64) -> Result<Vec<GitLabMrChange>, String> {
+/// GitHub sends no more files or commits of one pull request than this, and does not say so.
+const MOST_FILES: usize = 3000;
+const MOST_COMMITS: usize = 250;
+
+pub fn fetch_changes(server_url: &str, token: &str, path: &str, number: u64) -> Result<Listing<GitLabMrChange>, String> {
     #[derive(Deserialize)]
     struct File {
         filename: String,
@@ -686,7 +690,7 @@ pub fn fetch_changes(server_url: &str, token: &str, path: &str, number: u64) -> 
         #[serde(default)]
         changes: u64,
     }
-    get_pages(server_url, token, &format!("{}/pulls/{number}/files", repo_path(path)), |files: Vec<File>| {
+    let files = get_pages(server_url, token, &format!("{}/pulls/{number}/files", repo_path(path)), |files: Vec<File>| {
         files
             .into_iter()
             .map(|file| GitLabMrChange {
@@ -700,11 +704,13 @@ pub fn fetch_changes(server_url: &str, token: &str, path: &str, number: u64) -> 
                 collapsed: false,
                 diff: file.patch.unwrap_or_default(),
             })
-            .collect()
-    })
+            .collect::<Vec<_>>()
+    })?;
+    let cut = files.len() >= MOST_FILES;
+    Ok(Listing::new(files, cut))
 }
 
-pub fn fetch_commit_messages(server_url: &str, token: &str, path: &str, number: u64) -> Result<Vec<String>, String> {
+pub fn fetch_commit_messages(server_url: &str, token: &str, path: &str, number: u64) -> Result<Listing<String>, String> {
     #[derive(Deserialize)]
     struct Entry {
         commit: Message,
@@ -713,9 +719,11 @@ pub fn fetch_commit_messages(server_url: &str, token: &str, path: &str, number: 
     struct Message {
         message: String,
     }
-    get_pages(server_url, token, &format!("{}/pulls/{number}/commits", repo_path(path)), |commits: Vec<Entry>| {
-        commits.into_iter().map(|entry| entry.commit.message).collect()
-    })
+    let messages = get_pages(server_url, token, &format!("{}/pulls/{number}/commits", repo_path(path)), |commits: Vec<Entry>| {
+        commits.into_iter().map(|entry| entry.commit.message).collect::<Vec<_>>()
+    })?;
+    let cut = messages.len() >= MOST_COMMITS;
+    Ok(Listing::new(messages, cut))
 }
 
 // ---- Actions ----
@@ -735,34 +743,27 @@ fn run_status(status: Option<&str>, conclusion: Option<&str>) -> String {
     .into()
 }
 
-pub fn fetch_runs(server_url: &str, token: &str, path: &str) -> Result<Listing<GitLabPipeline>, String> {
-    #[derive(Deserialize)]
-    struct Runs {
-        workflow_runs: Vec<Run>,
-    }
-    #[derive(Deserialize)]
-    struct Run {
-        id: u64,
-        run_number: Option<u64>,
-        name: Option<String>,
-        #[serde(default)]
-        head_sha: String,
-        head_branch: Option<String>,
-        status: Option<String>,
-        conclusion: Option<String>,
-        #[serde(default)]
-        html_url: String,
-        #[serde(default)]
-        created_at: String,
-        #[serde(default)]
-        updated_at: String,
-    }
-    let (runs, link): (Runs, _) = get_page(server_url, token, &format!("{}/actions/runs?per_page=100", repo_path(path)))?;
-    let cut = has_next_page(&link, runs.workflow_runs.len());
-    let runs = runs
-        .workflow_runs
-        .into_iter()
-        .map(|run| GitLabPipeline {
+#[derive(Deserialize)]
+struct Run {
+    id: u64,
+    run_number: Option<u64>,
+    name: Option<String>,
+    #[serde(default)]
+    head_sha: String,
+    head_branch: Option<String>,
+    status: Option<String>,
+    conclusion: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+}
+
+impl From<Run> for GitLabPipeline {
+    fn from(run: Run) -> Self {
+        Self {
             host: GitHost::GitHub,
             workflow: run.name.unwrap_or_default(),
             id: run.id,
@@ -773,9 +774,22 @@ pub fn fetch_runs(server_url: &str, token: &str, path: &str) -> Result<Listing<G
             web_url: run.html_url,
             created_at: run.created_at,
             updated_at: run.updated_at,
-        })
-        .collect();
-    Ok(Listing::new(runs, cut))
+        }
+    }
+}
+
+pub fn fetch_run(server_url: &str, token: &str, path: &str, run: u64) -> Result<GitLabPipeline, String> {
+    get::<Run>(server_url, token, &format!("{}/actions/runs/{run}", repo_path(path))).map(Into::into)
+}
+
+pub fn fetch_runs(server_url: &str, token: &str, path: &str) -> Result<Listing<GitLabPipeline>, String> {
+    #[derive(Deserialize)]
+    struct Runs {
+        workflow_runs: Vec<Run>,
+    }
+    let (runs, link): (Runs, _) = get_page(server_url, token, &format!("{}/actions/runs?per_page=100", repo_path(path)))?;
+    let cut = has_next_page(&link, runs.workflow_runs.len());
+    Ok(Listing::new(runs.workflow_runs.into_iter().map(Into::into).collect(), cut))
 }
 
 /// Seconds since 1970 for a time such as `2026-12-26T00:32:18Z`, which can have fractions of a second.

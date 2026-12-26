@@ -238,7 +238,7 @@ fn replies_for_another_repository_are_ignored() {
         app.gitlab_mrs_bg_rx = Some(rx);
         let (tx, rx) = mpsc::channel();
         let other = serde_json::from_str(&pipeline(9, "zzz", "failed", "")).unwrap();
-        tx.send((elsewhere.clone(), Ok(Listing::new(vec![other], false)))).unwrap();
+        tx.send((elsewhere.clone(), Ok(Listing::new(vec![other], false)), None)).unwrap();
         app.gitlab_pipelines_bg_rx = Some(rx);
         let (tx, rx) = mpsc::channel();
         tx.send((elsewhere, "opened", Ok(Listing::default()))).unwrap();
@@ -886,4 +886,82 @@ fn a_tested_name_is_not_used_for_another_token() {
     app.read_with(cx, |app, _| {
         assert_eq!(app.session.preferences.gitlab.connected_username.as_deref(), Some("alex"));
     });
+}
+
+#[test]
+fn the_log_of_a_running_job_grows() {
+    let server = server();
+    let jobs = "/api/v4/projects/7/pipelines/1/jobs";
+    let trace = "/api/v4/projects/7/jobs/10/trace";
+    let set = |status: &str, log: &str| {
+        server.route(PIPELINES, 200, &format!("[{}]", pipeline(1, "aaa", status, "2026-01-02T00:00:00Z")));
+        server.route(jobs, 200, &format!(r#"[{{"id":10,"name":"build","status":"{status}"}}]"#));
+        server.route(trace, 200, log);
+    };
+    set("running", "one\n");
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    app.update(cx, |app, _| app.open_gitlab_pipeline(app.gitlab_pipelines_by_sha["aaa"][0].clone()));
+    settle(&app, cx);
+    app.update(cx, |app, _| {
+        app.select_gitlab_job(app.gitlab_pipeline_viewer.as_ref().unwrap().jobs[0].clone());
+        assert!(app.gitlab_pipeline_viewer.as_ref().unwrap().loading_log);
+    });
+    settle(&app, cx);
+    let refresh = |cx: &mut TestAppContext| {
+        app.update(cx, |app, _| {
+            app.fetch_open_gitlab_pipeline_jobs();
+            assert!(!app.gitlab_pipeline_viewer.as_ref().unwrap().loading_log, "the old log stays until the new one is there");
+        });
+        settle(&app, cx);
+    };
+    let log = |app: &App| {
+        let viewer = app.gitlab_pipeline_viewer.as_ref().unwrap();
+        (viewer.log_text.clone().unwrap(), viewer.log_error.is_some())
+    };
+    set("running", "one\ntwo\n");
+    refresh(cx);
+    app.read_with(cx, |app, _| assert_eq!(log(app), ("one\ntwo\n".into(), false)));
+    server.route(trace, 500, "");
+    refresh(cx);
+    app.read_with(cx, |app, _| assert_eq!(log(app), ("one\ntwo\n".into(), false), "it is asked for again soon"));
+    // The end of the log has the reason for a failure.
+    set("failed", "one\ntwo\nERROR\n");
+    refresh(cx);
+    app.read_with(cx, |app, _| assert_eq!(log(app).0, "one\ntwo\nERROR\n"));
+    let asked = server.hits(trace);
+    refresh(cx);
+    assert_eq!(server.hits(trace), asked, "a finished log does not change");
+
+    // A crashed request must not look like an empty log.
+    app.update(cx, |app, _| {
+        app.gitlab_job_log_rx = Some(mpsc::channel().1);
+        app.gitlab_pipeline_jobs_rx = Some(mpsc::channel().1);
+        app.poll();
+        let viewer = app.gitlab_pipeline_viewer.as_ref().unwrap();
+        assert!(viewer.log_error.is_some() && viewer.jobs_error.is_some());
+    });
+}
+
+#[test]
+fn an_open_pipeline_that_left_the_list_still_finishes() {
+    let server = server();
+    server.route(PIPELINES, 200, &format!("[{}]", pipeline(1, "aaa", "running", "2026-01-01T00:00:00Z")));
+    server.route("/api/v4/projects/7/pipelines/1/jobs", 200, "[]");
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    app.update(cx, |app, _| app.open_gitlab_pipeline(app.gitlab_pipelines_by_sha["aaa"][0].clone()));
+    settle(&app, cx);
+    let newer: Vec<_> = (2..=101).map(|id| pipeline(id, &format!("sha{id}"), "success", "2026-01-03T00:00:00Z")).collect();
+    server.route(PIPELINES, 200, &format!("[{}]", newer.join(",")));
+    server.route(&format!("{PIPELINES}/1"), 200, &pipeline(1, "aaa", "failed", "2026-01-02T00:00:00Z"));
+    app.update(cx, |app, _| app.fetch_gitlab_pipelines());
+    settle(&app, cx);
+    app.update(cx, |app, _| {
+        assert_eq!(app.gitlab_pipeline_viewer.as_ref().unwrap().pipeline.status, "failed");
+        assert!(!app.has_active_gitlab_pipelines());
+        app.fetch_gitlab_pipelines();
+    });
+    settle(&app, cx);
+    assert_eq!(server.hits(&format!("{PIPELINES}/1")), 1, "a finished one is not asked for");
 }

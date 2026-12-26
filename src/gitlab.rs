@@ -599,7 +599,20 @@ pub struct GitLabMrChange {
 }
 
 /// Names the files that the service sent without their changes.
-pub fn missing_patches(host: GitHost, changes: &[GitLabMrChange]) -> Option<String> {
+pub fn missing_patches(host: GitHost, changes: &Listing<GitLabMrChange>) -> Option<String> {
+    let files = missing_files(host, changes).map(|text| format!("{text} The AI did not see the rest."));
+    let warnings: Vec<String> = [files, unsent_patches(host, changes)].into_iter().flatten().collect();
+    (!warnings.is_empty()).then(|| warnings.join(" "))
+}
+
+/// Says when the service left out whole files.
+pub fn missing_files(host: GitHost, changes: &Listing<GitLabMrChange>) -> Option<String> {
+    changes.cut.then(|| {
+        format!("This {} is so large that {} sent only part of it ({} files).", host.request(), host.name(), changes.len())
+    })
+}
+
+fn unsent_patches(host: GitHost, changes: &[GitLabMrChange]) -> Option<String> {
     let files: Vec<String> = changes.iter().filter(|file| file.diff.trim().is_empty() && (file.too_large || file.collapsed)).map(|file| file.new_path.clone()).collect();
     (!files.is_empty()).then(|| format!("{} did not send the changes of {}, because they are too large, so the AI did not see them.", host.name(), crate::ai::name_some(&files, "file")))
 }
@@ -608,6 +621,9 @@ pub fn missing_patches(host: GitHost, changes: &[GitLabMrChange]) -> Option<Stri
 struct GitLabMrChangesEnvelope {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     changes: Vec<GitLabMrChange>,
+    /// GitLab left files out, because there are too many changes.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    overflow: bool,
 }
 
 /// Merge request overview and discussion for the viewer modal.
@@ -1674,9 +1690,9 @@ pub fn parse_mr_notes_json(body: &str) -> Result<Vec<GitLabMrNote>, String> {
 }
 
 /// Parse `/api/v4/projects/:id/merge_requests/:iid/changes` JSON response.
-pub fn parse_mr_changes_json(body: &str) -> Result<Vec<GitLabMrChange>, String> {
+pub fn parse_mr_changes_json(body: &str) -> Result<Listing<GitLabMrChange>, String> {
     serde_json::from_str::<GitLabMrChangesEnvelope>(body)
-        .map(|env| env.changes)
+        .map(|env| Listing::new(env.changes, env.overflow))
         .map_err(|e| format!("Unexpected GitLab merge request changes response: {e}"))
 }
 
@@ -1744,7 +1760,7 @@ pub fn fetch_mr_commit_messages(
     token: &str,
     project_id: u64,
     mr_iid: u64,
-) -> Result<Vec<String>, String> {
+) -> Result<Listing<String>, String> {
     #[derive(Deserialize)]
     struct Commit {
         message: String,
@@ -1755,7 +1771,7 @@ pub fn fetch_mr_commit_messages(
     let commits = get_pages(&url, token, MAX_PAGES, |body| {
         serde_json::from_str::<Vec<Commit>>(body).map_err(|e| format!("Unexpected GitLab commit response: {e}"))
     });
-    Ok(commits.all()?.into_iter().map(|commit| commit.message).collect())
+    Ok(Listing::new(commits.all()?.into_iter().map(|commit| commit.message).collect(), false))
 }
 
 /// Fetch file changes only when the viewer or local reviewer needs them.
@@ -1764,7 +1780,7 @@ pub fn fetch_merge_request_changes(
     token: &str,
     project_id: u64,
     mr_iid: u64,
-) -> Result<Vec<GitLabMrChange>, String> {
+) -> Result<Listing<GitLabMrChange>, String> {
     let base = normalize_server_url(server_url)?;
     let url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/changes");
     parse_mr_changes_json(&gitlab_get_json(&url, token)?)
@@ -1799,6 +1815,13 @@ pub fn fetch_pipelines(
     }
 
     get_pages(&url, token, if updated_after.is_some() { MAX_PAGES } else { 1 }, parse_pipelines_json).first(|items| items)
+}
+
+/// Fetch one pipeline via read-only `GET /api/v4/projects/:id/pipelines/:pipeline_id`.
+pub fn fetch_pipeline(server_url: &str, token: &str, project_id: u64, pipeline_id: u64) -> Result<GitLabPipeline, String> {
+    let base = normalize_server_url(server_url)?;
+    let body = gitlab_get_json(&format!("{base}/api/v4/projects/{project_id}/pipelines/{pipeline_id}"), token)?;
+    serde_json::from_str(&body).map_err(|error| format!("Unexpected GitLab pipeline response: {error}"))
 }
 
 /// Fetch jobs for a pipeline via read-only `GET /api/v4/projects/:id/pipelines/:pipeline_id/jobs`.
@@ -2352,7 +2375,7 @@ pub fn format_mr_explanation_input(
     project: &GitLabProject,
     detail: &GitLabMrDetail,
     changes: &[GitLabMrChange],
-    commits: Option<&[String]>,
+    commits: Option<&Listing<String>>,
 ) -> (String, String) {
     use std::fmt::Write as _;
 
@@ -2388,9 +2411,12 @@ pub fn format_mr_explanation_input(
     }
     context.push_str("\n\nCommit messages:");
     match commits {
-        Some([]) => context.push_str(" None returned."),
+        Some(messages) if messages.is_empty() => context.push_str(" None returned."),
         Some(messages) => {
-            for message in messages {
+            if messages.cut {
+                let _ = write!(context, " Only the first {} are listed. There are more.", messages.len());
+            }
+            for message in messages.iter() {
                 let _ = write!(context, "\n\n- {}", message.trim());
             }
         }
@@ -2818,10 +2844,15 @@ mod tests {
         assert!(ctx.contains("fix/race → main"));
         assert!(ctx.contains("Prevents duplicate requests."));
         assert!(patch.contains("diff --git a/src/app.rs b/src/app.rs"));
-        assert_eq!(missing_patches(GitHost::GitLab, &changes), None);
+        assert_eq!(missing_patches(GitHost::GitLab, &Listing::new(changes, false)), None);
         let large = parse_mr_changes_json(r#"{"changes":[{"new_path":"big.json","diff":"","too_large":true},{"new_path":"logo.png","diff":""},{"new_path":"more.json","diff":"","collapsed":true}]}"#).unwrap();
         assert!(missing_patches(GitHost::GitLab, &large).unwrap().starts_with("GitLab did not send the changes of big.json and more.json, because"));
         assert!(patch.contains("+fn guard() {}"));
+        // GitLab marks an answer that does not have all files.
+        let part = parse_mr_changes_json(r#"{"changes":[{"new_path":"a.rs","diff":"@@ -1 +1 @@\n-a\n+b"}],"overflow":true}"#).unwrap();
+        let warning = missing_patches(GitHost::GitLab, &part).unwrap();
+        assert_eq!(warning, "This merge request is so large that GitLab sent only part of it (1 files). The AI did not see the rest.");
+        assert!(!parse_mr_changes_json(r#"{"changes":[],"overflow":null}"#).unwrap().cut);
     }
 
     #[test]
@@ -3211,6 +3242,9 @@ mod tests {
             note.system = true;
         }
         assert!(format_mr_explanation_input(&project, &detail, &[], None).0.ends_with("No comments available."));
+        let some = Listing::new(vec!["First".to_string()], true);
+        let (context, _) = format_mr_explanation_input(&project, &detail, &[], Some(&some));
+        assert!(context.contains("Commit messages: Only the first 1 are listed. There are more.\n\n- First"), "{context}");
         detail.discussions.clear();
         assert!(format_mr_explanation_input(&project, &detail, &[], None).0.ends_with("No comments available."));
         detail.notes = parse_mr_notes_json(r#"[{"id":1,"body":"Nice","author":{"username":"sam"}}]"#).unwrap();

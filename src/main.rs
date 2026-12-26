@@ -42,7 +42,9 @@ type GitLabMrListRx = mpsc::Receiver<(String, Result<Listing<gitlab::GitLabMerge
 /// The project a request was for. The two services can use the same number for different projects.
 type ProjectKey = (GitHost, git_host::ProjectRef);
 type GitLabMrDetailRx = mpsc::Receiver<(ProjectKey, u64, Result<gitlab::GitLabMrDetail, String>)>;
-type GitLabPipelinesRx = mpsc::Receiver<(String, Result<Listing<gitlab::GitLabPipeline>, String>)>;
+/// The list, and the pipeline of the open tab when it runs but is not in the list.
+type GitLabPipelinesRx =
+    mpsc::Receiver<(String, Result<Listing<gitlab::GitLabPipeline>, String>, Option<gitlab::GitLabPipeline>)>;
 type GitLabPipelineJobsRx =
     mpsc::Receiver<(ProjectKey, u64, bool, Result<Vec<gitlab::GitLabJob>, String>)>;
 type GitLabJobLogRx = mpsc::Receiver<(ProjectKey, u64, Result<String, String>)>;
@@ -911,9 +913,11 @@ pub(crate) struct GitLabMrViewerState {
     pub(crate) detail: Option<gitlab::GitLabMrDetail>,
     pub(crate) error: Option<String>,
     pub(crate) active_tab: &'static str,
-    pub(crate) changes: Option<Vec<gitlab::GitLabMrChange>>,
+    pub(crate) changes: Option<Listing<gitlab::GitLabMrChange>>,
+    /// How many rows to show of a file, by its place in the changes, once more were asked for.
+    pub(crate) shown_rows: HashMap<usize, usize>,
     pub(crate) changes_error: Option<String>,
-    pub(crate) changes_rx: Option<mpsc::Receiver<Result<Vec<gitlab::GitLabMrChange>, String>>>,
+    pub(crate) changes_rx: Option<mpsc::Receiver<Result<Listing<gitlab::GitLabMrChange>, String>>>,
 }
 
 #[derive(Clone, Debug)]

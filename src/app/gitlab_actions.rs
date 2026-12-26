@@ -504,6 +504,7 @@ impl App {
             error: None,
             active_tab: "Overview",
             changes: None,
+            shown_rows: HashMap::new(),
             changes_error: None,
             changes_rx: None,
         });
@@ -598,11 +599,17 @@ impl App {
                 .map(str::to_owned)
         };
         let root = self.repo.root.clone();
+        let open = self.gitlab_pipeline_viewer.as_ref().map(|viewer| &viewer.pipeline);
+        let open = open.filter(|pipeline| !gitlab::ci_status_is_finished(&pipeline.status)).map(|pipeline| pipeline.id);
         let (tx, rx) = mpsc::channel();
         self.gitlab_pipelines_bg_rx = Some(rx);
         std::thread::spawn(move || {
             let res = account.pipelines(&project, updated_after.as_deref());
-            let _ = tx.send((root, res));
+            // The list holds only the newest changes, so an open pipeline can be missing.
+            let open = open
+                .filter(|id| res.as_ref().is_ok_and(|list| !list.iter().any(|pipeline| pipeline.id == *id)))
+                .and_then(|id| account.pipeline(&project, id).ok());
+            let _ = tx.send((root, res, open));
         });
     }
 
@@ -663,18 +670,29 @@ impl App {
     }
 
     pub(crate) fn select_gitlab_job(&mut self, job: gitlab::GitLabJob) {
+        if self.repo_project().is_none() {
+            return;
+        }
+        if let Some(v) = self.gitlab_pipeline_viewer.as_mut() {
+            v.selected_job = Some(job);
+            v.log_text = None;
+            v.log_error = None;
+            self.load_gitlab_job_log();
+        }
+    }
+
+    /// Loads the log of the selected job. One that is already shown stays until the new one is there.
+    pub(crate) fn load_gitlab_job_log(&mut self) {
         let Some((host, project)) = self.repo_project() else {
             return;
         };
-        let job_id = job.id;
-        if let Some(v) = self.gitlab_pipeline_viewer.as_mut() {
-            v.selected_job = Some(job);
-            v.loading_log = true;
-            v.log_text = None;
-            v.log_error = None;
-        } else {
+        let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() else {
             return;
-        }
+        };
+        let Some(job_id) = viewer.selected_job.as_ref().map(|job| job.id) else {
+            return;
+        };
+        viewer.loading_log = viewer.log_text.is_none();
         let account = match self.saved_account(host) {
             Ok(account) => account,
             Err(error) => {

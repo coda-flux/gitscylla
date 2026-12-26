@@ -21,7 +21,7 @@ fn capitalised(text: &str) -> String {
 }
 
 /// Joins what is missing for several reasons.
-fn join_warnings(warnings: [Option<String>; 2]) -> Option<String> {
+fn join_warnings<const N: usize>(warnings: [Option<String>; N]) -> Option<String> {
     let all: Vec<String> = warnings.into_iter().flatten().collect();
     (!all.is_empty()).then(|| all.join("\n"))
 }
@@ -1272,13 +1272,19 @@ impl App {
                 let changes = account.changes(&project, iid)?;
                 let commits = account.commit_messages(&project, iid).ok();
                 let (context, patch) =
-                    gitlab::format_mr_explanation_input(&details, &detail, &changes, commits.as_deref());
+                    gitlab::format_mr_explanation_input(&details, &detail, &changes, commits.as_ref());
                 let instructions =
                     ai::combine_instructions(&cfg.global_instructions, &cfg.explain_instructions);
                 let (prompt, warning) = ai_limits::fit(&cfg, &patch, Some(&status), |diff| {
                     ai::build_explain_mr_prompt(host.request(), &context, diff, &instructions)
                 });
-                let warning = join_warnings([gitlab::missing_patches(host, &changes), warning]);
+                let warning = join_warnings([
+                    gitlab::missing_patches(host, &changes),
+                    commits.filter(|commits| commits.cut).map(|commits| {
+                        format!("{} sent only the first {} commits, so the AI did not see the messages of the rest.", host.name(), commits.len())
+                    }),
+                    warning,
+                ]);
                 let response = ai::call_ai_with_status(&cfg, &prompt, None, Some(status))?;
                 if response.trim().is_empty() {
                     return Err("The AI service returned an empty explanation.".into());

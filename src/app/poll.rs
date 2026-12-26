@@ -192,8 +192,10 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gitlab_mr_detail_rx = None;
+                    gitlab_changed = true;
                     if let Some(viewer) = self.gitlab_mr_viewer.as_mut() {
                         viewer.loading = false;
+                        viewer.error = Some(LOST.into());
                     }
                 }
             }
@@ -219,7 +221,7 @@ impl App {
         }
         if let Some(rx) = self.gitlab_pipelines_bg_rx.as_ref() {
             match rx.try_recv() {
-                Ok((root, res)) => {
+                Ok((root, res, open)) => {
                     self.gitlab_pipelines_bg_rx = None;
                     gitlab_changed = true;
                     if root == self.repo.root {
@@ -236,7 +238,7 @@ impl App {
                                 if github || pipelines.cut && oldest > known {
                                     by_sha.clear();
                                 }
-                                for pipeline in pipelines {
+                                for pipeline in pipelines.into_iter().chain(open) {
                                     if pipeline.sha.is_empty() {
                                         continue;
                                     }
@@ -290,7 +292,8 @@ impl App {
                 Ok((project, pipeline_id, pipeline_was_finished, res)) => {
                     self.gitlab_pipeline_jobs_rx = None;
                     gitlab_changed = true;
-                    let mut finished_job = None;
+                    let mut reload_log = false;
+                    let live_logs = project.0 == GitHost::GitLab && self.gitlab_job_log_rx.is_none();
                     if self.repo_project() == Some(project) {
                         if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
                             if viewer.pipeline.id == pipeline_id {
@@ -310,13 +313,11 @@ impl App {
                                             if let Some(updated) =
                                                 jobs.iter().find(|job| job.id == selected.id)
                                             {
-                                                // GitHub has a log only once the job has finished.
-                                                if viewer.log_error.is_some()
-                                                    && !gitlab::ci_status_is_finished(&selected.status)
-                                                    && gitlab::ci_status_is_finished(&updated.status)
-                                                {
-                                                    finished_job = Some(updated.clone());
-                                                }
+                                                // The log of a running job grows. GitHub has one only
+                                                // once the job has finished.
+                                                let ended = gitlab::job_has_run(&updated.status)
+                                                    && !gitlab::job_has_run(&selected.status);
+                                                reload_log = ended || live_logs && updated.status == "running";
                                                 *selected = updated.clone();
                                             }
                                         }
@@ -330,15 +331,17 @@ impl App {
                             }
                         }
                     }
-                    if let Some(job) = finished_job {
-                        self.select_gitlab_job(job);
+                    if reload_log {
+                        self.load_gitlab_job_log();
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gitlab_pipeline_jobs_rx = None;
+                    gitlab_changed = true;
                     if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
                         viewer.loading_jobs = false;
+                        viewer.jobs_error = Some(LOST.into());
                     }
                 }
             }
@@ -358,7 +361,11 @@ impl App {
                                         viewer.log_error = None;
                                     }
                                     Err(err) => {
-                                        viewer.log_error = Some(err);
+                                        // A running job is asked for again soon.
+                                        let runs = viewer.selected_job.as_ref().is_some_and(|job| job.status == "running");
+                                        if viewer.log_text.is_none() || !runs {
+                                            viewer.log_error = Some(err);
+                                        }
                                     }
                                 }
                             }
@@ -368,8 +375,10 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gitlab_job_log_rx = None;
+                    gitlab_changed = true;
                     if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
                         viewer.loading_log = false;
+                        viewer.log_error = Some(LOST.into());
                     }
                 }
             }
@@ -430,8 +439,10 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gitlab_issue_detail_rx = None;
+                    gitlab_changed = true;
                     if let Some(viewer) = self.gitlab_issue_viewer.as_mut() {
                         viewer.loading = false;
+                        viewer.error = Some(LOST.into());
                     }
                 }
             }

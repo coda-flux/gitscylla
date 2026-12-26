@@ -708,6 +708,32 @@ fn a_run_that_left_the_newest_page_is_not_shown_as_running() {
 }
 
 #[test]
+fn one_run_can_be_read_alone() {
+    let server = server();
+    server.route(&format!("{REPO}/actions/runs/4"), 200, &run(4, "CI", "completed", "\"failure\""));
+    let run = account(&server).pipeline(&project(), 4).unwrap();
+    assert_eq!((run.id, run.status.as_str(), run.title().as_str()), (4, "failed", "CI #4"));
+}
+
+#[test]
+fn the_first_250_commits_are_not_all() {
+    let server = server();
+    let path = format!("{REPO}/pulls/5/commits");
+    let commits = |count: usize| format!("[{}]", vec![r#"{"commit":{"message":"m"}}"#; count].join(","));
+    server.set_last_page(1);
+    for (count, cut) in [(249, false), (250, true)] {
+        server.route(&path, 200, &commits(count));
+        assert_eq!(account(&server).commit_messages(&project(), 5).unwrap().cut, cut);
+    }
+    let files = |count: usize| format!("[{}]", vec![r#"{"filename":"a.rs"}"#; count].join(","));
+    for (count, cut) in [(2999, false), (3000, true)] {
+        server.route(&format!("{REPO}/pulls/5/files"), 200, &files(count));
+        let changes = account(&server).changes(&project(), 5).unwrap();
+        assert_eq!(gitlab::missing_files(GitHost::GitHub, &changes).is_some(), cut);
+    }
+}
+
+#[test]
 fn a_repository_without_a_number_still_opens() {
     let server = server();
     let pr = pull(5, &format!(r#","comments":{},"reviews":{1},"reviewThreads":{1}"#, page(&says("Hello"), None), page("", None)))

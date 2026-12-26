@@ -374,8 +374,16 @@ impl App {
                                     .text_size(crate::tpx(12.)),
                             )
                         })
-                        .children(changes.into_iter().map(|ch| {
-                            render_mr_side_by_side_file_card(&ch, &all_discussions)
+                        .when_some(gitlab::missing_files(host, &changes), |b, text| {
+                            b.child(
+                                label(format!("{text} Open it in the browser to see the rest."), 0xe0b25c)
+                                    .debug_selector(|| "files-missing".into())
+                                    .text_size(crate::tpx(12.)),
+                            )
+                        })
+                        .children(changes.into_iter().enumerate().map(|(index, ch)| {
+                            let limit = viewer.shown_rows.get(&index).copied().unwrap_or(FIRST_ROWS);
+                            file_card(host, &ch, &all_discussions, index, limit, cx)
                         }))
                     }),
             )
@@ -1021,9 +1029,43 @@ fn render_inline_discussion_card(disc: &gitlab::GitLabDiscussion) -> Div {
     super::render_discussion_thread_card(disc, true, true)
 }
 
-fn render_mr_side_by_side_file_card(
+/// How many rows of a file are shown at first, and how many more with each click.
+const FIRST_ROWS: usize = 250;
+const MORE_ROWS: usize = 1000;
+/// The most characters of one line. Generated files can have everything on one line.
+const LONGEST_LINE: usize = 4000;
+
+/// Why a file has no changed lines to show.
+fn no_lines(host: GitHost, ch: &gitlab::GitLabMrChange) -> Option<String> {
+    let binary = ch.diff.trim_start().starts_with("Binary files ");
+    if !ch.diff.trim().is_empty() && !binary {
+        return None;
+    }
+    Some(if ch.too_large || ch.collapsed {
+        format!("{} did not send these changes, because they are too large. Open the {} in the browser to see them.", host.name(), host.request())
+    } else if binary {
+        "This is a binary file, so there are no lines to show.".into()
+    } else if ch.renamed_file {
+        "The file was renamed. No changed lines were sent.".into()
+    } else {
+        "There are no changed lines to show. The file may be empty or binary, or only its permissions changed.".into()
+    })
+}
+
+fn shown_line(text: &str) -> String {
+    match text.char_indices().nth(LONGEST_LINE) {
+        Some((end, _)) => format!("{}… ({} more characters)", &text[..end], text[end..].chars().count()),
+        None => text.to_owned(),
+    }
+}
+
+fn file_card(
+    host: GitHost,
     ch: &gitlab::GitLabMrChange,
     all_discussions: &[gitlab::GitLabDiscussion],
+    index: usize,
+    limit: usize,
+    cx: &Context<App>,
 ) -> Div {
     let badge = if ch.new_file {
         ("Added", GREEN)
@@ -1046,10 +1088,10 @@ fn render_mr_side_by_side_file_card(
         .iter()
         .filter(|d| discussion_matches_file(d, ch))
         .collect();
-    let all_rows = parse_mr_side_by_side_rows(&ch.diff);
-    let total_rows = all_rows.len();
-    let visible_rows: Vec<MrSideBySideRow> = all_rows.into_iter().take(250).collect();
-    let diff_truncated = total_rows > 250;
+    let no_lines = no_lines(host, ch);
+    let all_rows = if no_lines.is_some() { Vec::new() } else { parse_mr_side_by_side_rows(&ch.diff) };
+    let hidden_rows = all_rows.len().saturating_sub(limit);
+    let visible_rows: Vec<MrSideBySideRow> = all_rows.into_iter().take(limit).collect();
 
     // Track which discussions were anchored to a rendered line so unmatched ones still show at the top.
     let mut placed_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -1096,14 +1138,17 @@ fn render_mr_side_by_side_file_card(
                 let right_fg = if *right_added { 0xd8f5dc } else { TEXT };
                 let left_num = left_no.map(|n| n.to_string()).unwrap_or_default();
                 let right_num = right_no.map(|n| n.to_string()).unwrap_or_default();
+                // Not a `row`, so that both sides are as high as the longer one.
                 rendered_elements.push(
-                    row()
+                    gpui::div()
+                        .flex()
                         .w_full()
                         .min_w_0()
                         .font_family(crate::code_font())
                         .text_size(crate::tpx(11.))
                         .child(
-                            row()
+                            gpui::div()
+                                .flex()
                                 .flex_1()
                                 .min_w_0()
                                 .bg(rgb(left_bg))
@@ -1123,12 +1168,13 @@ fn render_mr_side_by_side_file_card(
                                         .min_w_0()
                                         .px_1()
                                         .text_color(rgb(left_fg))
-                                        .truncate()
-                                        .child(left_text.clone()),
+                                        .whitespace_normal()
+                                        .child(shown_line(left_text)),
                                 ),
                         )
                         .child(
-                            row()
+                            gpui::div()
+                                .flex()
                                 .flex_1()
                                 .min_w_0()
                                 .bg(rgb(right_bg))
@@ -1146,8 +1192,8 @@ fn render_mr_side_by_side_file_card(
                                         .min_w_0()
                                         .px_1()
                                         .text_color(rgb(right_fg))
-                                        .truncate()
-                                        .child(right_text.clone()),
+                                        .whitespace_normal()
+                                        .child(shown_line(right_text)),
                                 ),
                         )
                         .into_any_element(),
@@ -1182,6 +1228,7 @@ fn render_mr_side_by_side_file_card(
         .collect();
 
     column()
+        .debug_selector(move || format!("mr-file-{index}"))
         .rounded_md()
         .bg(rgb(0x1c1e24))
         .border_1()
@@ -1221,17 +1268,23 @@ fn render_mr_side_by_side_file_card(
             column()
                 .py_1()
                 .children(rendered_elements)
-                .when(diff_truncated, |col| {
+                .when_some(no_lines, |col, reason| {
+                    col.child(label(reason, MUTED).px_2p5().py_1().text_size(crate::tpx(11.)).whitespace_normal())
+                })
+                .when(hidden_rows > 0, |col| {
+                    let more = hidden_rows.min(MORE_ROWS);
+                    let text = if more == hidden_rows { format!("Show the other {more} rows") } else { format!("Show {more} more rows ({hidden_rows} hidden)") };
                     col.child(
-                        label(
-                            format!(
-                                "… diff truncated (showing first 250 of {total_rows} rows — open in browser for full diff)"
-                            ),
-                            MUTED,
-                        )
-                        .px_2()
-                        .pt_1()
-                        .text_size(crate::tpx(10.5)),
+                        row().px_2().pt_1().child(outlined(
+                            simple(("mr-more-rows", index), text, cx, move |app| {
+                                if let Some(viewer) = app.gitlab_mr_viewer.as_mut() {
+                                    viewer.shown_rows.insert(index, limit + MORE_ROWS);
+                                }
+                            })
+                            .debug_selector(move || format!("mr-more-rows-{index}"))
+                            .text_size(crate::tpx(11.)),
+                            false,
+                        )),
                     )
                 }),
         )
@@ -1240,6 +1293,24 @@ fn render_mr_side_by_side_file_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_without_lines_says_why() {
+        let change = |json: &str| serde_json::from_str::<gitlab::GitLabMrChange>(json).unwrap();
+        let why = |json: &str| no_lines(GitHost::GitLab, &change(json)).unwrap_or_default();
+        assert!(why(r#"{"new_path":"a","diff":"","too_large":true}"#).contains("too large"));
+        assert!(why(r#"{"new_path":"a","diff":"","collapsed":true}"#).contains("Open the merge request in the browser"));
+        assert!(why(r#"{"new_path":"a","diff":"Binary files a/a and b/a differ\n"}"#).contains("binary file"));
+        assert!(why(r#"{"new_path":"b","old_path":"a","diff":"","renamed_file":true}"#).contains("renamed"));
+        assert!(why(r#"{"new_path":"a","diff":""}"#).contains("permissions"));
+        assert_eq!(why(r#"{"new_path":"a","diff":"@@ -1 +1 @@\n-a\n+b"}"#), "");
+    }
+
+    #[test]
+    fn only_a_huge_line_is_shortened() {
+        assert_eq!(shown_line("é"), "é");
+        assert!(shown_line(&"é".repeat(LONGEST_LINE + 3)).ends_with("é… (3 more characters)"));
+    }
 
     #[test]
     fn changed_lines_that_look_like_file_names_are_kept() {

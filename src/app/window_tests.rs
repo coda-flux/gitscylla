@@ -493,6 +493,39 @@ fn service_data_moves_with_a_tab_but_never_replaces_another_windows() {
 }
 
 #[test]
+fn all_changed_lines_of_a_file_can_be_read() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let long = format!("+{}\n", "wide words ".repeat(100));
+    let set = |cx: &mut TestAppContext, diff: String, cut: bool| {
+        with(win, cx, |app| {
+            app.show_sample_mr_tab();
+            let viewer = app.gitlab_mr_viewer.as_mut().unwrap();
+            let mut change = viewer.changes.as_ref().unwrap()[0].clone();
+            change.diff = diff;
+            viewer.changes = Some(Listing::new(vec![change], cut));
+        });
+        with(win, cx, |_| {});
+    };
+    use super::mouse_tests::bounds;
+    set(cx, "@@ -0,0 +1,1 @@\n+a\n".into(), false);
+    assert!(bounds(win, cx, "mr-more-rows-0").is_none() && bounds(win, cx, "files-missing").is_none());
+    let short = bounds(win, cx, "mr-file-0").unwrap().size.height;
+    set(cx, format!("@@ -0,0 +1,1 @@\n{long}"), true);
+    assert!(bounds(win, cx, "mr-file-0").unwrap().size.height > short + px(20.), "a long line wraps");
+    assert!(bounds(win, cx, "files-missing").is_some());
+
+    set(cx, format!("@@ -0,0 +1,1400 @@\n{}", "+a\n".repeat(1400)), false);
+    for shown in [1250, 2250] {
+        assert!(bounds(win, cx, "mr-more-rows-0").is_some());
+        with(win, cx, |app| app.gitlab_mr_viewer.as_mut().unwrap().shown_rows.insert(0, shown));
+        with(win, cx, |_| {});
+    }
+    assert!(bounds(win, cx, "mr-more-rows-0").is_none());
+}
+
+#[test]
 fn a_cut_list_says_so() {
     let repo = started();
     let cx = &mut TestAppContext::single();
