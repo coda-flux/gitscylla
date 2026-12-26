@@ -2033,7 +2033,10 @@ impl App {
             app.push_toast(ToastVariant::Error, title, reasons.join("\n"), 15000);
         }
         if let Some(id) = app.session.ai_answer.filter(|_| app.session.preferences.remember_tabs) {
-            app.ai_result_tab = ai_answers::load().into_iter().find(|answer| answer.id == id);
+            if let Ok(answers) = ai_answers::load() {
+                app.ai_result_tab = answers.into_iter().find(|answer| answer.id == id);
+                app.session.ai_answer = app.ai_result_tab.as_ref().map(|answer| answer.id);
+            }
         }
         if !detached_window && !app.session.preferences.remember_tabs {
             app.session.open_tabs.clear();

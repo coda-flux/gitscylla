@@ -5,7 +5,7 @@ use gpui::{
     MouseMoveEvent, Pixels, Point, ScrollHandle, StrikethroughStyle, StyledText, TextLayout,
     TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowOptions,
 };
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 
 struct SegmentLayout {
     text: String,
@@ -166,9 +166,13 @@ fn starts_block(lines: &[&str], i: usize) -> bool {
 /// Adds the lines that continue `text`, and moves `i` past them.
 fn continue_text(mut text: String, lines: &[&str], i: &mut usize) -> String {
     let hard_break = |text: &mut String| {
-        let kept = text.trim_end_matches('\\').trim_end();
-        let hard = text.ends_with("  ") || text.ends_with('\\');
-        text.truncate(kept.len());
+        // Two backslashes are a backslash in the text, as in a Windows path.
+        let backslash = text.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1;
+        if backslash {
+            text.pop();
+        }
+        let hard = backslash || text.ends_with("  ");
+        text.truncate(text.trim_end().len());
         hard
     };
     while *i < lines.len() && !starts_block(lines, *i) {
@@ -666,6 +670,7 @@ fn split_severity(text: &str) -> Option<(usize, String)> {
     for word in [" severity", " priority"] {
         if rest.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word)) {
             rest = &rest[word.len()..];
+            break;
         }
     }
     let closed = rest.trim_start_matches(['*', ']', ')', ':']);
@@ -681,8 +686,8 @@ fn split_severity(text: &str) -> Option<(usize, String)> {
     }
     let title = dash.unwrap_or(title);
     // `**High: title**` leaves the title bold.
-    let still_bold = opened.contains("**") && !marks.contains("**");
-    Some((which, format!("{}{title}", if still_bold && !alone { "**" } else { "" })))
+    let stars: String = opened.chars().filter(|ch| *ch == '*' && !alone && !marks.contains('*')).collect();
+    Some((which, stars + title))
 }
 
 fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
@@ -1078,7 +1083,16 @@ pub(crate) fn render_markdown(text: &str) -> gpui::Div {
 
 /// An AI answer, in the text size chosen for reviews.
 pub(crate) fn render_answer(text: &str) -> gpui::Div {
-    render_blocks(&parse_markdown_blocks(text), crate::current_render_review_font(), None)
+    // The tab is drawn again for every scroll step.
+    thread_local!(static LAST: RefCell<(String, Rc<Vec<MdBlock>>)> = RefCell::default());
+    let blocks = LAST.with_borrow_mut(|(last, blocks)| {
+        if last != text {
+            *blocks = Rc::new(parse_markdown_blocks(text));
+            *last = text.to_owned();
+        }
+        blocks.clone()
+    });
+    render_blocks(&blocks, crate::current_render_review_font(), None)
 }
 
 fn render_blocks(blocks: &[MdBlock], font: f32, sel_ctx: Option<&SelectionRenderCtx>) -> gpui::Div {
@@ -1152,8 +1166,21 @@ fn list_item(indent: usize, marker: gpui::Div, text: gpui::Div) -> gpui::AnyElem
         .into_any_element()
 }
 
+type CodeColors = Vec<(Range<usize>, HighlightStyle)>;
+
+/// Remembers the colours of the code blocks on screen.
+fn cached_code_colors(lang: &str, code: &str) -> CodeColors {
+    thread_local!(static KNOWN: RefCell<HashMap<(String, String), CodeColors>> = RefCell::default());
+    KNOWN.with_borrow_mut(|known| {
+        if known.len() > 200 {
+            known.clear();
+        }
+        known.entry((lang.to_owned(), code.to_owned())).or_insert_with(|| code_colors(lang, code)).clone()
+    })
+}
+
 /// The colours of the code in a block that names its language.
-fn code_colors(lang: &str, code: &str) -> Vec<(Range<usize>, HighlightStyle)> {
+fn code_colors(lang: &str, code: &str) -> CodeColors {
     let name = lang.split(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '+' | '#')).next().unwrap_or_default();
     let name = name.to_ascii_lowercase();
     let extension = match name.as_str() {
@@ -1175,7 +1202,9 @@ fn code_colors(lang: &str, code: &str) -> Vec<(Range<usize>, HighlightStyle)> {
         .into_iter()
         .filter(|(range, _)| {
             let apart = range.start >= end;
-            end = range.end.max(end);
+            if apart {
+                end = range.end;
+            }
             apart
         })
         .map(|(range, color)| (range, HighlightStyle { color: Some(rgb(color).into()), ..Default::default() }))
@@ -1278,7 +1307,7 @@ fn render_block(block: &MdBlock, font: f32, sel_ctx: Option<&SelectionRenderCtx>
                         .font_family(crate::code_font())
                         .text_size(crate::tpx(12.))
                         .text_color(rgb(0xdbe3ee))
-                        .child(selectable_text(code.clone(), code_colors(lang, code), "\n\n", sel_ctx))
+                        .child(selectable_text(code.clone(), cached_code_colors(lang, code), "\n\n", sel_ctx))
                         .into_any_element()
                 })
                 .into_any_element()
@@ -1821,6 +1850,7 @@ let x = 1;\r\n\
         assert_eq!(text("one  \ntwo\\\nthree  "), "one\ntwo\nthree");
         assert_eq!(text("**Where:** `a.rs`\n**Impact**: it\nbreaks"), "**Where:** `a.rs`\n**Impact**: it breaks");
         assert_eq!(text("- one\n  **Fix:** two"), "one\n**Fix:** two");
+        assert_eq!(text("C:\\dir\\\\\nnext"), "C:\\dir\\\\ next", "two backslashes are not a line break");
         // A longer fence can hold a shorter one.
         let blocks = parse_markdown_blocks("````md\n```rust\n<b>x</b>\n```\n````\nend");
         assert_eq!(blocks[0], MdBlock::CodeBlock { lang: "md".into(), code: "```rust\n<b>x</b>\n```".into() });
@@ -1845,6 +1875,9 @@ let x = 1;\r\n\
             assert_eq!(split(text), Some(("High", "Title".into())), "{text}");
         }
         assert_eq!(split("**Medium: Title** more"), Some(("Medium", "**Title** more".into())));
+        assert_eq!(split("***High: Title***"), Some(("High", "***Title***".into())));
+        assert_eq!(split("***High:*** Title"), Some(("High", "Title".into())));
+        assert_eq!(split("High severity priority: Title"), None);
         assert_eq!(split("Critical"), Some(("Critical", String::new())));
         for text in ["Low-level code", "Highlight: x", "High memory use", "Title"] {
             assert_eq!(split(text), None, "{text}");
@@ -1860,6 +1893,9 @@ let x = 1;\r\n\
             assert!(colors.windows(2).all(|pair| pair[0].0.end <= pair[1].0.start), "{lang}");
         }
         assert!(code_colors("", "fn main() {}").is_empty());
+        for (lang, code) in [("rust", "let a = 1;"), ("json", "let a = 1;"), ("rust", "let b = 2;"), ("rust", "let a = 1;")] {
+            assert_eq!(cached_code_colors(lang, code), code_colors(lang, code));
+        }
     }
 
     #[test]

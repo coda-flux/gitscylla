@@ -1,8 +1,10 @@
 //! AI reviews and explanations are kept in a file next to the settings, so that they outlive the app.
-//! They can quote code, so only the user can read the file.
+//! They can quote code, so on macOS and Linux only the user can read the file. On Windows it has the
+//! permissions of its folder, which is in the user's profile.
 
 use crate::session_file_path;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 /// Older answers make room for newer ones.
 pub(crate) const MOST: usize = 50;
@@ -30,31 +32,38 @@ pub(crate) fn now() -> u64 {
 }
 
 /// All kept answers, the newest first.
-pub(crate) fn load() -> Vec<AiAnswer> {
-    read().unwrap_or_default()
-}
-
-/// Nothing means that there is a file but it cannot be understood.
-fn read() -> Option<Vec<AiAnswer>> {
+pub(crate) fn load() -> std::io::Result<Vec<AiAnswer>> {
     match std::fs::read(file()) {
-        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
-        Err(error) => (error.kind() == std::io::ErrorKind::NotFound).then(Vec::new),
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
     }
 }
 
-/// Changes the kept answers, starting from what another window may have saved meanwhile.
+/// Moves a damaged file away. A newer version of the app may understand it.
+fn set_aside(path: &Path) -> std::io::Result<()> {
+    let copy = |n: u64| path.with_file_name(format!("ai-answers.unreadable-{n}.json"));
+    let free = (now()..).find(|n| !copy(*n).exists()).unwrap_or_default();
+    std::fs::rename(path, copy(free))
+}
+
+/// Changes the kept answers, starting from what another window or copy of the app saved meanwhile.
 fn change(edit: impl FnOnce(&mut Vec<AiAnswer>)) -> std::io::Result<()> {
     let path = file();
-    let mut answers = match read() {
-        Some(answers) => answers,
-        None => {
-            // Never write over answers that a newer version may understand.
-            std::fs::rename(&path, path.with_file_name(format!("ai-answers.unreadable-{}.json", now())))?;
+    let lock = std::fs::File::create(path.with_file_name("ai-answers.lock"))?;
+    // Some network drives have no locks. Saving matters more there.
+    let _ = lock.lock();
+    let mut answers = match load() {
+        Ok(answers) => answers,
+        Err(error) if matches!(error.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) => {
+            set_aside(&path)?;
             Vec::new()
         }
+        // The answers may be fine, so the file stays as it is.
+        Err(error) => return Err(error),
     };
     edit(&mut answers);
-    // Temporary files are private to the user, and stay so under their new name.
+    // On macOS and Linux, temporary files are private to the user, and stay so under their new name.
     let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(&path))?;
     serde_json::to_writer(temporary.as_file_mut(), &answers)?;
     temporary.persist(path)?;
@@ -63,12 +72,15 @@ fn change(edit: impl FnOnce(&mut Vec<AiAnswer>)) -> std::io::Result<()> {
 
 /// Keeps `answer` and gives it its number.
 pub(crate) fn add(answer: &mut AiAnswer) -> std::io::Result<()> {
+    let mut kept = answer.clone();
     change(|answers| {
         // The time keeps the number of a deleted answer from being used again.
-        answer.id = answers.iter().map(|kept| kept.id + 1).max().unwrap_or(0).max(now());
-        answers.insert(0, answer.clone());
+        kept.id = answers.iter().map(|other| other.id.saturating_add(1)).max().unwrap_or(0).max(now());
+        answers.insert(0, kept.clone());
         answers.truncate(MOST);
-    })
+    })?;
+    *answer = kept;
+    Ok(())
 }
 
 pub(crate) fn remove(id: u64) -> std::io::Result<()> {
@@ -109,16 +121,16 @@ mod tests {
 
     #[test]
     fn the_newest_answers_are_kept_in_a_private_file() {
-        assert!(load().is_empty());
+        assert!(load().unwrap().is_empty());
         for n in 0..MOST + 3 {
             add(&mut answer(&format!("# Answer {n}"))).unwrap();
         }
-        let kept = load();
+        let kept = load().unwrap();
         assert_eq!(kept.len(), MOST);
         assert!(kept.windows(2).all(|pair| pair[0].id > pair[1].id));
         assert_eq!(kept[0].subject(), "Answer 52");
         remove(kept[0].id).unwrap();
-        assert_eq!(load(), kept[1..]);
+        assert_eq!(load().unwrap(), kept[1..]);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -127,13 +139,42 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_file_is_set_aside() {
-        std::fs::write(file(), "[{\"title\": ").unwrap();
-        assert!(load().is_empty());
-        add(&mut answer("new")).unwrap();
-        assert_eq!(load().len(), 1);
+    fn damaged_files_are_set_aside_without_replacing_each_other() {
+        for damaged in ["[{\"title\": ", "{}", ""] {
+            std::fs::write(file(), damaged).unwrap();
+            assert!(load().is_err());
+            add(&mut answer("new")).unwrap();
+            assert_eq!(load().unwrap().len(), 1);
+        }
         let names = std::fs::read_dir(file().parent().unwrap()).unwrap().map(|entry| entry.unwrap().file_name());
-        assert!(names.into_iter().any(|name| name.to_string_lossy().starts_with("ai-answers.unreadable-")));
+        assert_eq!(names.filter(|name| name.to_string_lossy().starts_with("ai-answers.unreadable-")).count(), 3);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_now_is_left_alone() {
+        std::fs::create_dir(file()).unwrap();
+        let mut unsaved = answer("new");
+        assert!(load().is_err() && add(&mut unsaved).is_err() && remove(1).is_err());
+        assert!(file().is_dir() && unsaved.id == 0);
+    }
+
+    #[test]
+    fn answers_added_at_the_same_time_are_all_kept() {
+        // Threads have settings of their own in tests, so this checks the lock itself.
+        let path = file().with_file_name("ai-answers.lock");
+        add(&mut answer("first")).unwrap();
+        let held = std::fs::File::open(&path).unwrap();
+        held.lock().unwrap();
+        assert!(std::fs::File::open(&path).unwrap().try_lock().is_err());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(held);
+        });
+        let start = std::time::Instant::now();
+        add(&mut answer("second")).unwrap();
+        assert!(start.elapsed().as_millis() >= 80, "it waits for the other copy of the app");
+        release.join().unwrap();
+        assert_eq!(load().unwrap().len(), 2);
     }
 
     #[test]

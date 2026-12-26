@@ -1450,7 +1450,10 @@ impl App {
                                     })),
                             )
                             .child(
-                                simple(("ai-past-delete", id as usize), "", cx, move |app| app.delete_ai_answer(id))
+                                button(("ai-past-delete", id as usize), "", cx, move |app, window, cx| {
+                                    app.delete_ai_answer(id, window, cx);
+                                    cx.notify();
+                                })
                                     .debug_selector(move || format!("ai-past-delete-{id}"))
                                     .child(crate::icons::icon("icons/trash.svg", 13., MUTED)),
                             )

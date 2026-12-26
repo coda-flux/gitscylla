@@ -438,7 +438,8 @@ impl App {
 
     /// Shows an answer in the AI tab, and remembers it for the next start.
     pub(crate) fn show_ai_answer(&mut self, answer: Option<AiAnswer>) {
-        self.session.ai_answer = answer.as_ref().map(|answer| answer.id);
+        // An answer that could not be saved has no number.
+        self.session.ai_answer = answer.as_ref().map(|answer| answer.id).filter(|id| *id != 0);
         self.ai_result_tab = answer;
         self.ai_past_answers = None;
         self.save();
@@ -452,7 +453,14 @@ impl App {
 
     /// Lists the kept answers in the AI tab.
     pub(crate) fn open_past_ai_answers(&mut self) {
-        let answers = ai_answers::load();
+        let answers = match ai_answers::load() {
+            Ok(answers) => answers,
+            Err(error) => {
+                self.notice = format!("Could not read the past AI answers: {error}");
+                self.error = true;
+                return;
+            }
+        };
         let Some(newest) = answers.first() else {
             self.notice = "There are no AI reviews or explanations yet".into();
             self.error = false;
@@ -465,14 +473,20 @@ impl App {
         self.activate_doc_tab(DocTab::AiResult);
     }
 
-    pub(crate) fn delete_ai_answer(&mut self, id: u64) {
+    pub(crate) fn delete_ai_answer(&mut self, id: u64, window: &mut gpui::Window, cx: &mut Context<Self>) {
         match ai_answers::remove(id) {
             Ok(()) => {
-                if let Some(answers) = &mut self.ai_past_answers {
-                    answers.retain(|answer| answer.id != id);
-                }
                 self.notice = "Deleted the AI answer".into();
                 self.error = false;
+                let mut answers = self.ai_past_answers.take().unwrap_or_default();
+                answers.retain(|answer| answer.id != id);
+                if self.ai_result_tab.as_ref().is_some_and(|answer| answer.id == id) {
+                    match answers.first() {
+                        Some(newest) => self.show_ai_answer(Some(newest.clone())),
+                        None => return self.close_doc_tab(DocTab::AiResult, window, cx),
+                    }
+                }
+                self.ai_past_answers = Some(answers);
             }
             Err(error) => {
                 self.notice = format!("Could not delete the AI answer: {error}");

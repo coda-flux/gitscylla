@@ -515,7 +515,7 @@ fn ai_answers_come_back_after_a_restart() {
     });
     click(win, cx, &format!("ai-past-delete-{}", ids[0]));
     with(win, cx, |app| assert_eq!(app.ai_past_answers.as_ref().unwrap().len(), 1));
-    assert_eq!(ai_answers::load().len(), 1);
+    assert_eq!(ai_answers::load().unwrap().len(), 1);
 
     // A closed tab stays closed, but its answer is still there.
     with(win, cx, |app| app.activate_doc_tab(DocTab::AiResult));
@@ -525,6 +525,46 @@ fn ai_answers_come_back_after_a_restart() {
         assert!(app.ai_result_tab.is_none());
         app.open_past_ai_answers();
         assert_eq!(app.ai_result_tab.as_ref().unwrap().subject(), "Commit a");
+        app.open_ai_result_tab("Commit review", "# Commit c", None);
+        app.open_past_ai_answers();
+    });
+
+    // Deleting the open answer shows the next one. The tab closes after the last.
+    let delete_open = |cx: &mut TestAppContext| {
+        let id = with(win, cx, |app| app.session.ai_answer.unwrap());
+        click(win, cx, &format!("ai-past-delete-{id}"));
+        id
+    };
+    let deleted = delete_open(cx);
+    with(win, cx, |app| {
+        let open = app.ai_result_tab.as_ref().unwrap();
+        assert!(open.subject() == "Commit a" && app.session.ai_answer == Some(open.id));
+        assert_eq!(app.ai_past_answers.as_ref().unwrap().len(), 1, "the list stays open");
+    });
+    delete_open(cx);
+    with(win, cx, |app| {
+        assert!(app.ai_result_tab.is_none() && app.ai_past_answers.is_none() && app.session.ai_answer.is_none());
+        assert_eq!(app.tab, "Graph");
+        // As when another window deleted it.
+        app.session.ai_answer = Some(deleted);
+    });
+    let win = restart(cx);
+    with(win, cx, |app| assert!(app.ai_result_tab.is_none() && app.session.ai_answer.is_none()));
+}
+
+#[test]
+fn an_answer_that_cannot_be_saved_is_still_shown() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    std::fs::create_dir(session_file_path().with_file_name("ai-answers.json")).unwrap();
+    with(win, cx, |app| {
+        app.open_ai_result_tab("Commit review", "# Commit a", None);
+        assert_eq!(app.ai_result_tab.as_ref().unwrap().subject(), "Commit a");
+        assert!(app.session.ai_answer.is_none());
+        assert!(app.toasts.iter().any(|toast| toast.title == "Could not keep the AI answer"));
+        app.open_past_ai_answers();
+        assert!(app.error && app.notice.contains("Could not read"));
     });
 }
 
@@ -543,6 +583,10 @@ fn the_review_window_selects_and_copies_text() {
     for part in ["Title", "Some bold text.", "item", "quote", "let x = 1;", "first"] {
         assert!(copied.contains(part), "{part} is missing from {copied}");
     }
+    cx.update(|cx| review::show("Notes", "### [High] It `crashes`\n\n- Low: wording", cx)).unwrap();
+    cx.simulate_keystrokes(win, "ctrl-a ctrl-c");
+    let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+    assert_eq!(copied, "High: It crashes\n\nLow: wording", "badges are copied as words");
     cx.simulate_keystrokes(win, "escape");
     assert!(cx.windows().is_empty());
 }
