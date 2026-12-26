@@ -1,4 +1,5 @@
-//! Strictly read-only GitLab integration (Phase 1: account connection & project detection).
+//! Strictly read-only GitLab integration, and the data types it shares with the GitHub client.
+//! A type named `GitLab…` with a `host` field can hold something from either service.
 //!
 //! Safety guarantees:
 //! - Only HTTP `GET` requests are ever issued against the configured GitLab API.
@@ -7,6 +8,7 @@
 //! - No network requests are made unless the user explicitly configures a token
 //!   or clicks "Test Connection".
 
+use crate::git_host::{GitHost, ProjectRef};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
@@ -14,9 +16,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SERVER_URL: &str = "https://gitlab.com";
-#[cfg(target_os = "macos")]
-#[cfg_attr(test, allow(dead_code))]
-const KEYCHAIN_SERVICE: &str = "com.gitscylla.gitlab.readonly";
+#[cfg(all(target_os = "macos", not(test)))]
+fn keychain_service(host: GitHost) -> &'static str {
+    match host {
+        GitHost::GitLab => "com.gitscylla.gitlab.readonly",
+        GitHost::GitHub => "com.gitscylla.github.readonly",
+    }
+}
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
 pub const PROJECT_CACHE_TTL: Duration = Duration::from_secs(300);
 
@@ -31,7 +37,7 @@ fn default_pipeline_poll_secs() -> u64 {
     DEFAULT_PIPELINE_POLL_SECS
 }
 
-/// Persisted GitLab preferences (stored in `session.json`).
+/// Persisted preferences for one service, GitLab or GitHub (stored in `session.json`).
 /// Deliberately omits the Personal Access Token, which lives only in macOS Keychain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitLabConfig {
@@ -58,6 +64,10 @@ pub struct GitLabConfig {
 }
 
 impl GitLabConfig {
+    pub fn github() -> Self {
+        Self { server_url: GitHost::GitHub.default_server_url().into(), ..Self::default() }
+    }
+
     /// Effective pipeline polling interval in seconds.
     /// Legacy sessions with untouched `pipeline_poll_secs == 0` default to 30s,
     /// and while any pipeline is still running/pending we poll at most every 15s
@@ -115,6 +125,8 @@ pub struct GitLabUser {
 /// GitLab project metadata returned by `GET /api/v4/projects/:id`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitLabProject {
+    #[serde(skip)]
+    pub host: GitHost,
     pub id: u64,
     pub name: String,
     pub path_with_namespace: String,
@@ -269,6 +281,11 @@ fn project_path_from_ref_or_url(
 /// or `GET /api/v4/merge_requests`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitLabMergeRequest {
+    #[serde(skip)]
+    pub host: GitHost,
+    /// The source branch is in someone's fork, so a local branch of that name is unrelated.
+    #[serde(skip)]
+    pub from_fork: bool,
     pub iid: u64,
     #[serde(default)]
     pub project_id: u64,
@@ -346,16 +363,32 @@ impl GitLabMergeRequest {
     }
 
     pub fn project_path(&self) -> String {
-        project_path_from_ref_or_url(self.references.as_ref(), &self.web_url, '!')
+        project_path_from_ref_or_url(self.references.as_ref(), &self.web_url, self.host.sigil())
     }
 
     pub fn launchpad_key(&self) -> String {
-        format!("mr:{}:{}", self.project_id, self.iid)
+        match self.host {
+            GitHost::GitLab => format!("mr:{}:{}", self.project_id, self.iid),
+            GitHost::GitHub => format!("github-pr:{}:{}", self.project_id, self.iid),
+        }
+    }
+
+    /// Its number the way its service writes it: `!12` or `#12`.
+    pub fn number(&self) -> String {
+        format!("{}{}", self.host.sigil(), self.iid)
+    }
+
+    pub fn project_ref(&self) -> ProjectRef {
+        ProjectRef { id: self.project_id, path: self.project_path() }
     }
 
     /// Best-effort HTTPS clone URL derived from `web_url` (e.g. `https://host/group/repo.git`).
     pub fn clone_url_fallback(&self) -> String {
-        if let Some((base, _)) = self.web_url.split_once("/-/") {
+        let after_project = match self.host {
+            GitHost::GitLab => "/-/",
+            GitHost::GitHub => "/pull/",
+        };
+        if let Some((base, _)) = self.web_url.split_once(after_project) {
             let trimmed = base.trim_end_matches('/');
             if !trimmed.is_empty() {
                 return format!("{trimmed}.git");
@@ -398,8 +431,22 @@ impl GitLabMergeRequest {
     }
 
     pub fn status_label(&self) -> &'static str {
+        match self.state.as_str() {
+            "merged" => return "Merged",
+            "closed" => return "Closed",
+            _ => {}
+        }
         if self.is_draft() {
             return "Draft";
+        }
+        if self.host == GitHost::GitHub {
+            match self.detailed_merge_status.as_deref() {
+                Some("ci_still_running") => return "Checks running",
+                Some("ci_must_pass") => return "Checks failed",
+                Some("not_approved") => return "Needs review",
+                Some("need_rebase") => return "Branch out of date",
+                _ => {}
+            }
         }
         match self.detailed_merge_status.as_deref() {
             Some("mergeable") => "Ready to merge",
@@ -407,6 +454,7 @@ impl GitLabMergeRequest {
             Some("ci_still_running") => "Pipeline running",
             Some("ci_must_pass") => "Pipeline must pass",
             Some("not_approved") => "Needs approval",
+            Some("requested_changes") => "Changes requested",
             Some("discussions_not_resolved") => "Unresolved discussions",
             Some("checking") | Some("unchecked") => "Checking…",
             Some("need_rebase") => "Needs rebase",
@@ -567,6 +615,8 @@ pub struct GitLabMilestone {
 /// or `GET /api/v4/issues`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitLabIssue {
+    #[serde(skip)]
+    pub host: GitHost,
     pub iid: u64,
     #[serde(default)]
     pub project_id: u64,
@@ -618,7 +668,14 @@ impl GitLabIssue {
     }
 
     pub fn launchpad_key(&self) -> String {
-        format!("issue:{}:{}", self.project_id, self.iid)
+        match self.host {
+            GitHost::GitLab => format!("issue:{}:{}", self.project_id, self.iid),
+            GitHost::GitHub => format!("github-issue:{}:{}", self.project_id, self.iid),
+        }
+    }
+
+    pub fn project_ref(&self) -> ProjectRef {
+        ProjectRef { id: self.project_id, path: self.project_path() }
     }
 }
 
@@ -632,6 +689,11 @@ pub struct GitLabIssueDetail {
 /// CI/CD Pipeline summary returned by `GET /api/v4/projects/:id/pipelines`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct GitLabPipeline {
+    #[serde(skip)]
+    pub host: GitHost,
+    /// GitHub runs several workflows for one commit. Empty for GitLab.
+    #[serde(skip)]
+    pub workflow: String,
     pub id: u64,
     #[serde(default)]
     pub iid: Option<u64>,
@@ -654,10 +716,49 @@ impl GitLabPipeline {
     pub fn status_display(&self) -> (&'static str, &'static str, u32, u32) {
         pipeline_status_display(&self.status)
     }
+
+    pub fn title(&self) -> String {
+        match (self.host, self.iid) {
+            (GitHost::GitHub, Some(number)) => format!("{} #{number}", self.workflow),
+            (GitHost::GitHub, None) => self.workflow.clone(),
+            (GitHost::GitLab, _) => format!("Pipeline #{}", self.id),
+        }
+    }
+}
+
+/// What to show for a commit: every GitLab pipeline, or the newest run of each GitHub workflow.
+pub fn shown_pipelines(pipelines: &[GitLabPipeline]) -> Vec<GitLabPipeline> {
+    let mut shown: Vec<GitLabPipeline> = Vec::new();
+    for pipeline in pipelines {
+        let same = shown.iter_mut().find(|p| p.host == GitHost::GitHub && p.workflow == pipeline.workflow);
+        match same {
+            Some(older) if older.id < pipeline.id => *older = pipeline.clone(),
+            Some(_) => {}
+            None => shown.push(pipeline.clone()),
+        }
+    }
+    shown
+}
+
+/// The one that says most about a commit. GitLab's newest pipeline covers everything. GitHub's
+/// workflows are separate, so a failed or unfinished one must not hide behind one that passed.
+pub fn main_pipeline(pipelines: &[GitLabPipeline]) -> Option<GitLabPipeline> {
+    let shown = shown_pipelines(pipelines);
+    if shown.first()?.host == GitHost::GitLab {
+        return shown.into_iter().next();
+    }
+    shown.into_iter().min_by_key(|pipeline| match pipeline.status.as_str() {
+        "failed" => 0,
+        "action_required" => 1,
+        "running" | "pending" => 2,
+        "canceled" => 3,
+        "success" => 4,
+        _ => 5,
+    })
 }
 
 pub fn ci_status_is_finished(status: &str) -> bool {
-    matches!(status, "success" | "failed" | "canceled" | "skipped")
+    matches!(status, "success" | "failed" | "canceled" | "skipped" | "action_required")
 }
 
 /// Shared status badge styling for pipelines and jobs.
@@ -670,6 +771,7 @@ pub fn pipeline_status_display(status: &str) -> (&'static str, &'static str, u32
         "canceled" => ("⊘", "Canceled", 0xc4cad6, 0x2e333d),
         "skipped" => ("»", "Skipped", 0x9ba3b4, 0x272c35),
         "manual" => ("▶", "Manual", 0xd0e2ff, 0x263244),
+        "action_required" => ("!", "Needs approval", 0xf7d794, 0x3d331d),
         "created" => ("○", "Created", 0x9ba3b4, 0x272c35),
         _ => ("•", "Unknown", 0x9ba3b4, 0x272c35),
     }
@@ -765,12 +867,11 @@ pub fn strip_ansi_codes(input: &str) -> String {
     out
 }
 
-/// A local Git remote that matches the configured GitLab server.
+/// A local Git remote that matches a configured server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedRemote {
+    pub host: GitHost,
     pub remote_name: String,
-    pub remote_url: String,
-    pub host: String,
     pub project_path: String,
 }
 
@@ -1036,10 +1137,11 @@ fn server_base_path(normalized_server_url: &str) -> Option<&str> {
 /// strips any relative server base path (e.g. `/gitlab`), resolves `~/.ssh/config`
 /// `HostName` aliases, and prefers `origin` when multiple remotes match.
 pub fn detect_matching_remote(
+    service: GitHost,
     remotes: &[(String, String)],
     server_url: &str,
 ) -> Option<DetectedRemote> {
-    let normalized = normalize_server_url(server_url).ok()?;
+    let normalized = service.normalize_server_url(server_url).ok()?;
     let target_host = extract_host(&normalized)?;
     let base_path = server_base_path(&normalized);
     let mut fallback: Option<DetectedRemote> = None;
@@ -1047,6 +1149,8 @@ pub fn detect_matching_remote(
     for (name, url) in remotes {
         if let Some((host, mut project_path)) = parse_remote_host_and_path(url) {
             let matches_host = host == target_host
+                // GitHub's way to use SSH where port 22 is blocked.
+                || (host == "ssh.github.com" && target_host == "github.com")
                 || resolve_ssh_hostname(&host)
                     .map(|resolved| resolved == target_host)
                     .unwrap_or(false);
@@ -1063,9 +1167,8 @@ pub fn detect_matching_remote(
                     }
                 }
                 let matched = DetectedRemote {
+                    host: service,
                     remote_name: name.clone(),
-                    remote_url: url.clone(),
-                    host,
                     project_path,
                 };
                 if name == "origin" {
@@ -1095,9 +1198,9 @@ pub fn percent_encode_project_path(path: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn keychain_account(server_url: &str) -> Result<String, String> {
-    let normalized = normalize_server_url(server_url)?;
-    extract_host(&normalized).ok_or_else(|| "Could not determine GitLab server host".into())
+fn keychain_account(host: GitHost, server_url: &str) -> Result<String, String> {
+    let normalized = host.normalize_server_url(server_url)?;
+    extract_host(&normalized).ok_or_else(|| format!("Could not determine {} server host", host.name()))
 }
 
 #[cfg(target_os = "macos")]
@@ -1116,18 +1219,18 @@ fn escape_security_arg(s: &str) -> String {
     out
 }
 
-/// Save a read-only GitLab Personal Access Token to the macOS Keychain.
+/// Save a Personal Access Token to the macOS Keychain.
 /// Uses `security -i` via stdin so the token is never exposed in process arguments.
 #[cfg(all(target_os = "macos", not(test)))]
-pub fn save_token_keychain(server_url: &str, token: &str) -> Result<(), String> {
+pub fn save_token_keychain(host: GitHost, server_url: &str, token: &str) -> Result<(), String> {
     let token = token.trim();
     if token.is_empty() {
-        return delete_token_keychain(server_url);
+        return delete_token_keychain(host, server_url);
     }
-    let account = keychain_account(server_url)?;
+    let account = keychain_account(host, server_url)?;
     let cmd_line = format!(
         "add-generic-password -U -s {} -a {} -w {}\n",
-        escape_security_arg(KEYCHAIN_SERVICE),
+        escape_security_arg(keychain_service(host)),
         escape_security_arg(&account),
         escape_security_arg(token),
     );
@@ -1149,7 +1252,7 @@ pub fn save_token_keychain(server_url: &str, token: &str) -> Result<(), String> 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            "Could not save GitLab token to macOS Keychain".into()
+            format!("Could not save {} token to macOS Keychain", host.name())
         } else {
             format!("Keychain error: {stderr}")
         });
@@ -1158,19 +1261,19 @@ pub fn save_token_keychain(server_url: &str, token: &str) -> Result<(), String> 
 }
 
 #[cfg(not(any(target_os = "macos", test)))]
-pub fn save_token_keychain(_server_url: &str, _token: &str) -> Result<(), String> {
+pub fn save_token_keychain(_host: GitHost, _server_url: &str, _token: &str) -> Result<(), String> {
     Err("Keychain storage is only supported on macOS".into())
 }
 
-/// Load a previously saved GitLab token from the macOS Keychain.
+/// Load a previously saved token from the macOS Keychain.
 #[cfg(all(target_os = "macos", not(test)))]
-pub fn load_token_keychain(server_url: &str) -> Result<Option<String>, String> {
-    let account = keychain_account(server_url)?;
+pub fn load_token_keychain(host: GitHost, server_url: &str) -> Result<Option<String>, String> {
+    let account = keychain_account(host, server_url)?;
     let output = Command::new("/usr/bin/security")
         .args([
             "find-generic-password",
             "-s",
-            KEYCHAIN_SERVICE,
+            keychain_service(host),
             "-a",
             &account,
             "-w",
@@ -1195,7 +1298,7 @@ pub fn load_token_keychain(server_url: &str) -> Result<Option<String>, String> {
                 Ok(None)
             } else {
                 Err(if stderr.is_empty() {
-                    "Could not read GitLab token from macOS Keychain".into()
+                    format!("Could not read {} token from macOS Keychain", host.name())
                 } else {
                     format!("Keychain error: {stderr}")
                 })
@@ -1205,19 +1308,19 @@ pub fn load_token_keychain(server_url: &str) -> Result<Option<String>, String> {
 }
 
 #[cfg(not(any(target_os = "macos", test)))]
-pub fn load_token_keychain(_server_url: &str) -> Result<Option<String>, String> {
+pub fn load_token_keychain(_host: GitHost, _server_url: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
-/// Delete a saved GitLab token from the macOS Keychain.
+/// Delete a saved token from the macOS Keychain.
 #[cfg(all(target_os = "macos", not(test)))]
-pub fn delete_token_keychain(server_url: &str) -> Result<(), String> {
-    let account = keychain_account(server_url)?;
+pub fn delete_token_keychain(host: GitHost, server_url: &str) -> Result<(), String> {
+    let account = keychain_account(host, server_url)?;
     let output = Command::new("/usr/bin/security")
         .args([
             "delete-generic-password",
             "-s",
-            KEYCHAIN_SERVICE,
+            keychain_service(host),
             "-a",
             &account,
         ])
@@ -1232,7 +1335,7 @@ pub fn delete_token_keychain(server_url: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(if stderr.is_empty() {
-            "Could not remove GitLab token from macOS Keychain".into()
+            format!("Could not remove {} token from macOS Keychain", host.name())
         } else {
             format!("Keychain error: {stderr}")
         })
@@ -1240,36 +1343,36 @@ pub fn delete_token_keychain(server_url: &str) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "macos", test)))]
-pub fn delete_token_keychain(_server_url: &str) -> Result<(), String> {
+pub fn delete_token_keychain(_host: GitHost, _server_url: &str) -> Result<(), String> {
     Ok(())
 }
 
 /// Tests keep tokens in memory, so they never read or change the real Keychain.
 #[cfg(test)]
 mod memory_keychain {
-    use super::normalize_server_url;
+    use super::GitHost;
     use std::collections::HashMap;
     use std::sync::Mutex;
 
     static TOKENS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
-    fn with<R>(server_url: &str, run: impl FnOnce(&mut HashMap<String, String>, String) -> R) -> Result<R, String> {
-        let key = normalize_server_url(server_url)?;
+    fn with<R>(host: GitHost, server_url: &str, run: impl FnOnce(&mut HashMap<String, String>, String) -> R) -> Result<R, String> {
+        let key = format!("{} {}", host.name(), host.normalize_server_url(server_url)?);
         Ok(run(TOKENS.lock().unwrap().get_or_insert_with(HashMap::new), key))
     }
 
-    pub fn save_token_keychain(server_url: &str, token: &str) -> Result<(), String> {
-        with(server_url, |tokens, key| {
+    pub fn save_token_keychain(host: GitHost, server_url: &str, token: &str) -> Result<(), String> {
+        with(host, server_url, |tokens, key| {
             tokens.insert(key, token.trim().to_string());
         })
     }
 
-    pub fn load_token_keychain(server_url: &str) -> Result<Option<String>, String> {
-        with(server_url, |tokens, key| tokens.get(&key).cloned())
+    pub fn load_token_keychain(host: GitHost, server_url: &str) -> Result<Option<String>, String> {
+        with(host, server_url, |tokens, key| tokens.get(&key).cloned())
     }
 
-    pub fn delete_token_keychain(server_url: &str) -> Result<(), String> {
-        with(server_url, |tokens, key| {
+    pub fn delete_token_keychain(host: GitHost, server_url: &str) -> Result<(), String> {
+        with(host, server_url, |tokens, key| {
             tokens.remove(&key);
         })
     }
@@ -1277,21 +1380,10 @@ mod memory_keychain {
 #[cfg(test)]
 pub use memory_keychain::{delete_token_keychain, load_token_keychain, save_token_keychain};
 
-/// Strictly read-only HTTP GET helper using `curl -K -` so the token never appears in `ps`.
-fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String> {
-    let token: String = token
-        .trim()
-        .chars()
-        .filter(|c| *c != '\r' && *c != '\n')
-        .collect();
-    if token.is_empty() {
-        return Err("No GitLab Personal Access Token configured".into());
-    }
-    let escaped_token = token.replace('\\', "\\\\").replace('"', "\\\"");
-    let config_stdin = format!(
-        "request = \"GET\"\nheader = \"PRIVATE-TOKEN: {escaped_token}\"\nheader = \"Accept: {accept}\"\n"
-    );
-
+/// Runs one request and returns its HTTP status and body. `config` goes to curl's standard input,
+/// so a token in it never appears in `ps`.
+pub(crate) fn curl(host: GitHost, url: &str, config: &str) -> Result<(u16, String), String> {
+    let name = host.name();
     let mut child = Command::new("curl")
         .args([
             "-sS",
@@ -1309,24 +1401,24 @@ fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Failed to run curl for GitLab request: {e}"))?;
+        .map_err(|e| format!("Failed to run curl for {name} request: {e}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(config_stdin.as_bytes())
+            .write_all(config.as_bytes())
             .map_err(|e| format!("Failed to send headers to curl: {e}"))?;
     }
 
     let output = child
         .wait_with_output()
-        .map_err(|e| format!("GitLab request failed: {e}"))?;
+        .map_err(|e| format!("{name} request failed: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            "Could not reach GitLab server".into()
+            format!("Could not reach {name} server")
         } else {
-            format!("GitLab connection error: {stderr}")
+            format!("{name} connection error: {stderr}")
         });
     }
 
@@ -1336,8 +1428,27 @@ fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String
         None => ("", raw.trim()),
     };
     let status: u16 = status_str.parse().unwrap_or(0);
+    Ok((status, body.to_string()))
+}
+
+/// Strictly read-only HTTP GET helper using `curl -K -` so the token never appears in `ps`.
+fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String> {
+    let token: String = token
+        .trim()
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n')
+        .collect();
+    if token.is_empty() {
+        return Err("No GitLab Personal Access Token configured".into());
+    }
+    let escaped_token = token.replace('\\', "\\\\").replace('"', "\\\"");
+    let config_stdin = format!(
+        "request = \"GET\"\nheader = \"PRIVATE-TOKEN: {escaped_token}\"\nheader = \"Accept: {accept}\"\n"
+    );
+
+    let (status, body) = curl(GitHost::GitLab, url, &config_stdin)?;
     match status {
-        200..=299 => Ok(body.to_string()),
+        200..=299 => Ok(body),
         301 | 302 | 307 | 308 => Err(format!(
             "GitLab redirected the request (HTTP {status}). Check whether your Server URL should use https:// or a different base path."
         )),
@@ -1735,12 +1846,26 @@ pub fn sample_mr_discussions(mr_iid: u64) -> Vec<GitLabDiscussion> {
 /// Aggregated open GitLab Merge Requests and Issues for Launchpad.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitLabLaunchpadData {
-    pub username: String,
+    /// Who you are on each service.
+    pub usernames: Vec<(GitHost, String)>,
     pub merge_requests: Vec<GitLabMergeRequest>,
     pub issues: Vec<GitLabIssue>,
 }
 
-fn merge_unique_mrs(batches: Vec<Vec<GitLabMergeRequest>>) -> Vec<GitLabMergeRequest> {
+impl GitLabLaunchpadData {
+    pub fn username(&self, host: GitHost) -> Option<&str> {
+        self.usernames.iter().find(|(h, _)| *h == host).map(|(_, name)| name.as_str())
+    }
+
+    /// Adds another service's items, keeping the newest first.
+    pub fn add(&mut self, other: Self) {
+        self.usernames.extend(other.usernames);
+        self.merge_requests = merge_unique_mrs(vec![std::mem::take(&mut self.merge_requests), other.merge_requests]);
+        self.issues = merge_unique_issues(vec![std::mem::take(&mut self.issues), other.issues]);
+    }
+}
+
+pub(crate) fn merge_unique_mrs(batches: Vec<Vec<GitLabMergeRequest>>) -> Vec<GitLabMergeRequest> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for batch in batches {
@@ -1755,7 +1880,7 @@ fn merge_unique_mrs(batches: Vec<Vec<GitLabMergeRequest>>) -> Vec<GitLabMergeReq
     out
 }
 
-fn merge_unique_issues(batches: Vec<Vec<GitLabIssue>>) -> Vec<GitLabIssue> {
+pub(crate) fn merge_unique_issues(batches: Vec<Vec<GitLabIssue>>) -> Vec<GitLabIssue> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for batch in batches {
@@ -1822,7 +1947,7 @@ pub fn fetch_launchpad(server_url: &str, token: &str) -> Result<GitLabLaunchpadD
     }
 
     Ok(GitLabLaunchpadData {
-        username,
+        usernames: vec![(GitHost::GitLab, username)],
         merge_requests: merge_unique_mrs(mr_batches),
         issues: merge_unique_issues(issue_batches),
     })
@@ -1832,6 +1957,7 @@ pub fn fetch_launchpad(server_url: &str, token: &str) -> Result<GitLabLaunchpadD
 pub fn sample_browse_projects() -> Vec<GitLabProject> {
     vec![
         GitLabProject {
+            host: GitHost::GitLab,
             id: 101,
             name: "desktop-client".into(),
             path_with_namespace: "core/desktop-client".into(),
@@ -1845,6 +1971,7 @@ pub fn sample_browse_projects() -> Vec<GitLabProject> {
             last_activity_at: "2026-12-18T14:22:00Z".into(),
         },
         GitLabProject {
+            host: GitHost::GitLab,
             id: 102,
             name: "ui-kit".into(),
             path_with_namespace: "core/ui-kit".into(),
@@ -1858,6 +1985,7 @@ pub fn sample_browse_projects() -> Vec<GitLabProject> {
             last_activity_at: "2026-12-16T09:10:00Z".into(),
         },
         GitLabProject {
+            host: GitHost::GitLab,
             id: 103,
             name: "sync-service".into(),
             path_with_namespace: "platform/sync-service".into(),
@@ -1884,9 +2012,11 @@ pub fn sample_launchpad_data() -> GitLabLaunchpadData {
         name: "Sam Patel".into(),
     };
     GitLabLaunchpadData {
-        username: "alex".into(),
+        usernames: vec![(GitHost::GitLab, "alex".into())],
         merge_requests: vec![
             GitLabMergeRequest {
+                host: GitHost::GitLab,
+                from_fork: false,
                 iid: 142,
                 project_id: 101,
                 title: "Streamline diff hunk staging for large files".into(),
@@ -1914,6 +2044,8 @@ pub fn sample_launchpad_data() -> GitLabLaunchpadData {
                 head_pipeline: Some(GitLabHeadPipeline { status: "success".into() }),
             },
             GitLabMergeRequest {
+                host: GitHost::GitLab,
+                from_fork: false,
                 iid: 89,
                 project_id: 102,
                 title: "Add keyboard navigation for Git Console filters".into(),
@@ -1941,6 +2073,8 @@ pub fn sample_launchpad_data() -> GitLabLaunchpadData {
                 head_pipeline: Some(GitLabHeadPipeline { status: "success".into() }),
             },
             GitLabMergeRequest {
+                host: GitHost::GitLab,
+                from_fork: false,
                 iid: 138,
                 project_id: 101,
                 title: "Draft: Migrate workspace layout persistence".into(),
@@ -1970,6 +2104,7 @@ pub fn sample_launchpad_data() -> GitLabLaunchpadData {
         ],
         issues: vec![
             GitLabIssue {
+                host: GitHost::GitLab,
                 iid: 311,
                 project_id: 101,
                 title: "Remember collapsed sidebar sections per repository".into(),
@@ -1992,6 +2127,7 @@ pub fn sample_launchpad_data() -> GitLabLaunchpadData {
                 }),
             },
             GitLabIssue {
+                host: GitHost::GitLab,
                 iid: 74,
                 project_id: 102,
                 title: "High-DPI icon crispness on external monitors".into(),
@@ -2049,8 +2185,10 @@ pub fn format_mr_review_input(
     changes: &[GitLabMrChange],
 ) -> (String, String) {
     let mut context = format!(
-        "GitLab Merge Request !{}: {}\nAuthor: {}\nBranches: {} → {}\nStatus: {}",
-        mr.iid,
+        "{} {} {}: {}\nAuthor: {}\nBranches: {} → {}\nStatus: {}",
+        mr.host.name(),
+        mr.host.request_title(),
+        mr.number(),
         mr.title,
         mr.author.display_name(),
         mr.source_branch,
@@ -2107,12 +2245,12 @@ pub fn format_mr_explanation_input(
     let (mut context, patch) = format_mr_review_input(&detail.mr, changes);
     let _ = write!(
         context,
-        "\n\nProject: {}\nProject description: {}\nMerge request state: {}",
+        "\n\nProject: {}\nProject description: {}\nState: {}",
         project.path_with_namespace,
         project.description.as_deref().unwrap_or("Unavailable"),
         detail.mr.state,
     );
-    context.push_str("\n\nChanged files (as returned by GitLab):");
+    let _ = write!(context, "\n\nChanged files (as returned by {}):", project.host.name());
     if changes.is_empty() {
         context.push_str(" None returned.");
     }
@@ -2204,11 +2342,11 @@ mod tests {
                 "ssh://git@gitlab.lan:2222/team/sub/repo.git".into(),
             ),
         ];
-        let matched = detect_matching_remote(&remotes, "http://192.0.2.10:8080").unwrap();
+        let matched = detect_matching_remote(GitHost::GitLab, &remotes, "http://192.0.2.10:8080").unwrap();
         assert_eq!(matched.remote_name, "origin");
         assert_eq!(matched.project_path, "example/my-app");
 
-        let matched_alt = detect_matching_remote(&remotes, "http://gitlab.lan").unwrap();
+        let matched_alt = detect_matching_remote(GitHost::GitLab, &remotes, "http://gitlab.lan").unwrap();
         assert_eq!(matched_alt.remote_name, "alt");
         assert_eq!(matched_alt.project_path, "team/sub/repo");
 
@@ -2225,7 +2363,7 @@ mod tests {
         ];
         let parsed = parse_git_remote_v_lines(&remote_v_lines);
         assert_eq!(parsed.len(), 2);
-        let matched_v = detect_matching_remote(&parsed, "https://gitlab.example.com").unwrap();
+        let matched_v = detect_matching_remote(GitHost::GitLab, &parsed, "https://gitlab.example.com").unwrap();
         assert_eq!(matched_v.remote_name, "origin");
         assert_eq!(matched_v.project_path, "team/sub/app");
 
@@ -2234,7 +2372,7 @@ mod tests {
             "https://corp.example.com/gitlab/team/app.git".into(),
         )];
         let matched_sub =
-            detect_matching_remote(&sub_path_remotes, "https://corp.example.com/gitlab").unwrap();
+            detect_matching_remote(GitHost::GitLab, &sub_path_remotes, "https://corp.example.com/gitlab").unwrap();
         assert_eq!(matched_sub.project_path, "team/app");
     }
 
@@ -2272,11 +2410,11 @@ mod tests {
             ),
             ("github".into(), "git@github.com:user/project.git".into()),
         ];
-        let matched = detect_matching_remote(&remotes, "https://gitlab.com").unwrap();
+        let matched = detect_matching_remote(GitHost::GitLab, &remotes, "https://gitlab.com").unwrap();
         assert_eq!(matched.remote_name, "origin");
         assert_eq!(matched.project_path, "my-team/sub/project");
 
-        assert!(detect_matching_remote(&remotes, "https://gitlab.selfhosted.io").is_none());
+        assert!(detect_matching_remote(GitHost::GitLab, &remotes, "https://gitlab.selfhosted.io").is_none());
     }
 
     #[test]
@@ -2311,6 +2449,7 @@ mod tests {
     fn project_cache_hits_within_ttl() {
         let mut cache = GitLabProjectCache::default();
         let proj = GitLabProject {
+            host: GitHost::GitLab,
             id: 1,
             name: "demo".into(),
             path_with_namespace: "org/demo".into(),
@@ -2508,6 +2647,8 @@ mod tests {
     #[test]
     fn formats_mr_review_input_with_metadata_and_unified_diff() {
         let mr = GitLabMergeRequest {
+            host: GitHost::GitLab,
+            from_fork: false,
             iid: 23,
             project_id: 7,
             title: "Fix race condition".into(),
@@ -2605,6 +2746,7 @@ mod tests {
 
         let mut cache = GitLabProjectCache::default();
         let proj = GitLabProject {
+            host: GitHost::GitLab,
             id: 7,
             name: "app".into(),
             path_with_namespace: "team/app".into(),
@@ -2678,6 +2820,7 @@ mod tests {
     #[test]
     fn gitlab_project_author_mr_and_issue_helper_methods() {
         let proj = GitLabProject {
+            host: GitHost::GitLab,
             id: 1,
             name: "app".into(),
             path_with_namespace: "team/app".into(),
@@ -2855,6 +2998,6 @@ mod tests {
     #[test]
     fn keychain_arguments_cannot_add_a_second_command() {
         assert_eq!(escape_security_arg("a\"b\\c\nquit\r"), r#""a\"b\\cquit""#);
-        assert_eq!(keychain_account("https://GitLab.example.com:8443/base/").unwrap(), "gitlab.example.com");
+        assert_eq!(keychain_account(GitHost::GitLab, "https://GitLab.example.com:8443/base/").unwrap(), "gitlab.example.com");
     }
 }

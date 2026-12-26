@@ -1,10 +1,11 @@
-//! Background task, GitLab, and Launchpad polling loop on `App`.
+//! Background task, GitLab, GitHub, and Launchpad polling loop on `App`.
 
 use crate::*;
 
 impl App {
     pub(crate) fn poll_gitlab_timers(&mut self) -> bool {
-        if !self.session.preferences.gitlab.enabled
+        let host = self.repo_host().unwrap_or_default();
+        if !self.session.preferences.host(host).enabled
             || self.repo.root != self.gitlab_repo_checked_root
             || !matches!(
                 self.gitlab_repo_state,
@@ -14,7 +15,7 @@ impl App {
             return false;
         }
         let has_active_pipelines = self.has_active_gitlab_pipelines();
-        let cfg = &self.session.preferences.gitlab;
+        let cfg = self.session.preferences.host(host);
         let pipe_secs = cfg.effective_pipeline_poll_secs(has_active_pipelines);
         let mr_secs = cfg.mr_poll_secs;
         let issue_secs = cfg.issue_poll_secs;
@@ -70,7 +71,7 @@ impl App {
             || self.gitlab_job_log_rx.is_some()
             || self.gitlab_issues_bg_rx.is_some()
             || self.gitlab_issue_detail_rx.is_some()
-            || self.gitlab_browse_rx.is_some()
+            || GitHost::ALL.into_iter().any(|host| self.account(host).browse_rx.is_some())
             || self.launchpad_rx.is_some()
             || self.launchpad_mr_discussions_rx.is_some()
             || self.launchpad_clone_url_rx.is_some()
@@ -94,15 +95,11 @@ impl App {
                     if root == self.repo.root {
                         match res {
                             Ok(project) => {
-                                if let Ok(norm) =
-                                    gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-                                {
-                                    self.gitlab_cache.insert(
-                                        &norm,
-                                        &remote.project_path,
-                                        project.clone(),
-                                    );
-                                }
+                                self.gitlab_cache.insert(
+                                    &self.session.preferences.host(remote.host).server_url,
+                                    &remote.project_path,
+                                    project.clone(),
+                                );
                                 self.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
                                     remote,
                                     project: Box::new(project),
@@ -176,7 +173,7 @@ impl App {
                     self.gitlab_mr_detail_rx = None;
                     gitlab_changed = true;
                     if let Some(viewer) = self.gitlab_mr_viewer.as_mut() {
-                        if viewer.project_id == proj_id && viewer.mr.iid == iid {
+                        if viewer.project.id == proj_id && viewer.mr.iid == iid {
                             viewer.loading = false;
                             match res {
                                 Ok(detail) => {
@@ -206,7 +203,7 @@ impl App {
                     Ok(result) => Some(result),
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        Some(Err("Could not load GitLab merge request changes".into()))
+                        Some(Err("Could not load the changes".into()))
                     }
                 };
                 if let Some(result) = result {
@@ -293,6 +290,7 @@ impl App {
                         gitlab::GitLabRepoState::Connected { project, .. } => Some(project.id),
                         _ => None,
                     };
+                    let mut finished_job = None;
                     if active_proj == Some(proj_id) {
                         if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
                             if viewer.pipeline.id == pipeline_id {
@@ -312,6 +310,13 @@ impl App {
                                             if let Some(updated) =
                                                 jobs.iter().find(|job| job.id == selected.id)
                                             {
+                                                // GitHub has a log only once the job has finished.
+                                                if viewer.log_error.is_some()
+                                                    && !gitlab::ci_status_is_finished(&selected.status)
+                                                    && gitlab::ci_status_is_finished(&updated.status)
+                                                {
+                                                    finished_job = Some(updated.clone());
+                                                }
                                                 *selected = updated.clone();
                                             }
                                         }
@@ -324,6 +329,9 @@ impl App {
                                 }
                             }
                         }
+                    }
+                    if let Some(job) = finished_job {
+                        self.select_gitlab_job(job);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -415,7 +423,7 @@ impl App {
                     self.gitlab_issue_detail_rx = None;
                     gitlab_changed = true;
                     if let Some(viewer) = self.gitlab_issue_viewer.as_mut() {
-                        if viewer.project_id == proj_id && viewer.issue.iid == iid {
+                        if viewer.project.id == proj_id && viewer.issue.iid == iid {
                             viewer.loading = false;
                             match res {
                                 Ok(detail) => {
@@ -439,53 +447,54 @@ impl App {
                 }
             }
         }
-        if let Some(rx) = self.gitlab_browse_rx.as_ref() {
+        for host in GitHost::ALL {
+            let account = self.account_mut(host);
+            let Some(rx) = account.browse_rx.as_ref() else {
+                continue;
+            };
             match rx.try_recv() {
                 Ok(res) => {
-                    self.gitlab_browse_rx = None;
-                    self.gitlab_browse_loading = false;
-                    self.gitlab_browse_loaded = true;
+                    account.browse_rx = None;
+                    account.browse_loading = false;
+                    account.browse_loaded = true;
                     gitlab_changed = true;
                     match res {
                         Ok(projects) => {
-                            self.gitlab_browse_projects = projects;
-                            self.gitlab_browse_error = None;
+                            account.browse_projects = projects;
+                            account.browse_error = None;
                         }
-                        Err(err) => {
-                            self.gitlab_browse_error = Some(err);
-                        }
+                        Err(err) => account.browse_error = Some(err),
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.gitlab_browse_rx = None;
-                    self.gitlab_browse_loading = false;
+                    account.browse_rx = None;
+                    account.browse_loading = false;
                 }
             }
         }
         if let Some(rx) = self.launchpad_rx.as_ref() {
             match rx.try_recv() {
-                Ok(res) => {
+                Ok((data, error)) => {
                     self.launchpad_rx = None;
                     self.launchpad_loading = false;
                     gitlab_changed = true;
-                    match res {
-                        Ok(data) => {
-                            let gitlab = &mut self.session.preferences.gitlab;
-                            if !data.username.is_empty()
-                                && gitlab.connected_username.as_deref() != Some(data.username.as_str())
-                            {
-                                gitlab.connected_username = Some(data.username.clone());
-                                gitlab.connected_name = None;
-                                self.save();
+                    self.launchpad_error = error;
+                    if let Some(data) = data {
+                        let mut renamed = false;
+                        for (host, username) in &data.usernames {
+                            let config = self.session.preferences.host_mut(*host);
+                            if !username.is_empty() && config.connected_username.as_deref() != Some(username) {
+                                config.connected_username = Some(username.clone());
+                                config.connected_name = None;
+                                renamed = true;
                             }
-                            self.launchpad_data = Some(data);
-                            self.launchpad_error = None;
-                            self.launchpad_last_updated = Some(format_local_hm());
                         }
-                        Err(err) => {
-                            self.launchpad_error = Some(err);
+                        if renamed {
+                            self.save();
                         }
+                        self.launchpad_data = Some(data);
+                        self.launchpad_last_updated = Some(format_local_hm());
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -614,11 +623,11 @@ impl App {
             let cmd_copy = command.clone();
             if cmd_copy.starts_with("git push ")
                 && (reload_failed || r.is_ok())
-                && self.session.preferences.gitlab.enabled
+                && self.any_host_enabled()
                 && self.repo.root == self.gitlab_repo_checked_root
                 && matches!(self.gitlab_repo_state, gitlab::GitLabRepoState::Connected { .. })
             {
-                // GitLab may create the pipeline asynchronously after accepting the push.
+                // The service may create the pipeline asynchronously after accepting the push.
                 let now = std::time::Instant::now();
                 self.gitlab_push_pipeline_checks = [20, 8, 0]
                     .map(|secs| now + Duration::from_secs(secs))
@@ -749,7 +758,7 @@ impl App {
                             self.refresh_branch_filters();
                         }
                         self.graph_cache = None;
-                        if label == "Refresh" && self.session.preferences.gitlab.enabled {
+                        if label == "Refresh" && self.any_host_enabled() {
                             if remotes_unchanged
                                 && self.repo.root == self.gitlab_repo_checked_root
                                 && matches!(self.gitlab_repo_state, gitlab::GitLabRepoState::Connected { .. })

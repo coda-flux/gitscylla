@@ -101,7 +101,9 @@ impl App {
                 Some(self.session.preferences.ai.explain_instructions.as_str())
             }
             Field::GitLabServerUrl => Some(self.session.preferences.gitlab.server_url.as_str()),
-            Field::GitLabToken => Some(self.gitlab_token_input.as_str()),
+            Field::GitLabToken => Some(self.gitlab_account.token_input.as_str()),
+            Field::GitHubServerUrl => Some(self.session.preferences.github.server_url.as_str()),
+            Field::GitHubToken => Some(self.github_account.token_input.as_str()),
             Field::RebaseReword(idx) => self
                 .interactive_rebase
                 .as_ref()
@@ -170,7 +172,9 @@ impl App {
                 Some(&mut self.session.preferences.ai.explain_instructions)
             }
             Field::GitLabServerUrl => Some(&mut self.session.preferences.gitlab.server_url),
-            Field::GitLabToken => Some(&mut self.gitlab_token_input),
+            Field::GitLabToken => Some(&mut self.gitlab_account.token_input),
+            Field::GitHubServerUrl => Some(&mut self.session.preferences.github.server_url),
+            Field::GitHubToken => Some(&mut self.github_account.token_input),
             Field::RebaseReword(idx) => self
                 .interactive_rebase
                 .as_mut()
@@ -1295,7 +1299,7 @@ impl App {
                     self.open_preferences();
                 }
                 "r" | "R" if self.dialog.is_none() && self.real() => {
-                    self.refresh_workspace_and_gitlab();
+                    self.refresh_workspace();
                 }
                 "n" | "N" if self.dialog.is_none() && self.editing.is_none() => {
                     self.dialog("Clone repository", "");
@@ -1706,19 +1710,19 @@ impl App {
                 && !key.modifiers.platform
                 && !key.modifiers.control
             {
-                self.fetch_gitlab_browse_projects();
+                let tab = self.dialog.as_ref().map_or("", |dialog| dialog.clone_source_tab);
+                if let Some(host) = GitHost::from_name(tab) {
+                    self.fetch_browse_projects(host);
+                }
                 cx.notify();
                 return false;
             }
-            if field == Field::RepoSearch
-                && key.key == "enter"
-                && !key.modifiers.platform
-                && !key.modifiers.control
-                && self.repo_mgmt_tab == "GitLab"
-            {
-                self.fetch_gitlab_browse_projects();
-                cx.notify();
-                return false;
+            if let (Field::RepoSearch, Some(host)) = (field, GitHost::from_name(self.repo_mgmt_tab)) {
+                if key.key == "enter" && !key.modifiers.platform && !key.modifiers.control {
+                    self.fetch_browse_projects(host);
+                    cx.notify();
+                    return false;
+                }
             }
             if matches!(field, Field::Value | Field::Extra | Field::WorktreeSearch)
                 && !key.modifiers.platform

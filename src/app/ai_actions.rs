@@ -1,5 +1,6 @@
 //! AI model discovery, generation, review, compose, and MR explanation actions on `App`.
 
+use crate::git_host::Account;
 use crate::*;
 
 type CommittedDeltas = HashMap<String, Vec<(isize, isize)>>;
@@ -1193,26 +1194,24 @@ impl App {
         let Some(viewer) = self.gitlab_mr_viewer.as_ref() else {
             return;
         };
-        let connected_project = match &self.gitlab_repo_state {
-            gitlab::GitLabRepoState::Connected { project, .. } => Some((**project).clone()),
+        let (host, project) = (viewer.mr.host, viewer.project.clone());
+        if project.id == 0 {
+            return;
+        }
+        let cached_project = match &self.gitlab_repo_state {
+            gitlab::GitLabRepoState::Connected { project: open, .. }
+                if open.host == host && open.id == project.id =>
+            {
+                Some((**open).clone())
+            }
             _ => None,
         };
-        let project_id = if viewer.project_id != 0 {
-            viewer.project_id
-        } else if viewer.mr.project_id != 0 {
-            viewer.mr.project_id
-        } else if let Some(ref p) = connected_project {
-            p.id
-        } else {
-            return;
-        };
-        let cached_project = connected_project.filter(|p| p.id == project_id);
         let cfg = self.session.preferences.ai.clone();
         if !cfg.enabled || cfg.provider.is_agent() {
             self.settings = true;
             self.prefs_section = "AI";
             self.notice =
-                "Choose a local or hosted AI service in Preferences → AI to explain merge requests."
+                "Choose a local or hosted AI service in Preferences → AI to explain merge and pull requests."
                     .into();
             self.error = false;
             cx.notify();
@@ -1220,30 +1219,26 @@ impl App {
         }
 
         let iid = viewer.mr.iid;
-        let server_url = self.session.preferences.gitlab.server_url.clone();
-        let target = format!("merge request !{iid}");
-        let result_title = format!("Merge request explanation · !{iid}");
+        let server_url = self.session.preferences.host(host).server_url.clone();
+        let target = format!("{} {}", host.request(), viewer.mr.number());
+        let result_title = format!("{} explanation · {}", if host == GitHost::GitHub { "Pull request" } else { "Merge request" }, viewer.mr.number());
         self.spawn_ai_with_status(
             &format!("Explaining {target}…"),
             move |status| {
-                let server_url = gitlab::normalize_server_url(&server_url)?;
-                let token = gitlab::load_token_keychain(&server_url)?
-                    .ok_or_else(|| "No GitLab token saved in Keychain".to_string())?;
-                let project = match cached_project {
+                let account = Account::saved(host, &server_url)?;
+                let details = match cached_project {
                     Some(p) => p,
-                    None => gitlab::fetch_project_by_id(&server_url, &token, project_id)?,
+                    None => account.project(&project)?,
                 };
-                let detail =
-                    gitlab::fetch_merge_request_detail(&server_url, &token, project.id, iid)?;
-                let changes =
-                    gitlab::fetch_merge_request_changes(&server_url, &token, project.id, iid)?;
-                let commits =
-                    gitlab::fetch_mr_commit_messages(&server_url, &token, project.id, iid).ok();
+                let detail = account.merge_request(&project, iid)?;
+                let changes = account.changes(&project, iid)?;
+                let commits = account.commit_messages(&project, iid).ok();
                 let (context, patch) =
-                    gitlab::format_mr_explanation_input(&project, &detail, &changes, commits.as_deref());
+                    gitlab::format_mr_explanation_input(&details, &detail, &changes, commits.as_deref());
                 let instructions =
                     ai::combine_instructions(&cfg.global_instructions, &cfg.explain_instructions);
                 let prompt = ai::build_explain_mr_prompt(
+                    host.request(),
                     &context,
                     &patch,
                     &instructions,
@@ -1274,18 +1269,12 @@ impl App {
         };
         let mr = viewer.mr.clone();
         let loaded_changes = viewer.changes.as_ref();
-        let project_id = if viewer.project_id != 0 {
-            viewer.project_id
-        } else if mr.project_id != 0 {
-            mr.project_id
-        } else {
-            match &self.gitlab_repo_state {
-                gitlab::GitLabRepoState::Connected { project, .. } => project.id,
-                _ => return,
-            }
-        };
-        let server_url = self.session.preferences.gitlab.server_url.clone();
-        let target = format!("Merge Request !{} ({})", mr.iid, mr.title);
+        let (host, project) = (mr.host, viewer.project.clone());
+        if project.id == 0 {
+            return;
+        }
+        let server_url = self.session.preferences.host(host).server_url.clone();
+        let target = format!("{} {} ({})", host.request_title(), mr.number(), mr.title);
         let (context, preloaded_patch) = if let Some(changes) = loaded_changes {
             let (ctx, patch) = gitlab::format_mr_review_input(&mr, changes);
             (ctx, Some(patch))
@@ -1294,10 +1283,20 @@ impl App {
             (ctx, None)
         };
         let mr_iid = mr.iid;
+        let (title, subject) = match host {
+            GitHost::GitLab => (
+                "Merge Request Review (Local)",
+                "this GitLab Merge Request (strictly local review; nothing is posted to GitLab)",
+            ),
+            GitHost::GitHub => (
+                "Pull Request Review (Local)",
+                "this GitHub Pull Request (strictly local review; nothing is posted to GitHub)",
+            ),
+        };
         self.review_changes_ai_impl(
-            "Merge Request Review (Local)",
+            title,
             target,
-            "this GitLab Merge Request (strictly local review; nothing is posted to GitLab)",
+            subject,
             context,
             false,
             move |_root| {
@@ -1307,10 +1306,7 @@ impl App {
                         rename_warning: None,
                     });
                 }
-                let norm = gitlab::normalize_server_url(&server_url)?;
-                let token = gitlab::load_token_keychain(&norm)?
-                    .ok_or_else(|| "No GitLab token saved in Keychain".to_string())?;
-                let changes = gitlab::fetch_merge_request_changes(&norm, &token, project_id, mr_iid)?;
+                let changes = Account::saved(host, &server_url)?.changes(&project, mr_iid)?;
                 let (_, patch) = gitlab::format_mr_review_input(&mr, &changes);
                 Ok(git::ReviewDiff {
                     patch,

@@ -102,7 +102,7 @@ impl App {
     fn is_hidden_text(&self, field: Field) -> bool {
         match field {
             Field::AiApiKey => !self.ai_show_key,
-            Field::GitLabToken => true,
+            Field::GitLabToken | Field::GitHubToken => true,
             Field::Extra => self.dialog.as_ref().is_some_and(|d| d.kind == "Git Credentials" && !d.show_password),
             _ => false,
         }

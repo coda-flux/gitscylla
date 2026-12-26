@@ -992,7 +992,7 @@ impl App {
             .as_ref()
             .map(|c| c.url_hint.clone())
             .filter(|u| !u.is_empty());
-        let is_clone_gitlab_tab = kind == "Clone repository" && dialog.clone_source_tab == "GitLab";
+        let clone_host = GitHost::from_name(dialog.clone_source_tab).filter(|_| kind == "Clone repository");
         let body = column()
             .px_5()
             .py_4()
@@ -1012,35 +1012,33 @@ impl App {
                                 app.editing = Some(Field::Value);
                             })
                             .text_size(crate::tpx(12.)),
-                            !is_clone_gitlab_tab,
+                            clone_host.is_none(),
                         ))
-                        .child(outlined(
-                            simple("clone-tab-gitlab", "", cx, |app| {
-                                if let Some(d) = app.dialog.as_mut() {
-                                    d.clone_source_tab = "GitLab";
-                                }
-                                app.load_gitlab_keychain_status();
-                                if app.gitlab_has_saved_token
-                                    && !app.gitlab_browse_loaded
-                                    && !app.gitlab_browse_loading
-                                {
-                                    app.fetch_gitlab_browse_projects();
-                                }
-                                app.editing = Some(Field::CloneRepoSearch);
-                            })
-                            .gap_1p5()
-                            .text_size(crate::tpx(12.))
-                            .child(icons::icon("icons/cloud.svg", 12., TEAL))
-                            .child(label("GitLab", TEXT)),
-                            is_clone_gitlab_tab,
-                        )),
+                        .children(GitHost::ALL.into_iter().map(|host| {
+                            outlined(
+                                simple(SharedString::from(format!("clone-tab:{}", host.name())), "", cx, move |app| {
+                                    if let Some(d) = app.dialog.as_mut() {
+                                        d.clone_source_tab = host.name();
+                                    }
+                                    app.browse_host_if_needed(host);
+                                    app.editing = Some(Field::CloneRepoSearch);
+                                })
+                                .gap_1p5()
+                                .text_size(crate::tpx(12.))
+                                .child(icons::icon("icons/cloud.svg", 12., TEAL))
+                                .child(label(host.name(), TEXT)),
+                                clone_host == Some(host),
+                            )
+                        })),
                 )
             })
-            .when(is_clone_gitlab_tab, |col| {
-                let gl_connected = self.gitlab_has_saved_token;
+            .when_some(clone_host, |col, host| {
+                let account = self.account(host);
+                let name = host.name();
+                let gl_connected = account.has_saved_token;
                 let gl_query = dialog.clone_repo_search.trim().to_lowercase();
-                let filtered: Vec<gitlab::GitLabProject> = self
-                    .gitlab_browse_projects
+                let filtered: Vec<gitlab::GitLabProject> = account
+                    .browse_projects
                     .iter()
                     .filter(|p| {
                         gl_query.is_empty()
@@ -1054,7 +1052,7 @@ impl App {
                     })
                     .cloned()
                     .collect();
-                let selected_id = dialog.clone_selected_project.as_ref().map(|p| p.id);
+                let selected_id = dialog.clone_selected_project.as_ref().map(|p| (p.host, p.id));
                 let search_focused = self.editing == Some(Field::CloneRepoSearch);
                 col.child(
                     column()
@@ -1072,15 +1070,13 @@ impl App {
                                     r.child(
                                         simple(
                                             "clone-gitlab-refresh",
-                                            if self.gitlab_browse_loading {
+                                            if account.browse_loading {
                                                 "Loading…"
                                             } else {
                                                 "Refresh"
                                             },
                                             cx,
-                                            |app| {
-                                                app.fetch_gitlab_browse_projects();
-                                            },
+                                            move |app| app.fetch_browse_projects(host),
                                         )
                                         .text_size(crate::tpx(11.))
                                         .text_color(rgb(TEAL)),
@@ -1098,7 +1094,7 @@ impl App {
                                     .border_color(rgb(BORDER))
                                     .child(
                                         label(
-                                            "Connect your GitLab account in Preferences → Integrations to browse and clone your known repositories.",
+                                            format!("Connect your {name} account in Preferences → Integrations to browse and clone your repositories."),
                                             MUTED,
                                         )
                                         .text_size(crate::tpx(12.)),
@@ -1107,13 +1103,11 @@ impl App {
                                         row().child(outlined(
                                             simple(
                                                 "clone-gitlab-open-settings",
-                                                "Open GitLab Settings…",
+                                                format!("Open {name} Settings…"),
                                                 cx,
-                                                |app| {
+                                                move |app| {
                                                     app.dialog = None;
-                                                    app.open_preferences();
-                                                    app.prefs_section = "Integrations";
-                                                    app.load_gitlab_keychain_status();
+                                                    app.open_integration(host);
                                                 },
                                             )
                                             .text_size(crate::tpx(11.5)),
@@ -1139,7 +1133,7 @@ impl App {
                                     .child(
                                         self.borderless_input(
                                             Field::CloneRepoSearch,
-                                            "Filter GitLab repositories…",
+                                            if host == GitHost::GitHub { "Filter GitHub repositories…" } else { "Filter GitLab repositories…" },
                                             &dialog.clone_repo_search,
                                             false,
                                             cx,
@@ -1159,7 +1153,7 @@ impl App {
                                         )
                                     }),
                             )
-                            .when_some(self.gitlab_browse_error.as_ref(), |c, err| {
+                            .when_some(account.browse_error.as_ref(), |c, err| {
                                 c.child(label(err.clone(), 0xe88b8b).text_size(crate::tpx(11.5)))
                             })
                             .child(
@@ -1174,13 +1168,13 @@ impl App {
                                     .border_1()
                                     .border_color(rgb(BORDER))
                                     .when(
-                                        !self.gitlab_browse_loading
+                                        !account.browse_loading
                                             && filtered.is_empty()
-                                            && self.gitlab_browse_error.is_none(),
+                                            && account.browse_error.is_none(),
                                         |list| {
                                             list.child(
                                                 label(
-                                                    "No GitLab repositories match your filter.",
+                                                    format!("No {name} repositories match your filter."),
                                                     MUTED,
                                                 )
                                                 .p_2()
@@ -1189,17 +1183,17 @@ impl App {
                                         },
                                     )
                                     .when(
-                                        self.gitlab_browse_loading && filtered.is_empty(),
+                                        account.browse_loading && filtered.is_empty(),
                                         |list| {
                                             list.child(
-                                                label("Loading GitLab repositories…", MUTED)
+                                                label(format!("Loading {name} repositories…"), MUTED)
                                                     .p_2()
                                                     .text_size(crate::tpx(11.5)),
                                             )
                                         },
                                     )
                                     .children(filtered.into_iter().enumerate().map(|(idx, proj)| {
-                                        let is_sel = selected_id == Some(proj.id);
+                                        let is_sel = selected_id == Some((proj.host, proj.id));
                                         let mut meta = Vec::new();
                                         if !proj.visibility.is_empty() {
                                             meta.push(proj.visibility.clone());
@@ -1264,7 +1258,7 @@ impl App {
                                             )
                                     })),
                             )
-                            .when_some(dialog.clone_selected_project.as_ref(), |c, proj| {
+                            .when_some(dialog.clone_selected_project.as_ref().filter(|p| p.host == host), |c, proj| {
                                 let ssh = proj.ssh_url_to_repo.clone();
                                 let http = proj.http_url_to_repo.clone();
                                 c.when(!ssh.is_empty() && !http.is_empty(), |c| {
@@ -1325,7 +1319,7 @@ impl App {
                 };
                 col.child(label(target_label, MUTED).text_size(crate::tpx(12.)))
             })
-            .when(input && !is_clone_gitlab_tab, |col| {
+            .when(input && clone_host.is_none(), |col| {
                 col.child(
                     column()
                         .gap_1p5()
@@ -2426,24 +2420,27 @@ impl Render for App {
                                 | gitlab::GitLabRepoState::NoMatchingRemote
                         ),
                         |bar| {
+                            let host = self.repo_host().unwrap_or_default();
+                            let name = host.name();
                             let (gl_text, gl_color) = match &self.gitlab_repo_state {
                                 gitlab::GitLabRepoState::Connected { project, .. } => (
-                                    format!("GitLab · {} (RO)", project.path_with_namespace),
+                                    format!("{name} · {} (RO)", project.path_with_namespace),
                                     GREEN,
                                 ),
                                 gitlab::GitLabRepoState::Detecting(remote) => {
-                                    (format!("GitLab · {}…", remote.project_path), TEAL)
+                                    (format!("{name} · {}…", remote.project_path), TEAL)
                                 }
                                 gitlab::GitLabRepoState::Error { .. } => {
-                                    ("GitLab · Connection issue".to_string(), 0xe0b25c)
+                                    (format!("{name} · Connection issue"), 0xe0b25c)
                                 }
                                 _ => (String::new(), MUTED),
                             };
                             bar.child(
-                                simple("status-gitlab", gl_text, cx, |app| {
+                                simple("status-gitlab", gl_text, cx, move |app| {
                                     app.settings = true;
                                     app.prefs_section = "Integrations";
-                                    app.load_gitlab_keychain_status();
+                                    app.integration_host = host;
+                                    app.load_account_status(host);
                                 })
                                 .px_1p5()
                                 .text_size(crate::tpx(11.))
@@ -2682,7 +2679,7 @@ impl Render for App {
                                         .unwrap_or(name.as_str());
                                     self.gitlab_mrs
                                         .iter()
-                                        .find(|m| m.source_branch == bare)
+                                        .find(|m| m.source_branch == bare && !m.from_fork)
                                         .cloned()
                                 } else {
                                     None
@@ -2724,7 +2721,7 @@ impl Render for App {
                                         p.child(icons::icon("icons/cloud.svg", 10., fg))
                                     })
                                     .when_some(mr_match, |p, mr| {
-                                        let iid = mr.iid;
+                                        let number = mr.number();
                                         p.child(
                                             div()
                                                 .id(("ref-pop-mr", commit_idx * 32 + pi))
@@ -2733,7 +2730,7 @@ impl Render for App {
                                                 .bg(rgb(0x284b3a))
                                                 .text_size(crate::tpx(9.5))
                                                 .text_color(rgb(0xd8f5dc))
-                                                .child(format!("!{iid}"))
+                                                .child(number)
                                                 .on_mouse_down(
                                                     gpui::MouseButton::Left,
                                                     cx.listener(move |app, _, _, cx| {

@@ -1,6 +1,524 @@
 use super::*;
 
 impl App {
+    fn integration_page(&self, cx: &Context<Self>) -> Div {
+        let host = self.integration_host;
+        let name = host.name();
+        let account = self.account(host);
+        let gl = self.session.preferences.host(host);
+        let (url_field, token_field) = match host {
+            GitHost::GitLab => (Field::GitLabServerUrl, Field::GitLabToken),
+            GitHost::GitHub => (Field::GitHubServerUrl, Field::GitHubToken),
+        };
+        let connected_label = match (&gl.connected_name, &gl.connected_username) {
+            (Some(name), Some(user)) if !name.trim().is_empty() => {
+                Some(format!("{name} (@{user})"))
+            }
+            (_, Some(user)) => Some(format!("@{user}")),
+            _ => None,
+        };
+        column()
+            .w_full()
+            .max_w(px(760.))
+            .min_w_0()
+            .gap_4()
+            .child(
+                row()
+                    .gap_2()
+                    .items_center()
+                    .child(label("Integrations", TEXT).text_size(crate::tpx(20.)))
+                    .child(
+                        label("READ-ONLY", 0xd8f5dc)
+                            .bg(rgb(0x284b3a))
+                            .px_2()
+                            .py(px(2.))
+                            .rounded_sm()
+                            .text_size(crate::tpx(10.)),
+                    ),
+            )
+            .child(row().gap_1p5().children(GitHost::ALL.into_iter().map(|tab| {
+                let connected = self.session.preferences.host(tab).enabled;
+                outlined(
+                    simple(gpui::SharedString::from(format!("pref-host:{}", tab.name())), tab.name(), cx, move |app| {
+                        app.integration_host = tab;
+                        app.load_account_status(tab);
+                    })
+                    .gap_1p5()
+                    .text_size(crate::tpx(12.))
+                    .when(connected, |tab| tab.child(label("✓", GREEN))),
+                    tab == host,
+                )
+            })))
+            .child(
+                column()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(0x2e5e4e))
+                    .gap_1()
+                    .child(label("Read-Only & Keychain Safety", GREEN).text_size(crate::tpx(13.)))
+                    .child(
+                        label(
+                            match host {
+                                GitHost::GitLab => "GitLab integration is strictly read-only (HTTP GET only). Your Personal Access Token only needs the `read_api` scope and is stored in the macOS Keychain—never saved in plain text. No GitLab requests run unless you enable and connect an account.",
+                                GitHost::GitHub => "GitHub integration is strictly read-only: it only asks for data and never changes anything. Your token is stored in the macOS Keychain—never saved in plain text. No GitHub requests run unless you enable and connect an account.",
+                            },
+                            MUTED,
+                        )
+                        .text_size(crate::tpx(12.)),
+                    ),
+            )
+            .child(checkbox(
+                "pref-host-enabled",
+                gl.enabled,
+                if host == GitHost::GitHub { "Enable read-only GitHub repository detection" } else { "Enable read-only GitLab project detection" },
+                cx,
+                move |app| app.toggle_host(host),
+            ))
+            .child(
+                column()
+                    .gap_1()
+                    .child(label(format!("{name} Server URL"), MUTED).text_size(crate::tpx(12.)))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                self.input(
+                                    url_field,
+                                    host.default_server_url(),
+                                    &gl.server_url,
+                                    cx,
+                                )
+                                .w(px(380.)),
+                            )
+                            .child(outlined(
+                                simple(
+                                    "pref-host-reset-url",
+                                    if host == GitHost::GitHub { "Use github.com" } else { "Use gitlab.com" },
+                                    cx,
+                                    move |app| {
+                                        app.session.preferences.host_mut(host).server_url =
+                                            host.default_server_url().into();
+                                        app.load_account_status(host);
+                                        app.account_mut(host).test_status = None;
+                                    },
+                                )
+                                .text_size(crate::tpx(11.)),
+                                false,
+                            )),
+                    )
+                    .child(
+                        label(
+                            match host {
+                                GitHost::GitLab => "Supports https://gitlab.com or any self-hosted GitLab server URL (http:// or https://).",
+                                GitHost::GitHub => "Supports https://github.com, *.ghe.com, or a GitHub Enterprise Server URL.",
+                            },
+                            MUTED,
+                        )
+                        .text_size(crate::tpx(11.)),
+                    ),
+            )
+            .child(
+                column()
+                    .gap_1()
+                    .child(
+                        row()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                label(
+                                    match host {
+                                        GitHost::GitLab => "Personal Access Token (read_api scope)",
+                                        GitHost::GitHub => "Personal Access Token",
+                                    },
+                                    MUTED,
+                                )
+                                .text_size(crate::tpx(12.)),
+                            )
+                            .when(account.has_saved_token, |r| {
+                                r.child(
+                                    label("✓ Saved in macOS Keychain", GREEN)
+                                        .text_size(crate::tpx(11.)),
+                                )
+                            }),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                self.input_field(
+                                    token_field,
+                                    if account.has_saved_token {
+                                        "Saved in Keychain — enter new token to replace"
+                                    } else {
+                                        if host == GitHost::GitHub { "github_pat_… or ghp_…" } else { "glpat-…" }
+                                    },
+                                    &account.token_input,
+                                    !account.show_token,
+                                    false,
+                                    cx,
+                                )
+                                .w(px(380.)),
+                            )
+                            .child(outlined(
+                                simple(
+                                    "pref-host-show-token",
+                                    if account.show_token { "Hide" } else { "Show" },
+                                    cx,
+                                    move |app| {
+                                        let account = app.account_mut(host);
+                                        account.show_token = !account.show_token;
+                                    },
+                                )
+                                .text_size(crate::tpx(11.)),
+                                false,
+                            )),
+                    ),
+            )
+            .when(host == GitHost::GitHub, |col| {
+                col.child(
+                    column()
+                        .gap_1()
+                        .child(
+                            label(
+                                "Use a fine-grained token with read-only access to Actions, Commit statuses, Contents, Issues and Pull requests, or a classic token with the `repo` scope. An organization may have to approve the token first.",
+                                MUTED,
+                            )
+                            .text_size(crate::tpx(11.)),
+                        )
+                        .child(row().child(outlined(
+                            simple("pref-host-new-token", "Create a Token on GitHub…", cx, |app| {
+                                let server = &app.session.preferences.github.server_url;
+                                let opened = GitHost::GitHub
+                                    .normalize_server_url(server)
+                                    .and_then(|url| gitlab::open_web_url(&format!("{url}/settings/personal-access-tokens/new")));
+                                if let Err(error) = opened {
+                                    app.notice = error;
+                                    app.error = true;
+                                }
+                            })
+                            .text_size(crate::tpx(11.)),
+                            false,
+                        ))),
+                )
+            })
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(outlined(
+                        simple("pref-host-save-token", "Save", cx, move |app| {
+                            app.save_host_token(host);
+                        }),
+                        true,
+                    ))
+                    .child(outlined(
+                        button(
+                            "pref-host-test",
+                            if account.testing {
+                                "Testing…"
+                            } else {
+                                "Test Connection"
+                            },
+                            cx,
+                            move |app, _, cx| {
+                                app.test_host_connection(host, cx);
+                            },
+                        ),
+                        false,
+                    ))
+                    .when(account.has_saved_token || gl.connected_username.is_some(), |r| {
+                        r.child(outlined(
+                            simple("pref-host-disconnect", "Disconnect & Clear Token", cx, move |app| {
+                                app.clear_host_token(host);
+                            })
+                            .text_color(rgb(0xe88b8b)),
+                            false,
+                        ))
+                    }),
+            )
+            .when_some(connected_label, |col, who| {
+                col.child(
+                    row()
+                        .gap_2()
+                        .items_center()
+                        .child(label("Connected Account:", MUTED).text_size(crate::tpx(12.)))
+                        .child(label(who, GREEN).text_size(crate::tpx(12.))),
+                )
+            })
+            .when_some(account.test_status.as_ref(), |col, (ok, msg)| {
+                col.child(
+                    label(msg.clone(), if *ok { GREEN } else { 0xe88b8b })
+                        .text_size(crate::tpx(12.)),
+                )
+            })
+            .child(
+                column()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .gap_2p5()
+                    .child(
+                        label("Auto-Refresh Polling Intervals (Read-Only)", TEXT)
+                            .text_size(crate::tpx(13.)),
+                    )
+                    .child(
+                        label(
+                            format!("Choose how often to check {name} for updates while a {name} repository is open. Set to Off to disable periodic checks."),
+                            MUTED,
+                        )
+                        .text_size(crate::tpx(11.5)),
+                    )
+                    .child(
+                        row()
+                            .gap_3()
+                            .items_center()
+                            .child(label(if host == GitHost::GitHub { "Actions & Jobs" } else { "Pipelines & Jobs" }, TEXT).w(px(120.)).text_size(crate::tpx(12.)))
+                            .child(row().gap_1p5().flex_wrap().children(
+                                [(0u64, "Off"), (15, "15s"), (30, "30s"), (60, "1m"), (300, "5m")]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (secs, text))| {
+                                        outlined(
+                                            simple(
+                                                ("gl-poll-pipe", i),
+                                                text,
+                                                cx,
+                                                move |app| {
+                                                    app.session
+                                                        .preferences
+                                                        .host_mut(host)
+                                                        .pipeline_poll_secs = secs;
+                                                    app.session
+                                                        .preferences
+                                                        .host_mut(host)
+                                                        .pipeline_poll_configured = true;
+                                                    app.gitlab_last_pipeline_poll =
+                                                        std::time::Instant::now();
+                                                    app.gitlab_last_jobs_poll =
+                                                        app.gitlab_last_pipeline_poll;
+                                                    app.save();
+                                                },
+                                            )
+                                            .text_size(crate::tpx(11.)),
+                                            gl.effective_pipeline_poll_secs(false) == secs,
+                                        )
+                                    }),
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                label(format!("{}s", host.request_title()), TEXT)
+                                    .w(px(120.))
+                                    .text_size(crate::tpx(12.)),
+                            )
+                            .child(row().gap_1p5().flex_wrap().children(
+                                [(0u64, "Off"), (30, "30s"), (60, "1m"), (120, "2m"), (300, "5m")]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (secs, text))| {
+                                        outlined(
+                                            simple(
+                                                ("gl-poll-mr", i),
+                                                text,
+                                                cx,
+                                                move |app| {
+                                                    app.session
+                                                        .preferences
+                                                        .host_mut(host)
+                                                        .mr_poll_secs = secs;
+                                                    app.gitlab_last_mr_poll =
+                                                        std::time::Instant::now();
+                                                    app.save();
+                                                },
+                                            )
+                                            .text_size(crate::tpx(11.)),
+                                            gl.mr_poll_secs == secs,
+                                        )
+                                    }),
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap_3()
+                            .items_center()
+                            .child(label("Issues", TEXT).w(px(120.)).text_size(crate::tpx(12.)))
+                            .child(row().gap_1p5().flex_wrap().children(
+                                [(0u64, "Off"), (60, "1m"), (120, "2m"), (300, "5m"), (600, "10m")]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (secs, text))| {
+                                        outlined(
+                                            simple(
+                                                ("gl-poll-issue", i),
+                                                text,
+                                                cx,
+                                                move |app| {
+                                                    app.session
+                                                        .preferences
+                                                        .host_mut(host)
+                                                        .issue_poll_secs = secs;
+                                                    app.gitlab_last_issue_poll =
+                                                        std::time::Instant::now();
+                                                    app.save();
+                                                },
+                                            )
+                                            .text_size(crate::tpx(11.)),
+                                            gl.issue_poll_secs == secs,
+                                        )
+                                    }),
+                            )),
+                    ),
+            )
+            .child(
+                column()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(PANEL))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .gap_2()
+                    .child(
+                        row()
+                            .justify_between()
+                            .items_center()
+                            .child(label("Current Repository Detection", TEXT).text_size(crate::tpx(13.)))
+                            .child(outlined(
+                                simple(
+                                    "pref-host-refresh",
+                                    if matches!(
+                                        self.gitlab_repo_state,
+                                        gitlab::GitLabRepoState::Detecting(_)
+                                    ) {
+                                        "Refreshing…"
+                                    } else {
+                                        "Refresh"
+                                    },
+                                    cx,
+                                    |app| {
+                                        app.detect_gitlab_project(true);
+                                    },
+                                )
+                                .text_size(crate::tpx(11.)),
+                                false,
+                            )),
+                    )
+                    .child(match &self.gitlab_repo_state {
+                        _ if self.repo_host().is_some_and(|other| other != host) => label(
+                            format!("This repository belongs to {}.", self.repo_host().unwrap_or_default().name()),
+                            MUTED,
+                        )
+                        .text_size(crate::tpx(12.))
+                        .into_any_element(),
+                        gitlab::GitLabRepoState::NotConfigured => label(
+                            if self.real() {
+                                format!("Connect a {name} account above to see its requests, issues and CI for the repositories you open.")
+                            } else {
+                                format!("Open a local repository to detect its {name} {}.", host.project())
+                            },
+                            MUTED,
+                        )
+                        .text_size(crate::tpx(12.))
+                        .into_any_element(),
+                        gitlab::GitLabRepoState::NoMatchingRemote => {
+                            let repo_label = std::path::Path::new(&self.repo.root)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&self.repo.root);
+                            label(
+                                format!("No remote in {repo_label} matches {}.", gl.server_url),
+                                MUTED,
+                            )
+                            .text_size(crate::tpx(12.))
+                            .into_any_element()
+                        }
+                        gitlab::GitLabRepoState::Detecting(remote) => label(
+                            format!(
+                                "Checking {} ({})…",
+                                remote.project_path, remote.remote_name
+                            ),
+                            TEAL,
+                        )
+                        .text_size(crate::tpx(12.))
+                        .into_any_element(),
+                        gitlab::GitLabRepoState::Connected { remote, project } => {
+                            let web_url = project.web_url.clone();
+                            let mut details = vec![
+                                format!("Remote: {}", remote.remote_name),
+                                format!("Visibility: {}", project.visibility),
+                            ];
+                            if let Some(branch) = &project.default_branch {
+                                details.push(format!("Default branch: {branch}"));
+                            }
+                            if let Some(issues) = project.open_issues_count {
+                                details.push(format!("Open issues: {issues}"));
+                            }
+                            column()
+                                .gap_1()
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            label(
+                                                format!("✓ {}", project.path_with_namespace),
+                                                GREEN,
+                                            )
+                                            .text_size(crate::tpx(12.)),
+                                        )
+                                        .when(!web_url.is_empty(), |r| {
+                                            r.child(outlined(
+                                                simple(
+                                                    "pref-host-open-web",
+                                                    "Open in Browser",
+                                                    cx,
+                                                    move |app| {
+                                                        match gitlab::open_web_url(&web_url) {
+                                                            Ok(()) => {
+                                                                app.notice = format!("Opened {} in browser", host.project());
+                                                                app.error = false;
+                                                            }
+                                                            Err(err) => {
+                                                                app.notice = err;
+                                                                app.error = true;
+                                                            }
+                                                        }
+                                                    },
+                                                )
+                                                .text_size(crate::tpx(11.)),
+                                                false,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    label(details.join(" · "), MUTED).text_size(crate::tpx(11.)),
+                                )
+                                .into_any_element()
+                        }
+                        gitlab::GitLabRepoState::Error { remote, message } => column()
+                            .gap_1()
+                            .child(
+                                label(
+                                    format!(
+                                        "Matched remote {} ({}), but lookup failed:",
+                                        remote.remote_name, remote.project_path
+                                    ),
+                                    0xe0b25c,
+                                )
+                                .text_size(crate::tpx(12.)),
+                            )
+                            .child(label(message.clone(), 0xe88b8b).text_size(crate::tpx(11.)))
+                            .into_any_element(),
+                    }),
+            )
+    }
+
     pub(crate) fn preferences_view(&self, cx: &Context<Self>) -> Div {
         let categories = [
             ("General", "icons/settings.svg"),
@@ -55,7 +573,7 @@ impl App {
                         simple(("pref-cat", idx), "", cx, move |app| {
                             app.prefs_section = cat;
                             if cat == "Integrations" {
-                                app.load_gitlab_keychain_status();
+                                app.load_account_status(app.integration_host);
                             }
                         })
                         .h(px(32.))
@@ -71,454 +589,7 @@ impl App {
             );
 
         let content = match self.prefs_section {
-            "Integrations" => {
-                let gl = &prefs.gitlab;
-                let connected_label = match (&gl.connected_name, &gl.connected_username) {
-                    (Some(name), Some(user)) if !name.trim().is_empty() => {
-                        Some(format!("{name} (@{user})"))
-                    }
-                    (_, Some(user)) => Some(format!("@{user}")),
-                    _ => None,
-                };
-                column()
-                    .w_full()
-                    .max_w(px(760.))
-                    .min_w_0()
-                    .gap_4()
-                    .child(
-                        row()
-                            .gap_2()
-                            .items_center()
-                            .child(label("Integrations · GitLab", TEXT).text_size(crate::tpx(20.)))
-                            .child(
-                                label("READ-ONLY", 0xd8f5dc)
-                                    .bg(rgb(0x284b3a))
-                                    .px_2()
-                                    .py(px(2.))
-                                    .rounded_sm()
-                                    .text_size(crate::tpx(10.)),
-                            ),
-                    )
-                    .child(
-                        column()
-                            .p_3()
-                            .rounded_md()
-                            .bg(rgb(PANEL))
-                            .border_1()
-                            .border_color(rgb(0x2e5e4e))
-                            .gap_1()
-                            .child(label("Read-Only & Keychain Safety", GREEN).text_size(crate::tpx(13.)))
-                            .child(
-                                label(
-                                    "GitLab integration is strictly read-only (HTTP GET only). Your Personal Access Token only needs the `read_api` scope and is stored in the macOS Keychain—never saved in plain text. No GitLab requests run unless you enable and connect an account.",
-                                    MUTED,
-                                )
-                                .text_size(crate::tpx(12.)),
-                            ),
-                    )
-                    .child(checkbox(
-                        "pref-gitlab-enabled",
-                        gl.enabled,
-                        "Enable read-only GitLab project detection",
-                        cx,
-                        Self::toggle_gitlab,
-                    ))
-                    .child(
-                        column()
-                            .gap_1()
-                            .child(label("GitLab Server URL", MUTED).text_size(crate::tpx(12.)))
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .child(
-                                        self.input(
-                                            Field::GitLabServerUrl,
-                                            gitlab::DEFAULT_SERVER_URL,
-                                            &gl.server_url,
-                                            cx,
-                                        )
-                                        .w(px(380.)),
-                                    )
-                                    .child(outlined(
-                                        simple("pref-gitlab-reset-url", "Use gitlab.com", cx, |app| {
-                                            app.session.preferences.gitlab.server_url =
-                                                gitlab::DEFAULT_SERVER_URL.into();
-                                            app.gitlab_keychain_checked_url.clear();
-                                            app.load_gitlab_keychain_status();
-                                            app.gitlab_test_status = None;
-                                        })
-                                        .text_size(crate::tpx(11.)),
-                                        false,
-                                    )),
-                            )
-                            .child(
-                                label(
-                                    "Supports https://gitlab.com or any self-hosted GitLab server URL (http:// or https://).",
-                                    MUTED,
-                                )
-                                .text_size(crate::tpx(11.)),
-                            ),
-                    )
-                    .child(
-                        column()
-                            .gap_1()
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        label(
-                                            "Personal Access Token (read_api scope)",
-                                            MUTED,
-                                        )
-                                        .text_size(crate::tpx(12.)),
-                                    )
-                                    .when(self.gitlab_has_saved_token, |r| {
-                                        r.child(
-                                            label("✓ Saved in macOS Keychain", GREEN)
-                                                .text_size(crate::tpx(11.)),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .child(
-                                        self.input_field(
-                                            Field::GitLabToken,
-                                            if self.gitlab_has_saved_token {
-                                                "Saved in Keychain — enter new token to replace"
-                                            } else {
-                                                "glpat-…"
-                                            },
-                                            &self.gitlab_token_input,
-                                            !self.gitlab_show_token,
-                                            false,
-                                            cx,
-                                        )
-                                        .w(px(380.)),
-                                    )
-                                    .child(outlined(
-                                        simple(
-                                            "pref-gitlab-show-token",
-                                            if self.gitlab_show_token { "Hide" } else { "Show" },
-                                            cx,
-                                            |app| app.gitlab_show_token = !app.gitlab_show_token,
-                                        )
-                                        .text_size(crate::tpx(11.)),
-                                        false,
-                                    )),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(outlined(
-                                simple("pref-gitlab-save-token", "Save", cx, |app| {
-                                    app.save_gitlab_token();
-                                }),
-                                true,
-                            ))
-                            .child(outlined(
-                                button(
-                                    "pref-gitlab-test",
-                                    if self.gitlab_testing {
-                                        "Testing…"
-                                    } else {
-                                        "Test Connection"
-                                    },
-                                    cx,
-                                    |app, _, cx| {
-                                        app.test_gitlab_connection(cx);
-                                    },
-                                ),
-                                false,
-                            ))
-                            .when(self.gitlab_has_saved_token || gl.connected_username.is_some(), |r| {
-                                r.child(outlined(
-                                    simple("pref-gitlab-disconnect", "Disconnect & Clear Token", cx, |app| {
-                                        app.clear_gitlab_token();
-                                    })
-                                    .text_color(rgb(0xe88b8b)),
-                                    false,
-                                ))
-                            }),
-                    )
-                    .when_some(connected_label, |col, who| {
-                        col.child(
-                            row()
-                                .gap_2()
-                                .items_center()
-                                .child(label("Connected Account:", MUTED).text_size(crate::tpx(12.)))
-                                .child(label(who, GREEN).text_size(crate::tpx(12.))),
-                        )
-                    })
-                    .when_some(self.gitlab_test_status.as_ref(), |col, (ok, msg)| {
-                        col.child(
-                            label(msg.clone(), if *ok { GREEN } else { 0xe88b8b })
-                                .text_size(crate::tpx(12.)),
-                        )
-                    })
-                    .child(
-                        column()
-                            .p_3()
-                            .rounded_md()
-                            .bg(rgb(PANEL))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .gap_2p5()
-                            .child(
-                                label("Auto-Refresh Polling Intervals (Read-Only)", TEXT)
-                                    .text_size(crate::tpx(13.)),
-                            )
-                            .child(
-                                label(
-                                    "Choose how often to check GitLab for updates while a GitLab repository is open. Set to Off to disable periodic checks.",
-                                    MUTED,
-                                )
-                                .text_size(crate::tpx(11.5)),
-                            )
-                            .child(
-                                row()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(label("Pipelines & Jobs", TEXT).w(px(120.)).text_size(crate::tpx(12.)))
-                                    .child(row().gap_1p5().flex_wrap().children(
-                                        [(0u64, "Off"), (15, "15s"), (30, "30s"), (60, "1m"), (300, "5m")]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (secs, text))| {
-                                                outlined(
-                                                    simple(
-                                                        ("gl-poll-pipe", i),
-                                                        text,
-                                                        cx,
-                                                        move |app| {
-                                                            app.session
-                                                                .preferences
-                                                                .gitlab
-                                                                .pipeline_poll_secs = secs;
-                                                            app.session
-                                                                .preferences
-                                                                .gitlab
-                                                                .pipeline_poll_configured = true;
-                                                            app.gitlab_last_pipeline_poll =
-                                                                std::time::Instant::now();
-                                                            app.gitlab_last_jobs_poll =
-                                                                app.gitlab_last_pipeline_poll;
-                                                            app.save();
-                                                        },
-                                                    )
-                                                    .text_size(crate::tpx(11.)),
-                                                    gl.effective_pipeline_poll_secs(false) == secs,
-                                                )
-                                            }),
-                                    )),
-                            )
-                            .child(
-                                row()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(
-                                        label("Merge Requests", TEXT)
-                                            .w(px(120.))
-                                            .text_size(crate::tpx(12.)),
-                                    )
-                                    .child(row().gap_1p5().flex_wrap().children(
-                                        [(0u64, "Off"), (30, "30s"), (60, "1m"), (120, "2m"), (300, "5m")]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (secs, text))| {
-                                                outlined(
-                                                    simple(
-                                                        ("gl-poll-mr", i),
-                                                        text,
-                                                        cx,
-                                                        move |app| {
-                                                            app.session
-                                                                .preferences
-                                                                .gitlab
-                                                                .mr_poll_secs = secs;
-                                                            app.gitlab_last_mr_poll =
-                                                                std::time::Instant::now();
-                                                            app.save();
-                                                        },
-                                                    )
-                                                    .text_size(crate::tpx(11.)),
-                                                    gl.mr_poll_secs == secs,
-                                                )
-                                            }),
-                                    )),
-                            )
-                            .child(
-                                row()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(label("Issues", TEXT).w(px(120.)).text_size(crate::tpx(12.)))
-                                    .child(row().gap_1p5().flex_wrap().children(
-                                        [(0u64, "Off"), (60, "1m"), (120, "2m"), (300, "5m"), (600, "10m")]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(i, (secs, text))| {
-                                                outlined(
-                                                    simple(
-                                                        ("gl-poll-issue", i),
-                                                        text,
-                                                        cx,
-                                                        move |app| {
-                                                            app.session
-                                                                .preferences
-                                                                .gitlab
-                                                                .issue_poll_secs = secs;
-                                                            app.gitlab_last_issue_poll =
-                                                                std::time::Instant::now();
-                                                            app.save();
-                                                        },
-                                                    )
-                                                    .text_size(crate::tpx(11.)),
-                                                    gl.issue_poll_secs == secs,
-                                                )
-                                            }),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        column()
-                            .p_3()
-                            .rounded_md()
-                            .bg(rgb(PANEL))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .gap_2()
-                            .child(
-                                row()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(label("Current Repository Detection", TEXT).text_size(crate::tpx(13.)))
-                                    .child(outlined(
-                                        simple(
-                                            "pref-gitlab-refresh",
-                                            if matches!(
-                                                self.gitlab_repo_state,
-                                                gitlab::GitLabRepoState::Detecting(_)
-                                            ) {
-                                                "Refreshing…"
-                                            } else {
-                                                "Refresh GitLab"
-                                            },
-                                            cx,
-                                            |app| {
-                                                app.detect_gitlab_project(true);
-                                            },
-                                        )
-                                        .text_size(crate::tpx(11.)),
-                                        false,
-                                    )),
-                            )
-                            .child(match &self.gitlab_repo_state {
-                                gitlab::GitLabRepoState::NotConfigured => label(
-                                    if self.real() {
-                                        "Connect a GitLab account above to automatically detect matching projects for open repositories."
-                                    } else {
-                                        "Open a local repository to detect its GitLab project."
-                                    },
-                                    MUTED,
-                                )
-                                .text_size(crate::tpx(12.))
-                                .into_any_element(),
-                                gitlab::GitLabRepoState::NoMatchingRemote => {
-                                    let repo_label = std::path::Path::new(&self.repo.root)
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or(&self.repo.root);
-                                    label(
-                                        format!("No remote in {repo_label} matches {}.", gl.server_url),
-                                        MUTED,
-                                    )
-                                    .text_size(crate::tpx(12.))
-                                    .into_any_element()
-                                }
-                                gitlab::GitLabRepoState::Detecting(remote) => label(
-                                    format!(
-                                        "Checking {} ({})…",
-                                        remote.project_path, remote.remote_name
-                                    ),
-                                    TEAL,
-                                )
-                                .text_size(crate::tpx(12.))
-                                .into_any_element(),
-                                gitlab::GitLabRepoState::Connected { remote, project } => {
-                                    let web_url = project.web_url.clone();
-                                    let mut details = vec![
-                                        format!("Remote: {}", remote.remote_name),
-                                        format!("Visibility: {}", project.visibility),
-                                    ];
-                                    if let Some(branch) = &project.default_branch {
-                                        details.push(format!("Default branch: {branch}"));
-                                    }
-                                    if let Some(issues) = project.open_issues_count {
-                                        details.push(format!("Open issues: {issues}"));
-                                    }
-                                    column()
-                                        .gap_1()
-                                        .child(
-                                            row()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    label(
-                                                        format!("✓ {}", project.path_with_namespace),
-                                                        GREEN,
-                                                    )
-                                                    .text_size(crate::tpx(12.)),
-                                                )
-                                                .when(!web_url.is_empty(), |r| {
-                                                    r.child(outlined(
-                                                        simple(
-                                                            "pref-gitlab-open-web",
-                                                            "Open in Browser",
-                                                            cx,
-                                                            move |app| {
-                                                                match gitlab::open_web_url(&web_url) {
-                                                                    Ok(()) => {
-                                                                        app.notice = "Opened GitLab project in browser".into();
-                                                                        app.error = false;
-                                                                    }
-                                                                    Err(err) => {
-                                                                        app.notice = err;
-                                                                        app.error = true;
-                                                                    }
-                                                                }
-                                                            },
-                                                        )
-                                                        .text_size(crate::tpx(11.)),
-                                                        false,
-                                                    ))
-                                                }),
-                                        )
-                                        .child(
-                                            label(details.join(" · "), MUTED).text_size(crate::tpx(11.)),
-                                        )
-                                        .into_any_element()
-                                }
-                                gitlab::GitLabRepoState::Error { remote, message } => column()
-                                    .gap_1()
-                                    .child(
-                                        label(
-                                            format!(
-                                                "Matched remote {} ({}), but lookup failed:",
-                                                remote.remote_name, remote.project_path
-                                            ),
-                                            0xe0b25c,
-                                        )
-                                        .text_size(crate::tpx(12.)),
-                                    )
-                                    .child(label(message.clone(), 0xe88b8b).text_size(crate::tpx(11.)))
-                                    .into_any_element(),
-                            }),
-                    )
-            }
+            "Integrations" => self.integration_page(cx),
             "Profiles" => column()
                 .gap_4()
                 .child(label("Profiles & Git Identity", TEXT).text_size(crate::tpx(20.)))
@@ -533,7 +604,7 @@ impl App {
                         .child(label("Privacy Guarantee", GREEN).text_size(crate::tpx(13.)))
                         .child(
                             label(
-                                "No usage tracking or crash uploads. Settings stay on this device. Connected GitLab accounts can refresh automatically. AI requests send selected context to your chosen provider.",
+                                "No usage tracking or crash uploads. Settings stay on this device. Connected GitLab and GitHub accounts can refresh automatically. AI requests send selected context to your chosen provider.",
                                 MUTED,
                             )
                             .text_size(crate::tpx(12.)),

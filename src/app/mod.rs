@@ -23,6 +23,8 @@ mod ai_action_tests;
 #[cfg(test)]
 mod ai_log_tests;
 #[cfg(test)]
+mod github_action_tests;
+#[cfg(test)]
 mod gitlab_action_tests;
 #[cfg(test)]
 mod restore_tests;

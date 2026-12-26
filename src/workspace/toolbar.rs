@@ -1987,11 +1987,12 @@ impl App {
                             gitlab::GitLabRepoState::Connected { .. }
                         ),
                         |sb| {
+                            let host = self.repo_host().unwrap_or_default();
                             let filter_q = self.ref_filter.trim().to_lowercase();
                             let connected_user = self
                                 .session
                                 .preferences
-                                .gitlab
+                                .host(host)
                                 .connected_username
                                 .as_deref()
                                 .unwrap_or("");
@@ -2007,7 +2008,7 @@ impl App {
                                     filter_q.is_empty()
                                         || mr.title.to_lowercase().contains(&filter_q)
                                         || mr.source_branch.to_lowercase().contains(&filter_q)
-                                        || format!("!{}", mr.iid).contains(&filter_q)
+                                        || mr.number().contains(&filter_q)
                                 })
                                 .cloned()
                                 .collect();
@@ -2045,7 +2046,7 @@ impl App {
                                             ))
                                             .child(icons::icon("icons/cloud.svg", 12., TEAL))
                                             .child(
-                                                label("MERGE REQUESTS", MUTED)
+                                                label(format!("{}S", host.request_title().to_uppercase()), MUTED)
                                                     .text_size(crate::tpx(11.))
                                                     .flex_1()
                                                     .truncate(),
@@ -2139,9 +2140,9 @@ impl App {
                                                         list.child(
                                                             label(
                                                                 if self.gitlab_mrs_loading {
-                                                                    "Loading merge requests…"
+                                                                    format!("Loading {}s…", host.request())
                                                                 } else {
-                                                                    "No matching merge requests"
+                                                                    format!("No matching {}s", host.request())
                                                                 },
                                                                 MUTED,
                                                             )
@@ -2158,7 +2159,7 @@ impl App {
                                                         let mr_pipe_badge = mr.sha.as_ref().and_then(|sha| {
                                                             self.gitlab_pipelines_by_sha
                                                                 .get(sha)
-                                                                .and_then(|list| list.first())
+                                                                .and_then(|list| gitlab::main_pipeline(list))
                                                                 .map(|p| p.status_display())
                                                         });
                                                         let branch_summary = format!(
@@ -2187,7 +2188,7 @@ impl App {
                                                                     .items_center()
                                                                     .child(
                                                                         label(
-                                                                            format!("!{}", mr.iid),
+                                                                            mr.number(),
                                                                             TEAL,
                                                                         )
                                                                         .text_size(crate::tpx(11.))

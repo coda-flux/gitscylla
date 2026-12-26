@@ -4,6 +4,8 @@ mod ai_merge;
 mod app;
 mod fonts;
 mod git;
+mod git_host;
+mod github;
 mod gitlab;
 mod icons;
 mod menu;
@@ -25,6 +27,8 @@ pub(crate) use fonts::{
 };
 pub(crate) use ui_metrics::{UiMetricKey, UiMetrics};
 
+use git_host::GitHost;
+
 type GitLabDetectRx = mpsc::Receiver<(
     String,
     gitlab::DetectedRemote,
@@ -40,7 +44,8 @@ type GitLabIssuesRx =
     mpsc::Receiver<(String, &'static str, Result<Vec<gitlab::GitLabIssue>, String>)>;
 type GitLabIssueDetailRx = mpsc::Receiver<(u64, u64, Result<gitlab::GitLabIssueDetail, String>)>;
 type GitLabBrowseRx = mpsc::Receiver<Result<Vec<gitlab::GitLabProject>, String>>;
-type LaunchpadDataRx = mpsc::Receiver<Result<gitlab::GitLabLaunchpadData, String>>;
+/// The items that loaded, and what went wrong with any service that failed.
+type LaunchpadDataRx = mpsc::Receiver<(Option<gitlab::GitLabLaunchpadData>, Option<String>)>;
 type LaunchpadDiscussionsRx =
     mpsc::Receiver<(String, Result<Vec<gitlab::GitLabDiscussion>, String>)>;
 type LaunchpadCloneUrlRx = mpsc::Receiver<(String, Result<String, String>)>;
@@ -726,6 +731,8 @@ pub(crate) struct Preferences {
     pub(crate) ai: ai::AiConfig,
     #[serde(default)]
     pub(crate) gitlab: gitlab::GitLabConfig,
+    #[serde(default = "gitlab::GitLabConfig::github")]
+    pub(crate) github: gitlab::GitLabConfig,
     #[serde(default)]
     pub(crate) ui_metrics: UiMetrics,
 }
@@ -784,7 +791,24 @@ impl Default for Preferences {
             ssh_key_path: String::new(),
             ai: ai::AiConfig::default(),
             gitlab: gitlab::GitLabConfig::default(),
+            github: gitlab::GitLabConfig::github(),
             ui_metrics: UiMetrics::default(),
+        }
+    }
+}
+
+impl Preferences {
+    pub(crate) fn host(&self, host: GitHost) -> &gitlab::GitLabConfig {
+        match host {
+            GitHost::GitLab => &self.gitlab,
+            GitHost::GitHub => &self.github,
+        }
+    }
+
+    pub(crate) fn host_mut(&mut self, host: GitHost) -> &mut gitlab::GitLabConfig {
+        match host {
+            GitHost::GitLab => &mut self.gitlab,
+            GitHost::GitHub => &mut self.github,
         }
     }
 }
@@ -833,9 +857,27 @@ pub(crate) struct AiResultTab {
     pub(crate) text: String,
 }
 
+/// What the window knows about the account on one service.
+#[derive(Default)]
+struct HostAccount {
+    token_input: String,
+    has_saved_token: bool,
+    keychain_checked_url: String,
+    show_token: bool,
+    testing: bool,
+    test_status: Option<(bool, String)>,
+    /// Server, username, and display name.
+    last_tested_user: Option<(String, String, Option<String>)>,
+    browse_projects: Vec<gitlab::GitLabProject>,
+    browse_loading: bool,
+    browse_error: Option<String>,
+    browse_loaded: bool,
+    browse_rx: Option<GitLabBrowseRx>,
+}
+
 #[derive(Debug)]
 pub(crate) struct GitLabMrViewerState {
-    pub(crate) project_id: u64,
+    pub(crate) project: git_host::ProjectRef,
     pub(crate) mr: gitlab::GitLabMergeRequest,
     pub(crate) loading: bool,
     pub(crate) detail: Option<gitlab::GitLabMrDetail>,
@@ -870,7 +912,7 @@ struct GitLabRefreshProgress {
 
 #[derive(Clone, Debug)]
 pub(crate) struct GitLabIssueViewerState {
-    pub(crate) project_id: u64,
+    pub(crate) project: git_host::ProjectRef,
     pub(crate) issue: gitlab::GitLabIssue,
     pub(crate) loading: bool,
     pub(crate) detail: Option<gitlab::GitLabIssueDetail>,
@@ -1520,13 +1562,11 @@ struct App {
     ai_refetch_models: bool,
     ai_models_scroll: ScrollHandle,
     ai_model_filter: String,
-    gitlab_token_input: String,
-    gitlab_has_saved_token: bool,
-    gitlab_keychain_checked_url: String,
-    gitlab_show_token: bool,
-    gitlab_testing: bool,
-    gitlab_test_status: Option<(bool, String)>,
-    gitlab_last_tested_user: Option<(String, String, Option<String>)>,
+    gitlab_account: HostAccount,
+    github_account: HostAccount,
+    /// The service shown in Preferences → Integrations.
+    integration_host: GitHost,
+    // The `gitlab_` fields below hold the open repository's project, on whichever service it is.
     gitlab_repo_state: gitlab::GitLabRepoState,
     gitlab_repo_checked_root: String,
     gitlab_refresh_progress: Option<GitLabRefreshProgress>,
@@ -1554,11 +1594,6 @@ struct App {
     gitlab_issue_viewer: Option<GitLabIssueViewerState>,
     gitlab_issue_detail_rx: Option<GitLabIssueDetailRx>,
     repo_mgmt_tab: &'static str,
-    gitlab_browse_projects: Vec<gitlab::GitLabProject>,
-    gitlab_browse_loading: bool,
-    gitlab_browse_error: Option<String>,
-    gitlab_browse_loaded: bool,
-    gitlab_browse_rx: Option<GitLabBrowseRx>,
     launchpad_section: &'static str,
     launchpad_involvement: &'static str,
     launchpad_search: String,
@@ -1878,13 +1913,9 @@ impl App {
             ai_refetch_models: false,
             ai_models_scroll: ScrollHandle::new(),
             ai_model_filter: String::new(),
-            gitlab_token_input: String::new(),
-            gitlab_has_saved_token: false,
-            gitlab_keychain_checked_url: String::new(),
-            gitlab_show_token: false,
-            gitlab_testing: false,
-            gitlab_test_status: None,
-            gitlab_last_tested_user: None,
+            gitlab_account: HostAccount::default(),
+            github_account: HostAccount::default(),
+            integration_host: GitHost::GitLab,
             gitlab_repo_state: gitlab::GitLabRepoState::NotConfigured,
             gitlab_repo_checked_root: String::new(),
             gitlab_refresh_progress: None,
@@ -1912,11 +1943,6 @@ impl App {
             gitlab_issue_viewer: None,
             gitlab_issue_detail_rx: None,
             repo_mgmt_tab: "Local",
-            gitlab_browse_projects: Vec::new(),
-            gitlab_browse_loading: false,
-            gitlab_browse_error: None,
-            gitlab_browse_loaded: false,
-            gitlab_browse_rx: None,
             launchpad_section: "Merge Requests",
             launchpad_involvement: "Mine",
             launchpad_search: String::new(),
@@ -2910,7 +2936,7 @@ impl App {
         self.hovered_tab = None;
         self.settings = false;
         self.tab = "Launchpad".into();
-        if self.session.preferences.gitlab.enabled
+        if self.any_host_enabled()
             && self.launchpad_data.is_none()
             && !self.launchpad_loading
         {
@@ -2922,86 +2948,78 @@ impl App {
     }
 
     pub(crate) fn fetch_launchpad(&mut self, force: bool) {
-        if self.launchpad_rx.is_some() || !self.session.preferences.gitlab.enabled {
+        if self.launchpad_rx.is_some() || !self.any_host_enabled() {
             return;
         }
         if !force && self.launchpad_data.is_some() {
             return;
         }
-        let Ok(server_url) =
-            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-        else {
-            self.launchpad_error = Some("Invalid GitLab server URL".into());
+        let (mut accounts, mut errors) = (Vec::new(), Vec::new());
+        for host in self.enabled_hosts() {
+            match self.saved_account(host) {
+                Ok(account) => accounts.push(account),
+                Err(error) => errors.push(error),
+            }
+        }
+        if accounts.is_empty() {
+            self.launchpad_error = Some(errors.join(" "));
             return;
-        };
-        let token = match gitlab::load_token_keychain(&server_url) {
-            Ok(Some(tok)) => {
-                self.gitlab_has_saved_token = true;
-                self.gitlab_keychain_checked_url = server_url.clone();
-                tok
-            }
-            Ok(None) => {
-                self.gitlab_has_saved_token = false;
-                self.launchpad_error = Some(
-                    "Connect your GitLab account in Preferences → Integrations first.".into(),
-                );
-                return;
-            }
-            Err(err) => {
-                self.launchpad_error = Some(err);
-                return;
-            }
-        };
+        }
         self.launchpad_loading = true;
         self.launchpad_error = None;
         let (tx, rx) = mpsc::channel();
         self.launchpad_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_launchpad(&server_url, &token);
-            let _ = tx.send(res);
+            let requests: Vec<_> =
+                accounts.into_iter().map(|account| std::thread::spawn(move || account.launchpad())).collect();
+            let mut data: Option<gitlab::GitLabLaunchpadData> = None;
+            for request in requests {
+                match request.join().unwrap_or_else(|_| Err("Could not load Launchpad data".into())) {
+                    Ok(found) => match &mut data {
+                        Some(data) => data.add(found),
+                        None => data = Some(found),
+                    },
+                    Err(error) => errors.push(error),
+                }
+            }
+            let _ = tx.send((data, (!errors.is_empty()).then(|| errors.join(" "))));
         });
     }
 
     pub(crate) fn select_launchpad_mr(&mut self, mr: gitlab::GitLabMergeRequest) {
         let key = mr.launchpad_key();
-        let project_id = mr.project_id;
-        let iid = mr.iid;
+        let (host, project, iid) = (mr.host, mr.project_ref(), mr.iid);
         self.launchpad_selected_mr = Some(mr);
         if self.launchpad_mr_discussions.contains_key(&key)
             || self.launchpad_mr_discussions_loading.as_deref() == Some(key.as_str())
         {
             return;
         }
-        if project_id == 0 {
+        if project.id == 0 {
             return;
         }
-        let Ok(server_url) =
-            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-        else {
-            self.launchpad_mr_discussions_error =
-                Some((key, "Invalid GitLab server URL".into()));
-            return;
-        };
-        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
-            self.launchpad_mr_discussions_error =
-                Some((key, "No GitLab token saved in Keychain".into()));
-            return;
+        let account = match self.saved_account(host) {
+            Ok(account) => account,
+            Err(error) => {
+                self.launchpad_mr_discussions_error = Some((key, error));
+                return;
+            }
         };
         self.launchpad_mr_discussions_loading = Some(key.clone());
         self.launchpad_mr_discussions_error = None;
         let (tx, rx) = mpsc::channel();
         self.launchpad_mr_discussions_rx = Some(rx);
         std::thread::spawn(move || {
-            let res =
-                gitlab::fetch_merge_request_discussions(&server_url, &token, project_id, iid);
+            let res = account.discussions(&project, iid);
             let _ = tx.send((key, res));
         });
     }
 
     pub(crate) fn clone_launchpad_mr_repo(&mut self, mr: &gitlab::GitLabMergeRequest) {
         let fallback_url = mr.clone_url_fallback();
-        let source_branch = mr.source_branch.trim().to_string();
-        let project_id = mr.project_id;
+        // A fork's branch is not in the repository being cloned.
+        let source_branch = if mr.from_fork { String::new() } else { mr.source_branch.trim().to_string() };
+        let (host, project) = (mr.host, mr.project_ref());
         self.dialog("Clone repository", &fallback_url);
         if let Some(d) = self.dialog.as_mut() {
             if !source_branch.is_empty() {
@@ -3010,22 +3028,18 @@ impl App {
         }
         // Upgrade the fallback HTTPS URL to the project's preferred clone URL (SSH/HTTP)
         // in the background if the user has not edited the URL field.
-        if project_id == 0 {
+        if project.id == 0 {
             return;
         }
-        let Ok(server_url) =
-            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-        else {
-            return;
-        };
-        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
+        let Ok(account) = self.saved_account(host) else {
             return;
         };
         let expected_fallback = fallback_url;
         let (tx, rx) = mpsc::channel();
         self.launchpad_clone_url_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_project_by_id(&server_url, &token, project_id)
+            let res = account
+                .project(&project)
                 .map(|project| project.preferred_clone_url().to_string());
             let _ = tx.send((expected_fallback, res));
         });
@@ -4308,7 +4322,7 @@ impl App {
         }
         let toast_id = self.push_toast(
             ToastVariant::Loading,
-            "Refreshing GitLab…",
+            format!("Refreshing {}…", self.repo_host().unwrap_or_default().name()),
             initial_msg,
             30_000,
         );
@@ -4325,38 +4339,28 @@ impl App {
         let Some(prog) = self.gitlab_refresh_progress.clone() else {
             return;
         };
+        let host = self.repo_host().unwrap_or_default();
+        let (requests, pipelines) = match host {
+            GitHost::GitLab => ("MRs", "pipelines"),
+            GitHost::GitHub => ("PRs", "workflow runs"),
+        };
         if prog.mrs_done && prog.pipelines_done && prog.issues_done {
             self.gitlab_refresh_progress = None;
             let mr_n = self.gitlab_mrs.len();
             let pipe_n: usize = self.gitlab_pipelines_by_sha.values().map(Vec::len).sum();
             let issue_n = self.gitlab_issues.len();
-            let summary = if let Some(err) = prog.error {
-                format!("{mr_n} MRs · {pipe_n} pipelines · {issue_n} issues ({err})")
-            } else {
-                format!("{mr_n} MRs · {pipe_n} pipelines · {issue_n} issues")
-            };
+            let mut summary = format!("{mr_n} {requests} · {pipe_n} {pipelines} · {issue_n} issues");
+            if let Some(err) = prog.error {
+                summary.push_str(&format!(" ({err})"));
+            }
             self.toasts.retain(|t| t.id != prog.toast_id);
-            self.push_toast(ToastVariant::Success, "GitLab Refreshed", summary.clone(), 3500);
-            self.notice = format!("GitLab refreshed · {summary}");
+            self.push_toast(ToastVariant::Success, format!("{} Refreshed", host.name()), summary.clone(), 3500);
+            self.notice = format!("{} refreshed · {summary}", host.name());
             self.error = false;
             return;
         }
-        let mut parts: Vec<&'static str> = Vec::new();
-        if prog.mrs_done {
-            parts.push("MRs ✓");
-        } else {
-            parts.push("MRs…");
-        }
-        if prog.pipelines_done {
-            parts.push("Pipelines ✓");
-        } else {
-            parts.push("Pipelines…");
-        }
-        if prog.issues_done {
-            parts.push("Issues ✓");
-        } else {
-            parts.push("Issues…");
-        }
+        let parts = [(requests, prog.mrs_done), (pipelines, prog.pipelines_done), ("issues", prog.issues_done)]
+            .map(|(name, done)| format!("{name}{}", if done { " ✓" } else { "…" }));
         let status = parts.join(" · ");
         if let Some(t) = self.toasts.iter_mut().find(|t| t.id == prog.toast_id) {
             t.content = status;
@@ -4366,13 +4370,13 @@ impl App {
     fn fail_gitlab_refresh_toast(&mut self, err: String) {
         if let Some(prog) = self.gitlab_refresh_progress.take() {
             self.toasts.retain(|t| t.id != prog.toast_id);
-            self.push_toast(ToastVariant::Error, "GitLab Refresh Failed", err.clone(), 5000);
+            self.push_toast(ToastVariant::Error, format!("{} Refresh Failed", self.repo_host().unwrap_or_default().name()), err.clone(), 5000);
             self.notice = err;
             self.error = true;
         }
     }
 
-    pub(crate) fn refresh_workspace_and_gitlab(&mut self) {
+    pub(crate) fn refresh_workspace(&mut self) {
         if self.tab == "Launchpad" {
             self.fetch_launchpad(true);
             self.refresh_repo_summaries();
@@ -4410,20 +4414,18 @@ impl App {
         } else {
             value
         };
-        let clone_source_tab = if kind == "Clone repository" {
-            self.load_gitlab_keychain_status();
-            if value.trim().is_empty() && self.gitlab_has_saved_token {
-                if !self.gitlab_browse_loaded && !self.gitlab_browse_loading {
-                    self.fetch_gitlab_browse_projects();
-                }
-                "GitLab"
-            } else {
-                "URL"
+        let mut clone_source_tab = "URL";
+        if kind == "Clone repository" {
+            for host in GitHost::ALL {
+                self.load_account_status(host);
             }
-        } else {
-            "URL"
-        };
-        let auto_focus = if kind == "Clone repository" && clone_source_tab == "GitLab" {
+            let connected = GitHost::ALL.into_iter().find(|host| self.account(*host).has_saved_token);
+            if let Some(host) = connected.filter(|_| value.trim().is_empty()) {
+                self.browse_host_if_needed(host);
+                clone_source_tab = host.name();
+            }
+        }
+        let auto_focus = if clone_source_tab != "URL" {
             false
         } else {
             matches!(
@@ -4505,7 +4507,7 @@ impl App {
         if matches!(kind, "Pop stash" | "Delete branch") {
             self.apply_confirmation_preference(kind);
         }
-        if kind == "Clone repository" && clone_source_tab == "GitLab" {
+        if clone_source_tab != "URL" {
             self.editing = Some(Field::CloneRepoSearch);
             self.cursor = 0;
             self.selection_anchor = 0;
@@ -6063,6 +6065,8 @@ pub(crate) enum Field {
     AiMergeGuidance,
     GitLabServerUrl,
     GitLabToken,
+    GitHubServerUrl,
+    GitHubToken,
     RebaseReword(usize),
 }
 
@@ -6164,9 +6168,9 @@ fn open_workspace_window(
                     let projects = gitlab::sample_browse_projects();
                     let first = projects.first().cloned();
                     app.dialog("Clone repository", "");
-                    app.gitlab_has_saved_token = true;
-                    app.gitlab_browse_loaded = true;
-                    app.gitlab_browse_projects = projects;
+                    app.gitlab_account.has_saved_token = true;
+                    app.gitlab_account.browse_loaded = true;
+                    app.gitlab_account.browse_projects = projects;
                     if let Some(d) = app.dialog.as_mut() {
                         d.clone_source_tab = "GitLab";
                         if let Some(proj) = first {

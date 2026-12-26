@@ -36,7 +36,7 @@ pub(crate) fn mr_matches_filters(
         return true;
     }
     let project = mr.project_path();
-    let iid_str = format!("!{}", mr.iid);
+    let iid_str = mr.number();
     [
         mr.title.as_str(),
         project.as_str(),
@@ -106,12 +106,27 @@ impl App {
         mrs + issues
     }
 
+    fn launchpad_username(&self, host: GitHost) -> &str {
+        self.launchpad_data
+            .as_ref()
+            .and_then(|data| data.username(host))
+            .or(self.session.preferences.host(host).connected_username.as_deref())
+            .unwrap_or("")
+    }
+
+    /// What the connected services call a request to merge.
+    pub(crate) fn requests_label(&self) -> &'static str {
+        match self.enabled_hosts()[..] {
+            [GitHost::GitHub] => "Pull Requests",
+            [_, _] => "Merge & Pull Requests",
+            _ => "Merge Requests",
+        }
+    }
+
     pub(crate) fn launchpad_view(&self, cx: &Context<Self>) -> Div {
         let data = self.launchpad_data.as_ref();
-        let username = data
-            .map(|d| d.username.as_str())
-            .or(self.session.preferences.gitlab.connected_username.as_deref())
-            .unwrap_or("");
+        // You can have a different name on each service.
+        let username = |host| self.launchpad_username(host);
         let query = self.launchpad_search.trim().to_lowercase();
         let section = self.launchpad_section;
         let involvement = self.launchpad_involvement;
@@ -193,25 +208,37 @@ impl App {
         let filtered_mrs: Vec<&GitLabMergeRequest> = active_mrs
             .iter()
             .copied()
-            .filter(|mr| mr_matches_filters(mr, username, involvement, &query))
+            .filter(|mr| mr_matches_filters(mr, username(mr.host), involvement, &query))
             .collect();
         let filtered_issues: Vec<&GitLabIssue> = active_issues
             .iter()
             .copied()
-            .filter(|issue| issue_matches_filters(issue, username, involvement, &query))
+            .filter(|issue| issue_matches_filters(issue, username(issue.host), involvement, &query))
             .collect();
         let filtered_snoozed_mrs: Vec<&GitLabMergeRequest> = snoozed_mrs
             .iter()
             .copied()
-            .filter(|mr| mr_matches_filters(mr, username, "Mine", &query))
+            .filter(|mr| mr_matches_filters(mr, username(mr.host), "Mine", &query))
             .collect();
         let filtered_snoozed_issues: Vec<&GitLabIssue> = snoozed_issues
             .iter()
             .copied()
-            .filter(|issue| issue_matches_filters(issue, username, "Mine", &query))
+            .filter(|issue| issue_matches_filters(issue, username(issue.host), "Mine", &query))
             .collect();
 
-        let gitlab_enabled = self.session.preferences.gitlab.enabled || self.launchpad_data.is_some();
+        let connected = self.any_host_enabled() || self.launchpad_data.is_some();
+        let requests = self.requests_label();
+        let accounts: Vec<String> = GitHost::ALL
+            .into_iter()
+            .filter(|host| {
+                self.session.preferences.host(*host).enabled
+                    || data.is_some_and(|data| data.username(*host).is_some())
+            })
+            .map(|host| match username(host) {
+                "" => format!("{} connected", host.name()),
+                name => format!("{} · @{name}", host.name()),
+            })
+            .collect();
 
         let sidebar = column()
             .w(px(215.))
@@ -234,20 +261,12 @@ impl App {
                             .flex_1()
                             .min_w_0()
                             .child(label("Launchpad", TEXT).text_size(crate::tpx(14.)))
-                            .child(
-                                label(
-                                    if !username.is_empty() {
-                                        format!("GitLab · @{username}")
-                                    } else if self.session.preferences.gitlab.enabled {
-                                        "GitLab connected".into()
-                                    } else {
-                                        "GitLab not connected".into()
-                                    },
-                                    MUTED,
-                                )
-                                .text_size(crate::tpx(11.))
-                                .truncate(),
-                            ),
+                            .when(accounts.is_empty(), |names| {
+                                names.child(label("Not connected", MUTED).text_size(crate::tpx(11.)))
+                            })
+                            .children(accounts.into_iter().map(|account| {
+                                label(account, MUTED).text_size(crate::tpx(11.)).truncate()
+                            })),
                     ),
             )
             .child(
@@ -272,7 +291,7 @@ impl App {
                                 cx.notify();
                             }))
                             .child(
-                                label(sec, if active { TEXT } else { MUTED })
+                                label(if sec == "Merge Requests" { requests } else { sec }, if active { TEXT } else { MUTED })
                                     .text_size(crate::tpx(12.5))
                                     .flex_1(),
                             )
@@ -291,10 +310,8 @@ impl App {
             .child(spacer())
             .child(
                 outlined(
-                    simple("lp-gitlab-settings", "GitLab Settings…", cx, |app| {
-                        app.open_preferences();
-                        app.prefs_section = "Integrations";
-                        app.load_gitlab_keychain_status();
+                    simple("lp-settings", "Integration Settings…", cx, |app| {
+                        app.open_integration(app.enabled_hosts().first().copied().unwrap_or_default());
                     }),
                     false,
                 )
@@ -358,7 +375,7 @@ impl App {
                     .child(
                         self.borderless_input(
                             Field::LaunchpadSearch,
-                            "Search MRs, issues, projects…",
+                            "Search…",
                             &self.launchpad_search,
                             false,
                             cx,
@@ -439,7 +456,7 @@ impl App {
             );
         }
 
-        if !gitlab_enabled && section != "WIPs" {
+        if !connected && section != "WIPs" {
             content = content.child(
                 column()
                     .p_6()
@@ -454,28 +471,29 @@ impl App {
                             .gap_2()
                             .child(icons::icon("icons/cloud.svg", 18., TEAL))
                             .child(
-                                label("Connect GitLab to populate Launchpad", TEXT)
+                                label("Connect GitLab or GitHub to populate Launchpad", TEXT)
                                     .text_size(crate::tpx(15.)),
                             ),
                     )
                     .child(
                         label(
-                            "Launchpad gathers your open GitLab Merge Requests and Issues across all projects in one place (strictly read-only).",
+                            "Launchpad gathers your open merge requests, pull requests and issues across all projects in one place (strictly read-only).",
                             MUTED,
                         )
                         .text_size(crate::tpx(12.5)),
                     )
                     .child(
-                        row().pt_1().child(
-                            button("lp-connect-gitlab", "Connect GitLab…", cx, |app, _, _| {
-                                app.open_preferences();
-                                app.prefs_section = "Integrations";
-                                app.load_gitlab_keychain_status();
-                            })
+                        row().pt_1().gap_2().children(GitHost::ALL.into_iter().map(|host| {
+                            button(
+                                SharedString::from(format!("lp-connect:{}", host.name())),
+                                format!("Connect {}…", host.name()),
+                                cx,
+                                move |app, _, _| app.open_integration(host),
+                            )
                             .bg(rgb(0x285f6b))
                             .border_color(rgb(TEAL))
-                            .text_color(rgb(TEXT)),
-                        ),
+                            .text_color(rgb(TEXT))
+                        })),
                     ),
             );
         } else if self.launchpad_loading && self.launchpad_data.is_none() && section != "WIPs" {
@@ -489,7 +507,7 @@ impl App {
                     .border_color(rgb(BORDER))
                     .child(
                         label(
-                            "Loading your open Merge Requests and Issues from GitLab…",
+                            format!("Loading your open {} and issues…", requests.to_lowercase()),
                             MUTED,
                         )
                         .text_size(crate::tpx(13.)),
@@ -520,7 +538,7 @@ impl App {
                     let count = pinned_mrs.len() + pinned_issues.len();
                     let mut group = launchpad_group_header("Pinned", count, TEAL);
                     for mr in pinned_mrs {
-                        group = group.child(self.launchpad_mr_row(mr, username, true, false, cx));
+                        group = group.child(self.launchpad_mr_row(mr, true, false, cx));
                     }
                     for issue in pinned_issues {
                         group = group.child(self.launchpad_issue_row(issue, true, false, cx));
@@ -538,7 +556,7 @@ impl App {
                         .copied()
                         .filter(|mr| {
                             !pinned.contains(&mr.launchpad_key())
-                                && mr.launchpad_bucket(username) == bucket
+                                && mr.launchpad_bucket(username(mr.host)) == bucket
                         })
                         .collect();
                     if items.is_empty() {
@@ -548,19 +566,19 @@ impl App {
                     let mut group =
                         launchpad_group_header(bucket.title(), items.len(), bucket.accent());
                     for mr in items {
-                        group = group.child(self.launchpad_mr_row(mr, username, false, false, cx));
+                        group = group.child(self.launchpad_mr_row(mr, false, false, cx));
                     }
                     content = content.child(group);
                 }
                 if section == "Merge Requests" && !any_mr && filtered_mrs.is_empty() {
                     content = content.child(launchpad_empty_card(
-                        if query.is_empty() {
-                            "No Open Merge Requests"
+                        &if query.is_empty() {
+                            format!("No Open {requests}")
                         } else {
-                            "No Matching Merge Requests"
+                            format!("No Matching {requests}")
                         },
                         if query.is_empty() {
-                            "No open GitLab merge requests match the current filter."
+                            "Nothing open matches the current filter."
                         } else {
                             "Try a different search term or involvement filter."
                         },
@@ -578,12 +596,12 @@ impl App {
                 let assigned: Vec<&GitLabIssue> = unpinned_issues
                     .iter()
                     .copied()
-                    .filter(|issue| issue.is_assigned_to(username))
+                    .filter(|issue| issue.is_assigned_to(username(issue.host)))
                     .collect();
                 let created_only: Vec<&GitLabIssue> = unpinned_issues
                     .iter()
                     .copied()
-                    .filter(|issue| !issue.is_assigned_to(username))
+                    .filter(|issue| !issue.is_assigned_to(username(issue.host)))
                     .collect();
                 if !assigned.is_empty() {
                     let mut group = launchpad_group_header(
@@ -615,7 +633,7 @@ impl App {
                             "No Matching Issues"
                         },
                         if query.is_empty() {
-                            "No open GitLab issues match the current filter."
+                            "No open issues match the current filter."
                         } else {
                             "Try a different search term or involvement filter."
                         },
@@ -682,14 +700,14 @@ impl App {
                 if filtered_snoozed_mrs.is_empty() && filtered_snoozed_issues.is_empty() {
                     content = content.child(launchpad_empty_card(
                         "No Snoozed Items",
-                        "Use Snooze on any Merge Request or Issue to temporarily clear it from your active Launchpad view.",
+                        "Use Snooze on any request or issue to temporarily clear it from your active Launchpad view.",
                     ));
                 } else {
                     let count = filtered_snoozed_mrs.len() + filtered_snoozed_issues.len();
                     let mut group = launchpad_group_header("Snoozed", count, MUTED);
                     for mr in filtered_snoozed_mrs {
                         let is_pinned = pinned.contains(&mr.launchpad_key());
-                        group = group.child(self.launchpad_mr_row(mr, username, is_pinned, true, cx));
+                        group = group.child(self.launchpad_mr_row(mr, is_pinned, true, cx));
                     }
                     for issue in filtered_snoozed_issues {
                         let is_pinned = pinned.contains(&issue.launchpad_key());
@@ -706,7 +724,7 @@ impl App {
             {
                 content = content.child(launchpad_empty_card(
                     "No Items",
-                    "No open Merge Requests, Issues, or local Work in Progress match the current filter.",
+                    "No open requests, issues, or local work in progress match the current filter.",
                 ));
             }
         }
@@ -718,20 +736,19 @@ impl App {
             .child(sidebar)
             .child(column().flex_1().min_w_0().h_full().child(top_bar).child(content))
             .when_some(self.launchpad_selected_mr.as_ref(), |layout, selected_mr| {
-                layout.child(self.launchpad_mr_context_panel(selected_mr, username, cx))
+                layout.child(self.launchpad_mr_context_panel(selected_mr, cx))
             })
     }
 
     fn launchpad_mr_context_panel(
         &self,
         mr: &GitLabMergeRequest,
-        username: &str,
         cx: &Context<Self>,
     ) -> Div {
         let key = mr.launchpad_key();
         let project = mr.project_path();
         let status = mr.status_label();
-        let status_color = mr.launchpad_bucket(username).accent();
+        let status_color = mr.launchpad_bucket(self.launchpad_username(mr.host)).accent();
         let clone_mr = mr.clone();
         let open_tab_mr = mr.clone();
         let refresh_mr = mr.clone();
@@ -775,11 +792,7 @@ impl App {
                             .gap_2()
                             .child(
                                 label(
-                                    if project.is_empty() {
-                                        format!("!{}", mr.iid)
-                                    } else {
-                                        format!("{project}!{}", mr.iid)
-                                    },
+                                    format!("{project}{}", mr.number()),
                                     TEAL,
                                 )
                                 .text_size(crate::tpx(11.5))
@@ -844,7 +857,7 @@ impl App {
                                 outlined(
                                     simple("lp-ctx-open-tab", "Open in Tab", cx, move |app| {
                                         app.open_gitlab_mr_in_project(
-                                            open_tab_mr.project_id,
+                                            open_tab_mr.project_ref(),
                                             open_tab_mr.clone(),
                                         );
                                     }),
@@ -936,7 +949,7 @@ impl App {
                     .when_some(discussions, |c, list| {
                         if list.is_empty() {
                             c.child(
-                                label("No discussions on this merge request yet.", MUTED)
+                                label(format!("No discussions on this {} yet.", mr.host.request()), MUTED)
                                     .text_size(crate::tpx(11.5)),
                             )
                         } else {
@@ -952,7 +965,6 @@ impl App {
     fn launchpad_mr_row(
         &self,
         mr: &GitLabMergeRequest,
-        username: &str,
         is_pinned: bool,
         is_snoozed: bool,
         cx: &Context<Self>,
@@ -970,7 +982,7 @@ impl App {
             .is_some_and(|sel| sel.launchpad_key() == key);
         let project = mr.project_path();
         let status = mr.status_label();
-        let status_color = mr.launchpad_bucket(username).accent();
+        let status_color = mr.launchpad_bucket(self.launchpad_username(mr.host)).accent();
         let updated = short_updated_date(&mr.updated_at).to_string();
         let snippet = mr
             .description
@@ -1019,11 +1031,7 @@ impl App {
                             .gap_2()
                             .child(
                                 label(
-                                    if project.is_empty() {
-                                        format!("!{}", mr.iid)
-                                    } else {
-                                        format!("{project}!{}", mr.iid)
-                                    },
+                                    format!("{project}{}", mr.number()),
                                     TEAL,
                                 )
                                 .text_size(crate::tpx(11.))
@@ -1096,7 +1104,7 @@ impl App {
                             "Tab",
                             cx,
                             move |app| {
-                                app.open_gitlab_mr_in_project(open_mr.project_id, open_mr.clone());
+                                app.open_gitlab_mr_in_project(open_mr.project_ref(), open_mr.clone());
                             },
                         )
                         .text_size(crate::tpx(11.))
@@ -1194,7 +1202,7 @@ impl App {
                     .gap_1()
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.open_gitlab_issue_in_project(open_issue.project_id, open_issue.clone());
+                        app.open_gitlab_issue_in_project(open_issue.project_ref(), open_issue.clone());
                         cx.notify();
                     }))
                     .child(

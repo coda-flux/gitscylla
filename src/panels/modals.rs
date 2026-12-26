@@ -82,7 +82,7 @@ impl App {
     pub(crate) fn palette_items(&self) -> Vec<PaletteEntry> {
         let q = self.palette_query.trim().to_lowercase();
         type PaletteAction = (&'static str, fn(&mut App));
-        let actions: [PaletteAction; 36] = [
+        let actions: [PaletteAction; 37] = [
             ("Fetch All", |app| {
                 let args = PullMode::FetchAll.args(app.session.preferences.auto_prune);
                 app.action("Fetch", &args);
@@ -155,21 +155,19 @@ impl App {
             }),
             ("Reopen Closed Tab", Self::reopen_closed_tab),
             ("Open Preferences", Self::open_preferences),
-            ("GitLab: Open Integration Settings", |app| {
-                app.open_preferences();
-                app.prefs_section = "Integrations";
-                app.load_gitlab_keychain_status();
-            }),
-            ("Refresh Repository", Self::refresh_workspace_and_gitlab),
-            ("GitLab: Refresh Project", |app| {
-                if !app.session.preferences.gitlab.enabled {
-                    app.notice = "Enable GitLab in Preferences → Integrations first".into();
-                    app.error = false;
+            ("GitLab: Open Integration Settings", |app| app.open_integration(GitHost::GitLab)),
+            ("GitHub: Open Integration Settings", |app| app.open_integration(GitHost::GitHub)),
+            ("Refresh Repository", Self::refresh_workspace),
+            ("GitLab / GitHub: Refresh Project", |app| {
+                app.error = false;
+                if !app.any_host_enabled() {
+                    app.notice = "Connect GitLab or GitHub in Preferences → Integrations first".into();
                     return;
                 }
                 app.detect_gitlab_project(true);
-                app.notice = "Refreshing GitLab project…".into();
-                app.error = false;
+                if app.repo_host().is_none() {
+                    app.notice = "This repository has no remote on a connected account".into();
+                }
             }),
             ("Fonts & Sizes…", |app| {
                 app.ui_tuner_open = !app.ui_tuner_open;
@@ -1640,7 +1638,7 @@ impl App {
                         app.action("Fetch", &args);
                     }
                     "Force push (with lease)" => app.push_branch(&app.repo.branch.clone(), true),
-                    "Refresh" => app.refresh_workspace_and_gitlab(),
+                    "Refresh" => app.refresh_workspace(),
                     _ => app.dialog(name, ""),
                 }
             })

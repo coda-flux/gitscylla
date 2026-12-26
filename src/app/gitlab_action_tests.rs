@@ -26,7 +26,7 @@ fn pipeline(id: u64, sha: &str, status: &str, updated: &str) -> String {
     format!(r#"{{"id":{id},"sha":"{sha}","ref":"main","status":"{status}","updated_at":"{updated}"}}"#)
 }
 
-fn server() -> TestServer {
+pub(super) fn server() -> TestServer {
     TestServer::with_routes(&[
         ("/api/v4/user", r#"{"id":1,"username":"sam","name":"Sam"}"#),
         (PROJECT_PATH, PROJECT),
@@ -38,7 +38,7 @@ fn server() -> TestServer {
 }
 
 /// Polls until every GitLab request that was started has been handled.
-fn settle(app: &Ui, cx: &mut TestAppContext) {
+pub(super) fn settle(app: &Ui, cx: &mut TestAppContext) {
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while app.update(cx, |app, _| {
         app.poll();
@@ -61,7 +61,7 @@ fn open_with_remote(server: &TestServer, cx: &mut TestAppContext) -> (Fixture, U
 
 fn connected(server: &TestServer, cx: &mut TestAppContext) -> (Fixture, Ui) {
     let (repo, app) = open_with_remote(server, cx);
-    gitlab::save_token_keychain(&server.url, TOKEN).unwrap();
+    gitlab::save_token_keychain(GitHost::GitLab, &server.url, TOKEN).unwrap();
     app.update(cx, |app, _| {
         app.session.preferences.gitlab.enabled = true;
         app.detect_gitlab_project(true);
@@ -79,26 +79,26 @@ fn testing_then_saving_a_token_connects_and_loads_the_project() {
     let cx = &mut TestAppContext::single();
     let (_repo, app) = open_with_remote(&server, cx);
     app.update(cx, |app, cx| {
-        app.gitlab_token_input = format!("  {TOKEN}\n");
-        app.test_gitlab_connection(cx);
-        assert!(app.gitlab_testing);
+        app.gitlab_account.token_input = format!("  {TOKEN}\n");
+        app.test_host_connection(GitHost::GitLab, cx);
+        assert!(app.gitlab_account.testing);
     });
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
-        assert!(!app.gitlab_testing);
-        let (ok, message) = app.gitlab_test_status.clone().unwrap();
+        assert!(!app.gitlab_account.testing);
+        let (ok, message) = app.gitlab_account.test_status.clone().unwrap();
         assert!(ok && message.contains("Sam (@sam)") && message.contains("click Save"), "{message}");
         assert!(app.session.preferences.gitlab.connected_username.is_none(), "a test alone must not connect");
         assert!(!app.session.preferences.gitlab.enabled);
     });
-    assert_eq!(gitlab::load_token_keychain(&server.url).unwrap(), None, "a test alone must not save");
+    assert_eq!(gitlab::load_token_keychain(GitHost::GitLab, &server.url).unwrap(), None, "a test alone must not save");
 
-    app.update(cx, |app, _| app.save_gitlab_token());
+    app.update(cx, |app, _| app.save_host_token(GitHost::GitLab));
     settle(&app, cx);
-    assert_eq!(gitlab::load_token_keychain(&server.url).unwrap().as_deref(), Some(TOKEN));
+    assert_eq!(gitlab::load_token_keychain(GitHost::GitLab, &server.url).unwrap().as_deref(), Some(TOKEN));
     app.read_with(cx, |app, _| {
-        assert!(app.gitlab_token_input.is_empty());
-        assert!(app.gitlab_has_saved_token && app.has_associated_gitlab_repo());
+        assert!(app.gitlab_account.token_input.is_empty());
+        assert!(app.gitlab_account.has_saved_token && app.has_associated_gitlab_repo());
         assert_eq!(app.session.preferences.gitlab.connected_username.as_deref(), Some("sam"));
         assert_eq!(app.notice, "GitLab refreshed · 1 MRs · 1 pipelines · 1 issues");
         assert!(app.gitlab_refresh_progress.is_none());
@@ -112,15 +112,15 @@ fn testing_then_saving_a_token_connects_and_loads_the_project() {
     }
 
     // With a saved token, an empty box tests and re-saves the saved one.
-    app.update(cx, |app, cx| app.test_gitlab_connection(cx));
+    app.update(cx, |app, cx| app.test_host_connection(GitHost::GitLab, cx));
     cx.run_until_parked();
     app.update(cx, |app, _| {
-        assert!(app.gitlab_test_status.as_ref().unwrap().1.starts_with("Connected (read-only)"));
-        app.save_gitlab_token();
+        assert!(app.gitlab_account.test_status.as_ref().unwrap().1.starts_with("Connected (read-only)"));
+        app.save_host_token(GitHost::GitLab);
         assert_eq!(app.notice.split('…').next().unwrap(), "Refreshing GitLab project group/app");
     });
     settle(&app, cx);
-    assert_eq!(gitlab::load_token_keychain(&server.url).unwrap().as_deref(), Some(TOKEN));
+    assert_eq!(gitlab::load_token_keychain(GitHost::GitLab, &server.url).unwrap().as_deref(), Some(TOKEN));
 }
 
 #[test]
@@ -129,30 +129,30 @@ fn bad_gitlab_settings_are_refused_without_a_request() {
     let cx = &mut TestAppContext::single();
     let (_repo, app) = open_with_remote(&server, cx);
     app.update(cx, |app, cx| {
-        app.save_gitlab_token();
+        app.save_host_token(GitHost::GitLab);
         assert!(app.error && app.notice.contains("Enter a GitLab Personal Access Token"), "{}", app.notice);
-        app.test_gitlab_connection(cx);
-        assert!(app.error && !app.gitlab_testing);
-        app.gitlab_token_input = TOKEN.into();
+        app.test_host_connection(GitHost::GitLab, cx);
+        assert!(app.error && !app.gitlab_account.testing);
+        app.gitlab_account.token_input = TOKEN.into();
         app.session.preferences.gitlab.server_url = "https://bad host".into();
-        app.save_gitlab_token();
+        app.save_host_token(GitHost::GitLab);
         assert!(app.error && app.notice.contains("valid GitLab server URL"), "{}", app.notice);
-        app.test_gitlab_connection(cx);
-        assert!(app.error && !app.gitlab_testing);
+        app.test_host_connection(GitHost::GitLab, cx);
+        assert!(app.error && !app.gitlab_account.testing);
         assert!(!app.session.preferences.gitlab.enabled);
-        assert_eq!(app.gitlab_token_input, TOKEN, "a refused token stays in the box");
+        assert_eq!(app.gitlab_account.token_input, TOKEN, "a refused token stays in the box");
     });
     assert!(server.requests().is_empty());
 
     server.route("/api/v4/user", 401, "");
     app.update(cx, |app, cx| {
         app.session.preferences.gitlab.server_url = server.url.clone();
-        app.test_gitlab_connection(cx);
+        app.test_host_connection(GitHost::GitLab, cx);
     });
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
         assert!(app.error && app.notice.contains("401"), "{}", app.notice);
-        assert!(app.gitlab_last_tested_user.is_none());
+        assert!(app.gitlab_account.last_tested_user.is_none());
     });
 }
 
@@ -165,16 +165,16 @@ fn disconnecting_removes_the_token_and_ignores_late_replies() {
         app.open_gitlab_mr(mr(5));
         app.fetch_gitlab_merge_requests();
         app.fetch_gitlab_issues();
-        app.clear_gitlab_token();
+        app.clear_host_token(GitHost::GitLab);
         assert!(!app.has_pending_gitlab_work(), "replies still on their way must be dropped");
     });
     settle(&app, cx);
-    assert_eq!(gitlab::load_token_keychain(&server.url).unwrap(), None);
+    assert_eq!(gitlab::load_token_keychain(GitHost::GitLab, &server.url).unwrap(), None);
     let before = server.requests().len();
     app.update(cx, |app, _| {
         assert!(app.gitlab_mrs.is_empty() && app.gitlab_issues.is_empty());
         assert!(app.gitlab_pipelines_by_sha.is_empty() && app.gitlab_mr_viewer.is_none());
-        assert!(!app.gitlab_mrs_loading && !app.gitlab_issues_loading && !app.gitlab_has_saved_token);
+        assert!(!app.gitlab_mrs_loading && !app.gitlab_issues_loading && !app.gitlab_account.has_saved_token);
         assert!(!app.session.preferences.gitlab.enabled);
         assert!(app.session.preferences.gitlab.connected_username.is_none());
         app.detect_gitlab_project(true);
@@ -379,12 +379,12 @@ fn merge_request_viewer_loads_details_and_changes_once() {
         assert!(viewer.error.as_ref().unwrap().contains("404") && !viewer.loading);
         assert!(viewer.changes_error.as_ref().unwrap().contains("404"));
 
-        gitlab::delete_token_keychain(&server.url).unwrap();
+        gitlab::delete_token_keychain(GitHost::GitLab, &server.url).unwrap();
         app.open_gitlab_mr(mr(5));
         app.show_gitlab_mr_changes();
         let viewer = app.gitlab_mr_viewer.as_ref().unwrap();
-        assert!(!viewer.loading && viewer.error.as_ref().unwrap().contains("No GitLab token"));
-        assert!(viewer.changes_error.as_ref().unwrap().contains("No GitLab token"));
+        assert!(!viewer.loading && viewer.error.as_ref().unwrap().contains("Connect your GitLab account"));
+        assert!(viewer.changes_error.as_ref().unwrap().contains("Connect your GitLab account"));
     });
 }
 
@@ -490,24 +490,24 @@ fn browsing_projects_sends_the_search_and_reports_errors() {
     let cx = &mut TestAppContext::single();
     let (_repo, app) = open_with_remote(&server, cx);
     app.update(cx, |app, _| {
-        app.fetch_gitlab_browse_projects();
-        assert!(app.gitlab_browse_error.as_ref().unwrap().contains("Connect your GitLab account"));
-        assert!(!app.gitlab_browse_loading);
-        gitlab::save_token_keychain(&server.url, TOKEN).unwrap();
+        app.fetch_browse_projects(GitHost::GitLab);
+        assert!(app.gitlab_account.browse_error.as_ref().unwrap().contains("Connect your GitLab account"));
+        assert!(!app.gitlab_account.browse_loading);
+        gitlab::save_token_keychain(GitHost::GitLab, &server.url, TOKEN).unwrap();
         app.repo_search = " my app ".into();
-        app.fetch_gitlab_browse_projects();
-        assert!(app.gitlab_browse_loading);
+        app.fetch_browse_projects(GitHost::GitLab);
+        assert!(app.gitlab_account.browse_loading);
     });
     settle(&app, cx);
     assert!(server.requests()[0].contains("&search=my%20app "));
     server.route("/api/v4/projects", 403, "");
     app.update(cx, |app, _| {
-        assert_eq!(app.gitlab_browse_projects[0].path_with_namespace, "group/app");
-        assert!(app.gitlab_browse_error.is_none() && !app.gitlab_browse_loading);
-        app.fetch_gitlab_browse_projects();
+        assert_eq!(app.gitlab_account.browse_projects[0].path_with_namespace, "group/app");
+        assert!(app.gitlab_account.browse_error.is_none() && !app.gitlab_account.browse_loading);
+        app.fetch_browse_projects(GitHost::GitLab);
     });
     settle(&app, cx);
-    app.read_with(cx, |app, _| assert!(app.gitlab_browse_error.as_ref().unwrap().contains("403")));
+    app.read_with(cx, |app, _| assert!(app.gitlab_account.browse_error.as_ref().unwrap().contains("403")));
 }
 
 #[test]
@@ -558,7 +558,7 @@ fn launchpad_loads_once_and_caches_discussions() {
     // A failed refresh keeps what was already loaded.
     server.route(LAUNCHPAD_MRS, 500, "");
     server.route("/api/v4/issues", 500, "");
-    app.update(cx, |app, _| app.refresh_workspace_and_gitlab());
+    app.update(cx, |app, _| app.refresh_workspace());
     settle(&app, cx);
     app.read_with(cx, |app, _| {
         assert!(app.launchpad_error.as_ref().unwrap().contains("500"));
@@ -601,7 +601,7 @@ fn turning_gitlab_off_clears_launchpad_and_turning_it_on_loads_it_again() {
         assert_eq!(app.launchpad_open_count(), 1);
         app.select_launchpad_mr(mr(5));
         app.fetch_launchpad(true);
-        app.toggle_gitlab();
+        app.toggle_host(GitHost::GitLab);
         assert!(app.launchpad_data.is_none() && app.launchpad_selected_mr.is_none() && !app.launchpad_loading);
         assert!(!app.has_pending_gitlab_work(), "a late reply must not bring it back");
     });
@@ -613,7 +613,7 @@ fn turning_gitlab_off_clears_launchpad_and_turning_it_on_loads_it_again() {
     });
     settle(&app, cx);
     assert_eq!(server.requests().len(), sent);
-    app.update(cx, |app, _| app.toggle_gitlab());
+    app.update(cx, |app, _| app.toggle_host(GitHost::GitLab));
     settle(&app, cx);
     app.read_with(cx, |app, _| assert_eq!(app.launchpad_open_count(), 1));
 }
@@ -631,7 +631,7 @@ fn disconnecting_also_clears_launchpad() {
         assert!(app.launchpad_data.is_some());
         app.select_launchpad_mr(mr(5));
         app.fetch_launchpad(true);
-        app.clear_gitlab_token();
+        app.clear_host_token(GitHost::GitLab);
         assert!(app.launchpad_selected_mr.is_none() && !app.launchpad_loading);
     });
     settle(&app, cx);
@@ -656,9 +656,9 @@ fn switching_servers_reloads_launchpad() {
     settle(&app, cx);
     app.update(cx, |app, _| {
         app.session.preferences.gitlab.server_url = new.url.clone();
-        app.gitlab_token_input = TOKEN.into();
+        app.gitlab_account.token_input = TOKEN.into();
         // Launchpad is still the open tab behind the settings, so it reloads by itself.
-        app.save_gitlab_token();
+        app.save_host_token(GitHost::GitLab);
         assert!(app.launchpad_data.is_none() && app.launchpad_loading);
     });
     settle(&app, cx);

@@ -115,9 +115,11 @@ pub(crate) fn serve_git(bare: &std::path::Path, login: &str) -> String {
 
 fn respond(stream: &mut std::net::TcpStream, status: u16, body: impl AsRef<[u8]>) {
     let body = body.as_ref();
+    // The body of a redirect says where to go.
+    let location = if status == 302 { format!("Location: {}\r\n", String::from_utf8_lossy(body)) } else { String::new() };
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} Test\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} Test\r\n{location}WWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(body);

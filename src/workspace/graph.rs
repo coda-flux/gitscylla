@@ -136,7 +136,7 @@ impl App {
                         cx.notify();
                     }
                 }))
-                .child(col.header_label());
+                .child(if col == GraphColumn::Pipeline && self.repo_host() == Some(GitHost::GitHub) { "ACTIONS" } else { col.header_label() });
             if col == crate::GraphColumn::Message {
                 hdr = hdr.flex_1().min_w_0();
             } else {
@@ -935,7 +935,7 @@ impl App {
                                                     .unwrap_or(name.as_str());
                                                 app.gitlab_mrs
                                                     .iter()
-                                                    .find(|m| m.source_branch == bare)
+                                                    .find(|m| m.source_branch == bare && !m.from_fork)
                                                     .cloned()
                                             } else {
                                                 None
@@ -979,7 +979,7 @@ impl App {
                                                     p.child(icons::icon("icons/cloud.svg", 10., fg))
                                                 })
                                                 .when_some(mr_match, |p, mr| {
-                                                    let iid = mr.iid;
+                                                    let number = mr.number();
                                                     p.child(
                                                         div()
                                                             .id(("ref-mr-badge", index * 4 + pill_idx))
@@ -989,7 +989,7 @@ impl App {
                                                             .text_size(crate::tpx(9.5))
                                                             .text_color(rgb(0xd8f5dc))
                                                             .cursor_pointer()
-                                                            .child(format!("!{iid}"))
+                                                            .child(number)
                                                             .on_mouse_down(
                                                                 gpui::MouseButton::Left,
                                                                 cx.listener(move |app, _, _, cx| {
@@ -1104,7 +1104,7 @@ impl App {
                         let mut commit_pipelines: Vec<gitlab::GitLabPipeline> = app
                             .gitlab_pipelines_by_sha
                             .get(&commit.id)
-                            .cloned()
+                            .map(|pipelines| gitlab::shown_pipelines(pipelines))
                             .unwrap_or_default();
                         let mut msg_cell_opt = Some(
                             row()
@@ -1476,7 +1476,7 @@ impl App {
                             bar.child(checkbox(
                                 "col-pipeline",
                                 self.session.preferences.show_col_pipeline,
-                                "Pipeline",
+                                if self.repo_host() == Some(GitHost::GitHub) { "Actions" } else { "Pipeline" },
                                 cx,
                                 |app| {
                                     app.session.preferences.show_col_pipeline =

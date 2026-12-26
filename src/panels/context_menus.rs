@@ -1306,9 +1306,9 @@ impl App {
                 .child(
                     label(
                         if count > 0 {
-                            format!("{count} open GitLab merge requests and issues")
+                            format!("{count} open {} and issues", self.requests_label().to_lowercase())
                         } else {
-                            "View open GitLab merge requests and issues".into()
+                            format!("View open {} and issues", self.requests_label().to_lowercase())
                         },
                         MUTED,
                     )

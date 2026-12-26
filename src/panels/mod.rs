@@ -817,7 +817,7 @@ impl App {
             ("All repositories", all_repos, false),
         ];
 
-        let is_gitlab_tab = self.repo_mgmt_tab == "GitLab";
+        let browse_host = GitHost::from_name(self.repo_mgmt_tab);
 
         column()
             .flex_1()
@@ -839,31 +839,29 @@ impl App {
                                     app.repo_mgmt_tab = "Local";
                                 })
                                 .text_size(crate::tpx(12.)),
-                                !is_gitlab_tab,
+                                browse_host.is_none(),
                             ))
-                            .child(outlined(
-                                simple("rm-tab-gitlab", "", cx, |app| {
-                                    app.repo_mgmt_tab = "GitLab";
-                                    app.load_gitlab_keychain_status();
-                                    if app.gitlab_has_saved_token
-                                        && !app.gitlab_browse_loaded
-                                        && !app.gitlab_browse_loading
-                                    {
-                                        app.fetch_gitlab_browse_projects();
-                                    }
-                                })
-                                .gap_1p5()
-                                .text_size(crate::tpx(12.))
-                                .child(icons::icon("icons/cloud.svg", 12., TEAL))
-                                .child(label("GitLab", TEXT)),
-                                is_gitlab_tab,
-                            )),
+                            .children(GitHost::ALL.into_iter().map(|host| {
+                                outlined(
+                                    simple(gpui::SharedString::from(format!("rm-tab:{}", host.name())), "", cx, move |app| {
+                                        app.repo_mgmt_tab = host.name();
+                                        app.browse_host_if_needed(host);
+                                    })
+                                    .gap_1p5()
+                                    .text_size(crate::tpx(12.))
+                                    .child(icons::icon("icons/cloud.svg", 12., TEAL))
+                                    .child(label(host.name(), TEXT)),
+                                    browse_host == Some(host),
+                                )
+                            })),
                     ),
             )
-            .when(is_gitlab_tab, |col| {
-                let gl_connected = self.gitlab_has_saved_token;
-                let filtered_projects: Vec<gitlab::GitLabProject> = self
-                    .gitlab_browse_projects
+            .when_some(browse_host, |col, host| {
+                let account = self.account(host);
+                let name = host.name();
+                let gl_connected = account.has_saved_token;
+                let filtered_projects: Vec<gitlab::GitLabProject> = account
+                    .browse_projects
                     .iter()
                     .filter(|p| {
                         query.is_empty()
@@ -899,7 +897,7 @@ impl App {
                                 .child(
                                     self.borderless_input(
                                         Field::RepoSearch,
-                                        "Search GitLab groups & projects…",
+                                        if host == GitHost::GitHub { "Search GitHub repositories…" } else { "Search GitLab groups & projects…" },
                                         &self.repo_search,
                                         false,
                                         cx,
@@ -920,15 +918,13 @@ impl App {
                         .child(outlined(
                             simple(
                                 "rm-gitlab-search-btn",
-                                if self.gitlab_browse_loading {
+                                if account.browse_loading {
                                     "Loading…"
                                 } else {
                                     "Search / Refresh"
                                 },
                                 cx,
-                                |app| {
-                                    app.fetch_gitlab_browse_projects();
-                                },
+                                move |app| app.fetch_browse_projects(host),
                             )
                             .text_size(crate::tpx(12.)),
                             true,
@@ -951,10 +947,10 @@ impl App {
                             .border_1()
                             .border_color(rgb(BORDER))
                             .gap_2()
-                            .child(label("Connect GitLab to browse projects", TEXT).text_size(crate::tpx(14.)))
+                            .child(label(format!("Connect {name} to browse your repositories"), TEXT).text_size(crate::tpx(14.)))
                             .child(
                                 label(
-                                    "Add a read-only GitLab Personal Access Token (read_api scope) in Preferences → Integrations to browse your groups and projects, copy clone URLs, or clone locally.",
+                                    format!("Add a read-only {name} Personal Access Token in Preferences → Integrations to browse your repositories, copy clone URLs, or clone locally."),
                                     MUTED,
                                 )
                                 .text_size(crate::tpx(12.)),
@@ -963,20 +959,16 @@ impl App {
                                 row().child(outlined(
                                     simple(
                                         "rm-gitlab-open-settings",
-                                        "Open GitLab Integration Settings",
+                                        format!("Open {name} Integration Settings"),
                                         cx,
-                                        |app| {
-                                            app.open_preferences();
-                                            app.prefs_section = "Integrations";
-                                            app.load_gitlab_keychain_status();
-                                        },
+                                        move |app| app.open_integration(host),
                                     ),
                                     true,
                                 )),
                             ),
                     )
                 })
-                .when_some(self.gitlab_browse_error.as_ref(), |c, err| {
+                .when_some(account.browse_error.as_ref(), |c, err| {
                     c.child(label(err.clone(), 0xe88b8b).text_size(crate::tpx(12.)))
                 })
                 .when(gl_connected, |c| {
@@ -988,12 +980,12 @@ impl App {
                             .overflow_y_scroll()
                             .gap_2()
                             .when(
-                                !self.gitlab_browse_loading
+                                !account.browse_loading
                                     && filtered_projects.is_empty()
-                                    && self.gitlab_browse_error.is_none(),
+                                    && account.browse_error.is_none(),
                                 |list| {
                                     list.child(
-                                        label("No accessible GitLab projects match your search.", MUTED)
+                                        label(format!("No {name} repositories match your search."), MUTED)
                                             .text_size(crate::tpx(12.)),
                                     )
                                 },
@@ -1117,8 +1109,7 @@ impl App {
                                                                     match gitlab::open_web_url(&web_url) {
                                                                         Ok(()) => {
                                                                             app.notice =
-                                                                                "Opened GitLab project in browser"
-                                                                                    .into();
+                                                                                format!("Opened {} in browser", host.project());
                                                                             app.error = false;
                                                                         }
                                                                         Err(err) => {
@@ -1141,7 +1132,7 @@ impl App {
                     )
                 })
             })
-            .when(!is_gitlab_tab, |col| {
+            .when(browse_host.is_none(), |col| {
                 col.child(
                 row()
                     .gap_2()
@@ -1590,7 +1581,7 @@ impl App {
                 ],
             ),
             (
-                "GitLab Panes & Popups",
+                "GitLab & GitHub Panes",
                 &[
                     crate::UiMetricKey::GitLabListFont,
                     crate::UiMetricKey::GitLabListMetaFont,

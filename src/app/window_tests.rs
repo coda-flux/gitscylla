@@ -766,6 +766,7 @@ fn preferences_and_gitlab_screens_can_be_drawn() {
     for section in ["General", "Profiles", "Integrations", "SSH", "AI", "External Tools", "UI Customization", "Commit Signing", "Editor", "In-App Terminal"] {
         show(win, cx, section, |app| app.prefs_section = section);
     }
+    show(win, cx, "GitHub settings", |app| app.open_integration(GitHost::GitHub));
     for provider in ai::AiProvider::API_PROVIDERS.into_iter().chain(ai::AiProvider::AGENT_PROVIDERS) {
         show(win, cx, "AI provider", |app| {
             app.prefs_section = "AI";
@@ -794,11 +795,13 @@ fn preferences_and_gitlab_screens_can_be_drawn() {
             });
         }
     }
-    for tab in ["Repositories", "GitLab"] {
+    for tab in ["Repositories", "GitLab", "GitHub"] {
         show(win, cx, "repository list", |app| {
             app.tab = "Repository Management".into();
             app.repo_mgmt_tab = tab;
-            app.gitlab_browse_projects = gitlab::sample_browse_projects();
+            app.gitlab_account.browse_projects = gitlab::sample_browse_projects();
+            app.github_account.browse_projects = gitlab::sample_browse_projects();
+            app.github_account.has_saved_token = true;
         });
     }
     show(win, cx, "merge request changes", App::show_sample_mr_tab);
@@ -826,7 +829,7 @@ fn preferences_and_gitlab_screens_can_be_drawn() {
     show(win, cx, "issue", |app| {
         let issue = gitlab::sample_launchpad_data().issues.remove(0);
         app.gitlab_issue_viewer = Some(GitLabIssueViewerState {
-            project_id: 1,
+            project: issue.project_ref(),
             issue: issue.clone(),
             loading: false,
             detail: Some(gitlab::GitLabIssueDetail { issue, notes: Vec::new() }),

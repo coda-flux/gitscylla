@@ -279,12 +279,12 @@ impl App {
             DocTab::GitLabMr => self
                 .gitlab_mr_viewer
                 .as_ref()
-                .map(|v| format!("!{} {}", v.mr.iid, v.mr.title))
+                .map(|v| format!("{} {}", v.mr.number(), v.mr.title))
                 .unwrap_or_default(),
             DocTab::GitLabPipeline => self
                 .gitlab_pipeline_viewer
                 .as_ref()
-                .map(|v| format!("Pipeline #{}", v.pipeline.id))
+                .map(|v| v.pipeline.title())
                 .unwrap_or_default(),
             DocTab::GitLabIssue => self
                 .gitlab_issue_viewer
@@ -397,7 +397,7 @@ impl App {
             diff: "@@ -145,6 +145,8 @@ fn stage_hunk(hunks: &[Hunk]) {\n     let mut out = Vec::new();\n-    for hunk in hunks {\n-        out.push(hunk.patch());\n+    if hunks.is_empty() {\n+        return;\n+    }\n+    for hunk in hunks {\n+        out.push(hunk.patch_cached());\n     }\n }\n".into(),
         }];
         self.gitlab_mr_viewer = Some(GitLabMrViewerState {
-            project_id: 101,
+            project: git_host::ProjectRef { id: 101, path: "core/desktop-client".into() },
             mr: sample_mr.clone(),
             loading: false,
             detail: Some(gitlab::GitLabMrDetail {

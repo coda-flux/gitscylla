@@ -104,7 +104,7 @@ pub(crate) fn attach_workspace_actions(root: Div, cx: &Context<App>) -> Div {
     let root = attach_workspace_action::<RefreshRepository>(
         root,
         cx,
-        App::refresh_workspace_and_gitlab,
+        App::refresh_workspace,
     );
     let root = attach_workspace_action::<ShowLaunchpad>(root, cx, App::show_launchpad);
     let root = attach_workspace_action::<ShowRepositoryManagement>(

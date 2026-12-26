@@ -1,15 +1,74 @@
-//! GitLab account, project detection, merge request, pipeline, and issue actions on `App`.
+//! GitLab and GitHub account, project detection, merge request, pipeline, and issue actions on `App`.
 
+use crate::git_host::{Account, GitHost, ProjectRef};
 use crate::*;
 
 impl App {
-    pub(crate) fn load_gitlab_keychain_status(&mut self) {
-        let server_url = self.session.preferences.gitlab.server_url.clone();
-        if self.gitlab_keychain_checked_url == server_url {
+    pub(crate) fn account(&self, host: GitHost) -> &HostAccount {
+        match host {
+            GitHost::GitLab => &self.gitlab_account,
+            GitHost::GitHub => &self.github_account,
+        }
+    }
+
+    pub(crate) fn account_mut(&mut self, host: GitHost) -> &mut HostAccount {
+        match host {
+            GitHost::GitLab => &mut self.gitlab_account,
+            GitHost::GitHub => &mut self.github_account,
+        }
+    }
+
+    pub(crate) fn enabled_hosts(&self) -> Vec<GitHost> {
+        GitHost::ALL.into_iter().filter(|host| self.session.preferences.host(*host).enabled).collect()
+    }
+
+    pub(crate) fn any_host_enabled(&self) -> bool {
+        !self.enabled_hosts().is_empty()
+    }
+
+    /// The service the open repository's project is on.
+    pub(crate) fn repo_host(&self) -> Option<GitHost> {
+        match &self.gitlab_repo_state {
+            gitlab::GitLabRepoState::Detecting(remote)
+            | gitlab::GitLabRepoState::Connected { remote, .. }
+            | gitlab::GitLabRepoState::Error { remote, .. } => Some(remote.host),
+            _ => None,
+        }
+    }
+
+    fn repo_project(&self) -> Option<(GitHost, ProjectRef)> {
+        match &self.gitlab_repo_state {
+            gitlab::GitLabRepoState::Connected { project, .. } => Some((project.host, project.as_ref().into())),
+            _ => None,
+        }
+    }
+
+    /// The account for the open repository's project, once it is connected.
+    fn repo_account(&self) -> Option<(Account, ProjectRef)> {
+        let (host, project) = self.repo_project()?;
+        Some((self.saved_account(host).ok()?, project))
+    }
+
+    pub(crate) fn saved_account(&self, host: GitHost) -> Result<Account, String> {
+        Account::saved(host, &self.session.preferences.host(host).server_url)
+    }
+
+    pub(crate) fn load_account_status(&mut self, host: GitHost) {
+        let server_url = self.session.preferences.host(host).server_url.clone();
+        let account = self.account_mut(host);
+        if account.keychain_checked_url == server_url {
             return;
         }
-        self.gitlab_keychain_checked_url = server_url.clone();
-        self.gitlab_has_saved_token = matches!(gitlab::load_token_keychain(&server_url), Ok(Some(_)));
+        account.has_saved_token = matches!(gitlab::load_token_keychain(host, &server_url), Ok(Some(_)));
+        account.keychain_checked_url = server_url;
+    }
+
+    /// Opens Preferences at the settings for one service.
+    pub(crate) fn open_integration(&mut self, host: GitHost) {
+        self.open_preferences();
+        self.prefs_section = "Integrations";
+        self.integration_host = host;
+        self.load_account_status(host);
     }
 
     pub(crate) fn clear_gitlab_repo_runtime(&mut self) {
@@ -56,237 +115,166 @@ impl App {
         }
     }
 
-    /// Turning GitLab off also removes what it had already loaded.
-    pub(crate) fn toggle_gitlab(&mut self) {
-        let enabled = !self.session.preferences.gitlab.enabled;
-        self.session.preferences.gitlab.enabled = enabled;
+    /// Turning a service off also removes what it had already loaded.
+    pub(crate) fn toggle_host(&mut self, host: GitHost) {
+        let config = self.session.preferences.host_mut(host);
+        config.enabled = !config.enabled;
         self.save();
         self.reload_launchpad();
         self.detect_gitlab_project(false);
     }
 
-    pub(crate) fn save_gitlab_token(&mut self) {
-        let prev_url = self.session.preferences.gitlab.server_url.clone();
-        let server_url = match gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url) {
-            Ok(url) => url,
-            Err(err) => {
-                self.gitlab_test_status = Some((false, err.clone()));
-                self.notice = err;
-                self.error = true;
-                return;
+    fn account_error(&mut self, host: GitHost, error: String) {
+        self.account_mut(host).test_status = Some((false, error.clone()));
+        self.notice = error;
+        self.error = true;
+    }
+
+    /// Checks the server address and saves it in its usual form.
+    fn normalize_host_url(&mut self, host: GitHost) -> Option<String> {
+        let config = self.session.preferences.host_mut(host);
+        match host.normalize_server_url(&config.server_url) {
+            Ok(url) => {
+                config.server_url.clone_from(&url);
+                Some(url)
             }
-        };
-        self.session.preferences.gitlab.server_url = server_url.clone();
-        let url_changed = !prev_url.eq_ignore_ascii_case(&server_url);
-        let token = self.gitlab_token_input.trim().to_string();
-        if token.is_empty() {
-            let has_existing = matches!(gitlab::load_token_keychain(&server_url), Ok(Some(_)));
-            if has_existing {
-                self.gitlab_has_saved_token = true;
-                self.gitlab_keychain_checked_url = server_url.clone();
-                self.session.preferences.gitlab.enabled = true;
-                if let Some((tested_url, user, name)) = self.gitlab_last_tested_user.as_ref() {
-                    if tested_url.eq_ignore_ascii_case(&server_url) {
-                        self.session.preferences.gitlab.connected_username = Some(user.clone());
-                        self.session.preferences.gitlab.connected_name = name.clone();
-                    } else if url_changed {
-                        self.session.preferences.gitlab.connected_username = None;
-                        self.session.preferences.gitlab.connected_name = None;
-                    }
-                } else if url_changed {
-                    self.session.preferences.gitlab.connected_username = None;
-                    self.session.preferences.gitlab.connected_name = None;
-                }
-                self.gitlab_cache.clear();
-                self.gitlab_browse_loaded = false;
-                self.gitlab_browse_projects.clear();
-                self.gitlab_test_status = Some((true, "GitLab settings saved".into()));
-                self.notice = "GitLab settings saved".into();
-                self.error = false;
-                self.save();
-                self.reload_launchpad();
-                self.detect_gitlab_project(true);
-                return;
-            }
-            self.gitlab_test_status = Some((false, "Enter a GitLab Personal Access Token first".into()));
-            self.notice = "Enter a GitLab Personal Access Token first".into();
-            self.error = true;
-            return;
-        }
-        match gitlab::save_token_keychain(&server_url, &token) {
-            Ok(()) => {
-                self.gitlab_token_input.clear();
-                self.gitlab_has_saved_token = true;
-                self.gitlab_keychain_checked_url = server_url.clone();
-                self.session.preferences.gitlab.enabled = true;
-                if let Some((tested_url, user, name)) = self.gitlab_last_tested_user.as_ref() {
-                    if tested_url.eq_ignore_ascii_case(&server_url) {
-                        self.session.preferences.gitlab.connected_username = Some(user.clone());
-                        self.session.preferences.gitlab.connected_name = name.clone();
-                    } else if url_changed {
-                        self.session.preferences.gitlab.connected_username = None;
-                        self.session.preferences.gitlab.connected_name = None;
-                    }
-                } else if url_changed {
-                    self.session.preferences.gitlab.connected_username = None;
-                    self.session.preferences.gitlab.connected_name = None;
-                }
-                self.gitlab_cache.clear();
-                self.gitlab_browse_loaded = false;
-                self.gitlab_browse_projects.clear();
-                self.gitlab_test_status = Some((
-                    true,
-                    "Saved GitLab settings (token stored securely in macOS Keychain)".into(),
-                ));
-                self.notice = "GitLab settings saved".into();
-                self.error = false;
-                self.save();
-                self.reload_launchpad();
-                self.detect_gitlab_project(true);
-            }
-            Err(err) => {
-                self.gitlab_test_status = Some((false, err.clone()));
-                self.notice = err;
-                self.error = true;
+            Err(error) => {
+                self.account_error(host, error);
+                None
             }
         }
     }
 
-    pub(crate) fn clear_gitlab_token(&mut self) {
-        let server_url = self.session.preferences.gitlab.server_url.clone();
-        let _ = gitlab::delete_token_keychain(&server_url);
-        self.gitlab_token_input.clear();
-        self.gitlab_has_saved_token = false;
-        self.gitlab_keychain_checked_url = server_url;
-        self.session.preferences.gitlab.enabled = false;
-        self.session.preferences.gitlab.connected_username = None;
-        self.session.preferences.gitlab.connected_name = None;
-        self.gitlab_last_tested_user = None;
-        self.gitlab_test_status = Some((true, "Disconnected from GitLab and removed Keychain token".into()));
+    pub(crate) fn save_host_token(&mut self, host: GitHost) {
+        let previous_url = self.session.preferences.host(host).server_url.clone();
+        let Some(server_url) = self.normalize_host_url(host) else {
+            return;
+        };
+        let name = host.name();
+        let token = self.account(host).token_input.trim().to_string();
+        let message = if token.is_empty() {
+            if !matches!(gitlab::load_token_keychain(host, &server_url), Ok(Some(_))) {
+                self.account_error(host, format!("Enter a {name} Personal Access Token first"));
+                return;
+            }
+            format!("{name} settings saved")
+        } else {
+            if let Err(error) = gitlab::save_token_keychain(host, &server_url, &token) {
+                self.account_error(host, error);
+                return;
+            }
+            format!("Saved {name} settings (token stored securely in macOS Keychain)")
+        };
+
+        let account = self.account_mut(host);
+        account.token_input.clear();
+        account.has_saved_token = true;
+        account.keychain_checked_url.clone_from(&server_url);
+        account.browse_loaded = false;
+        account.browse_projects.clear();
+        account.test_status = Some((true, message));
+        let tested = account.last_tested_user.clone().filter(|(url, ..)| url.eq_ignore_ascii_case(&server_url));
+        let config = self.session.preferences.host_mut(host);
+        config.enabled = true;
+        if let Some((_, username, display_name)) = tested {
+            config.connected_username = Some(username);
+            config.connected_name = display_name;
+        } else if !previous_url.eq_ignore_ascii_case(&server_url) {
+            config.connected_username = None;
+            config.connected_name = None;
+        }
         self.gitlab_cache.clear();
-        self.gitlab_bg_rx = None;
-        self.gitlab_mrs.clear();
-        self.gitlab_mrs_loading = false;
-        self.gitlab_mrs_error = None;
-        self.gitlab_mrs_bg_rx = None;
-        self.gitlab_mr_viewer = None;
-        self.gitlab_mr_detail_rx = None;
-        self.gitlab_pipelines_by_sha.clear();
-        self.gitlab_push_pipeline_checks.clear();
-        self.gitlab_pipelines_bg_rx = None;
-        self.gitlab_pipeline_viewer = None;
-        self.gitlab_pipeline_jobs_rx = None;
-        self.gitlab_job_log_rx = None;
-        self.gitlab_issues.clear();
-        self.gitlab_issues_loading = false;
-        self.gitlab_issues_error = None;
-        self.gitlab_issues_bg_rx = None;
-        self.gitlab_issue_viewer = None;
-        self.gitlab_issue_detail_rx = None;
-        self.gitlab_browse_projects.clear();
-        self.gitlab_browse_loading = false;
-        self.gitlab_browse_error = None;
-        self.gitlab_browse_loaded = false;
-        self.gitlab_browse_rx = None;
-        self.clear_launchpad();
+        self.notice = format!("{name} settings saved");
+        self.error = false;
+        self.save();
+        self.reload_launchpad();
+        self.detect_gitlab_project(true);
+    }
+
+    pub(crate) fn clear_host_token(&mut self, host: GitHost) {
+        let server_url = self.session.preferences.host(host).server_url.clone();
+        let _ = gitlab::delete_token_keychain(host, &server_url);
+        let name = host.name();
+        *self.account_mut(host) = HostAccount {
+            keychain_checked_url: server_url,
+            test_status: Some((true, format!("Disconnected from {name} and removed Keychain token"))),
+            ..HostAccount::default()
+        };
+        let config = self.session.preferences.host_mut(host);
+        config.enabled = false;
+        config.connected_username = None;
+        config.connected_name = None;
+        self.gitlab_cache.clear();
+        self.clear_gitlab_repo_runtime();
         self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
-        self.notice = "Disconnected from GitLab".into();
+        self.reload_launchpad();
+        if self.any_host_enabled() {
+            self.detect_gitlab_project(false);
+        }
+        self.notice = format!("Disconnected from {name}");
         self.error = false;
         self.save();
     }
 
-    pub(crate) fn test_gitlab_connection(&mut self, cx: &mut Context<Self>) {
-        if self.gitlab_testing {
+    pub(crate) fn test_host_connection(&mut self, host: GitHost, cx: &mut Context<Self>) {
+        if self.account(host).testing {
             return;
         }
-        let server_url = match gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url) {
-            Ok(url) => url,
-            Err(err) => {
-                self.gitlab_test_status = Some((false, err.clone()));
-                self.notice = err;
-                self.error = true;
-                return;
-            }
+        let Some(server_url) = self.normalize_host_url(host) else {
+            return;
         };
-        self.session.preferences.gitlab.server_url = server_url.clone();
-        let typed_token = self.gitlab_token_input.trim().to_string();
+        let name = host.name();
+        let typed_token = self.account(host).token_input.trim().to_string();
         let token_was_typed = !typed_token.is_empty();
         let token = if token_was_typed {
             typed_token
         } else {
-            match gitlab::load_token_keychain(&server_url) {
+            match gitlab::load_token_keychain(host, &server_url) {
                 Ok(Some(saved)) => saved,
                 Ok(None) => {
-                    let msg = "Enter a GitLab Personal Access Token (read_api scope) to test connection".to_string();
-                    self.gitlab_test_status = Some((false, msg.clone()));
-                    self.notice = msg;
-                    self.error = true;
+                    self.account_error(host, format!("Enter a {name} Personal Access Token to test the connection"));
                     return;
                 }
-                Err(err) => {
-                    self.gitlab_test_status = Some((false, err.clone()));
-                    self.notice = err;
-                    self.error = true;
+                Err(error) => {
+                    self.account_error(host, error);
                     return;
                 }
             }
         };
 
-        self.gitlab_testing = true;
-        self.gitlab_test_status = None;
+        let state = self.account_mut(host);
+        state.testing = true;
+        state.test_status = None;
         self.notice = format!("Testing read-only connection to {server_url}…");
         self.error = false;
+        let account = Account { host, server_url: server_url.clone(), token };
         cx.spawn(async move |app, cx| {
-            let url_for_bg = server_url.clone();
-            let tok_for_bg = token.clone();
-            let res = cx
-                .background_executor()
-                .spawn(async move { gitlab::fetch_current_user(&url_for_bg, &tok_for_bg) })
-                .await;
+            let res = cx.background_executor().spawn(async move { account.user() }).await;
             let _ = app.update(cx, |app, cx| {
-                app.gitlab_testing = false;
+                app.account_mut(host).testing = false;
                 match res {
                     Ok(user) => {
-                        let clean_name = if user.name.trim().is_empty() {
-                            None
-                        } else {
-                            Some(user.name.clone())
+                        let display_name = Some(user.name.clone()).filter(|name| !name.trim().is_empty());
+                        let display = match &display_name {
+                            Some(display_name) => format!("{display_name} (@{})", user.username),
+                            None => format!("@{}", user.username),
                         };
-                        app.gitlab_last_tested_user = Some((
-                            server_url.clone(),
-                            user.username.clone(),
-                            clean_name.clone(),
-                        ));
-                        let display = if user.name.trim().is_empty() {
-                            format!("@{}", user.username)
+                        let message = if token_was_typed {
+                            app.notice = format!("{name} test succeeded as @{} (not saved yet)", user.username);
+                            format!("Test succeeded (read-only) as {display} — click Save to keep it")
                         } else {
-                            format!("{} (@{})", user.name, user.username)
+                            let config = app.session.preferences.host_mut(host);
+                            config.connected_username = Some(user.username.clone());
+                            config.connected_name.clone_from(&display_name);
+                            app.notice = format!("{name} connected as @{}", user.username);
+                            format!("Connected (read-only) as {display}")
                         };
-                        if token_was_typed {
-                            app.gitlab_test_status = Some((
-                                true,
-                                format!(
-                                    "Test succeeded (read-only) as {display} — click Save to keep it"
-                                ),
-                            ));
-                            app.notice = format!("GitLab test succeeded as @{} (not saved yet)", user.username);
-                            app.error = false;
-                        } else {
-                            app.session.preferences.gitlab.connected_username = Some(user.username.clone());
-                            app.session.preferences.gitlab.connected_name = clean_name;
-                            app.gitlab_test_status = Some((
-                                true,
-                                format!("Connected (read-only) as {display}"),
-                            ));
-                            app.notice = format!("GitLab connected as @{}", user.username);
-                            app.error = false;
-                        }
+                        app.error = false;
+                        let account = app.account_mut(host);
+                        account.test_status = Some((true, message));
+                        account.last_tested_user = Some((server_url, user.username, display_name));
                     }
-                    Err(err) => {
-                        app.gitlab_test_status = Some((false, err.clone()));
-                        app.notice = err;
-                        app.error = true;
-                    }
+                    Err(error) => app.account_error(host, error),
                 }
                 cx.notify();
             });
@@ -311,19 +299,11 @@ impl App {
             return;
         }
         self.gitlab_repo_checked_root = self.repo.root.clone();
-        if !self.session.preferences.gitlab.enabled {
+        if !self.any_host_enabled() {
             self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
             self.clear_gitlab_repo_runtime();
             return;
         }
-        let server_url = match gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url) {
-            Ok(url) => url,
-            Err(_) => {
-                self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
-                self.clear_gitlab_repo_runtime();
-                return;
-            }
-        };
         let mut remotes = gitlab::parse_git_remote_v_lines(&self.repo.remotes);
         if remotes.is_empty() {
             remotes = self
@@ -335,80 +315,73 @@ impl App {
                 .filter(|(_, url)| !url.trim().is_empty())
                 .collect();
         }
-        let Some(matched) = gitlab::detect_matching_remote(&remotes, &server_url) else {
-            self.gitlab_repo_state = gitlab::GitLabRepoState::NoMatchingRemote;
-            self.clear_gitlab_repo_runtime();
-            return;
+        let mut matches: Vec<gitlab::DetectedRemote> = self
+            .enabled_hosts()
+            .into_iter()
+            .filter_map(|host| {
+                gitlab::detect_matching_remote(host, &remotes, &self.session.preferences.host(host).server_url)
+            })
+            .collect();
+        // A repository can be on both services. Its origin is the one it belongs to.
+        matches.sort_by_key(|remote| remote.remote_name != "origin");
+        self.clear_gitlab_repo_runtime();
+        self.gitlab_repo_state = if matches.is_empty() {
+            gitlab::GitLabRepoState::NoMatchingRemote
+        } else {
+            gitlab::GitLabRepoState::NotConfigured
         };
 
-        if !force_refresh {
-            if let Some(cached) =
-                self.gitlab_cache
-                    .get(&server_url, &matched.project_path, gitlab::PROJECT_CACHE_TTL)
-            {
-                self.clear_gitlab_repo_runtime();
-                self.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
-                    remote: matched,
-                    project: Box::new(cached),
-                };
-                self.fetch_gitlab_merge_requests();
-                self.fetch_gitlab_pipelines();
-                self.fetch_gitlab_issues();
-                return;
+        let mut signed_in = None;
+        for remote in matches {
+            let server_url = self.session.preferences.host(remote.host).server_url.clone();
+            if !force_refresh {
+                if let Some(cached) =
+                    self.gitlab_cache.get(&server_url, &remote.project_path, gitlab::PROJECT_CACHE_TTL)
+                {
+                    self.gitlab_repo_state =
+                        gitlab::GitLabRepoState::Connected { remote, project: Box::new(cached) };
+                    self.fetch_gitlab_merge_requests();
+                    self.fetch_gitlab_pipelines();
+                    self.fetch_gitlab_issues();
+                    return;
+                }
+            }
+            match gitlab::load_token_keychain(remote.host, &server_url) {
+                Ok(Some(token)) => {
+                    self.account_mut(remote.host).has_saved_token = true;
+                    signed_in = Some((Account { host: remote.host, server_url, token }, remote));
+                    break;
+                }
+                Ok(None) => self.account_mut(remote.host).has_saved_token = false,
+                Err(message) => {
+                    self.gitlab_repo_state = gitlab::GitLabRepoState::Error { remote, message };
+                    return;
+                }
             }
         }
-
-        let token = match gitlab::load_token_keychain(&server_url) {
-            Ok(Some(tok)) => {
-                self.gitlab_has_saved_token = true;
-                self.gitlab_keychain_checked_url = server_url.clone();
-                tok
-            }
-            Ok(None) => {
-                self.gitlab_has_saved_token = false;
-                self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
-                self.clear_gitlab_repo_runtime();
-                return;
-            }
-            Err(err) => {
-                self.clear_gitlab_repo_runtime();
-                self.gitlab_repo_state = gitlab::GitLabRepoState::Error {
-                    remote: matched,
-                    message: err,
-                };
-                return;
-            }
+        let Some((account, matched)) = signed_in else {
+            return;
         };
 
         let root = self.repo.root.clone();
         let remote_for_bg = matched.clone();
         let path_for_status = matched.project_path.clone();
-        self.clear_gitlab_repo_runtime();
         self.gitlab_repo_state = gitlab::GitLabRepoState::Detecting(matched);
         if force_refresh {
-            self.notice = format!("Refreshing GitLab project {path_for_status}…");
+            self.notice = format!("Refreshing {} {} {path_for_status}…", account.host.name(), account.host.project());
             self.error = false;
             self.start_gitlab_refresh_toast(format!("Checking {path_for_status}…"));
         }
         let (tx, rx) = mpsc::channel();
         self.gitlab_bg_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_project(&server_url, &token, &remote_for_bg.project_path);
+            let res = account.project_at(&remote_for_bg.project_path);
             let _ = tx.send((root, remote_for_bg, res));
         });
     }
 
     pub(crate) fn fetch_gitlab_merge_requests(&mut self) {
-        let project_id = match &self.gitlab_repo_state {
-            gitlab::GitLabRepoState::Connected { project, .. } => project.id,
-            _ => return,
-        };
-        let Ok(server_url) =
-            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-        else {
-            return;
-        };
-        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
+        let Some((account, project)) = self.repo_account() else {
             return;
         };
         let root = self.repo.root.clone();
@@ -418,7 +391,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.gitlab_mrs_bg_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_merge_requests(&server_url, &token, project_id);
+            let res = account.merge_requests(&project);
             let _ = tx.send((root, res));
         });
     }
@@ -439,23 +412,22 @@ impl App {
         }
     }
 
+    /// Opens one from the open repository's project.
     pub(crate) fn open_gitlab_mr(&mut self, mr: gitlab::GitLabMergeRequest) {
-        let project_id = match &self.gitlab_repo_state {
-            gitlab::GitLabRepoState::Connected { project, .. } => project.id,
-            _ => return,
-        };
-        self.open_gitlab_mr_in_project(project_id, mr);
+        if let Some((_, project)) = self.repo_project() {
+            self.open_gitlab_mr_in_project(project, mr);
+        }
     }
 
     pub(crate) fn open_gitlab_mr_in_project(
         &mut self,
-        project_id: u64,
+        project: ProjectRef,
         mr: gitlab::GitLabMergeRequest,
     ) {
-        let iid = mr.iid;
+        let (host, iid) = (mr.host, mr.iid);
         self.activate_doc_tab(DocTab::GitLabMr);
         self.gitlab_mr_viewer = Some(GitLabMrViewerState {
-            project_id,
+            project: project.clone(),
             mr,
             loading: true,
             detail: None,
@@ -465,27 +437,21 @@ impl App {
             changes_error: None,
             changes_rx: None,
         });
-        let Ok(server_url) =
-            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-        else {
-            if let Some(v) = self.gitlab_mr_viewer.as_mut() {
-                v.loading = false;
-                v.error = Some("Invalid GitLab server URL".into());
+        let account = match self.saved_account(host) {
+            Ok(account) => account,
+            Err(error) => {
+                if let Some(v) = self.gitlab_mr_viewer.as_mut() {
+                    v.loading = false;
+                    v.error = Some(error);
+                }
+                return;
             }
-            return;
-        };
-        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
-            if let Some(v) = self.gitlab_mr_viewer.as_mut() {
-                v.loading = false;
-                v.error = Some("No GitLab token saved in Keychain".into());
-            }
-            return;
         };
         let (tx, rx) = mpsc::channel();
         self.gitlab_mr_detail_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_merge_request_detail(&server_url, &token, project_id, iid);
-            let _ = tx.send((project_id, iid, res));
+            let res = account.merge_request(&project, iid);
+            let _ = tx.send((project.id, iid, res));
         });
     }
 
@@ -493,35 +459,27 @@ impl App {
         let Some(viewer) = self.gitlab_mr_viewer.as_mut() else {
             return;
         };
-        let project_id = viewer.project_id;
-        if project_id == 0 {
+        if viewer.project.id == 0 {
             return;
         }
         viewer.active_tab = "Changes";
         if viewer.changes.is_some() || viewer.changes_rx.is_some() {
             return;
         }
-
         viewer.changes_error = None;
-        let credentials = gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-            .and_then(|server_url| {
-                let token = gitlab::load_token_keychain(&server_url)?
-                    .ok_or_else(|| "No GitLab token saved in Keychain".to_string())?;
-                Ok((server_url, token))
-            });
-        let (server_url, token) = match credentials {
-            Ok(credentials) => credentials,
+        let (host, project, iid) = (viewer.mr.host, viewer.project.clone(), viewer.mr.iid);
+        let server_url = &self.session.preferences.host(host).server_url;
+        let account = match Account::saved(host, server_url) {
+            Ok(account) => account,
             Err(error) => {
                 viewer.changes_error = Some(error);
                 return;
             }
         };
-        let iid = viewer.mr.iid;
         let (tx, rx) = mpsc::channel();
         viewer.changes_rx = Some(rx);
         std::thread::spawn(move || {
-            let result = gitlab::fetch_merge_request_changes(&server_url, &token, project_id, iid);
-            let _ = tx.send(result);
+            let _ = tx.send(account.changes(&project, iid));
         });
     }
 
@@ -541,16 +499,7 @@ impl App {
             return;
         }
         self.gitlab_last_pipeline_poll = std::time::Instant::now();
-        let project_id = match &self.gitlab_repo_state {
-            gitlab::GitLabRepoState::Connected { project, .. } => project.id,
-            _ => return,
-        };
-        let Ok(server_url) =
-            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-        else {
-            return;
-        };
-        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
+        let Some((account, project)) = self.repo_account() else {
             return;
         };
         // When any pipeline is actively running/pending, fetch a fresh full page 1
@@ -570,7 +519,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.gitlab_pipelines_bg_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_pipelines(&server_url, &token, project_id, updated_after.as_deref());
+            let res = account.pipelines(&project, updated_after.as_deref());
             let _ = tx.send((root, res));
         });
     }
@@ -606,42 +555,34 @@ impl App {
         if viewer.final_jobs_loaded {
             return;
         }
-        let gitlab::GitLabRepoState::Connected { project, .. } = &self.gitlab_repo_state else {
+        let Some((host, project)) = self.repo_project() else {
             return;
         };
-        let project_id = project.id;
         let pipeline_id = viewer.pipeline.id;
         // A request started before completion may still return an in-progress snapshot.
         let pipeline_was_finished = gitlab::ci_status_is_finished(&viewer.pipeline.status);
         self.gitlab_last_jobs_poll = std::time::Instant::now();
-        let Ok(server_url) =
-            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-        else {
-            if let Some(v) = self.gitlab_pipeline_viewer.as_mut() {
-                v.loading_jobs = false;
-                v.jobs_error = Some("Invalid GitLab server URL".into());
+        let account = match self.saved_account(host) {
+            Ok(account) => account,
+            Err(error) => {
+                if let Some(v) = self.gitlab_pipeline_viewer.as_mut() {
+                    v.loading_jobs = false;
+                    v.jobs_error = Some(error);
+                }
+                return;
             }
-            return;
-        };
-        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
-            if let Some(v) = self.gitlab_pipeline_viewer.as_mut() {
-                v.loading_jobs = false;
-                v.jobs_error = Some("No GitLab token saved in Keychain".into());
-            }
-            return;
         };
         let (tx, rx) = mpsc::channel();
         self.gitlab_pipeline_jobs_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_pipeline_jobs(&server_url, &token, project_id, pipeline_id);
-            let _ = tx.send((project_id, pipeline_id, pipeline_was_finished, res));
+            let res = account.jobs(&project, pipeline_id);
+            let _ = tx.send((project.id, pipeline_id, pipeline_was_finished, res));
         });
     }
 
     pub(crate) fn select_gitlab_job(&mut self, job: gitlab::GitLabJob) {
-        let project_id = match &self.gitlab_repo_state {
-            gitlab::GitLabRepoState::Connected { project, .. } => project.id,
-            _ => return,
+        let Some((host, project)) = self.repo_project() else {
+            return;
         };
         let job_id = job.id;
         if let Some(v) = self.gitlab_pipeline_viewer.as_mut() {
@@ -652,41 +593,26 @@ impl App {
         } else {
             return;
         }
-        let Ok(server_url) =
-            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-        else {
-            if let Some(v) = self.gitlab_pipeline_viewer.as_mut() {
-                v.loading_log = false;
-                v.log_error = Some("Invalid GitLab server URL".into());
+        let account = match self.saved_account(host) {
+            Ok(account) => account,
+            Err(error) => {
+                if let Some(v) = self.gitlab_pipeline_viewer.as_mut() {
+                    v.loading_log = false;
+                    v.log_error = Some(error);
+                }
+                return;
             }
-            return;
-        };
-        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
-            if let Some(v) = self.gitlab_pipeline_viewer.as_mut() {
-                v.loading_log = false;
-                v.log_error = Some("No GitLab token saved in Keychain".into());
-            }
-            return;
         };
         let (tx, rx) = mpsc::channel();
         self.gitlab_job_log_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_job_trace(&server_url, &token, project_id, job_id);
-            let _ = tx.send((project_id, job_id, res));
+            let res = account.job_log(&project, job_id);
+            let _ = tx.send((project.id, job_id, res));
         });
     }
 
     pub(crate) fn fetch_gitlab_issues(&mut self) {
-        let project_id = match &self.gitlab_repo_state {
-            gitlab::GitLabRepoState::Connected { project, .. } => project.id,
-            _ => return,
-        };
-        let Ok(server_url) =
-            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-        else {
-            return;
-        };
-        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
+        let Some((account, project)) = self.repo_account() else {
             return;
         };
         let state = if self.gitlab_issues_filter == "Closed" {
@@ -701,91 +627,77 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.gitlab_issues_bg_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_issues(&server_url, &token, project_id, state);
+            let res = account.issues(&project, state);
             let _ = tx.send((root, state, res));
         });
     }
 
+    /// Opens one from the open repository's project.
     pub(crate) fn open_gitlab_issue(&mut self, issue: gitlab::GitLabIssue) {
-        let project_id = match &self.gitlab_repo_state {
-            gitlab::GitLabRepoState::Connected { project, .. } => project.id,
-            _ => return,
-        };
-        self.open_gitlab_issue_in_project(project_id, issue);
+        if let Some((_, project)) = self.repo_project() {
+            self.open_gitlab_issue_in_project(project, issue);
+        }
     }
 
     pub(crate) fn open_gitlab_issue_in_project(
         &mut self,
-        project_id: u64,
+        project: ProjectRef,
         issue: gitlab::GitLabIssue,
     ) {
-        let iid = issue.iid;
+        let (host, iid) = (issue.host, issue.iid);
         self.activate_doc_tab(DocTab::GitLabIssue);
         self.gitlab_issue_viewer = Some(GitLabIssueViewerState {
-            project_id,
+            project: project.clone(),
             issue,
             loading: true,
             detail: None,
             error: None,
         });
-        let Ok(server_url) =
-            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-        else {
-            if let Some(v) = self.gitlab_issue_viewer.as_mut() {
-                v.loading = false;
-                v.error = Some("Invalid GitLab server URL".into());
+        let account = match self.saved_account(host) {
+            Ok(account) => account,
+            Err(error) => {
+                if let Some(v) = self.gitlab_issue_viewer.as_mut() {
+                    v.loading = false;
+                    v.error = Some(error);
+                }
+                return;
             }
-            return;
-        };
-        let Ok(Some(token)) = gitlab::load_token_keychain(&server_url) else {
-            if let Some(v) = self.gitlab_issue_viewer.as_mut() {
-                v.loading = false;
-                v.error = Some("No GitLab token saved in Keychain".into());
-            }
-            return;
         };
         let (tx, rx) = mpsc::channel();
         self.gitlab_issue_detail_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_issue_detail(&server_url, &token, project_id, iid);
-            let _ = tx.send((project_id, iid, res));
+            let res = account.issue(&project, iid);
+            let _ = tx.send((project.id, iid, res));
         });
     }
 
-    pub(crate) fn fetch_gitlab_browse_projects(&mut self) {
-        let Ok(server_url) =
-            gitlab::normalize_server_url(&self.session.preferences.gitlab.server_url)
-        else {
-            self.gitlab_browse_error = Some("Invalid GitLab server URL".into());
-            return;
-        };
-        let token = match gitlab::load_token_keychain(&server_url) {
-            Ok(Some(tok)) => {
-                self.gitlab_has_saved_token = true;
-                self.gitlab_keychain_checked_url = server_url.clone();
-                tok
-            }
-            Ok(None) => {
-                self.gitlab_has_saved_token = false;
-                self.gitlab_browse_error = Some(
-                    "Connect your GitLab account in Preferences → Integrations first.".into(),
-                );
-                return;
-            }
-            Err(err) => {
-                self.gitlab_browse_error = Some(err);
-                return;
-            }
-        };
+    /// Loads the repositories to browse, unless that already happened.
+    pub(crate) fn browse_host_if_needed(&mut self, host: GitHost) {
+        self.load_account_status(host);
+        let account = self.account(host);
+        if account.has_saved_token && !account.browse_loaded && !account.browse_loading {
+            self.fetch_browse_projects(host);
+        }
+    }
+
+    pub(crate) fn fetch_browse_projects(&mut self, host: GitHost) {
+        let server_url = self.session.preferences.host(host).server_url.clone();
         let search = self.repo_search.trim().to_string();
-        self.gitlab_browse_loading = true;
-        self.gitlab_browse_error = None;
+        let state = self.account_mut(host);
+        let account = match Account::saved(host, &server_url) {
+            Ok(account) => account,
+            Err(error) => {
+                state.browse_error = Some(error);
+                return;
+            }
+        };
+        state.has_saved_token = true;
+        state.browse_loading = true;
+        state.browse_error = None;
         let (tx, rx) = mpsc::channel();
-        self.gitlab_browse_rx = Some(rx);
+        state.browse_rx = Some(rx);
         std::thread::spawn(move || {
-            let res = gitlab::fetch_accessible_projects(&server_url, &token, &search);
-            let _ = tx.send(res);
+            let _ = tx.send(account.projects(&search));
         });
     }
-
 }

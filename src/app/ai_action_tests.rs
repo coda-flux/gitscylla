@@ -632,13 +632,13 @@ fn merge_requests_are_explained_and_reviewed_without_posting() {
     app.update(cx, |app, _| {
         app.poll();
         app.session.preferences.gitlab.server_url = server.url.clone();
-        app.open_gitlab_mr_in_project(7, serde_json::from_str(mr).unwrap());
+        app.open_gitlab_mr_in_project(git_host::ProjectRef { id: 7, path: "group/app".into() }, serde_json::from_str(mr).unwrap());
     });
     ai(&app, cx, |app, cx| app.explain_gitlab_mr_ai(cx));
-    assert_refused(&app, cx, "No GitLab token");
+    assert_refused(&app, cx, "Connect your GitLab account");
     assert!(server.requests().is_empty());
 
-    gitlab::save_token_keychain(&server.url, "gitlab-token").unwrap();
+    gitlab::save_token_keychain(GitHost::GitLab, &server.url, "gitlab-token").unwrap();
     ai(&app, cx, |app, cx| app.explain_gitlab_mr_ai(cx));
     assert_ok(&app, cx);
     app.read_with(cx, |app, _| {
@@ -666,6 +666,48 @@ fn merge_requests_are_explained_and_reviewed_without_posting() {
         assert!(app.settings && !app.ai_busy, "agents are not used for merge requests");
     });
     assert_eq!(server.requests().len(), sent);
+}
+
+#[test]
+fn pull_requests_are_explained_and_reviewed_without_posting() {
+    let base = "/api/v3/repos/team/app";
+    let server = TestServer::with_routes(&[
+        (base, r#"{"id":7,"name":"app","full_name":"team/app"}"#),
+        ("/api/graphql", r#"{"data":{"repository":{"pullRequest":{"number":5,"title":"Add search","state":"OPEN","url":"https://github.test/5","headRefName":"search","baseRefName":"main","repository":{"databaseId":7,"nameWithOwner":"team/app"}}}}}"#),
+        (&format!("{base}/pulls/5/files"), r#"[{"filename":"a.txt","status":"modified","patch":"@@ -1 +1 @@\n-a\n+found it"}]"#),
+        (&format!("{base}/pulls/5/commits"), r#"[{"sha":"a","commit":{"message":"Index the words"}}]"#),
+    ]);
+    reply(&server, "It adds search.");
+    let repo = Fixture::new();
+    commit_file(&repo.root, "a.txt", "one\n", "one");
+    let cx = &mut TestAppContext::single();
+    let app = open(&repo, &server, cx);
+    app.update(cx, |app, _| {
+        app.poll();
+        app.session.preferences.github.server_url = server.url.clone();
+        gitlab::save_token_keychain(GitHost::GitHub, &server.url, "github-token").unwrap();
+        let mut pr: gitlab::GitLabMergeRequest =
+            serde_json::from_str(r#"{"iid":5,"project_id":7,"title":"Add search","state":"opened"}"#).unwrap();
+        pr.host = GitHost::GitHub;
+        app.open_gitlab_mr_in_project(git_host::ProjectRef { id: 7, path: "team/app".into() }, pr);
+    });
+    for (action, title) in [
+        (App::explain_gitlab_mr_ai as fn(&mut App, &mut Context<App>), "Pull request explanation · #5"),
+        (App::review_gitlab_mr_ai, "Pull Request Review (Local)"),
+    ] {
+        ai(&app, cx, action);
+        assert_ok(&app, cx);
+        app.read_with(cx, |app, _| assert_eq!(app.ai_result_tab.as_ref().unwrap().title, title));
+    }
+    let (to_ai, to_github): (Vec<_>, Vec<_>) = server.requests().into_iter().partition(|request| request.contains(CHAT));
+    assert!(to_ai.len() == 2 && to_ai[0].contains("Index the words") && to_ai[0].contains("GitHub Pull Request #5"));
+    for request in to_ai {
+        assert!(request.contains("found it") && !request.contains("github-token") && !request.contains("GitLab"), "{request}");
+    }
+    for request in to_github {
+        assert!(request.starts_with("GET ") || request.starts_with("POST /api/graphql "), "{request}");
+        assert!(!request.contains("test-key") && !request.contains("mutation"), "{request}");
+    }
 }
 
 #[test]

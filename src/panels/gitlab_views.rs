@@ -1,4 +1,4 @@
-//! GitLab Merge Request, Pipeline, and Issue document tab views.
+//! Merge or pull request, pipeline or workflow run, and issue document tab views.
 
 use super::*;
 
@@ -8,6 +8,7 @@ impl App {
             return column();
         };
         let mr = &viewer.mr;
+        let host = mr.host;
         let web_url = mr.web_url.clone();
         let active_tab = viewer.active_tab;
         let all_discussions: Vec<gitlab::GitLabDiscussion> = viewer
@@ -56,12 +57,12 @@ impl App {
             .sha
             .as_ref()
             .and_then(|sha| self.gitlab_pipelines_by_sha.get(sha))
-            .and_then(|list| list.first())
-            .cloned();
+            .and_then(|list| gitlab::main_pipeline(list));
         let status_color = match status_text {
             "Ready to merge" => GREEN,
-            "Draft" | "Checking…" | "Pipeline running" => 0xe0b25c,
-            "Has conflicts" | "Cannot be merged" | "Blocked" => 0xe88b8b,
+            "Draft" | "Checking…" | "Pipeline running" | "Checks running" | "Branch out of date" => 0xe0b25c,
+            "Has conflicts" | "Cannot be merged" | "Blocked" | "Checks failed" | "Changes requested" => 0xe88b8b,
+            "Closed" => MUTED,
             _ => TEAL,
         };
 
@@ -86,7 +87,7 @@ impl App {
                             .items_center()
                             .flex_1()
                             .min_w_0()
-                            .child(label(format!("!{}", mr.iid), TEAL).text_size(crate::tpx(16.)))
+                            .child(label(mr.number(), TEAL).text_size(crate::tpx(16.)))
                             .child(
                                 label(mr.title.clone(), TEXT)
                                     .text_size(crate::tpx(16.))
@@ -113,7 +114,7 @@ impl App {
                                     if let Some(v) = app.gitlab_mr_viewer.as_ref() {
                                         let mut target = v.mr.clone();
                                         if target.project_id == 0 {
-                                            target.project_id = v.project_id;
+                                            target.project_id = v.project.id;
                                         }
                                         app.clone_launchpad_mr_repo(&target);
                                     }
@@ -125,7 +126,7 @@ impl App {
                                     simple("mr-open-browser", "Open in Browser", cx, move |app| {
                                         match gitlab::open_web_url(&web_url) {
                                             Ok(()) => {
-                                                app.notice = "Opened Merge Request in browser".into();
+                                                app.notice = format!("Opened {} in browser", host.request());
                                                 app.error = false;
                                             }
                                             Err(err) => {
@@ -165,7 +166,10 @@ impl App {
                         r.child(
                             simple(
                                 "mr-open-pipeline",
-                                format!("{sym} Pipeline: {plabel}"),
+                                match host {
+                                    GitHost::GitLab => format!("{sym} Pipeline: {plabel}"),
+                                    GitHost::GitHub => format!("{sym} {}: {plabel}", pipe.workflow),
+                                },
                                 cx,
                                 move |app| {
                                     app.open_gitlab_pipeline(pipe.clone());
@@ -242,7 +246,7 @@ impl App {
                 |col| {
                     col.child(
                         label(
-                            "AI tools send project and merge request details, comments, commit messages, and file changes to your configured AI service.",
+                            format!("AI tools send {} and {} details, comments, commit messages, and file changes to your configured AI service.", host.project(), host.request()),
                             MUTED,
                         )
                         .text_size(crate::tpx(10.5)),
@@ -360,7 +364,7 @@ impl App {
                         })
                         .when(viewer.changes.is_some() && changes.is_empty(), |b| {
                             b.child(
-                                label("No file diffs returned for this Merge Request.", MUTED)
+                                label(format!("No file diffs returned for this {}.", host.request()), MUTED)
                                     .text_size(crate::tpx(12.)),
                             )
                         })
@@ -376,6 +380,7 @@ impl App {
             return column();
         };
         let pipeline = &viewer.pipeline;
+        let kind = pipeline.host.pipeline();
         let (sym, status_lbl, status_fg, status_bg) = pipeline.status_display();
         let web_url = pipeline.web_url.clone();
         let short_sha: String = pipeline.sha.chars().take(8).collect();
@@ -418,7 +423,7 @@ impl App {
                             .gap_2()
                             .items_center()
                             .child(
-                                label(format!("Pipeline #{}", pipeline.id), TEXT)
+                                label(pipeline.title(), TEXT)
                                     .text_size(crate::tpx(16.)),
                             )
                             .child(
@@ -450,7 +455,7 @@ impl App {
                                         move |app| {
                                             match gitlab::open_web_url(&web_url) {
                                                 Ok(()) => {
-                                                    app.notice = "Opened pipeline in browser".into();
+                                                    app.notice = format!("Opened {kind} in browser");
                                                     app.error = false;
                                                 }
                                                 Err(err) => {
@@ -513,15 +518,15 @@ impl App {
                             .border_1()
                             .border_color(rgb(BORDER))
                             .when(viewer.loading_jobs, |col| {
-                                col.child(label("Loading pipeline jobs…", MUTED).text_size(crate::tpx(12.)))
+                                col.child(label("Loading jobs…", MUTED).text_size(crate::tpx(12.)))
                             })
                             .when(!viewer.loading_jobs && stages.is_empty(), |col| {
                                 col.child(
-                                    label("No jobs found for this pipeline.", MUTED)
+                                    label(format!("No jobs found for this {kind}."), MUTED)
                                         .text_size(crate::tpx(12.)),
                                 )
                             })
-                            .children(stages.into_iter().enumerate().map(|(si, (stage, jobs))| {
+                            .children(stages.into_iter().map(|(stage, jobs)| {
                                 column()
                                     .gap_1()
                                     .child(
@@ -529,13 +534,13 @@ impl App {
                                             .text_size(crate::tpx(10.5))
                                             .px_1(),
                                     )
-                                    .children(jobs.into_iter().enumerate().map(|(ji, job)| {
+                                    .children(jobs.into_iter().map(|job| {
                                         let (jsym, _, jfg, jbg) = job.status_display();
                                         let dur = job.formatted_duration();
                                         let is_sel = selected_job_id == Some(job.id);
                                         let job_click = job.clone();
                                         simple(
-                                            ("pipe-job", si * 100 + ji),
+                                            ("pipe-job", job.id as usize),
                                             "",
                                             cx,
                                             move |app| {
@@ -771,7 +776,7 @@ impl App {
                                         move |app| {
                                             match gitlab::open_web_url(&web_url) {
                                                 Ok(()) => {
-                                                    app.notice = "Opened GitLab issue in browser".into();
+                                                    app.notice = "Opened issue in browser".into();
                                                     app.error = false;
                                                 }
                                                 Err(err) => {
