@@ -1549,6 +1549,8 @@ struct App {
     /// Top and bottom of the ruler, the grab offset, and where on the ruler the drag began.
     dragging_diff_ruler: Option<(f32, f32, f32, f32)>,
     diff_ruler_bounds: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    /// The lines of each row in a wrapped diff, as last drawn.
+    diff_wrapped_rows: std::rc::Rc<std::cell::RefCell<Option<workspace::WrappedRows>>>,
     diff_hscroll: f32,
     /// The most the diff can scroll sideways, as last drawn.
     diff_hscroll_max: std::cell::Cell<f32>,
@@ -1904,6 +1906,7 @@ impl App {
             hover_graph_col: None,
             dragging_diff_ruler: None,
             diff_ruler_bounds: std::rc::Rc::new(std::cell::Cell::new((172.0, 720.0))),
+            diff_wrapped_rows: Default::default(),
             diff_hscroll: 0.0,
             diff_hscroll_max: std::cell::Cell::new(0.0),
             dragging_diff_hscroll: None,

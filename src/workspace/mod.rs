@@ -1,5 +1,5 @@
 pub(crate) mod code_text;
-mod diff;
+pub(crate) mod diff;
 pub(crate) use diff::ShownText;
 pub(crate) use merge::MergeRows;
 mod graph;
@@ -1887,8 +1887,8 @@ impl Render for App {
                 changes: diff_change_indices(comparison),
                 max_line_no,
                 max_line_chars,
-                ruler_spans,
-                minimap_lines,
+                ruler_spans: std::rc::Rc::new(ruler_spans),
+                minimap_lines: std::rc::Rc::new(minimap_lines),
             }));
         }
         let win_w = f32::from(window.viewport_size().width);
@@ -3718,8 +3718,8 @@ fn diff_change_indices(diff: &str) -> std::collections::HashMap<(bool, usize), u
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct MinimapSpan {
-    pub(super) start: u8,
-    pub(super) len: u8,
+    pub(super) start: u16,
+    pub(super) len: u16,
     pub(super) color: u32,
 }
 
@@ -3737,7 +3737,8 @@ pub(super) fn minimap_syntax_spans(
     syntax_on: bool,
     state: &mut syntax::HighlightState,
 ) -> Vec<MinimapSpan> {
-    const MAX_COLS: usize = 120;
+    // Wrapped lines show all of a long row.
+    const MAX_COLS: usize = u16::MAX as usize;
     const DEFAULT_TOKEN_COLOR: u32 = 0x9aa5b8;
 
     let expanded = syntax::expand_tabs(text, tab_size.clamp(1, 8));
@@ -3772,19 +3773,19 @@ pub(super) fn minimap_syntax_spans(
             } else {
                 DEFAULT_TOKEN_COLOR
             };
-            let col_u8 = col as u8;
+            let at = col as u16;
             if let Some(last) = out.last_mut() {
                 let last_end = last.start.saturating_add(last.len);
                 // Only merge strictly contiguous non-whitespace characters of the same color
                 // so spaces and token boundaries stay clearly visible in the minimap.
-                if last.color == color && col_u8 == last_end {
+                if last.color == color && at == last_end {
                     last.len = last.len.saturating_add(1);
                     col += 1;
                     continue;
                 }
             }
             out.push(MinimapSpan {
-                start: col_u8,
+                start: at,
                 len: 1,
                 color,
             });
@@ -3852,6 +3853,97 @@ pub(super) fn build_diff_minimap_lines(
             }
         })
         .collect()
+}
+
+/// Where a line of monospaced text continues on the next one, as gpui wraps it.
+fn wrap_columns(text: &str, columns: usize) -> Vec<u16> {
+    let columns = columns.max(1);
+    let (mut breaks, mut candidate, mut start) = (Vec::new(), None, 0);
+    let (mut before, mut indented) = ('\0', true);
+    for (at, ch) in text.chars().enumerate() {
+        let word = gpui::LineWrapper::is_word_char(ch);
+        if !indented && ch != ' ' && (!word || before == ' ') {
+            candidate = Some(at);
+        }
+        indented &= ch == ' ';
+        if at + 1 - start > columns && at > start {
+            start = candidate.take().unwrap_or(at);
+            breaks.push(start.min(usize::from(u16::MAX)) as u16);
+        }
+        before = ch;
+    }
+    breaks
+}
+
+/// How many lines each row of a diff takes with word wrap. The map and the ruler count these,
+/// so they show the same part of the diff that is on screen.
+pub(crate) struct WrappedRows {
+    /// What this was made for: the diff and the columns that fit.
+    made_for: (std::rc::Weak<ComparisonData>, usize),
+    /// The first line of every row, and then the number of all lines.
+    starts: Vec<u32>,
+    /// Where the text in the map continues on the next line, for rows with several.
+    breaks: HashMap<usize, Vec<u16>>,
+}
+
+impl WrappedRows {
+    pub(super) fn new(data: &std::rc::Rc<ComparisonData>, columns: usize, tab_size: usize) -> Self {
+        let (mut starts, mut breaks) = (vec![0], HashMap::new());
+        let mut total = 0;
+        for (row, (old, new)) in data.rows.iter().enumerate() {
+            let wrapped = |cell: &ComparisonCell| {
+                let text = cell.as_ref().map_or("", |cell| cell.1.as_ref());
+                // Most rows are short.
+                if text.len() <= columns && !text.contains('\t') { Vec::new() } else { wrap_columns(&syntax::expand_tabs(text, tab_size), columns) }
+            };
+            let (old_breaks, new_breaks) = (wrapped(old), wrapped(new));
+            let lines = old_breaks.len().max(new_breaks.len()) + 1;
+            total += lines as u32;
+            starts.push(total);
+            if lines > 1 {
+                // The map shows the new text, or the old one if there is no new one.
+                let shows_old = new.as_ref().is_none_or(|new| new.1.trim().is_empty());
+                breaks.insert(row, if shows_old { old_breaks } else { new_breaks });
+            }
+        }
+        Self { made_for: (std::rc::Rc::downgrade(data), columns), starts, breaks }
+    }
+
+    pub(super) fn fits(&self, data: &std::rc::Rc<ComparisonData>, columns: usize) -> bool {
+        std::ptr::eq(self.made_for.0.as_ptr(), std::rc::Rc::as_ptr(data)) && self.made_for.1 == columns
+    }
+
+    pub(super) fn total(&self) -> usize {
+        self.starts.last().map_or(0, |total| *total as usize)
+    }
+
+    /// The line at a place in the list, both with fractions.
+    pub(super) fn line_at(&self, row: f32) -> f32 {
+        let index = (row.max(0.) as usize).min(self.starts.len() - 1);
+        let start = self.starts[index] as f32;
+        let end = self.starts.get(index + 1).map_or(start, |end| *end as f32);
+        start + (end - start) * (row - index as f32).clamp(0., 1.)
+    }
+
+    /// The other way round.
+    pub(super) fn row_at(&self, line: f32) -> f32 {
+        let line = line.clamp(0., self.total() as f32);
+        let index = self.starts.partition_point(|start| *start as f32 <= line).saturating_sub(1);
+        let start = self.starts[index] as f32;
+        index as f32 + self.starts.get(index + 1).map_or(0., |end| (line - start) / (*end as f32 - start))
+    }
+
+    /// The row of a line, and the columns of its text that are on that line.
+    fn part(&self, line: usize) -> (usize, std::ops::Range<usize>) {
+        let row = self.starts.partition_point(|start| *start as usize <= line).saturating_sub(1);
+        let nth = line - self.starts[row] as usize;
+        let breaks = self.breaks.get(&row).map_or(&[][..], Vec::as_slice);
+        if nth > breaks.len() {
+            return (row, 0..0);
+        }
+        let start = if nth == 0 { 0 } else { usize::from(breaks[nth - 1]) };
+        (row, start..breaks.get(nth).map_or(usize::MAX, |end| usize::from(*end)))
+    }
 }
 
 pub(super) const MINIMAP_LINE_H: f32 = 1.0;
@@ -3942,13 +4034,12 @@ impl MinimapLayout {
 
 pub(super) fn paint_minimap_bars(
     window: &mut gpui::Window,
-    x0: f32,
-    top: f32,
-    w: f32,
-    h: f32,
+    bounds: gpui::Bounds<gpui::Pixels>,
     lines: &[MinimapLine],
+    wrapped: Option<&WrappedRows>,
     layout: &MinimapLayout,
 ) {
+    let [x0, top, w, h] = [bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height].map(f32::from);
     if lines.is_empty() || h <= 1.0 || w <= 4.0 {
         return;
     }
@@ -3960,10 +4051,12 @@ pub(super) fn paint_minimap_bars(
 
     let first_idx = (layout.scroll_y / MINIMAP_ROW_PITCH).floor().max(0.0) as usize;
     let last_idx = (((layout.scroll_y + h) / MINIMAP_ROW_PITCH).ceil().max(0.0) as usize)
-        .min(lines.len());
+        .min(wrapped.map_or(lines.len(), |rows| rows.total()));
 
-    for (offset, line) in lines[first_idx..last_idx].iter().enumerate() {
-        let idx = first_idx + offset;
+    for idx in first_idx..last_idx {
+        // The part of the row that this line shows.
+        let (row, shown) = wrapped.map_or((idx, 0..usize::MAX), |rows| rows.part(idx));
+        let Some(line) = lines.get(row) else { break };
         let y = top + (idx as f32) * MINIMAP_ROW_PITCH - layout.scroll_y;
         if y + MINIMAP_LINE_H < top || y >= top + h {
             continue;
@@ -3978,12 +4071,15 @@ pub(super) fn paint_minimap_bars(
             ));
             continue;
         }
-        for span in &line.spans {
-            let bx = inner_x + ((span.start as f32 / cols_scale) * inner_w);
-            if bx >= inner_x + inner_w {
-                continue;
+        let first = line.spans.partition_point(|span| usize::from(span.start) + usize::from(span.len) <= shown.start);
+        for span in &line.spans[first..] {
+            let start = usize::from(span.start).max(shown.start);
+            let end = (usize::from(span.start) + usize::from(span.len)).min(shown.end);
+            let bx = inner_x + (((start - shown.start) as f32 / cols_scale) * inner_w);
+            if start >= end || bx >= inner_x + inner_w {
+                break;
             }
-            let raw_w = (span.len as f32 / cols_scale) * inner_w;
+            let raw_w = ((end - start) as f32 / cols_scale) * inner_w;
             let bw = raw_w
                 .max(0.85)
                 .min((inner_x + inner_w - bx).max(0.5));
@@ -4007,8 +4103,8 @@ pub(super) struct ComparisonData {
     changes: std::collections::HashMap<(bool, usize), usize>,
     max_line_no: usize,
     max_line_chars: usize,
-    ruler_spans: Vec<(usize, usize, bool, bool)>,
-    minimap_lines: Vec<MinimapLine>,
+    ruler_spans: std::rc::Rc<Vec<(usize, usize, bool, bool)>>,
+    minimap_lines: std::rc::Rc<Vec<MinimapLine>>,
 }
 
 fn line_num_col_width(max_line: usize, zoom: f32) -> f32 {
@@ -4439,6 +4535,14 @@ diff --git a/f.txt b/f.txt
         assert_eq!(hunk_rows[0], (None, None));
         assert_eq!(hunk_rows[1], (None, Some((1, "fn hi() {}".into(), true))));
         assert_eq!(hunk_rows[2], (None, Some((2, "let x = 1;".into(), true))));
+    }
+
+    #[test]
+    fn long_lines_continue_at_words_and_long_words_anywhere() {
+        assert!(wrap_columns("short", 10).is_empty() && wrap_columns("", 0).is_empty());
+        assert_eq!(wrap_columns("one two three four", 9), [8, 14]);
+        assert_eq!(wrap_columns(&"x".repeat(25), 10), [10, 20]);
+        assert_eq!(wrap_columns("    indented words", 12), [12]);
     }
 
     #[test]

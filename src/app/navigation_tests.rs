@@ -238,6 +238,15 @@ fn wrapped_rows_scroll_smoothly_to_both_ends() {
             let old = list.logical_scroll_top();
             let height = list.bounds_for_item(old.item_ix).unwrap().size.height;
             tallest = tallest.max(height);
+            if !file_view {
+                // The map counts the lines that are drawn.
+                let (lines, line_h) = with(win, cx, |app| {
+                    let rows = app.diff_wrapped_rows.borrow();
+                    let rows = rows.as_ref().unwrap();
+                    (rows.line_at(old.item_ix as f32 + 1.) - rows.line_at(old.item_ix as f32), app.session.preferences.ui_metrics.diff_line_h.round())
+                });
+                assert!((f32::from(height) / line_h - lines).abs() < 0.05, "{height:?} for {lines} lines");
+            }
             wheel(cx, 11.);
             let new = list.logical_scroll_top();
             let moved = if new.item_ix == old.item_ix { new.offset_in_item - old.offset_in_item } else { height - old.offset_in_item + new.offset_in_item };
@@ -267,6 +276,18 @@ fn wrapped_rows_scroll_smoothly_to_both_ends() {
             assert!(at_end(), "the ruler reaches the end, minimap {minimap}");
             drag(win, cx, "diff-overview-ruler", (0., -900.));
             assert_eq!(list.logical_scroll_top().item_ix, 0);
+            // The lens covers what is on screen, in the middle too.
+            drag(win, cx, "diff-overview-ruler", (0., 100.));
+            let (top, bottom) = list.visible_rows();
+            assert!(top > 1. && !at_end());
+            with(win, cx, |app| {
+                let rows = app.diff_wrapped_rows.borrow();
+                let rows = rows.as_ref().unwrap();
+                let screen = f32::from(list.viewport_bounds().size.height) / app.session.preferences.ui_metrics.diff_line_h.round();
+                assert!((rows.line_at(bottom) - rows.line_at(top) - screen).abs() < 0.5);
+                assert!((crate::workspace::diff::ruler_top(&list, Some(rows), screen) - rows.line_at(top)).abs() < 0.5);
+                assert!((rows.row_at(rows.line_at(top)) - top).abs() < 0.01);
+            });
         }
     }
 }

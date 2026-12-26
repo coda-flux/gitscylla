@@ -1076,6 +1076,8 @@ impl App {
                         .w_full()
                         .font_family(crate::code_font())
                         .text_size(px(diff_font * z))
+                        // Each wrapped line is as high as a row, which the map relies on.
+                        .when(wrap, |row| row.line_height(px(code_row_h)))
                         .into_any_element()
                 })
             })
@@ -1084,8 +1086,21 @@ impl App {
             .min_h_0();
             let rb_measure = self.diff_ruler_bounds.clone();
             let rb_click = self.diff_ruler_bounds.clone();
-            let spans = std::rc::Rc::new(data.ruler_spans.clone());
-            let minimap_lines = std::rc::Rc::new(data.minimap_lines.clone());
+            let spans = data.ruler_spans.clone();
+            let minimap_lines = data.minimap_lines.clone();
+            let wrapped_rows = self.diff_wrapped_rows.clone();
+            let wrapped_paint = self.diff_wrapped_rows.clone();
+            let prefs = &self.session.preferences;
+            let tab_size = prefs.tab_size;
+            // What a row needs beside its text, see `comparison_row`.
+            let split = self.session.diff_layout != DiffLayout::Inline;
+            let numbers = if prefs.show_line_numbers {
+                line_num_col_width(data.max_line_no, (prefs.ui_metrics.diff_font / 13.0) * code_zoom) * if split { 1. } else { 2. }
+            } else {
+                0.
+            };
+            let beside_text = numbers + (10.0 * code_zoom).round().max(8.0);
+            let list_for_wrap = self.comparison_list.clone();
             let show_minimap = self.session.preferences.show_minimap;
             let ruler_w = if show_minimap { 84. } else { 16. };
             let list_for_ruler = self.comparison_list.clone();
@@ -1111,10 +1126,10 @@ impl App {
                         .round()
                         .max(12.0);
                         let visible_rows = (ruler_h / row_h).max(1.0);
-                        let count = app.comparison_list.item_count();
+                        let count = app.diff_line_count();
                         let count_f = count as f32;
                         let max_top = (count_f - visible_rows).max(0.0);
-                        let cur_top_f = app.comparison_list.scroll_fraction() * max_top;
+                        let cur_top_f = ruler_top(&app.comparison_list, app.diff_wrapped_rows.borrow().as_ref(), visible_rows);
                         let grab_offset = if app.session.preferences.show_minimap {
                             let mm = MinimapLayout::compute(count, visible_rows, cur_top_f, ruler_h);
                             let rel_y = (mouse_y - top_y).clamp(0.0, ruler_h);
@@ -1159,10 +1174,25 @@ impl App {
                 )
                 .child(
                     gpui::canvas(
-                        move |bounds, _, _| {
+                        move |bounds, window, _| {
                             let top = f32::from(bounds.origin.y);
                             let bot = top + f32::from(bounds.size.height);
                             rb_measure.set((top, bot));
+                            let mut rows = wrapped_rows.borrow_mut();
+                            if !wrap {
+                                *rows = None;
+                                return;
+                            }
+                            // The list has its width by now.
+                            let width = f32::from(list_for_wrap.viewport_bounds().size.width);
+                            let width = if split { (width - 1.) / 2. } else { width } - beside_text;
+                            let text = window.text_system();
+                            let font = text.resolve_font(&gpui::font(crate::code_font()));
+                            let letter = text.advance(font, px(code_font), '0').map_or(0., |size| f32::from(size.width));
+                            let columns = if letter > 0. { ((width / letter + 0.01) as usize).max(1) } else { usize::MAX };
+                            if !rows.as_ref().is_some_and(|rows| rows.fits(&data, columns)) {
+                                *rows = Some(WrappedRows::new(&data, columns, tab_size));
+                            }
                         },
                         move |bounds, _, window, _| {
                             let x0 = f32::from(bounds.origin.x);
@@ -1170,20 +1200,25 @@ impl App {
                             let w = f32::from(bounds.size.width);
                             let h = f32::from(bounds.size.height).max(1.0);
                             let visible_rows_f = (h / code_row_h).max(1.0);
+                            let wrapped = wrapped_paint.borrow();
+                            let wrapped = wrapped.as_ref();
+                            let total_rows = wrapped.map_or(total_rows, |rows| rows.total());
+                            let line = |row: usize| wrapped.map_or(row as f32, |rows| rows.line_at(row as f32));
                             let effective_rows = (total_rows as f32).max(visible_rows_f).max(1.0);
                             let inner_x = x0 + 1.5;
                             let inner_w = (w - 3.0).max(2.0);
-                            let cur_top_f = list_for_ruler.scroll_fraction() * (total_rows as f32 - visible_rows_f).max(0.0);
+                            let cur_top_f = ruler_top(&list_for_ruler, wrapped, visible_rows_f);
                             let mm_layout =
                                 MinimapLayout::compute(total_rows, visible_rows_f, cur_top_f, h);
 
                             // 1. Paint subtle per-span diff background bands & left-edge ticks.
                             for &(start_row, end_row, has_del, has_add) in spans.iter() {
+                                let (start_row, end_row) = (line(start_row), line(end_row));
                                 if show_minimap {
                                     let raw_y0 =
-                                        top + (start_row as f32) * MINIMAP_ROW_PITCH - mm_layout.scroll_y;
+                                        top + start_row * MINIMAP_ROW_PITCH - mm_layout.scroll_y;
                                     let raw_y1 =
-                                        top + (end_row as f32) * MINIMAP_ROW_PITCH - mm_layout.scroll_y;
+                                        top + end_row * MINIMAP_ROW_PITCH - mm_layout.scroll_y;
                                     if raw_y1 < top || raw_y0 >= top + h {
                                         continue;
                                     }
@@ -1231,9 +1266,9 @@ impl App {
                                         ));
                                     }
                                 } else {
-                                    let y0 = top + (start_row as f32 / effective_rows) * h;
-                                    let raw_h = ((end_row - start_row) as f32 / effective_rows) * h;
-                                    let tick_h = if end_row - start_row == 1 {
+                                    let y0 = top + (start_row / effective_rows) * h;
+                                    let raw_h = ((end_row - start_row) / effective_rows) * h;
+                                    let tick_h = if end_row - start_row <= 1. {
                                         (raw_h - 0.5).clamp(1.5, code_row_h.max(2.0))
                                     } else {
                                         (raw_h - 0.5).max(2.0)
@@ -1272,11 +1307,9 @@ impl App {
                             if show_minimap {
                                 paint_minimap_bars(
                                     window,
-                                    x0,
-                                    top,
-                                    w,
-                                    h,
+                                    bounds,
                                     &minimap_lines,
+                                    wrapped,
                                     &mm_layout,
                                 );
                             }
@@ -2857,7 +2890,7 @@ impl App {
         grab_offset_rows: f32,
         start_y: f32,
     ) {
-        let count = self.comparison_list.item_count();
+        let count = self.diff_line_count();
         if count == 0 {
             return;
         }
@@ -2888,11 +2921,17 @@ impl App {
         self.scroll_diff_to_row(desired_top, max_top, row_h);
     }
 
-    /// Scrolls to a place on the ruler, which counts every row as one line. Wrapped rows are higher,
-    /// so there only the first and last place are the same, and the others are spread between them.
+    /// The height of the whole diff in lines. A wrapped row takes several.
+    fn diff_line_count(&self) -> usize {
+        self.diff_wrapped_rows.borrow().as_ref().map_or_else(|| self.comparison_list.item_count(), WrappedRows::total)
+    }
+
+    /// Scrolls to a line of the ruler. The counted lines can differ a little from the drawn ones,
+    /// so in a wrapped diff the place is found from both ends.
     fn scroll_diff_to_row(&mut self, row: f32, last: f32, row_h: f32) {
-        if self.session.preferences.word_wrap {
-            self.comparison_list.scroll_to_fraction(if last > 0.0 { row / last } else { 0.0 });
+        if let Some(rows) = self.diff_wrapped_rows.borrow().as_ref() {
+            let fraction = if last > 0.0 { (row / last).clamp(0.0, 1.0) } else { 0.0 };
+            self.comparison_list.scroll_to_row_at_fraction(rows.row_at(fraction * rows.total() as f32), fraction);
             return;
         }
         let item_ix = (row.floor() as usize).min(self.comparison_list.item_count().saturating_sub(1));
@@ -2955,7 +2994,7 @@ impl App {
                         let offset_y = -f32::from(scroll_paint.0.borrow().base_handle.offset().y);
                         let cur_top_f = (offset_y / row_h.max(1.0)).max(0.0);
                         let mm = MinimapLayout::compute(total_lines, visible_rows_f, cur_top_f, h);
-                        paint_minimap_bars(window, x0, top, w, h, &lines, &mm);
+                        paint_minimap_bars(window, bounds, &lines, None, &mm);
 
                         let lens_top = (top + mm.lens_top).clamp(top, top + h);
                         let lens_bot = (lens_top + mm.lens_h).clamp(lens_top, top + h);
@@ -3008,4 +3047,15 @@ impl App {
             )
     }
 
+}
+
+/// The line at the top of the ruler's lens, which reaches the last one together with the list.
+pub(crate) fn ruler_top(list: &gpui::ListState, wrapped: Option<&WrappedRows>, visible: f32) -> f32 {
+    let (top, bottom) = list.visible_rows();
+    let (total, top, bottom) = match wrapped {
+        Some(rows) => (rows.total() as f32, rows.line_at(top), rows.line_at(bottom)),
+        None => (list.item_count() as f32, top, bottom),
+    };
+    let hidden = total - (bottom - top);
+    if hidden > 0.0 { (top / hidden).clamp(0.0, 1.0) * (total - visible).max(0.0) } else { 0.0 }
 }

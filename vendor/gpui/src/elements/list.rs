@@ -377,22 +377,18 @@ impl ListState {
         }
     }
 
-    /// Scroll so that 0 is the start, 1 is the end, and every row can be reached in between,
-    /// however high the rows are.
-    pub fn scroll_to_fraction(&self, fraction: f32) {
+    /// Scroll so that a place in the list, as a row with its fraction, is at a fraction of the viewport
+    /// height. With the same fraction for both, every place can be reached, however high the rows are.
+    pub fn scroll_to_row_at_fraction(&self, row: f32, fraction: f32) {
         let mut state = self.0.borrow_mut();
-        let fraction = fraction.clamp(0., 1.);
-        let row = state.items.summary().count as f32 * fraction;
-        state.pending_item_alignment = Some((row, fraction));
+        let row = row.clamp(0., state.items.summary().count as f32);
+        state.pending_item_alignment = Some((row, fraction.clamp(0., 1.)));
         state.pending_scroll = px(0.);
     }
 
-    /// The place in the list as `scroll_to_fraction` takes it, from the last layout.
-    pub fn scroll_fraction(&self) -> f32 {
-        let state = self.0.borrow();
-        let (top, bottom) = state.visible_rows;
-        let hidden = state.items.summary().count as f32 - (bottom - top);
-        if hidden > 0. { (top / hidden).clamp(0., 1.) } else { 0. }
+    /// The rows at the top and bottom edge in the last layout, with their fractions.
+    pub fn visible_rows(&self) -> (f32, f32) {
+        self.0.borrow().visible_rows
     }
 
     /// Scroll by a distance on the next layout. Unlike `scroll_by`, this measures the rows on the way,
