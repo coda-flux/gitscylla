@@ -1114,9 +1114,7 @@ impl App {
                         let count = app.comparison_list.item_count();
                         let count_f = count as f32;
                         let max_top = (count_f - visible_rows).max(0.0);
-                        let cur_off = app.comparison_list.logical_scroll_top();
-                        let cur_top_f = cur_off.item_ix as f32
-                            + (f32::from(cur_off.offset_in_item) / row_h).clamp(0.0, 1.0);
+                        let cur_top_f = app.comparison_list.scroll_fraction() * max_top;
                         let grab_offset = if app.session.preferences.show_minimap {
                             let mm = MinimapLayout::compute(count, visible_rows, cur_top_f, ruler_h);
                             let rel_y = (mouse_y - top_y).clamp(0.0, ruler_h);
@@ -1129,13 +1127,7 @@ impl App {
                                 let click_row = mm.row_for_rel_y(rel_y);
                                 let desired_top =
                                     (click_row - visible_rows * 0.5).clamp(0.0, max_top);
-                                let item_ix = (desired_top.floor() as usize)
-                                    .min(count.saturating_sub(1));
-                                let offset_in_item = px((desired_top - item_ix as f32) * row_h);
-                                app.comparison_list.scroll_to(gpui::ListOffset {
-                                    item_ix,
-                                    offset_in_item,
-                                });
+                                app.scroll_diff_to_row(desired_top, max_top, row_h);
                                 let next_mm = MinimapLayout::compute(
                                     count,
                                     visible_rows,
@@ -1157,13 +1149,7 @@ impl App {
                             } else {
                                 let desired_top =
                                     (click_row - visible_rows * 0.5).clamp(0.0, max_top);
-                                let item_ix = (desired_top.floor() as usize)
-                                    .min(count.saturating_sub(1));
-                                let offset_in_item = px((desired_top - item_ix as f32) * row_h);
-                                app.comparison_list.scroll_to(gpui::ListOffset {
-                                    item_ix,
-                                    offset_in_item,
-                                });
+                                app.scroll_diff_to_row(desired_top, max_top, row_h);
                                 click_row - desired_top
                             }
                         };
@@ -1187,9 +1173,7 @@ impl App {
                             let effective_rows = (total_rows as f32).max(visible_rows_f).max(1.0);
                             let inner_x = x0 + 1.5;
                             let inner_w = (w - 3.0).max(2.0);
-                            let cur_off = list_for_ruler.logical_scroll_top();
-                            let cur_top_f = cur_off.item_ix as f32
-                                + (f32::from(cur_off.offset_in_item) / code_row_h).clamp(0.0, 1.0);
+                            let cur_top_f = list_for_ruler.scroll_fraction() * (total_rows as f32 - visible_rows_f).max(0.0);
                             let mm_layout =
                                 MinimapLayout::compute(total_rows, visible_rows_f, cur_top_f, h);
 
@@ -2232,40 +2216,8 @@ impl App {
                                                                         }
                                                                         true
                                                                     } else if is_diff_list && raw_dy.abs() > 0.01 {
-                                                                        let count = app.comparison_list.item_count();
-                                                                        if count > 0 {
-                                                                            let row_h = (app
-                                                                                .session
-                                                                                .preferences
-                                                                                .ui_metrics
-                                                                                .diff_line_h
-                                                                                * app.zoom_scale())
-                                                                            .round()
-                                                                            .max(12.0);
-                                                                            let (_, r_bot) = app.diff_ruler_bounds.get();
-                                                                            let (r_top, _) = app.diff_ruler_bounds.get();
-                                                                            let vp_h = (r_bot - r_top).max(row_h);
-                                                                            let max_px =
-                                                                                (count as f32 * row_h - vp_h).max(0.0);
-                                                                            let cur =
-                                                                                app.comparison_list.logical_scroll_top();
-                                                                            let cur_px = cur.item_ix as f32 * row_h
-                                                                                + f32::from(cur.offset_in_item);
-                                                                            let new_px =
-                                                                                (cur_px - raw_dy).clamp(0.0, max_px);
-                                                                            let item_ix = ((new_px / row_h).floor()
-                                                                                as usize)
-                                                                                .min(count - 1);
-                                                                            let offset_in_item =
-                                                                                px(new_px - item_ix as f32 * row_h);
-                                                                            app.comparison_list.scroll_to(
-                                                                                gpui::ListOffset {
-                                                                                    item_ix,
-                                                                                    offset_in_item,
-                                                                                },
-                                                                            );
-                                                                            cx.notify();
-                                                                        }
+                                                                        app.comparison_list.scroll_by_measured(px(-raw_dy));
+                                                                        cx.notify();
                                                                         true
                                                                     } else {
                                                                         false
@@ -2933,12 +2885,18 @@ impl App {
             let click_row = ((mouse_y - top_y) / scale).clamp(0.0, effective_rows);
             (click_row - grab_offset_rows).clamp(0.0, max_top)
         };
-        let item_ix = (desired_top.floor() as usize).min(count - 1);
-        let offset_in_item = px((desired_top - item_ix as f32) * row_h);
-        self.comparison_list.scroll_to(gpui::ListOffset {
-            item_ix,
-            offset_in_item,
-        });
+        self.scroll_diff_to_row(desired_top, max_top, row_h);
+    }
+
+    /// Scrolls to a place on the ruler, which counts every row as one line. Wrapped rows are higher,
+    /// so there only the first and last place are the same, and the others are spread between them.
+    fn scroll_diff_to_row(&mut self, row: f32, last: f32, row_h: f32) {
+        if self.session.preferences.word_wrap {
+            self.comparison_list.scroll_to_fraction(if last > 0.0 { row / last } else { 0.0 });
+            return;
+        }
+        let item_ix = (row.floor() as usize).min(self.comparison_list.item_count().saturating_sub(1));
+        self.comparison_list.scroll_to(gpui::ListOffset { item_ix, offset_in_item: px((row - item_ix as f32) * row_h) });
     }
 
     pub(super) fn file_code_minimap(

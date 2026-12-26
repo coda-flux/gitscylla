@@ -202,6 +202,76 @@ fn the_overview_ruler_scrolls_the_whole_file() {
 }
 
 #[test]
+fn wrapped_rows_scroll_smoothly_to_both_ends() {
+    let repo = started();
+    let long = "several words that wrap ".repeat(60);
+    let text = |mark: &str| (1..=900).map(|n| if n % 3 == 0 { format!("{n} {mark} {long}\n") } else { format!("line {n}\n") }).collect::<String>();
+    commit_file(&repo.root, "wrap.txt", &text("old"), "wrap");
+    repo.write("wrap.txt", &text("new"));
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let wheel = |cx: &mut TestAppContext, distance: f32| {
+        let position = bounds(win, cx, "diff-scroll-container").unwrap().center();
+        let mut window = gpui::VisualTestContext::from_window(win.into(), cx);
+        window.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        window.simulate_event(gpui::ScrollWheelEvent { position, delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-distance))), ..Default::default() });
+        settle(win, cx);
+    };
+    for (layout, minimap, file_view) in [(DiffLayout::Split, true, false), (DiffLayout::Inline, false, false), (DiffLayout::Inline, false, true)] {
+        with(win, cx, |app| {
+            app.session.preferences.word_wrap = true;
+            app.session.preferences.show_minimap = minimap;
+            app.session.diff_layout = layout;
+            app.select_file("wrap.txt".into(), false);
+            if file_view {
+                app.file_view = true;
+                app.show_selected_file();
+            }
+        });
+        settle(win, cx);
+        let list = with(win, cx, |app| if file_view { app.wrapped_list.clone() } else { app.comparison_list.clone() });
+        let last = list.item_count() - 1;
+        let at_end = || list.bounds_for_item(last).is_some_and(|row| (row.bottom() - list.viewport_bounds().bottom()).abs() < px(1.));
+        // Every row is passed at its own height.
+        let mut tallest = px(0.);
+        for _ in 0..60 {
+            let old = list.logical_scroll_top();
+            let height = list.bounds_for_item(old.item_ix).unwrap().size.height;
+            tallest = tallest.max(height);
+            wheel(cx, 11.);
+            let new = list.logical_scroll_top();
+            let moved = if new.item_ix == old.item_ix { new.offset_in_item - old.offset_in_item } else { height - old.offset_in_item + new.offset_in_item };
+            assert!(new.item_ix <= old.item_ix + 1 && (moved - px(11.)).abs() < px(0.1), "{old:?} to {new:?}");
+        }
+        assert!(tallest > px(60.), "the rows wrap: {tallest:?}");
+        // The wheel reaches both ends.
+        wheel(cx, 1_000_000.);
+        assert!(at_end(), "{layout:?} {file_view}");
+        wheel(cx, -50.);
+        assert!(!at_end());
+        wheel(cx, -1_000_000.);
+        assert_eq!((list.logical_scroll_top().item_ix, list.logical_scroll_top().offset_in_item), (0, px(0.)));
+        // Rows that were never drawn count too after a jump.
+        with(win, cx, |app| {
+            app.show_selected_file();
+            app.file_view = file_view;
+        });
+        settle(win, cx);
+        list.scroll_to(gpui::ListOffset { item_ix: last / 2, offset_in_item: px(0.) });
+        settle(win, cx);
+        wheel(cx, -1500.);
+        let top = list.logical_scroll_top().item_ix;
+        assert!(top < last / 2 && top + 120 > last / 2, "{top} of {last}");
+        if !file_view {
+            drag(win, cx, "diff-overview-ruler", (0., 900.));
+            assert!(at_end(), "the ruler reaches the end, minimap {minimap}");
+            drag(win, cx, "diff-overview-ruler", (0., -900.));
+            assert_eq!(list.logical_scroll_top().item_ix, 0);
+        }
+    }
+}
+
+#[test]
 fn sideways_scrolling_follows_the_mouse_and_stops_at_the_end() {
     let repo = started();
     commit_file(&repo.root, "wide.txt", "x\n", "wide");

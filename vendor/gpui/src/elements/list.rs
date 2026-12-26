@@ -64,7 +64,11 @@ struct StateInner {
     last_padding: Option<Edges<Pixels>>,
     items: SumTree<ListItem>,
     logical_scroll_top: Option<ListOffset>,
-    pending_item_alignment: Option<(usize, f32)>,
+    pending_item_alignment: Option<(f32, f32)>,
+    /// How far to move on the next layout, where the rows on the way can be measured.
+    pending_scroll: Pixels,
+    /// The rows at the top and bottom edge in the last layout, with fractions.
+    visible_rows: (f32, f32),
     alignment: ListAlignment,
     overdraw: Pixels,
     reset: bool,
@@ -221,6 +225,8 @@ impl ListState {
             items: SumTree::default(),
             logical_scroll_top: None,
             pending_item_alignment: None,
+            pending_scroll: px(0.),
+            visible_rows: (0., 0.),
             alignment,
             overdraw,
             scroll_handler: None,
@@ -250,6 +256,7 @@ impl ListState {
             state.measuring_behavior.reset();
             state.logical_scroll_top = None;
             state.pending_item_alignment = None;
+            state.pending_scroll = px(0.);
             state.scrollbar_drag_start_height = None;
             state.items.summary().count
         };
@@ -351,6 +358,7 @@ impl ListState {
     pub fn scroll_to(&self, mut scroll_top: ListOffset) {
         let state = &mut *self.0.borrow_mut();
         state.pending_item_alignment = None;
+        state.pending_scroll = px(0.);
         let item_count = state.items.summary().count;
         if scroll_top.item_ix >= item_count {
             scroll_top.item_ix = item_count;
@@ -364,8 +372,33 @@ impl ListState {
     pub fn scroll_to_item_at_fraction(&self, index: usize, fraction: f32) {
         let mut state = self.0.borrow_mut();
         if index < state.items.summary().count {
-            state.pending_item_alignment = Some((index, fraction.clamp(0., 1.)));
+            state.pending_item_alignment = Some((index as f32, fraction.clamp(0., 1.)));
+            state.pending_scroll = px(0.);
         }
+    }
+
+    /// Scroll so that 0 is the start, 1 is the end, and every row can be reached in between,
+    /// however high the rows are.
+    pub fn scroll_to_fraction(&self, fraction: f32) {
+        let mut state = self.0.borrow_mut();
+        let fraction = fraction.clamp(0., 1.);
+        let row = state.items.summary().count as f32 * fraction;
+        state.pending_item_alignment = Some((row, fraction));
+        state.pending_scroll = px(0.);
+    }
+
+    /// The place in the list as `scroll_to_fraction` takes it, from the last layout.
+    pub fn scroll_fraction(&self) -> f32 {
+        let state = self.0.borrow();
+        let (top, bottom) = state.visible_rows;
+        let hidden = state.items.summary().count as f32 - (bottom - top);
+        if hidden > 0. { (top / hidden).clamp(0., 1.) } else { 0. }
+    }
+
+    /// Scroll by a distance on the next layout. Unlike `scroll_by`, this measures the rows on the way,
+    /// so it is right for rows that were never drawn.
+    pub fn scroll_by_measured(&self, distance: Pixels) {
+        self.0.borrow_mut().pending_scroll += distance;
     }
 
     /// Scroll the list to the given item, such that the item is fully visible.
@@ -518,7 +551,11 @@ impl StateInner {
             .max(px(0.))
             .min(scroll_max);
 
-        if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
+        if self.alignment == ListAlignment::Top {
+            // Rows that were never drawn have no height yet, so the next layout finds the new place.
+            self.logical_scroll_top = Some(*scroll_top);
+            self.pending_scroll = -delta.y;
+        } else if new_scroll_top == scroll_max {
             self.logical_scroll_top = None;
         } else {
             let (start, ..) =
@@ -807,19 +844,45 @@ impl StateInner {
                 _ => {}
             }
 
-            if let Some((mut item_ix, fraction)) = self.pending_item_alignment.take() {
-                // Measure the preceding rows at the current width so wrapped rows
-                // contribute their actual heights, even when they were off screen.
+            // Rows are measured at the current width, so wrapped rows count with
+            // their actual heights, even when they were off screen.
+            let count = self.items.summary().count;
+            let available_space = size(bounds.size.width.into(), AvailableSpace::MinContent);
+            let mut row_height = |index: usize, window: &mut Window, cx: &mut App| {
+                let mut element = render_item(index, window, cx);
+                element.layout_as_root(available_space, window, cx).height
+            };
+            let distance = std::mem::take(&mut self.pending_scroll);
+            let target = if let Some((row, fraction)) = self.pending_item_alignment.take() {
+                let item_ix = (row as usize).min(count);
                 let mut offset = padding.top - bounds.size.height * fraction;
-                let available_space = size(bounds.size.width.into(), AvailableSpace::MinContent);
+                if row.fract() > 0. && item_ix < count {
+                    offset += row_height(item_ix, window, cx) * row.fract();
+                }
+                Some((item_ix, offset))
+            } else if distance != px(0.) {
+                let top = self.logical_scroll_top();
+                Some((top.item_ix, top.offset_in_item + distance))
+            } else {
+                None
+            };
+            if let Some((mut item_ix, mut offset)) = target {
                 while offset < px(0.) && item_ix > 0 {
                     item_ix -= 1;
-                    let mut element = render_item(item_ix, window, cx);
-                    offset += element.layout_as_root(available_space, window, cx).height;
+                    offset += row_height(item_ix, window, cx);
                 }
+                while offset > px(0.) && item_ix < count {
+                    let height = row_height(item_ix, window, cx);
+                    if offset < height {
+                        break;
+                    }
+                    offset -= height;
+                    item_ix += 1;
+                }
+                // The layout moves back up from a place after the end.
                 self.logical_scroll_top = Some(ListOffset {
                     item_ix,
-                    offset_in_item: offset.max(px(0.)),
+                    offset_in_item: if item_ix < count { offset.max(px(0.)) } else { px(0.) },
                 });
             }
 
@@ -1078,6 +1141,21 @@ impl Element for List {
                         .unwrap()
                 }
             };
+
+        let mut bottom = -layout.scroll_top.offset_in_item;
+        let mut rows = (layout.scroll_top.item_ix as f32, layout.scroll_top.item_ix as f32);
+        for (nth, item) in layout.item_layouts.iter().enumerate() {
+            let height = item.size.height.max(px(1.));
+            if nth == 0 {
+                rows.0 += (layout.scroll_top.offset_in_item / height).min(1.);
+            }
+            rows.1 = item.index as f32 + ((bounds.size.height - bottom) / height).min(1.);
+            bottom += height;
+            if bottom >= bounds.size.height {
+                break;
+            }
+        }
+        state.visible_rows = rows;
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
