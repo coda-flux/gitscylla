@@ -809,7 +809,7 @@ impl App {
                                 },
                             ))
                             .child(
-                                label("Coding agents can use tools with the permissions you give them.", MUTED)
+                                label("For every AI action, Claude Code, Codex and Antigravity can read files but not change them, and run without your MCP servers or web access. A custom command has the permissions you give it.", MUTED)
                                     .text_size(crate::tpx(11.)),
                             ),
                     )

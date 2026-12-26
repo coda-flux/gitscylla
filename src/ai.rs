@@ -2072,60 +2072,43 @@ fn wait_child_with_timeout(
     }
 }
 
-fn coding_agent_args(cfg: &AiConfig, review: bool) -> Vec<String> {
-    let mut args = Vec::new();
-    let model = cfg.model.trim();
-    let model_flag = match cfg.provider {
-        AiProvider::ClaudeCode if review => {
-            args.extend([
-                "-p".into(),
-                "--output-format=text".into(),
-                "--permission-mode=plan".into(),
-                "--tools=Read,Grep,Glob".into(),
-                "--strict-mcp-config".into(),
-                r#"--mcp-config={"mcpServers":{}}"#.into(),
-            ]);
-            "--model"
-        }
-        AiProvider::ClaudeCode => {
-            args.extend(["-p".into(), "--output-format".into(), "text".into()]);
-            "--model"
-        }
-        AiProvider::CodexCli if review => {
-            args.extend([
-                "exec".into(),
-                "--sandbox=read-only".into(),
-                // `exec` ignores --ask-for-approval.
-                "--config=approval_policy=\"never\"".into(),
-                // Their tools run outside the sandbox. MCP servers are turned off by name, see `without_codex_servers`.
-                "--disable=apps".into(),
-                "--disable=plugins".into(),
-                "-".into(),
-            ]);
-            "--model"
-        }
-        AiProvider::CodexCli => {
-            args.extend(["exec".into(), "-".into()]);
-            "-m"
-        }
-        AiProvider::AntigravityCli => {
-            args.extend(["--input-format=stream-json".into(), "--output-format=stream-json".into(), "--disable-slash-commands".into()]);
-            if review {
-                args.extend(["--sandbox".into(), format!("--settings={}", crate::agy::read_only_settings())]);
-            }
-            "--model"
-        }
-        _ => "",
+/// Options that let an agent read files, but change nothing and use no outside tools.
+fn coding_agent_args(cfg: &AiConfig) -> Vec<String> {
+    let mut args: Vec<String> = match cfg.provider {
+        AiProvider::ClaudeCode => vec![
+            "-p".into(),
+            "--output-format=text".into(),
+            // Plan mode would only add talk about a plan, as there is no tool left that writes.
+            "--permission-mode=dontAsk".into(),
+            "--tools=Read,Grep,Glob".into(),
+            "--strict-mcp-config".into(),
+            r#"--mcp-config={"mcpServers":{}}"#.into(),
+        ],
+        AiProvider::CodexCli => vec![
+            "exec".into(),
+            "--sandbox=read-only".into(),
+            // `exec` ignores --ask-for-approval.
+            "--config=approval_policy=\"never\"".into(),
+            "--config=web_search=\"disabled\"".into(),
+            // Their tools run outside the sandbox. MCP servers are turned off by name, see `without_codex_servers`.
+            "--disable=apps".into(),
+            "--disable=plugins".into(),
+            // A pull request can be explained without its repository.
+            "--skip-git-repo-check".into(),
+            "-".into(),
+        ],
+        AiProvider::AntigravityCli => vec![
+            "--input-format=stream-json".into(),
+            "--output-format=stream-json".into(),
+            "--disable-slash-commands".into(),
+            "--sandbox".into(),
+            format!("--settings={}", crate::agy::read_only_settings()),
+        ],
+        _ => return cfg.agent_args.split_whitespace().map(str::to_owned).collect(),
     };
-    if !model_flag.is_empty() && !model.is_empty() {
-        if review {
-            args.push(format!("{model_flag}={model}"));
-        } else {
-            args.extend([model_flag.into(), model.into()]);
-        }
-    }
-    if !review || cfg.provider == AiProvider::CustomAgent {
-        args.extend(cfg.agent_args.split_whitespace().map(str::to_owned));
+    let model = cfg.model.trim();
+    if !model.is_empty() {
+        args.push(format!("--model={model}"));
     }
     args
 }
@@ -2138,7 +2121,7 @@ fn without_codex_servers(program: &std::path::Path, folder: Option<&str>) -> Res
     if let Some(folder) = folder {
         cmd.current_dir(folder);
     }
-    let failed = |reason: &str| format!("Could not turn off the MCP servers of Codex for this review: {}", reason.trim());
+    let failed = |reason: &str| format!("Could not turn off the MCP servers of Codex: {}", reason.trim());
     let output = cmd.output().map_err(|error| failed(&error.to_string()))?;
     if !output.status.success() {
         return Err(failed(&String::from_utf8_lossy(&output.stderr)));
@@ -2156,7 +2139,6 @@ fn call_coding_agent(
     cfg: &AiConfig,
     prompt: &str,
     repo_root: Option<&str>,
-    review: bool,
     status: Option<&StatusReporter>,
 ) -> Result<String, String> {
     check_stopped()?;
@@ -2172,8 +2154,8 @@ fn call_coding_agent(
     let agy = cfg.provider == AiProvider::AntigravityCli;
     let input = if agy { crate::agy::messages(prompt) } else { prompt.to_owned() };
     let folder = repo_root.filter(|r| !r.is_empty());
-    let mut args = coding_agent_args(cfg, review);
-    if review && cfg.provider == AiProvider::CodexCli {
+    let mut args = coding_agent_args(cfg);
+    if cfg.provider == AiProvider::CodexCli {
         args.extend(without_codex_servers(&resolved, folder)?);
     }
     let mut cmd = Command::new(&resolved);
@@ -2243,7 +2225,7 @@ pub fn call_review_ai_with_status(
         if cfg.allow_agent_reviews {
             report_status(status.as_ref(), PROCESSING_STATUS);
             return ai_log::record(service_name(cfg), prompt, || {
-                call_coding_agent(cfg, prompt, Some(repo_root), true, status.as_ref())
+                call_coding_agent(cfg, prompt, Some(repo_root), status.as_ref())
             });
         }
         return Err("AI review requires a tool-free API provider. To use your coding agent, enable Allow coding agents for AI reviews in Preferences → AI.".into());
@@ -2273,7 +2255,7 @@ pub fn call_ai_with_status(
         AiProvider::ClaudeCode
         | AiProvider::CodexCli
         | AiProvider::AntigravityCli
-        | AiProvider::CustomAgent => call_coding_agent(cfg, prompt, repo_root, false, status_ref),
+        | AiProvider::CustomAgent => call_coding_agent(cfg, prompt, repo_root, status_ref),
     })
 }
 
@@ -2313,16 +2295,15 @@ mod tests {
     }
 
     #[test]
-    fn coding_agent_command_lines_are_scoped_to_reviews() {
+    fn coding_agents_can_only_read() {
         let read_only = format!("--settings={}", crate::agy::read_only_settings());
-        let cases: &[(AiProvider, &[&str], &[&str])] = &[
+        let cases: &[(AiProvider, &[&str])] = &[
             (
                 AiProvider::ClaudeCode,
-                &["-p", "--output-format", "text", "--model", "test-model"],
                 &[
                     "-p",
                     "--output-format=text",
-                    "--permission-mode=plan",
+                    "--permission-mode=dontAsk",
                     "--tools=Read,Grep,Glob",
                     "--strict-mcp-config",
                     r#"--mcp-config={"mcpServers":{}}"#,
@@ -2331,27 +2312,23 @@ mod tests {
             ),
             (
                 AiProvider::CodexCli,
-                &["exec", "-", "-m", "test-model"],
-                &["exec", "--sandbox=read-only", "--config=approval_policy=\"never\"", "--disable=apps", "--disable=plugins", "-", "--model=test-model"],
+                &["exec", "--sandbox=read-only", "--config=approval_policy=\"never\"", "--config=web_search=\"disabled\"", "--disable=apps", "--disable=plugins", "--skip-git-repo-check", "-", "--model=test-model"],
             ),
             (
                 AiProvider::AntigravityCli,
-                &["--input-format=stream-json", "--output-format=stream-json", "--disable-slash-commands", "--model", "test-model"],
                 &["--input-format=stream-json", "--output-format=stream-json", "--disable-slash-commands", "--sandbox", &read_only, "--model=test-model"],
             ),
+            // Only a custom command gets the user's own options.
+            (AiProvider::CustomAgent, &["--extra", "value"]),
         ];
-        for &(provider, normal, review) in cases {
+        for &(provider, expected) in cases {
             let cfg = AiConfig {
                 provider,
                 model: " test-model ".into(),
                 agent_args: "  --extra   value  ".into(),
                 ..Default::default()
             };
-            let mut normal = normal.to_vec();
-            normal.extend(["--extra", "value"]);
-            let review = review.to_vec();
-            assert_eq!(coding_agent_args(&cfg, false), normal, "{provider:?}");
-            assert_eq!(coding_agent_args(&cfg, true), review, "{provider:?}");
+            assert_eq!(coding_agent_args(&cfg), expected, "{provider:?}");
         }
     }
 
@@ -2376,7 +2353,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_codex_review_turns_off_every_server() {
+    fn codex_runs_without_any_server() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("codex");
@@ -2396,8 +2373,10 @@ mod tests {
         let options = review(r#"echo '[{"name":"files"},{"name":"odd.name"}]'"#).unwrap();
         assert!(options.ends_with(r#"--config=mcp_servers={"files"={enabled=false},"odd.name"={enabled=false}}"#), "{options}");
         assert!(!review("echo '[]'").unwrap().contains("mcp_servers"));
+        review(r#"echo '[{"name":"files"}]'"#).unwrap();
+        assert!(call_ai(&cfg, "commit message", None).unwrap().contains(r#"{"files"={enabled=false}}"#));
         // Without the list the review does not start.
-        assert!(review("echo broken >&2; exit 1").unwrap_err().contains("Could not turn off the MCP servers of Codex for this review"));
+        assert!(review("echo broken >&2; exit 1").unwrap_err().contains("Could not turn off the MCP servers of Codex"));
         assert!(review("echo '[{}]'").is_err());
     }
 

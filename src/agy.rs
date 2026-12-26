@@ -78,7 +78,7 @@ pub fn own_model() -> String {
     own_settings()["model"].as_str().unwrap_or_default().to_owned()
 }
 
-/// Settings for a review, which may read files but change nothing, whatever mode the user has set.
+/// Settings that allow reading files but no changes, whatever mode the user has set.
 pub fn read_only_settings() -> String {
     read_only(&own_settings())
 }
@@ -87,7 +87,7 @@ fn read_only(own: &Value) -> String {
     // The user's own rules are repeated, in case these replace them.
     let rules = |kind: &str| own["permissions"][kind].as_array().cloned().unwrap_or_default();
     let mut deny = rules("deny");
-    for rule in ["write_file(*)", "command(*)", "mcp(*)", "execute_url(*)"] {
+    for rule in ["write_file(*)", "command(*)", "mcp(*)", "execute_url(*)", "read_url(*)"] {
         if !deny.iter().any(|own| own == rule) {
             deny.push(rule.into());
         }
@@ -126,10 +126,10 @@ mod tests {
     }
 
     #[test]
-    fn a_review_keeps_the_users_own_limits() {
+    fn the_users_own_limits_stay() {
         let own = json!({"agentMode": "auto", "permissions": {"allow": ["command(*)"], "deny": ["read_file(/secret)", "mcp(*)"], "ask": ["read_url(*)"]}});
         let rules: Value = serde_json::from_str(&read_only(&own)).unwrap();
-        assert_eq!(rules, json!({"permissions": {"ask": ["read_url(*)"], "deny": ["read_file(/secret)", "mcp(*)", "write_file(*)", "command(*)", "execute_url(*)"]}}));
+        assert_eq!(rules, json!({"permissions": {"ask": ["read_url(*)"], "deny": ["read_file(/secret)", "mcp(*)", "write_file(*)", "command(*)", "execute_url(*)", "read_url(*)"]}}));
         assert!(read_only(&Value::Null).contains("write_file(*)"));
     }
 
