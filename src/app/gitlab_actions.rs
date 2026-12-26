@@ -505,6 +505,7 @@ impl App {
             active_tab: "Overview",
             changes: None,
             shown_rows: HashMap::new(),
+            change_list: Default::default(),
             changes_error: None,
             changes_rx: None,
         });

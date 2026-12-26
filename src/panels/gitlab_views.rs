@@ -262,7 +262,8 @@ impl App {
             .when(viewer.detail.as_ref().is_some_and(|detail| !detail.notes_complete), |col| {
                 col.child(comments_missing())
             })
-            .child(
+            .when(active_tab == "Changes", |col| col.child(mr_changes(viewer, &all_discussions, cx)))
+            .when(active_tab == "Overview", |col| col.child(
                 column()
                     .id("mr-modal-body")
                     .flex_1()
@@ -270,7 +271,7 @@ impl App {
                     .overflow_y_scroll()
                     .gap_3()
                     .pr_1()
-                    .when(active_tab == "Overview", |body| {
+                    .map(|body| {
                         let desc = mr
                             .description
                             .as_deref()
@@ -359,34 +360,8 @@ impl App {
                                         .child(review::render_markdown(&note.body))
                                 })),
                         )
-                    })
-                    .when(active_tab == "Changes", |body| {
-                        let changes = viewer.changes.clone().unwrap_or_default();
-                        body.when(viewer.changes_rx.is_some(), |b| {
-                            b.child(label("Loading changed files…", MUTED).text_size(crate::tpx(12.)))
-                        })
-                        .when_some(viewer.changes_error.as_ref(), |b, error| {
-                            b.child(label(error.clone(), 0xe88b8b).text_size(crate::tpx(12.)))
-                        })
-                        .when(viewer.changes.is_some() && changes.is_empty(), |b| {
-                            b.child(
-                                label(format!("No file diffs returned for this {}.", host.request()), MUTED)
-                                    .text_size(crate::tpx(12.)),
-                            )
-                        })
-                        .when_some(gitlab::missing_files(host, &changes), |b, text| {
-                            b.child(
-                                label(format!("{text} Open it in the browser to see the rest."), 0xe0b25c)
-                                    .debug_selector(|| "files-missing".into())
-                                    .text_size(crate::tpx(12.)),
-                            )
-                        })
-                        .children(changes.into_iter().enumerate().map(|(index, ch)| {
-                            let limit = viewer.shown_rows.get(&index).copied().unwrap_or(FIRST_ROWS);
-                            file_card(host, &ch, &all_discussions, index, limit, cx)
-                        }))
                     }),
-            )
+            ))
     }
 
     pub(crate) fn gitlab_pipeline_modal(&self, cx: &Context<Self>) -> Div {
@@ -1059,14 +1034,159 @@ fn shown_line(text: &str) -> String {
     }
 }
 
-fn file_card(
+/// One row of the Changes tab.
+#[derive(Debug)]
+enum ChangeRow {
+    File { file: usize, discussions: usize },
+    Line(MrSideBySideRow),
+    Discussion(usize),
+    NoLines(String),
+    More { file: usize, limit: usize, hidden: usize },
+    End,
+}
+
+/// What the Changes tab shows, kept from one drawing to the next: reading the diffs again takes long.
+#[derive(Debug)]
+struct ChangeRows {
+    changes: std::rc::Rc<Listing<gitlab::GitLabMrChange>>,
+    discussions: Vec<gitlab::GitLabDiscussion>,
+    shown_rows: HashMap<usize, usize>,
+    rows: Vec<ChangeRow>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChangeList {
+    pub(crate) list: LongList,
+    rows: std::cell::RefCell<Option<std::rc::Rc<ChangeRows>>>,
+}
+
+impl ChangeRows {
+    fn new(
+        host: GitHost,
+        changes: std::rc::Rc<Listing<gitlab::GitLabMrChange>>,
+        discussions: &[gitlab::GitLabDiscussion],
+        shown_rows: &HashMap<usize, usize>,
+    ) -> Self {
+        let mut rows = Vec::new();
+        for (file, change) in changes.iter().enumerate() {
+            let limit = shown_rows.get(&file).copied().unwrap_or(FIRST_ROWS);
+            add_file(&mut rows, host, file, change, discussions, limit);
+        }
+        Self { changes, discussions: discussions.to_vec(), shown_rows: shown_rows.clone(), rows }
+    }
+}
+
+fn add_file(
+    rows: &mut Vec<ChangeRow>,
     host: GitHost,
+    file: usize,
     ch: &gitlab::GitLabMrChange,
     all_discussions: &[gitlab::GitLabDiscussion],
-    index: usize,
     limit: usize,
-    cx: &Context<App>,
-) -> Div {
+) {
+    // Those that no line has taken yet. The rest are shown at the top of the file.
+    let mut waiting: Vec<usize> = (0..all_discussions.len()).filter(|&at| discussion_matches_file(&all_discussions[at], ch)).collect();
+    let discussions = waiting.len();
+    let no_lines = no_lines(host, ch);
+    let lines = if no_lines.is_some() { Vec::new() } else { parse_mr_side_by_side_rows(&ch.diff) };
+    let hidden = lines.len().saturating_sub(limit);
+    let mut shown = Vec::new();
+    for line in lines.into_iter().take(limit) {
+        let numbers = match &line {
+            MrSideBySideRow::Pair { left_no, right_no, .. } => Some((*left_no, *right_no)),
+            MrSideBySideRow::Hunk(_) => None,
+        };
+        shown.push(ChangeRow::Line(line));
+        // An inline discussion comes right below its old or new line.
+        if let Some((left_no, right_no)) = numbers {
+            waiting.retain(|&at| {
+                let here = all_discussions[at].position().is_some_and(|pos| match pos.new_line {
+                    Some(line) => right_no == Some(line),
+                    None => pos.old_line.is_some() && pos.old_line == left_no,
+                });
+                if here {
+                    shown.push(ChangeRow::Discussion(at));
+                }
+                !here
+            });
+        }
+    }
+    rows.push(ChangeRow::File { file, discussions });
+    rows.extend(waiting.into_iter().map(ChangeRow::Discussion));
+    rows.append(&mut shown);
+    rows.extend(no_lines.map(ChangeRow::NoLines));
+    if hidden > 0 {
+        rows.push(ChangeRow::More { file, limit, hidden });
+    }
+    rows.push(ChangeRow::End);
+}
+
+fn mr_changes(viewer: &crate::GitLabMrViewerState, discussions: &[gitlab::GitLabDiscussion], cx: &Context<App>) -> Div {
+    let host = viewer.mr.host;
+    let note = |text: String, color: u32| label(text, color).flex_shrink_0().text_size(crate::tpx(12.)).whitespace_normal();
+    column()
+        .flex_1()
+        .min_h_0()
+        .gap_3()
+        .pr_1()
+        .when(viewer.changes_rx.is_some(), |col| col.child(note("Loading changed files…".into(), MUTED)))
+        .when_some(viewer.changes_error.clone(), |col, error| col.child(note(error, 0xe88b8b)))
+        .when_some(viewer.changes.as_ref(), |col, changes| {
+            if changes.is_empty() {
+                return col.child(note(format!("No file diffs returned for this {}.", host.request()), MUTED));
+            }
+            let mut kept = viewer.change_list.rows.borrow_mut();
+            let rows = match kept.as_ref().filter(|kept| {
+                std::rc::Rc::ptr_eq(&kept.changes, changes) && kept.discussions == discussions && kept.shown_rows == viewer.shown_rows
+            }) {
+                Some(rows) => rows.clone(),
+                None => kept.insert(std::rc::Rc::new(ChangeRows::new(host, changes.clone(), discussions, &viewer.shown_rows))).clone(),
+            };
+            col.when_some(gitlab::missing_files(host, changes), |col, text| {
+                col.child(note(format!("{text} Open it in the browser to see the rest."), 0xe0b25c).debug_selector(|| "files-missing".into()))
+            })
+            .child(long_list(&viewer.change_list.list, rows.rows.len(), cx, move |_, index, cx| {
+                change_row(&rows, index, cx).debug_selector(move || format!("mr-row-{index}")).into_any_element()
+            }))
+        })
+}
+
+fn change_row(shown: &ChangeRows, index: usize, cx: &Context<App>) -> Div {
+    // Each row draws its part of the frame around the file.
+    let part = || column().w_full().bg(rgb(0x1c1e24)).border_l_1().border_r_1().border_color(rgb(BORDER));
+    match shown.rows.get(index) {
+        Some(ChangeRow::File { file, discussions }) => part()
+            .rounded_t_md()
+            .border_t_1()
+            .pb_1()
+            .child(file_header(&shown.changes[*file], *discussions)),
+        Some(ChangeRow::Line(line)) => part().child(line_row(line)),
+        Some(ChangeRow::Discussion(at)) => part().child(render_inline_discussion_card(&shown.discussions[*at])),
+        Some(ChangeRow::NoLines(reason)) => {
+            part().child(label(reason.clone(), MUTED).px_2p5().py_1().text_size(crate::tpx(11.)).whitespace_normal())
+        }
+        Some(&ChangeRow::More { file, limit, hidden }) => {
+            let more = hidden.min(MORE_ROWS);
+            let text = if more == hidden { format!("Show the other {more} rows") } else { format!("Show {more} more rows ({hidden} hidden)") };
+            part().child(
+                row().px_2().pt_1().child(outlined(
+                    simple(("mr-more-rows", file), text, cx, move |app| {
+                        if let Some(viewer) = app.gitlab_mr_viewer.as_mut() {
+                            viewer.shown_rows.insert(file, limit + MORE_ROWS);
+                        }
+                    })
+                    .debug_selector(move || format!("mr-more-rows-{file}"))
+                    .text_size(crate::tpx(11.)),
+                    false,
+                )),
+            )
+        }
+        Some(ChangeRow::End) => column().w_full().pb_3().child(part().h(px(6.)).rounded_b_md().border_b_1()),
+        None => column(),
+    }
+}
+
+fn file_header(ch: &gitlab::GitLabMrChange, discussions: usize) -> Div {
     let badge = if ch.new_file {
         ("Added", GREEN)
     } else if ch.deleted_file {
@@ -1083,211 +1203,127 @@ fn file_card(
     } else {
         ch.old_path.clone()
     };
+    row()
+        .px_2p5()
+        .py_1p5()
+        .gap_2()
+        .items_center()
+        .border_b_1()
+        .border_color(rgb(BORDER))
+        .child(label(badge.0, badge.1).text_size(crate::tpx(10.5)))
+        .child(
+            label(path_label, TEXT)
+                .font_family(crate::code_font())
+                .text_size(crate::tpx(11.5))
+                .flex_1()
+                .truncate(),
+        )
+        .when(discussions > 0, |r| {
+            r.child(
+                label(
+                    format!(
+                        "{} discussion{}",
+                        discussions,
+                        if discussions == 1 { "" } else { "s" }
+                    ),
+                    TEAL,
+                )
+                .text_size(crate::tpx(10.5)),
+            )
+        })
+}
 
-    let file_discussions: Vec<&gitlab::GitLabDiscussion> = all_discussions
-        .iter()
-        .filter(|d| discussion_matches_file(d, ch))
-        .collect();
-    let no_lines = no_lines(host, ch);
-    let all_rows = if no_lines.is_some() { Vec::new() } else { parse_mr_side_by_side_rows(&ch.diff) };
-    let hidden_rows = all_rows.len().saturating_sub(limit);
-    let visible_rows: Vec<MrSideBySideRow> = all_rows.into_iter().take(limit).collect();
-
-    // Track which discussions were anchored to a rendered line so unmatched ones still show at the top.
-    let mut placed_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut rendered_elements: Vec<gpui::AnyElement> = Vec::new();
-    for diff_row in &visible_rows {
-        match diff_row {
-            MrSideBySideRow::Hunk(header) => {
-                rendered_elements.push(
-                    gpui::div()
-                        .w_full()
-                        .px_2()
-                        .py_0p5()
-                        .bg(rgb(0x1f2b3a))
-                        .text_color(rgb(TEAL))
-                        .font_family(crate::code_font())
-                        .text_size(crate::tpx(10.5))
-                        .child(header.clone())
-                        .into_any_element(),
-                );
-            }
-            MrSideBySideRow::Pair {
-                left_no,
-                left_text,
-                left_removed,
-                right_no,
-                right_text,
-                right_added,
-            } => {
-                let left_bg = if *left_removed {
-                    0x3a2226
-                } else if left_no.is_none() {
-                    0x17191f
-                } else {
-                    0x1c1e24
-                };
-                let right_bg = if *right_added {
-                    0x1f3628
-                } else if right_no.is_none() {
-                    0x17191f
-                } else {
-                    0x1c1e24
-                };
-                let left_fg = if *left_removed { 0xffd2d2 } else { TEXT };
-                let right_fg = if *right_added { 0xd8f5dc } else { TEXT };
-                let left_num = left_no.map(|n| n.to_string()).unwrap_or_default();
-                let right_num = right_no.map(|n| n.to_string()).unwrap_or_default();
-                // Not a `row`, so that both sides are as high as the longer one.
-                rendered_elements.push(
+fn line_row(line: &MrSideBySideRow) -> Div {
+    match line {
+        MrSideBySideRow::Hunk(header) => {
+            gpui::div()
+                .w_full()
+                .px_2()
+                .py_0p5()
+                .bg(rgb(0x1f2b3a))
+                .text_color(rgb(TEAL))
+                .font_family(crate::code_font())
+                .text_size(crate::tpx(10.5))
+                .child(header.clone())
+        }
+        MrSideBySideRow::Pair { left_no, left_text, left_removed, right_no, right_text, right_added } => {
+            let left_bg = if *left_removed {
+                0x3a2226
+            } else if left_no.is_none() {
+                0x17191f
+            } else {
+                0x1c1e24
+            };
+            let right_bg = if *right_added {
+                0x1f3628
+            } else if right_no.is_none() {
+                0x17191f
+            } else {
+                0x1c1e24
+            };
+            let left_fg = if *left_removed { 0xffd2d2 } else { TEXT };
+            let right_fg = if *right_added { 0xd8f5dc } else { TEXT };
+            let left_num = left_no.map(|n| n.to_string()).unwrap_or_default();
+            let right_num = right_no.map(|n| n.to_string()).unwrap_or_default();
+            // Not a `row`, so that both sides are as high as the longer one.
+            gpui::div()
+                .flex()
+                .w_full()
+                .min_w_0()
+                .font_family(crate::code_font())
+                .text_size(crate::tpx(11.))
+                .child(
                     gpui::div()
                         .flex()
-                        .w_full()
+                        .flex_1()
                         .min_w_0()
-                        .font_family(crate::code_font())
-                        .text_size(crate::tpx(11.))
+                        .bg(rgb(left_bg))
+                        .border_r_1()
+                        .border_color(rgb(BORDER))
                         .child(
                             gpui::div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .bg(rgb(left_bg))
-                                .border_r_1()
-                                .border_color(rgb(BORDER))
-                                .child(
-                                    gpui::div()
-                                        .w(px(42.))
-                                        .flex_shrink_0()
-                                        .px_1p5()
-                                        .text_color(rgb(MUTED))
-                                        .child(left_num),
-                                )
-                                .child(
-                                    gpui::div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .px_1()
-                                        .text_color(rgb(left_fg))
-                                        .whitespace_normal()
-                                        .child(shown_line(left_text)),
-                                ),
+                                .w(px(42.))
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .text_color(rgb(MUTED))
+                                .child(left_num),
                         )
                         .child(
                             gpui::div()
-                                .flex()
                                 .flex_1()
                                 .min_w_0()
-                                .bg(rgb(right_bg))
-                                .child(
-                                    gpui::div()
-                                        .w(px(42.))
-                                        .flex_shrink_0()
-                                        .px_1p5()
-                                        .text_color(rgb(MUTED))
-                                        .child(right_num),
-                                )
-                                .child(
-                                    gpui::div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .px_1()
-                                        .text_color(rgb(right_fg))
-                                        .whitespace_normal()
-                                        .child(shown_line(right_text)),
-                                ),
+                                .px_1()
+                                .text_color(rgb(left_fg))
+                                .whitespace_normal()
+                                .child(shown_line(left_text)),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .bg(rgb(right_bg))
+                        .child(
+                            gpui::div()
+                                .w(px(42.))
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .text_color(rgb(MUTED))
+                                .child(right_num),
                         )
-                        .into_any_element(),
-                );
-
-                // Place any inline discussion anchored to this old or new line right below the row.
-                for disc in &file_discussions {
-                    if placed_ids.contains(disc.id.as_str()) {
-                        continue;
-                    }
-                    let Some(pos) = disc.position() else {
-                        continue;
-                    };
-                    let hit_right = pos.new_line.is_some() && pos.new_line == *right_no;
-                    let hit_left = pos.new_line.is_none()
-                        && pos.old_line.is_some()
-                        && pos.old_line == *left_no;
-                    if hit_right || hit_left {
-                        placed_ids.insert(disc.id.as_str());
-                        rendered_elements
-                            .push(render_inline_discussion_card(disc).into_any_element());
-                    }
-                }
-            }
+                        .child(
+                            gpui::div()
+                                .flex_1()
+                                .min_w_0()
+                                .px_1()
+                                .text_color(rgb(right_fg))
+                                .whitespace_normal()
+                                .child(shown_line(right_text)),
+                        ),
+                )
         }
     }
-
-    let unplaced: Vec<&gitlab::GitLabDiscussion> = file_discussions
-        .iter()
-        .copied()
-        .filter(|d| !placed_ids.contains(d.id.as_str()))
-        .collect();
-
-    column()
-        .debug_selector(move || format!("mr-file-{index}"))
-        .rounded_md()
-        .bg(rgb(0x1c1e24))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .child(
-            row()
-                .px_2p5()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .border_b_1()
-                .border_color(rgb(BORDER))
-                .child(label(badge.0, badge.1).text_size(crate::tpx(10.5)))
-                .child(
-                    label(path_label, TEXT)
-                        .font_family(crate::code_font())
-                        .text_size(crate::tpx(11.5))
-                        .flex_1()
-                        .truncate(),
-                )
-                .when(!file_discussions.is_empty(), |r| {
-                    r.child(
-                        label(
-                            format!(
-                                "{} discussion{}",
-                                file_discussions.len(),
-                                if file_discussions.len() == 1 { "" } else { "s" }
-                            ),
-                            TEAL,
-                        )
-                        .text_size(crate::tpx(10.5)),
-                    )
-                }),
-        )
-        .children(unplaced.into_iter().map(render_inline_discussion_card))
-        .child(
-            column()
-                .py_1()
-                .children(rendered_elements)
-                .when_some(no_lines, |col, reason| {
-                    col.child(label(reason, MUTED).px_2p5().py_1().text_size(crate::tpx(11.)).whitespace_normal())
-                })
-                .when(hidden_rows > 0, |col| {
-                    let more = hidden_rows.min(MORE_ROWS);
-                    let text = if more == hidden_rows { format!("Show the other {more} rows") } else { format!("Show {more} more rows ({hidden_rows} hidden)") };
-                    col.child(
-                        row().px_2().pt_1().child(outlined(
-                            simple(("mr-more-rows", index), text, cx, move |app| {
-                                if let Some(viewer) = app.gitlab_mr_viewer.as_mut() {
-                                    viewer.shown_rows.insert(index, limit + MORE_ROWS);
-                                }
-                            })
-                            .debug_selector(move || format!("mr-more-rows-{index}"))
-                            .text_size(crate::tpx(11.)),
-                            false,
-                        )),
-                    )
-                }),
-        )
 }
 
 #[cfg(test)]

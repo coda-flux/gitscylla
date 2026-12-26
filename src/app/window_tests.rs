@@ -504,25 +504,104 @@ fn all_changed_lines_of_a_file_can_be_read() {
             let viewer = app.gitlab_mr_viewer.as_mut().unwrap();
             let mut change = viewer.changes.as_ref().unwrap()[0].clone();
             change.diff = diff;
-            viewer.changes = Some(Listing::new(vec![change], cut));
+            viewer.changes = Some(std::rc::Rc::new(Listing::new(vec![change], cut)));
+            viewer.detail.as_mut().unwrap().discussions.clear();
         });
         with(win, cx, |_| {});
     };
     use super::mouse_tests::bounds;
     set(cx, "@@ -0,0 +1,1 @@\n+a\n".into(), false);
     assert!(bounds(win, cx, "mr-more-rows-0").is_none() && bounds(win, cx, "files-missing").is_none());
-    let short = bounds(win, cx, "mr-file-0").unwrap().size.height;
+    // The name of the file, the place, and then the line.
+    let short = bounds(win, cx, "mr-row-2").unwrap().size.height;
     set(cx, format!("@@ -0,0 +1,1 @@\n{long}"), true);
-    assert!(bounds(win, cx, "mr-file-0").unwrap().size.height > short + px(20.), "a long line wraps");
+    assert!(bounds(win, cx, "mr-row-2").unwrap().size.height > short + px(20.), "a long line wraps");
     assert!(bounds(win, cx, "files-missing").is_some());
 
     set(cx, format!("@@ -0,0 +1,1400 @@\n{}", "+a\n".repeat(1400)), false);
-    for shown in [1250, 2250] {
+    assert!(bounds(win, cx, "mr-row-2").is_some() && bounds(win, cx, "mr-row-200").is_none(), "only what is on screen is drawn");
+    let to_end = |cx: &mut TestAppContext| {
+        let rows = with(win, cx, |app| {
+            let list = &app.gitlab_mr_viewer.as_ref().unwrap().change_list.list.0;
+            list.scroll_to(gpui::ListOffset { item_ix: list.item_count() - 1, offset_in_item: px(0.) });
+            list.item_count()
+        });
+        with(win, cx, |_| {});
+        rows
+    };
+    // The name, the place, the lines, the button and the end.
+    for (shown, rows) in [(1250, 253), (2250, 1253)] {
+        assert_eq!(to_end(cx), rows);
         assert!(bounds(win, cx, "mr-more-rows-0").is_some());
         with(win, cx, |app| app.gitlab_mr_viewer.as_mut().unwrap().shown_rows.insert(0, shown));
         with(win, cx, |_| {});
+        with(win, cx, |app| {
+            let top = app.gitlab_mr_viewer.as_ref().unwrap().change_list.list.0.logical_scroll_top().item_ix;
+            assert!((1..rows).contains(&top), "the place is kept: {top}");
+        });
     }
+    assert_eq!(to_end(cx), 1403);
     assert!(bounds(win, cx, "mr-more-rows-0").is_none());
+}
+
+#[test]
+fn long_lists_draw_only_what_is_on_screen() {
+    use super::mouse_tests::bounds;
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let data = gitlab::sample_launchpad_data();
+    let check = |cx: &mut TestAppContext, name: &str, first: usize| {
+        with(win, cx, |_| {});
+        for (index, shown) in [(first, true), (first + 1, true), (first + 300, false)] {
+            assert_eq!(bounds(win, cx, &format!("{name}-{index}")).is_some(), shown, "{name} {index}");
+        }
+        let (one, two) = (bounds(win, cx, &format!("{name}-{first}")).unwrap(), bounds(win, cx, &format!("{name}-{}", first + 1)).unwrap());
+        assert!(one.size.height > px(10.) && two.origin.y >= one.bottom(), "{name}: {one:?} {two:?}");
+    };
+    with(win, cx, |app| {
+        app.tab = "Graph".into();
+        app.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
+            remote: gitlab::DetectedRemote { host: GitHost::GitLab, remote_name: "origin".into(), project_path: "group/app".into() },
+            project: Box::new(gitlab::sample_browse_projects().remove(0)),
+        };
+        app.gitlab_mrs = Listing::new(vec![data.merge_requests[0].clone(); 400], false);
+    });
+    check(cx, "gitlab-mr-row", 0);
+    with(win, cx, |app| {
+        app.gitlab_mrs.clear();
+        app.gitlab_issues = Listing::new(vec![data.issues[0].clone(); 400], false);
+    });
+    check(cx, "gitlab-issue-row", 0);
+    with(win, cx, |app| {
+        let mut data = data.clone();
+        data.merge_requests = vec![data.merge_requests[0].clone(); 400];
+        app.launchpad_data = Some(data);
+        app.tab = "Launchpad".into();
+    });
+    check(cx, "launchpad", 1);
+    with(win, cx, |app| {
+        app.tab = "Repository Management".into();
+        app.repo_mgmt_tab = "GitLab";
+        app.gitlab_account.has_saved_token = true;
+        app.gitlab_account.browse_projects = Listing::new(vec![gitlab::sample_browse_projects().remove(0); 400], false);
+    });
+    check(cx, "project", 0);
+    with(win, cx, |app| {
+        app.dialog("Clone repository", "");
+        app.dialog.as_mut().unwrap().clone_source_tab = "GitLab";
+        // Opening the dialog looks for the saved token.
+        app.gitlab_account.has_saved_token = true;
+    });
+    check(cx, "clone-gl-item", 0);
+    with(win, cx, |app| app.dialog = None);
+    // The end can be reached, and a shorter list is shown from its own end.
+    with(win, cx, |app| app.browse_list.0.scroll_to(gpui::ListOffset { item_ix: 399, offset_in_item: px(0.) }));
+    with(win, cx, |_| {});
+    assert!(bounds(win, cx, "project-399").is_some() && bounds(win, cx, "project-0").is_none());
+    with(win, cx, |app| app.gitlab_account.browse_projects = Listing::new(gitlab::sample_browse_projects()[..2].to_vec(), false));
+    with(win, cx, |_| {});
+    assert!(bounds(win, cx, "project-0").is_some() && bounds(win, cx, "project-1").is_some());
 }
 
 #[test]

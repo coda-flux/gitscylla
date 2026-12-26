@@ -2000,21 +2000,22 @@ impl App {
                                 .connected_username
                                 .as_deref()
                                 .unwrap_or("");
-                            let filtered_mrs: Vec<gitlab::GitLabMergeRequest> = self
+                            let filtered_mrs: Vec<usize> = self
                                 .gitlab_mrs
                                 .iter()
-                                .filter(|mr| match self.gitlab_mrs_filter {
+                                .enumerate()
+                                .filter(|(_, mr)| match self.gitlab_mrs_filter {
                                     "Draft" => mr.is_draft(),
                                     "Assigned" => mr.is_assigned_to(connected_user),
                                     _ => true,
                                 })
-                                .filter(|mr| {
+                                .filter(|(_, mr)| {
                                     filter_q.is_empty()
                                         || mr.title.to_lowercase().contains(&filter_q)
                                         || mr.source_branch.to_lowercase().contains(&filter_q)
                                         || mr.number().contains(&filter_q)
                                 })
-                                .cloned()
+                                .map(|(at, _)| at)
                                 .collect();
                             let mr_count = self.gitlab_mrs.len();
                             sb.child(
@@ -2122,9 +2123,6 @@ impl App {
                                         )
                                         .child(
                                             column()
-                                                .id("gitlab-mrs-list")
-                                                .max_h(px(self.session.preferences.ui_metrics.gitlab_list_max_h))
-                                                .overflow_y_scroll()
                                                 .pb_1()
                                                 .when_some(
                                                     self.gitlab_mrs_error.as_ref(),
@@ -2156,86 +2154,21 @@ impl App {
                                                         )
                                                     },
                                                 )
-                                                .children(filtered_mrs.into_iter().enumerate().map(
-                                                    |(mr_idx, mr)| {
-                                                        let mr_click = mr.clone();
-                                                        let is_draft = mr.is_draft();
-                                                        let mr_pipe_badge = mr.sha.as_ref().and_then(|sha| {
-                                                            self.gitlab_pipelines_by_sha
-                                                                .get(sha)
-                                                                .and_then(|list| gitlab::main_pipeline(list))
-                                                                .map(|p| p.status_display())
-                                                        });
-                                                        let branch_summary = format!(
-                                                            "{} → {}",
-                                                            mr.source_branch, mr.target_branch
-                                                        );
-                                                        column()
-                                                            .id(("gitlab-mr-row", mr_idx))
-                                                            .px_2p5()
-                                                            .py_1()
-                                                            .gap(px(1.))
-                                                            .cursor_pointer()
-                                                            .hover(|st| st.bg(rgb(0x282d38)))
-                                                            .on_mouse_down(
-                                                                gpui::MouseButton::Left,
-                                                                cx.listener(move |app, _, _, cx| {
-                                                                    app.open_gitlab_mr(
-                                                                        mr_click.clone(),
-                                                                    );
-                                                                    cx.notify();
-                                                                }),
-                                                            )
-                                                            .child(
-                                                                row()
-                                                                    .gap_1()
-                                                                    .items_center()
-                                                                    .child(
-                                                                        label(
-                                                                            mr.number(),
-                                                                            TEAL,
-                                                                        )
-                                                                        .text_size(crate::tpx(11.))
-                                                                        .flex_shrink_0(),
-                                                                    )
-                                                                    .when_some(mr_pipe_badge, |r, (sym, _, fg, bg)| {
-                                                                        r.child(
-                                                                            label(sym, fg)
-                                                                                .text_size(crate::tpx(9.5))
-                                                                                .px_1()
-                                                                                .rounded_sm()
-                                                                                .bg(rgb(bg))
-                                                                                .flex_shrink_0(),
-                                                                        )
-                                                                    })
-                                                                    .when(is_draft, |r| {
-                                                                        r.child(
-                                                                            label(
-                                                                                "Draft",
-                                                                                0xe0b25c,
-                                                                            )
-                                                                            .text_size(crate::tpx(9.5))
-                                                                            .px_1()
-                                                                            .rounded_sm()
-                                                                            .bg(rgb(0x3a3220))
-                                                                            .flex_shrink_0(),
-                                                                        )
-                                                                    })
-                                                                    .child(
-                                                                        label(mr.title, TEXT)
-                                                                            .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_font))
-                                                                            .flex_1()
-                                                                            .min_w_0()
-                                                                            .truncate(),
-                                                                    ),
-                                                            )
-                                                            .child(
-                                                                label(branch_summary, MUTED)
-                                                                    .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_meta_font))
-                                                                    .truncate(),
-                                                            )
-                                                    },
-                                                ))
+                                                .child(
+                                                    // Only the rows on screen are drawn. All are as high as the first.
+                                                    gpui::uniform_list(
+                                                        "gitlab-mrs-list",
+                                                        filtered_mrs.len(),
+                                                        cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                                                            range
+                                                                .filter_map(|index| Some(app.sidebar_request(app.gitlab_mrs.get(*filtered_mrs.get(index)?)?, index, cx)))
+                                                                .collect::<Vec<_>>()
+                                                        }),
+                                                    )
+                                                    .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
+                                                    .w_full()
+                                                    .max_h(px(self.session.preferences.ui_metrics.gitlab_list_max_h)),
+                                                )
                                                 .when_some(self.gitlab_mrs.note(), |list, note| {
                                                     list.child(
                                                         label(note, MUTED)
@@ -2250,14 +2183,15 @@ impl App {
                                     }),
                             )
                             .child({
-                                let filtered_issues: Vec<gitlab::GitLabIssue> = self
+                                let filtered_issues: Vec<usize> = self
                                     .gitlab_issues
                                     .iter()
-                                    .filter(|iss| match self.gitlab_issues_filter {
+                                    .enumerate()
+                                    .filter(|(_, iss)| match self.gitlab_issues_filter {
                                         "Assigned" => iss.is_assigned_to(connected_user),
                                         _ => true,
                                     })
-                                    .filter(|iss| {
+                                    .filter(|(_, iss)| {
                                         filter_q.is_empty()
                                             || iss.title.to_lowercase().contains(&filter_q)
                                             || format!("#{}", iss.iid).contains(&filter_q)
@@ -2266,7 +2200,7 @@ impl App {
                                                 .iter()
                                                 .any(|l| l.to_lowercase().contains(&filter_q))
                                     })
-                                    .cloned()
+                                    .map(|(at, _)| at)
                                     .collect();
                                 let issue_count = self.gitlab_issues.len();
                                 column()
@@ -2381,9 +2315,6 @@ impl App {
                                         )
                                         .child(
                                             column()
-                                                .id("gitlab-issues-list")
-                                                .max_h(px(self.session.preferences.ui_metrics.gitlab_list_max_h))
-                                                .overflow_y_scroll()
                                                 .pb_1()
                                                 .when_some(
                                                     self.gitlab_issues_error.as_ref(),
@@ -2415,69 +2346,20 @@ impl App {
                                                         )
                                                     },
                                                 )
-                                                .children(
-                                                    filtered_issues.into_iter().enumerate().map(
-                                                        |(iss_idx, issue)| {
-                                                            let iss_click = issue.clone();
-                                                            let meta_text = if !issue.labels.is_empty() {
-                                                                issue.labels.join(", ")
-                                                            } else if let Some(ms) = &issue.milestone {
-                                                                ms.title.clone()
-                                                            } else {
-                                                                issue.author.display_name()
-                                                            };
-                                                            column()
-                                                                .id(("gitlab-issue-row", iss_idx))
-                                                                .px_2p5()
-                                                                .py_1()
-                                                                .gap(px(1.))
-                                                                .cursor_pointer()
-                                                                .hover(|st| st.bg(rgb(0x282d38)))
-                                                                .on_mouse_down(
-                                                                    gpui::MouseButton::Left,
-                                                                    cx.listener(
-                                                                        move |app, _, _, cx| {
-                                                                            app.open_gitlab_issue(
-                                                                                iss_click.clone(),
-                                                                            );
-                                                                            cx.notify();
-                                                                        },
-                                                                    ),
-                                                                )
-                                                                .child(
-                                                                    row()
-                                                                        .gap_1()
-                                                                        .items_center()
-                                                                        .child(
-                                                                            label(
-                                                                                format!(
-                                                                                    "#{}",
-                                                                                    issue.iid
-                                                                                ),
-                                                                                if issue.is_open() {
-                                                                                    GREEN
-                                                                                } else {
-                                                                                    MUTED
-                                                                                },
-                                                                            )
-                                                                            .text_size(crate::tpx(11.))
-                                                                            .flex_shrink_0(),
-                                                                        )
-                                                                        .child(
-                                                                            label(issue.title, TEXT)
-                                                                                .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_font))
-                                                                                .flex_1()
-                                                                                .min_w_0()
-                                                                                .truncate(),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    label(meta_text, MUTED)
-                                                                        .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_meta_font))
-                                                                        .truncate(),
-                                                                )
-                                                        },
-                                                    ),
+                                                .child(
+                                                    // Only the rows on screen are drawn. All are as high as the first.
+                                                    gpui::uniform_list(
+                                                        "gitlab-issues-list",
+                                                        filtered_issues.len(),
+                                                        cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
+                                                            range
+                                                                .filter_map(|index| Some(app.sidebar_issue(app.gitlab_issues.get(*filtered_issues.get(index)?)?, index, cx)))
+                                                                .collect::<Vec<_>>()
+                                                        }),
+                                                    )
+                                                    .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
+                                                    .w_full()
+                                                    .max_h(px(self.session.preferences.ui_metrics.gitlab_list_max_h)),
                                                 )
                                                 .when_some(self.gitlab_issues.note(), |list, note| {
                                                     list.child(
@@ -2497,4 +2379,147 @@ impl App {
             })
     }
 
+    fn sidebar_request(&self, mr: &gitlab::GitLabMergeRequest, mr_idx: usize, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let mr_click = mr.clone();
+        let is_draft = mr.is_draft();
+        let mr_pipe_badge = mr.sha.as_ref().and_then(|sha| {
+            self.gitlab_pipelines_by_sha
+                .get(sha)
+                .and_then(|list| gitlab::main_pipeline(list))
+                .map(|p| p.status_display())
+        });
+        let branch_summary = format!(
+            "{} → {}",
+            mr.source_branch, mr.target_branch
+        );
+        column()
+            .id(("gitlab-mr-row", mr_idx))
+            .w_full()
+            .debug_selector(move || format!("gitlab-mr-row-{mr_idx}"))
+            .px_2p5()
+            .py_1()
+            .gap(px(1.))
+            .cursor_pointer()
+            .hover(|st| st.bg(rgb(0x282d38)))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |app, _, _, cx| {
+                    app.open_gitlab_mr(
+                        mr_click.clone(),
+                    );
+                    cx.notify();
+                }),
+            )
+            .child(
+                row()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        label(
+                            mr.number(),
+                            TEAL,
+                        )
+                        .text_size(crate::tpx(11.))
+                        .flex_shrink_0(),
+                    )
+                    .when_some(mr_pipe_badge, |r, (sym, _, fg, bg)| {
+                        r.child(
+                            label(sym, fg)
+                                .text_size(crate::tpx(9.5))
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgb(bg))
+                                .flex_shrink_0(),
+                        )
+                    })
+                    .when(is_draft, |r| {
+                        r.child(
+                            label(
+                                "Draft",
+                                0xe0b25c,
+                            )
+                            .text_size(crate::tpx(9.5))
+                            .px_1()
+                            .rounded_sm()
+                            .bg(rgb(0x3a3220))
+                            .flex_shrink_0(),
+                        )
+                    })
+                    .child(
+                        label(mr.title.clone(), TEXT)
+                            .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_font))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    ),
+            )
+            .child(
+                label(branch_summary, MUTED)
+                    .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_meta_font))
+                    .truncate(),
+            )
+    }
+
+    fn sidebar_issue(&self, issue: &gitlab::GitLabIssue, iss_idx: usize, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let iss_click = issue.clone();
+        let meta_text = if !issue.labels.is_empty() {
+            issue.labels.join(", ")
+        } else if let Some(ms) = &issue.milestone {
+            ms.title.clone()
+        } else {
+            issue.author.display_name()
+        };
+        column()
+            .id(("gitlab-issue-row", iss_idx))
+            .w_full()
+            .debug_selector(move || format!("gitlab-issue-row-{iss_idx}"))
+            .px_2p5()
+            .py_1()
+            .gap(px(1.))
+            .cursor_pointer()
+            .hover(|st| st.bg(rgb(0x282d38)))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(
+                    move |app, _, _, cx| {
+                        app.open_gitlab_issue(
+                            iss_click.clone(),
+                        );
+                        cx.notify();
+                    },
+                ),
+            )
+            .child(
+                row()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        label(
+                            format!(
+                                "#{}",
+                                issue.iid
+                            ),
+                            if issue.is_open() {
+                                GREEN
+                            } else {
+                                MUTED
+                            },
+                        )
+                        .text_size(crate::tpx(11.))
+                        .flex_shrink_0(),
+                    )
+                    .child(
+                        label(issue.title.clone(), TEXT)
+                            .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_font))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    ),
+            )
+            .child(
+                label(meta_text, MUTED)
+                    .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_list_meta_font))
+                    .truncate(),
+            )
+    }
 }

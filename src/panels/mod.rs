@@ -4,6 +4,7 @@ mod ai_merge;
 mod branch_cleanup;
 mod context_menus;
 mod gitlab_views;
+pub(crate) use gitlab_views::ChangeList;
 mod launchpad;
 mod modals;
 mod preferences;
@@ -172,6 +173,36 @@ fn short_list<R: IntoElement + 'static>(
     .h(px((count as f32 * row_h).min(max_h)))
 }
 
+/// The place in a list whose rows have different heights, for `long_list`.
+#[derive(Clone, Debug)]
+pub(crate) struct LongList(pub(crate) gpui::ListState);
+
+impl Default for LongList {
+    fn default() -> Self {
+        Self(gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.)))
+    }
+}
+
+/// A list that fills the space it gets, with rows of any height. Only the rows on screen are drawn.
+pub(crate) fn long_list(
+    list: &LongList,
+    count: usize,
+    cx: &Context<App>,
+    draw: impl Fn(&App, usize, &Context<App>) -> gpui::AnyElement + 'static,
+) -> gpui::List {
+    let state = &list.0;
+    if state.item_count() != count {
+        let place = state.logical_scroll_top();
+        state.reset(count);
+        state.scroll_to(place);
+    }
+    let entity = cx.entity();
+    gpui::list(state.clone(), move |index, _, cx| entity.update(cx, |app, cx| draw(app, index, cx)))
+        .w_full()
+        .flex_1()
+        .min_h_0()
+}
+
 fn panel_tab(
     id: &'static str,
     text: String,
@@ -196,6 +227,147 @@ fn panel_tab(
 }
 
 impl App {
+    fn project_card(&self, proj: &gitlab::GitLabProject, pi: usize, cx: &Context<Self>) -> Div {
+        let host = proj.host;
+        let clone_url = proj.preferred_clone_url().to_string();
+        let ssh_url = proj.ssh_url_to_repo.clone();
+        let http_url = proj.http_url_to_repo.clone();
+        let web_url = proj.web_url.clone();
+        let mut meta = vec![proj.visibility.clone()];
+        if let Some(b) = &proj.default_branch {
+            meta.push(format!("default: {b}"));
+        }
+        let activity = proj.last_activity_date();
+        if !activity.is_empty() {
+            meta.push(format!("updated: {activity}"));
+        }
+        let desc = proj
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        column()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .gap_1p5()
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                label(proj.path_with_namespace.clone(), TEXT)
+                                    .text_size(crate::tpx(13.))
+                                    .truncate(),
+                            )
+                            .child(
+                                label(meta.join(" · "), MUTED)
+                                    .text_size(crate::tpx(11.))
+                                    .flex_shrink_0(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .when(!clone_url.is_empty(), |r| {
+                                r.child(outlined(
+                                    simple(
+                                        ("rm-gl-clone", pi),
+                                        "Clone…",
+                                        cx,
+                                        move |app| {
+                                            app.dialog(
+                                                "Clone repository",
+                                                &clone_url,
+                                            );
+                                        },
+                                    )
+                                    .text_size(crate::tpx(11.)),
+                                    true,
+                                ))
+                            })
+                            .when(!ssh_url.is_empty(), |r| {
+                                r.child(outlined(
+                                    button(
+                                        ("rm-gl-ssh", pi),
+                                        "Copy SSH",
+                                        cx,
+                                        move |app, _, cx| {
+                                            cx.write_to_clipboard(
+                                                gpui::ClipboardItem::new_string(
+                                                    ssh_url.clone(),
+                                                ),
+                                            );
+                                            app.notice = "Copied SSH clone URL".into();
+                                            app.error = false;
+                                        },
+                                    )
+                                    .text_size(crate::tpx(11.)),
+                                    false,
+                                ))
+                            })
+                            .when(!http_url.is_empty(), |r| {
+                                r.child(outlined(
+                                    button(
+                                        ("rm-gl-https", pi),
+                                        "Copy HTTPS",
+                                        cx,
+                                        move |app, _, cx| {
+                                            cx.write_to_clipboard(
+                                                gpui::ClipboardItem::new_string(
+                                                    http_url.clone(),
+                                                ),
+                                            );
+                                            app.notice = "Copied HTTPS clone URL".into();
+                                            app.error = false;
+                                        },
+                                    )
+                                    .text_size(crate::tpx(11.)),
+                                    false,
+                                ))
+                            })
+                            .when(!web_url.is_empty(), |r| {
+                                r.child(outlined(
+                                    simple(
+                                        ("rm-gl-web", pi),
+                                        "Open in Browser",
+                                        cx,
+                                        move |app| {
+                                            match gitlab::open_web_url(&web_url) {
+                                                Ok(()) => {
+                                                    app.notice =
+                                                        format!("Opened {} in browser", host.project());
+                                                    app.error = false;
+                                                }
+                                                Err(err) => {
+                                                    app.notice = err;
+                                                    app.error = true;
+                                                }
+                                            }
+                                        },
+                                    )
+                                    .text_size(crate::tpx(11.)),
+                                    false,
+                                ))
+                            }),
+                    ),
+            )
+            .when_some(desc, |card, d| {
+                card.child(label(d, MUTED).text_size(crate::tpx(11.5)).truncate())
+            })
+    }
+
     pub(crate) fn branch_popover(&self, cx: &Context<Self>) -> Div {
         let query = self.branch_search.trim().to_lowercase();
         let mut ranked: Vec<(usize, String)> = self
@@ -866,10 +1038,11 @@ impl App {
                 let account = self.account(host);
                 let name = host.name();
                 let gl_connected = account.has_saved_token;
-                let filtered_projects: Vec<gitlab::GitLabProject> = account
+                let filtered_projects: Vec<usize> = account
                     .browse_projects
                     .iter()
-                    .filter(|p| {
+                    .enumerate()
+                    .filter(|(_, p)| {
                         query.is_empty()
                             || p.path_with_namespace.to_lowercase().contains(&query)
                             || p.name.to_lowercase().contains(&query)
@@ -879,7 +1052,7 @@ impl App {
                                 .to_lowercase()
                                 .contains(&query)
                     })
-                    .cloned()
+                    .map(|(at, _)| at)
                     .collect();
                 let repo_search_focused = self.editing == Some(Field::RepoSearch);
                 col.child(
@@ -983,11 +1156,8 @@ impl App {
                 .when(gl_connected, |c| {
                     c.child(
                         column()
-                            .id("rm-gitlab-projects-scroll")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .gap_2()
                             .when(
                                 !account.browse_loading
                                     && filtered_projects.is_empty()
@@ -999,144 +1169,14 @@ impl App {
                                     )
                                 },
                             )
-                            .children(filtered_projects.into_iter().enumerate().map(|(pi, proj)| {
-                                let clone_url = proj.preferred_clone_url().to_string();
-                                let ssh_url = proj.ssh_url_to_repo.clone();
-                                let http_url = proj.http_url_to_repo.clone();
-                                let web_url = proj.web_url.clone();
-                                let mut meta = vec![proj.visibility.clone()];
-                                if let Some(b) = &proj.default_branch {
-                                    meta.push(format!("default: {b}"));
-                                }
-                                let activity = proj.last_activity_date();
-                                if !activity.is_empty() {
-                                    meta.push(format!("updated: {activity}"));
-                                }
-                                let desc = proj
-                                    .description
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string);
+                            .child(long_list(&self.browse_list, filtered_projects.len(), cx, move |app, index, cx| {
+                                let project = filtered_projects.get(index).and_then(|at| app.account(host).browse_projects.get(*at));
                                 column()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(rgb(PANEL))
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .gap_1p5()
-                                    .child(
-                                        row()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                row()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(
-                                                        label(proj.path_with_namespace, TEXT)
-                                                            .text_size(crate::tpx(13.))
-                                                            .truncate(),
-                                                    )
-                                                    .child(
-                                                        label(meta.join(" · "), MUTED)
-                                                            .text_size(crate::tpx(11.))
-                                                            .flex_shrink_0(),
-                                                    ),
-                                            )
-                                            .child(
-                                                row()
-                                                    .gap_1p5()
-                                                    .flex_shrink_0()
-                                                    .when(!clone_url.is_empty(), |r| {
-                                                        r.child(outlined(
-                                                            simple(
-                                                                ("rm-gl-clone", pi),
-                                                                "Clone…",
-                                                                cx,
-                                                                move |app| {
-                                                                    app.dialog(
-                                                                        "Clone repository",
-                                                                        &clone_url,
-                                                                    );
-                                                                },
-                                                            )
-                                                            .text_size(crate::tpx(11.)),
-                                                            true,
-                                                        ))
-                                                    })
-                                                    .when(!ssh_url.is_empty(), |r| {
-                                                        r.child(outlined(
-                                                            button(
-                                                                ("rm-gl-ssh", pi),
-                                                                "Copy SSH",
-                                                                cx,
-                                                                move |app, _, cx| {
-                                                                    cx.write_to_clipboard(
-                                                                        gpui::ClipboardItem::new_string(
-                                                                            ssh_url.clone(),
-                                                                        ),
-                                                                    );
-                                                                    app.notice = "Copied SSH clone URL".into();
-                                                                    app.error = false;
-                                                                },
-                                                            )
-                                                            .text_size(crate::tpx(11.)),
-                                                            false,
-                                                        ))
-                                                    })
-                                                    .when(!http_url.is_empty(), |r| {
-                                                        r.child(outlined(
-                                                            button(
-                                                                ("rm-gl-https", pi),
-                                                                "Copy HTTPS",
-                                                                cx,
-                                                                move |app, _, cx| {
-                                                                    cx.write_to_clipboard(
-                                                                        gpui::ClipboardItem::new_string(
-                                                                            http_url.clone(),
-                                                                        ),
-                                                                    );
-                                                                    app.notice = "Copied HTTPS clone URL".into();
-                                                                    app.error = false;
-                                                                },
-                                                            )
-                                                            .text_size(crate::tpx(11.)),
-                                                            false,
-                                                        ))
-                                                    })
-                                                    .when(!web_url.is_empty(), |r| {
-                                                        r.child(outlined(
-                                                            simple(
-                                                                ("rm-gl-web", pi),
-                                                                "Open in Browser",
-                                                                cx,
-                                                                move |app| {
-                                                                    match gitlab::open_web_url(&web_url) {
-                                                                        Ok(()) => {
-                                                                            app.notice =
-                                                                                format!("Opened {} in browser", host.project());
-                                                                            app.error = false;
-                                                                        }
-                                                                        Err(err) => {
-                                                                            app.notice = err;
-                                                                            app.error = true;
-                                                                        }
-                                                                    }
-                                                                },
-                                                            )
-                                                            .text_size(crate::tpx(11.)),
-                                                            false,
-                                                        ))
-                                                    }),
-                                            ),
-                                    )
-                                    .when_some(desc, |card, d| {
-                                        card.child(label(d, MUTED).text_size(crate::tpx(11.5)).truncate())
-                                    })
+                                    .w_full()
+                                    .pb_2()
+                                    .debug_selector(move || format!("project-{index}"))
+                                    .when_some(project, |col, project| col.child(app.project_card(project, index, cx)))
+                                    .into_any_element()
                             })),
                     )
                 })

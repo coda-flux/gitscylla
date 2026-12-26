@@ -296,6 +296,74 @@ impl App {
         self.session.preferences.zoom_percent.clamp(50, 200) as f32 / 100.0
     }
 
+    fn clone_choice(&self, proj: &gitlab::GitLabProject, idx: usize, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let selected_id = self.dialog.as_ref().and_then(|dialog| dialog.clone_selected_project.as_ref()).map(|p| (p.host, p.id));
+        let is_sel = selected_id == Some((proj.host, proj.id));
+        let mut meta = Vec::new();
+        if !proj.visibility.is_empty() {
+            meta.push(proj.visibility.clone());
+        }
+        if let Some(ref b) = proj.default_branch {
+            meta.push(b.clone());
+        }
+        let updated = proj.last_activity_date();
+        if !updated.is_empty() {
+            meta.push(updated.to_string());
+        }
+        let pick_proj = proj.clone();
+        row()
+            .id(("clone-gl-item", idx))
+            .debug_selector(move || format!("clone-gl-item-{idx}"))
+            .px_2p5()
+            .py_1p5()
+            .gap_2()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(rgb(if is_sel { SELECTED } else { BACKGROUND }))
+            .when(!is_sel, |r| r.hover(|s| s.bg(rgb(0x232833))))
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if let Some(d) = app.dialog.as_mut() {
+                    let url =
+                        pick_proj.preferred_clone_url().to_string();
+                    let folder =
+                        crate::clone_repo_folder_name(&url);
+                    let trimmed_extra = d.extra.trim();
+                    if !trimmed_extra.is_empty() {
+                        let cur_path =
+                            std::path::Path::new(trimmed_extra);
+                        if let Some(parent) = cur_path.parent() {
+                            if parent.is_absolute()
+                                && parent.is_dir()
+                            {
+                                d.extra = parent
+                                    .join(&folder)
+                                    .to_string_lossy()
+                                    .into();
+                            }
+                        }
+                    }
+                    d.value = url;
+                    d.clone_selected_project =
+                        Some(pick_proj.clone());
+                }
+                cx.notify();
+            }))
+            .child(
+                label(
+                    proj.path_with_namespace.clone(),
+                    if is_sel { TEAL } else { TEXT },
+                )
+                .text_size(crate::tpx(12.))
+                .flex_1()
+                .truncate(),
+            )
+            .child(
+                label(meta.join(" · "), MUTED)
+                    .text_size(crate::tpx(10.5))
+                    .flex_shrink_0(),
+            )
+    }
+
     pub(crate) fn set_zoom(&mut self, percent: u16) {
         let next = percent.clamp(50, 200);
         if self.session.preferences.zoom_percent == next {
@@ -1043,10 +1111,11 @@ impl App {
                 let name = host.name();
                 let gl_connected = account.has_saved_token;
                 let gl_query = dialog.clone_repo_search.trim().to_lowercase();
-                let filtered: Vec<gitlab::GitLabProject> = account
+                let filtered: Vec<usize> = account
                     .browse_projects
                     .iter()
-                    .filter(|p| {
+                    .enumerate()
+                    .filter(|(_, p)| {
                         gl_query.is_empty()
                             || p.path_with_namespace.to_lowercase().contains(&gl_query)
                             || p.name.to_lowercase().contains(&gl_query)
@@ -1056,9 +1125,8 @@ impl App {
                                 .to_lowercase()
                                 .contains(&gl_query)
                     })
-                    .cloned()
+                    .map(|(at, _)| at)
                     .collect();
-                let selected_id = dialog.clone_selected_project.as_ref().map(|p| (p.host, p.id));
                 let search_focused = self.editing == Some(Field::CloneRepoSearch);
                 col.child(
                     column()
@@ -1167,11 +1235,8 @@ impl App {
                             })
                             .child(
                                 column()
-                                    .id("clone-gitlab-repos-scroll")
                                     .h(px(176.))
-                                    .overflow_y_scroll()
                                     .p_1()
-                                    .gap_1()
                                     .rounded_sm()
                                     .bg(rgb(BACKGROUND))
                                     .border_1()
@@ -1201,70 +1266,13 @@ impl App {
                                             )
                                         },
                                     )
-                                    .children(filtered.into_iter().enumerate().map(|(idx, proj)| {
-                                        let is_sel = selected_id == Some((proj.host, proj.id));
-                                        let mut meta = Vec::new();
-                                        if !proj.visibility.is_empty() {
-                                            meta.push(proj.visibility.clone());
-                                        }
-                                        if let Some(ref b) = proj.default_branch {
-                                            meta.push(b.clone());
-                                        }
-                                        let updated = proj.last_activity_date();
-                                        if !updated.is_empty() {
-                                            meta.push(updated.to_string());
-                                        }
-                                        let pick_proj = proj.clone();
-                                        row()
-                                            .id(("clone-gl-item", idx))
-                                            .px_2p5()
-                                            .py_1p5()
-                                            .gap_2()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .bg(rgb(if is_sel { SELECTED } else { BACKGROUND }))
-                                            .when(!is_sel, |r| r.hover(|s| s.bg(rgb(0x232833))))
-                                            .on_click(cx.listener(move |app, _, _, cx| {
-                                                if let Some(d) = app.dialog.as_mut() {
-                                                    let url =
-                                                        pick_proj.preferred_clone_url().to_string();
-                                                    let folder =
-                                                        crate::clone_repo_folder_name(&url);
-                                                    let trimmed_extra = d.extra.trim();
-                                                    if !trimmed_extra.is_empty() {
-                                                        let cur_path =
-                                                            std::path::Path::new(trimmed_extra);
-                                                        if let Some(parent) = cur_path.parent() {
-                                                            if parent.is_absolute()
-                                                                && parent.is_dir()
-                                                            {
-                                                                d.extra = parent
-                                                                    .join(&folder)
-                                                                    .to_string_lossy()
-                                                                    .into();
-                                                            }
-                                                        }
-                                                    }
-                                                    d.value = url;
-                                                    d.clone_selected_project =
-                                                        Some(pick_proj.clone());
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                label(
-                                                    proj.path_with_namespace,
-                                                    if is_sel { TEAL } else { TEXT },
-                                                )
-                                                .text_size(crate::tpx(12.))
-                                                .flex_1()
-                                                .truncate(),
-                                            )
-                                            .child(
-                                                label(meta.join(" · "), MUTED)
-                                                    .text_size(crate::tpx(10.5))
-                                                    .flex_shrink_0(),
-                                            )
+                                    .child(crate::panels::long_list(&self.clone_list, filtered.len(), cx, move |app, index, cx| {
+                                        let project = filtered.get(index).and_then(|at| app.account(host).browse_projects.get(*at));
+                                        column()
+                                            .w_full()
+                                            .pb_1()
+                                            .when_some(project, |col, project| col.child(app.clone_choice(project, index, cx)))
+                                            .into_any_element()
                                     })),
                             )
                             .when_some(dialog.clone_selected_project.as_ref().filter(|p| p.host == host), |c, proj| {

@@ -913,9 +913,10 @@ pub(crate) struct GitLabMrViewerState {
     pub(crate) detail: Option<gitlab::GitLabMrDetail>,
     pub(crate) error: Option<String>,
     pub(crate) active_tab: &'static str,
-    pub(crate) changes: Option<Listing<gitlab::GitLabMrChange>>,
+    pub(crate) changes: Option<std::rc::Rc<Listing<gitlab::GitLabMrChange>>>,
     /// How many rows to show of a file, by its place in the changes, once more were asked for.
     pub(crate) shown_rows: HashMap<usize, usize>,
+    pub(crate) change_list: panels::ChangeList,
     pub(crate) changes_error: Option<String>,
     pub(crate) changes_rx: Option<mpsc::Receiver<Result<Listing<gitlab::GitLabMrChange>, String>>>,
 }
@@ -1406,6 +1407,9 @@ struct App {
     comparison_data: Option<std::rc::Rc<workspace::ComparisonData>>,
     graph_cache: Option<(String, usize, std::rc::Rc<workspace::GraphCache>)>,
     comparison_list: gpui::ListState,
+    launchpad_list: panels::LongList,
+    browse_list: panels::LongList,
+    clone_list: panels::LongList,
     /// Shows the lines of a whole file or its blame when they wrap.
     wrapped_list: gpui::ListState,
     shown_text: std::cell::RefCell<Option<std::rc::Rc<workspace::ShownText>>>,
@@ -1778,6 +1782,9 @@ impl App {
             comparison_hunk: None,
             comparison_data: None,
             graph_cache: None,
+            launchpad_list: Default::default(),
+            browse_list: Default::default(),
+            clone_list: Default::default(),
             comparison_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.)),
             wrapped_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.)),
             shown_text: Default::default(),

@@ -1309,7 +1309,7 @@ impl App {
             return;
         };
         let mr = viewer.mr.clone();
-        let loaded_changes = viewer.changes.as_ref();
+        let loaded_changes = viewer.changes.as_deref();
         let (host, project) = (mr.host, viewer.project.clone());
         if !project.is_known(host) {
             return;

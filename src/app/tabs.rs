@@ -432,8 +432,9 @@ impl App {
             }),
             error: None,
             active_tab: "Changes",
-            changes: Some(Listing::new(sample_changes, false)),
+            changes: Some(std::rc::Rc::new(Listing::new(sample_changes, false))),
             shown_rows: HashMap::new(),
+            change_list: Default::default(),
             changes_error: None,
             changes_rx: None,
         });

@@ -213,7 +213,7 @@ impl App {
                     viewer.changes_rx = None;
                     gitlab_changed = true;
                     match result {
-                        Ok(changes) => viewer.changes = Some(changes),
+                        Ok(changes) => viewer.changes = Some(std::rc::Rc::new(changes)),
                         Err(error) => viewer.changes_error = Some(error),
                     }
                 }
