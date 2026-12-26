@@ -605,6 +605,35 @@ fn long_lists_draw_only_what_is_on_screen() {
 }
 
 #[test]
+fn requests_and_issues_share_the_sidebar() {
+    use super::mouse_tests::bounds;
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let data = gitlab::sample_launchpad_data();
+    with(win, cx, |app| {
+        app.tab = "Graph".into();
+        app.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
+            remote: gitlab::DetectedRemote { host: GitHost::GitLab, remote_name: "origin".into(), project_path: "group/app".into() },
+            project: Box::new(gitlab::sample_browse_projects().remove(0)),
+        };
+        app.gitlab_mrs = Listing::new(vec![data.merge_requests[0].clone(); 90], false);
+        app.gitlab_issues = Listing::new(vec![data.issues[0].clone(); 60], false);
+    });
+    for height in [900., 700.] {
+        win.update(cx, |_, window, _| window.resize(size(px(1400.), px(height)))).unwrap();
+        cx.run_until_parked();
+        with(win, cx, |_| {});
+        for name in ["gitlab-mr-row-1", "gitlab-issue-row-0"] {
+            let row = bounds(win, cx, name).unwrap_or_else(|| panic!("{name} at {height}"));
+            assert!(height < 900. || row.bottom() <= px(height), "{name} is in view: {row:?}");
+        }
+        let (request, issue) = (bounds(win, cx, "gitlab-mr-row-1").unwrap(), bounds(win, cx, "gitlab-issue-row-0").unwrap());
+        assert!(request.bottom() < issue.top(), "{request:?} {issue:?}");
+    }
+}
+
+#[test]
 fn a_cut_list_says_so() {
     let repo = started();
     let cx = &mut TestAppContext::single();

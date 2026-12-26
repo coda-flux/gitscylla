@@ -316,6 +316,8 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    /// The width that the text was shortened to, if it did not fit.
+    shortened_to: Option<Pixels>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -334,7 +336,7 @@ impl TextLayout {
             .line_height
             .to_pixels(font_size.into(), window.rem_size());
 
-        let mut runs = if let Some(runs) = runs {
+        let runs = if let Some(runs) = runs {
             runs
         } else {
             vec![text_style.to_run(text.len())]
@@ -371,13 +373,20 @@ impl TextLayout {
                     };
 
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
-                    && text_layout.size.is_some()
+                    && let Some(size) = text_layout.size
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    // The first measurement often has no width yet, so text that is too wide is shortened later.
+                    && match text_layout.shortened_to {
+                        Some(width) => truncate_width == Some(width),
+                        None => truncate_width.is_none_or(|width| size.width <= width + crate::px(1.)),
+                    }
                 {
-                    return text_layout.size.unwrap();
+                    return size;
                 }
 
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+                let mut runs = runs.clone();
+                let full_text = text.clone();
                 let text = if let Some(truncate_width) = truncate_width {
                     line_wrapper.truncate_line(
                         text.clone(),
@@ -389,6 +398,7 @@ impl TextLayout {
                     text.clone()
                 };
                 let len = text.len();
+                let shortened_to = truncate_width.filter(|_| text != full_text);
 
                 let Some(lines) = window
                     .text_system()
@@ -406,6 +416,7 @@ impl TextLayout {
                         len: 0,
                         line_height,
                         wrap_width,
+                        shortened_to,
                         size: Some(Size::default()),
                         bounds: None,
                     });
@@ -424,6 +435,7 @@ impl TextLayout {
                     len,
                     line_height,
                     wrap_width,
+                    shortened_to,
                     size: Some(size),
                     bounds: None,
                 });

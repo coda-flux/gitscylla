@@ -1790,7 +1790,8 @@ impl App {
                     .id("refs")
                     .flex_1()
                     .min_h_0()
-                    .overflow_hidden()
+                    // Only when the window is too low for the smallest size of every open part.
+                    .overflow_y_scroll()
                     .children(
                         sections
                             .into_iter()
@@ -1946,7 +1947,10 @@ impl App {
                                             .and_then(|nk| self.sidebar_section_heights.get(nk).copied())
                                             .unwrap_or(SIDEBAR_SECTION_DEFAULT_HEIGHT)
                                             .max(SIDEBAR_SECTION_MIN_HEIGHT);
+                                        // A list that scrolls does not scroll the sidebar as well.
+                                        let scrolls = rows.len() as f32 * 24. * self.zoom_scale() > sec_h - SIDEBAR_HEADER_HEIGHT;
                                         section
+                                            .when(scrolls, |s| s.on_scroll_wheel(|_, _, cx| cx.stop_propagation()))
                                             .child(
                                                 // Only the rows on screen are drawn: there can be thousands of branches.
                                                 gpui::uniform_list(
@@ -2021,12 +2025,13 @@ impl App {
                             sb.child(
                                 column()
                                     .w_full()
-                                    .flex_shrink_0()
+                                    .map(|col| self.shared_section(col, self.gitlab_mrs_open, filtered_mrs.len(), self.gitlab_mrs.cut || self.gitlab_mrs_error.is_some()))
                                     .border_t_1()
                                     .border_color(rgb(BORDER))
                                     .child(
                                         row()
                                             .id("sec-hdr-gitlab-mrs")
+                                            .flex_shrink_0()
                                             .h(px(28.))
                                             .px_2()
                                             .gap_1p5()
@@ -2089,7 +2094,7 @@ impl App {
                                     )
                                     .when(self.gitlab_mrs_open, |sec| {
                                         sec.child(
-                                            row().px_2().pb_1().gap_1().children(
+                                            row().flex_shrink_0().px_2().pb_1().gap_1().children(
                                                 ["All", "Draft", "Assigned"]
                                                     .into_iter()
                                                     .enumerate()
@@ -2123,12 +2128,15 @@ impl App {
                                         )
                                         .child(
                                             column()
+                                                .min_h_0()
+                                                .when(filtered_mrs.len() > 2, |col| col.on_scroll_wheel(|_, _, cx| cx.stop_propagation()))
                                                 .pb_1()
                                                 .when_some(
                                                     self.gitlab_mrs_error.as_ref(),
                                                     |list, err| {
                                                         list.child(
                                                             label(err.clone(), 0xe88b8b)
+                                                                .flex_shrink_0()
                                                                 .px_2p5()
                                                                 .py_1()
                                                                 .text_size(crate::tpx(11.)),
@@ -2167,12 +2175,14 @@ impl App {
                                                     )
                                                     .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
                                                     .w_full()
+                                                    .min_h_0()
                                                     .max_h(px(self.session.preferences.ui_metrics.gitlab_list_max_h)),
                                                 )
                                                 .when_some(self.gitlab_mrs.note(), |list, note| {
                                                     list.child(
                                                         label(note, MUTED)
-.debug_selector(|| "list-cut".into())
+                                                            .debug_selector(|| "list-cut".into())
+                                                            .flex_shrink_0()
                                                             .px_2p5()
                                                             .py_1()
                                                             .text_size(crate::tpx(11.))
@@ -2205,12 +2215,13 @@ impl App {
                                 let issue_count = self.gitlab_issues.len();
                                 column()
                                     .w_full()
-                                    .flex_shrink_0()
+                                    .map(|col| self.shared_section(col, self.gitlab_issues_open, filtered_issues.len(), self.gitlab_issues.cut || self.gitlab_issues_error.is_some()))
                                     .border_t_1()
                                     .border_color(rgb(BORDER))
                                     .child(
                                         row()
                                             .id("sec-hdr-gitlab-issues")
+                                            .flex_shrink_0()
                                             .h(px(28.))
                                             .px_2()
                                             .gap_1p5()
@@ -2274,7 +2285,7 @@ impl App {
                                     )
                                     .when(self.gitlab_issues_open, |sec| {
                                         sec.child(
-                                            row().px_2().pb_1().gap_1().children(
+                                            row().flex_shrink_0().px_2().pb_1().gap_1().children(
                                                 ["Open", "Assigned", "Closed"]
                                                     .into_iter()
                                                     .enumerate()
@@ -2315,12 +2326,15 @@ impl App {
                                         )
                                         .child(
                                             column()
+                                                .min_h_0()
+                                                .when(filtered_issues.len() > 2, |col| col.on_scroll_wheel(|_, _, cx| cx.stop_propagation()))
                                                 .pb_1()
                                                 .when_some(
                                                     self.gitlab_issues_error.as_ref(),
                                                     |list, err| {
                                                         list.child(
                                                             label(err.clone(), 0xe88b8b)
+                                                                .flex_shrink_0()
                                                                 .px_2p5()
                                                                 .py_1()
                                                                 .text_size(crate::tpx(11.)),
@@ -2359,12 +2373,14 @@ impl App {
                                                     )
                                                     .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
                                                     .w_full()
+                                                    .min_h_0()
                                                     .max_h(px(self.session.preferences.ui_metrics.gitlab_list_max_h)),
                                                 )
                                                 .when_some(self.gitlab_issues.note(), |list, note| {
                                                     list.child(
                                                         label(note, MUTED)
-.debug_selector(|| "list-cut".into())
+                                                            .debug_selector(|| "list-cut".into())
+                                                            .flex_shrink_0()
                                                             .px_2p5()
                                                             .py_1()
                                                             .text_size(crate::tpx(11.))
@@ -2377,6 +2393,15 @@ impl App {
                         },
                     )
             })
+    }
+
+    /// Sizes the requests or the issues. They share the height that is left, with at least two rows each.
+    fn shared_section(&self, section: Div, open: bool, rows: usize, note: bool) -> Div {
+        if !open {
+            return section.flex_shrink_0();
+        }
+        let text = rows.clamp(1, 2) as f32 * 41. + if note { 44. } else { 0. };
+        section.min_h(px(28. + (32. + text) * self.zoom_scale()))
     }
 
     fn sidebar_request(&self, mr: &gitlab::GitLabMergeRequest, mr_idx: usize, cx: &Context<Self>) -> gpui::Stateful<Div> {
