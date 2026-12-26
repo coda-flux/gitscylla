@@ -86,7 +86,10 @@ fn assumed(cfg: &AiConfig) -> u64 {
     const DOCUMENTED: [(&str, u64); 7] = [
         ("gpt-4.1", 1_047_576), ("gpt-4o", 128_000), ("gpt-5.4-mini", 272_000), ("gpt-5.5", 922_000), ("gpt-5.6", 922_000), ("gpt-6", 922_000), ("gemini", 1_048_576),
     ];
-    let model = cfg.model.trim().to_lowercase();
+    let mut model = cfg.model.trim().to_lowercase();
+    if model.is_empty() && cfg.provider == AiProvider::AntigravityCli {
+        model = crate::agy::own_model().to_lowercase();
+    }
     if model.ends_with("[1m]") {
         return 1_000_000;
     }
@@ -144,23 +147,13 @@ fn room(cfg: &AiConfig, context: u64) -> usize {
     ((context - answer.min(context / 4)) * 5 / 2) as usize
 }
 
-/// Antigravity takes its prompt as an argument, and the system limits how long that can be.
-fn passable(cfg: &AiConfig) -> usize {
-    match cfg.provider {
-        AiProvider::AntigravityCli if cfg!(windows) => 30_000,
-        AiProvider::AntigravityCli if cfg!(target_os = "macos") => 900_000,
-        AiProvider::AntigravityCli => 130_000,
-        _ => usize::MAX,
-    }
-}
-
 /// Bytes for one request of an AI merge. Several can follow in the same conversation.
 pub fn merge_limit(cfg: &AiConfig, status: Option<&StatusReporter>) -> usize {
     let limit = match cfg.diff_limit() {
         Some(limit) => limit,
         None => room(cfg, ask(cfg, status).unwrap_or_else(|| assumed(cfg))) * 2 / 5,
     };
-    limit.min(10_000_000).min(passable(cfg) / 5 * 2).max(16_000)
+    limit.clamp(16_000, 10_000_000)
 }
 
 /// Builds a prompt with as much of `diff` as may be sent, and a warning if that is not all of it.
@@ -171,7 +164,7 @@ pub fn fit(cfg: &AiConfig, diff: &str, status: Option<&StatusReporter>, build: i
         "" => "its default model".to_owned(),
         model => model.to_owned(),
     };
-    let (mut limit, mut advice) = match cfg.diff_limit() {
+    let (limit, advice) = match cfg.diff_limit() {
         Some(limit) => (limit, "To send more, choose Auto or a larger Max Diff Size in Preferences → AI.".to_owned()),
         None if small => (usize::MAX, String::new()),
         None => {
@@ -189,11 +182,6 @@ pub fn fit(cfg: &AiConfig, diff: &str, status: Option<&StatusReporter>, build: i
             (room(cfg, context).saturating_sub(rest).max(2_000), advice)
         }
     };
-    let passable = passable(cfg).saturating_sub(rest);
-    if passable < limit {
-        limit = passable;
-        advice = format!("That is the most that can be passed to {}. To send more, choose another provider in Preferences → AI.", cfg.provider.label());
-    }
     if diff.len() > limit {
         let end = diff.floor_char_boundary(limit);
         // A whole number of lines, unless a single line is very long.
@@ -264,7 +252,7 @@ pub fn describe_auto(cfg: &AiConfig) -> String {
         "" => "the default model",
         model => model,
     };
-    let most = |context| size(room(cfg, context).min(passable(cfg)));
+    let most = |context| size(room(cfg, context));
     match known(cfg) {
         Some(context) => format!("Auto sends up to about {}, because {model} has a context of {} tokens.", most(context), thousands(context)),
         None if cfg.provider.is_agent() || reported(|all| all.contains_key(&key(cfg))) => {
@@ -385,17 +373,5 @@ mod tests {
         assert_eq!(size(AiProvider::ClaudeCode, ""), 200_000);
         assert_eq!(size(AiProvider::ClaudeCode, "opus[1m]"), 1_000_000);
         assert!(describe_auto(&config(AiProvider::ClaudeCode, "", "")).contains("does not tell the context size of the default model"));
-    }
-
-    #[test]
-    fn an_agent_never_gets_a_longer_argument_than_the_system_allows() {
-        let mut cfg = config(AiProvider::AntigravityCli, "", "gemini-4");
-        for choice in [None, Some(0), Some(5_000_000)] {
-            cfg.max_diff_size = choice;
-            let (prompt, warning) = fit(&cfg, &patch(100), None, str::to_owned);
-            assert!(prompt.len() <= passable(&cfg));
-            assert!(warning.unwrap().contains("the most that can be passed to Antigravity"));
-            assert!(merge_limit(&cfg, None) * 2 < passable(&cfg));
-        }
     }
 }

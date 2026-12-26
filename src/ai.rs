@@ -1975,6 +1975,7 @@ fn wait_child_with_timeout(
     timeout_secs: u64,
     binary: &str,
     status: Option<&StatusReporter>,
+    agy: bool,
 ) -> Result<(std::process::ExitStatus, String, String), String> {
     use std::io::Read;
     let secs = timeout_secs.clamp(1, 3600);
@@ -1985,12 +1986,26 @@ fn wait_child_with_timeout(
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
+        let (mut read, mut written) = (0, 0);
         if let Some(ref mut r) = stdout_pipe {
             while let Ok(n) = r.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
                 buf.extend_from_slice(&chunk[..n]);
+                if agy {
+                    // Only the text of its events is worth showing.
+                    while let Some(end) = buf[read..].iter().position(|&byte| byte == b'\n') {
+                        let text = crate::agy::written_text(&buf[read..read + end]);
+                        read += end + 1;
+                        if !text.is_empty() {
+                            ai_log::add_reply(log, &text);
+                            written += text.chars().count();
+                            report_thinking(status_out.as_ref(), written);
+                        }
+                    }
+                    continue;
+                }
                 ai_log::add_reply(log, &String::from_utf8_lossy(&chunk[..n]));
                 if status_out.is_some() {
                     report_thinking(status_out.as_ref(), String::from_utf8_lossy(&buf).chars().count());
@@ -2055,7 +2070,7 @@ fn wait_child_with_timeout(
     }
 }
 
-fn coding_agent_args(cfg: &AiConfig, prompt: &str, review: bool) -> (Vec<String>, bool) {
+fn coding_agent_args(cfg: &AiConfig, review: bool) -> Vec<String> {
     let mut args = Vec::new();
     let model = cfg.model.trim();
     let model_flag = match cfg.provider {
@@ -2088,13 +2103,9 @@ fn coding_agent_args(cfg: &AiConfig, prompt: &str, review: bool) -> (Vec<String>
             "-m"
         }
         AiProvider::AntigravityCli => {
-            args.extend([
-                "--output-format".into(),
-                "text".into(),
-                "--disable-slash-commands".into(),
-            ]);
+            args.extend(["--input-format=stream-json".into(), "--output-format=stream-json".into(), "--disable-slash-commands".into()]);
             if review {
-                args.extend(["--mode=plan".into(), "--sandbox".into()]);
+                args.extend(["--sandbox".into(), format!("--settings={}", crate::agy::read_only_settings())]);
             }
             "--model"
         }
@@ -2110,11 +2121,7 @@ fn coding_agent_args(cfg: &AiConfig, prompt: &str, review: bool) -> (Vec<String>
     if !review || cfg.provider == AiProvider::CustomAgent {
         args.extend(cfg.agent_args.split_whitespace().map(str::to_owned));
     }
-    let pass_prompt_via_stdin = cfg.provider != AiProvider::AntigravityCli;
-    if !pass_prompt_via_stdin {
-        args.push(format!("--print={prompt}"));
-    }
-    (args, pass_prompt_via_stdin)
+    args
 }
 
 fn call_coding_agent(
@@ -2134,15 +2141,12 @@ fn call_coding_agent(
             "Could not find `{binary}` in PATH. Install it or set its full path in Preferences → AI."
         )
     })?;
-    let (args, pass_prompt_via_stdin) = coding_agent_args(cfg, prompt, review);
+    let agy = cfg.provider == AiProvider::AntigravityCli;
+    let input = if agy { crate::agy::messages(prompt) } else { prompt.to_owned() };
     let mut cmd = Command::new(&resolved);
-    cmd.args(&args)
+    cmd.args(coding_agent_args(cfg, review))
         .env("PATH", extended_path_env())
-        .stdin(if pass_prompt_via_stdin {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(root) = repo_root.filter(|r| !r.is_empty()) {
@@ -2151,23 +2155,24 @@ fn call_coding_agent(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch `{binary}`: {e}"))?;
-    let in_handle = if pass_prompt_via_stdin {
-        let mut stdin_pipe = child.stdin.take();
-        let prompt_bytes = prompt.as_bytes().to_vec();
-        Some(std::thread::spawn(move || {
-            if let Some(ref mut w) = stdin_pipe {
-                let _ = w.write_all(&prompt_bytes);
-            }
-        }))
-    } else {
-        None
-    };
+    let mut stdin_pipe = child.stdin.take();
+    let in_handle = std::thread::spawn(move || {
+        if let Some(ref mut w) = stdin_pipe {
+            let _ = w.write_all(input.as_bytes());
+        }
+    });
     let wait_result =
-        wait_child_with_timeout(child, cfg.effective_timeout_secs(), &binary, status);
-    if let Some(handle) = in_handle {
-        let _ = handle.join();
+        wait_child_with_timeout(child, cfg.effective_timeout_secs(), &binary, status, agy);
+    let _ = in_handle.join();
+    let (exit_status, mut stdout, stderr) = wait_result?;
+    if agy {
+        match crate::agy::answer(&stdout, crate::agy::parts(prompt).len()) {
+            Ok(answer) => stdout = answer,
+            // Without any events, the reason is in the other output.
+            Err(error) if exit_status.success() || !stdout.is_empty() => return Err(format!("`{binary}` failed: {error}")),
+            Err(_) => {}
+        }
     }
-    let (exit_status, stdout, stderr) = wait_result?;
     if !exit_status.success() {
         return Err(if !stderr.is_empty() {
             format!("`{binary}` failed: {stderr}")
@@ -2272,7 +2277,8 @@ mod tests {
 
     #[test]
     fn coding_agent_command_lines_are_scoped_to_reviews() {
-        let cases: &[(AiProvider, &[&str], &[&str], bool)] = &[
+        let read_only = format!("--settings={}", crate::agy::read_only_settings());
+        let cases: &[(AiProvider, &[&str], &[&str])] = &[
             (
                 AiProvider::ClaudeCode,
                 &["-p", "--output-format", "text", "--model", "test-model"],
@@ -2285,22 +2291,19 @@ mod tests {
                     r#"--mcp-config={"mcpServers":{}}"#,
                     "--model=test-model",
                 ],
-                true,
             ),
             (
                 AiProvider::CodexCli,
                 &["exec", "-", "-m", "test-model"],
                 &["--ask-for-approval=never", "exec", "--sandbox=read-only", "-", "--model=test-model"],
-                true,
             ),
             (
                 AiProvider::AntigravityCli,
-                &["--output-format", "text", "--disable-slash-commands", "--model", "test-model"],
-                &["--output-format", "text", "--disable-slash-commands", "--mode=plan", "--sandbox", "--model=test-model"],
-                false,
+                &["--input-format=stream-json", "--output-format=stream-json", "--disable-slash-commands", "--model", "test-model"],
+                &["--input-format=stream-json", "--output-format=stream-json", "--disable-slash-commands", "--sandbox", &read_only, "--model=test-model"],
             ),
         ];
-        for &(provider, normal, review, stdin) in cases {
+        for &(provider, normal, review) in cases {
             let cfg = AiConfig {
                 provider,
                 model: " test-model ".into(),
@@ -2309,17 +2312,9 @@ mod tests {
             };
             let mut normal = normal.to_vec();
             normal.extend(["--extra", "value"]);
-            let mut review = review.to_vec();
-            if !stdin {
-                normal.push("--print=prompt with spaces");
-                review.push("--print=prompt with spaces");
-            }
-            let (args, uses_stdin) = coding_agent_args(&cfg, "prompt with spaces", false);
-            assert_eq!(args, normal, "{provider:?}");
-            assert_eq!(uses_stdin, stdin);
-            let (args, uses_stdin) = coding_agent_args(&cfg, "prompt with spaces", true);
-            assert_eq!(args, review, "{provider:?}");
-            assert_eq!(uses_stdin, stdin);
+            let review = review.to_vec();
+            assert_eq!(coding_agent_args(&cfg, false), normal, "{provider:?}");
+            assert_eq!(coding_agent_args(&cfg, true), review, "{provider:?}");
         }
     }
 
