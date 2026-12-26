@@ -323,22 +323,23 @@ fn find_matching_paren(s: &str) -> Option<usize> {
     None
 }
 
-fn find_matching_bracket(s: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '[' => depth += 1,
-            ']' => {
-                if depth == 0 {
-                    return Some(idx);
-                }
-                depth -= 1;
+/// Where each `open` on a line is closed. Finding them all at once keeps text with
+/// thousands of brackets, which anyone can post in a comment, from taking seconds.
+fn closing_places(text: &str, open: u8, close: u8) -> HashMap<usize, usize> {
+    let mut waiting = Vec::new();
+    let mut found = HashMap::new();
+    for (place, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            waiting.clear();
+        } else if byte == open {
+            waiting.push(place);
+        } else if byte == close {
+            if let Some(start) = waiting.pop() {
+                found.insert(start, place);
             }
-            '\n' => return None,
-            _ => {}
         }
     }
-    None
+    found
 }
 
 /// Strips markdown image syntax inside a link label (e.g. `![](icon) 0 New issues` -> `0 New issues`).
@@ -696,6 +697,13 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    // Links and images both have this between their parts.
+    let mut link_middle = input.find("](");
+    let (brackets, parens) = if link_middle.is_some() {
+        (closing_places(input, b'[', b']'), closing_places(input, b'(', b')'))
+    } else {
+        Default::default()
+    };
 
     while i < len {
         // Inline code: `...`
@@ -778,45 +786,43 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
 
         // Image: ![alt](url) or ![alt](url 'title')
         if i + 1 < len && bytes[i] == b'!' && bytes[i + 1] == b'[' {
-            if let Some(close_bracket) = input[i + 2..].find("](") {
-                let raw_alt = &input[i + 2..i + 2 + close_bracket];
+            if link_middle.is_some_and(|middle| middle < i + 2) {
+                link_middle = input[i + 2..].find("](").map(|middle| i + 2 + middle);
+            }
+            if let Some((middle, close)) = link_middle.and_then(|middle| Some((middle, *parens.get(&(middle + 1))?))) {
+                let raw_alt = &input[i + 2..middle];
                 if !raw_alt.contains(']') && !raw_alt.contains('\n') {
-                    let after_open = i + 2 + close_bracket + 2;
-                    if let Some(close_paren) = find_matching_paren(&input[after_open..]) {
-                        let url_and_title = &input[after_open..after_open + close_paren];
-                        let display = extract_markdown_image_label(raw_alt, url_and_title);
-                        if !display.is_empty() {
-                            let start = plain.len();
-                            plain.push_str(&display);
-                            let end = plain.len();
-                            highlights.push((
-                                start..end,
-                                HighlightStyle {
-                                    color: Some(rgb(TEAL).into()),
-                                    font_weight: Some(FontWeight::MEDIUM),
-                                    ..Default::default()
-                                },
-                            ));
-                        }
-                        i = after_open + close_paren + 1;
-                        // Avoid leaving a double space after an omitted empty-alt icon.
-                        if display.is_empty() && i < len && bytes[i] == b' ' && (plain.is_empty() || plain.ends_with(' ')) {
-                            i += 1;
-                        }
-                        continue;
+                    let url_and_title = &input[middle + 2..close];
+                    let display = extract_markdown_image_label(raw_alt, url_and_title);
+                    if !display.is_empty() {
+                        let start = plain.len();
+                        plain.push_str(&display);
+                        let end = plain.len();
+                        highlights.push((
+                            start..end,
+                            HighlightStyle {
+                                color: Some(rgb(TEAL).into()),
+                                font_weight: Some(FontWeight::MEDIUM),
+                                ..Default::default()
+                            },
+                        ));
                     }
+                    i = close + 1;
+                    // Avoid leaving a double space after an omitted empty-alt icon.
+                    if display.is_empty() && i < len && bytes[i] == b' ' && (plain.is_empty() || plain.ends_with(' ')) {
+                        i += 1;
+                    }
+                    continue;
                 }
             }
         }
 
         // Link (including linked images like `[![Quality Gate Passed](img)](url)` or `[![](img) Text](url)`):
         if bytes[i] == b'[' {
-            if let Some(close_bracket) = find_matching_bracket(&input[i + 1..]) {
-                let raw_label = &input[i + 1..i + 1 + close_bracket];
-                let after_bracket = i + 1 + close_bracket + 1;
-                if after_bracket < len && bytes[after_bracket] == b'(' {
-                    let after_open = after_bracket + 1;
-                    if let Some(close_paren) = find_matching_paren(&input[after_open..]) {
+            if let Some(&close_bracket) = brackets.get(&i) {
+                let raw_label = &input[i + 1..close_bracket];
+                if bytes.get(close_bracket + 1) == Some(&b'(') {
+                    if let Some(&close) = parens.get(&(close_bracket + 1)) {
                         let label_text = clean_link_label(raw_label);
                         if !label_text.is_empty() {
                             let start = plain.len();
@@ -837,7 +843,7 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
                                 ));
                             }
                         }
-                        i = after_open + close_paren + 1;
+                        i = close + 1;
                         if label_text.is_empty() && i < len && bytes[i] == b' ' && (plain.is_empty() || plain.ends_with(' ')) {
                             i += 1;
                         }
@@ -1664,6 +1670,31 @@ mod tests {
 
         assert_eq!(content.text, replacement);
         assert_eq!(content.scroll.offset(), point(px(0.), px(0.)));
+    }
+
+    #[test]
+    fn nested_and_unfinished_links_keep_their_text() {
+        for (input, expected) in [
+            ("[a [b] c](u(1)) end", "a [b] c end"),
+            ("[a](u [b](v)", "[a](u b"),
+            ("[a\n](u)", "[a\n](u)"),
+            ("![x] ![y](z.png)", "![x] y"),
+            ("![x](u ![y](z.png)", "![x](u y"),
+            ("a] (b) [c](d)", "a] (b) c"),
+        ] {
+            assert_eq!(parse_inline_markdown(input).0, expected, "{input}");
+        }
+    }
+
+    /// Anyone can post such a comment, and it is read again for every picture on screen.
+    #[test]
+    fn thousands_of_open_brackets_are_read_quickly() {
+        for unit in ["[", "![", "[a](", "![a](", "[![", "![ ]"] {
+            let text = unit.repeat(200_000 / unit.len()) + "](x";
+            let start = std::time::Instant::now();
+            std::hint::black_box(parse_inline_markdown(&text));
+            assert!(start.elapsed().as_secs() < 5, "{unit}: {:?}", start.elapsed());
+        }
     }
 
     #[test]

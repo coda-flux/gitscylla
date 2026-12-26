@@ -234,7 +234,9 @@ impl App {
                         } else if app.task.is_none() {
                             app.quit = Default::default();
                         }
-                        app.save_draft_regularly();
+                        if app.save_regularly() {
+                            cx.notify();
+                        }
                         app.poll_auto_fetch();
                         if app.poll_branch_cleanup() {
                             cx.notify();

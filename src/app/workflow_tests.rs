@@ -90,6 +90,93 @@ fn each_repository_keeps_its_own_commit_message() {
     assert!(!git::draft_path(&one.root).unwrap().exists());
 }
 
+fn unsaved(win: Win, cx: &mut TestAppContext) -> Vec<String> {
+    let about = |toast: &ToastNotification| toast.title.starts_with("Could not save");
+    with(win, cx, |app| app.toasts.iter().filter(|toast| about(toast)).map(|toast| format!("{}: {}", toast.title, toast.content)).collect())
+}
+
+/// Lets the next regular save happen at once, and returns the messages about failed saves.
+fn save_now(win: Win, cx: &mut TestAppContext) -> Vec<String> {
+    with(win, cx, |app| {
+        app.toasts.clear();
+        app.draft.checked = None;
+    });
+    settle(win, cx);
+    unsaved(win, cx)
+}
+
+#[test]
+fn a_message_that_cannot_be_saved_is_kept_reported_once_and_tried_again() {
+    let (one, two) = (started(), started());
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&one.root, &two.root]);
+    let file = git::draft_path(&one.root).unwrap();
+    with(win, cx, |app| app.summary = "Saved".into());
+    assert!(save_now(win, cx).is_empty());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "Saved\n");
+
+    // Nothing can replace a folder with a file in it.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    std::fs::write(file.join("inside"), "").unwrap();
+    with(win, cx, |app| (app.summary, app.description) = ("Newer".into(), "Why\n".into()));
+    let [told] = save_now(win, cx).try_into().unwrap();
+    assert!(told.starts_with("Could not save the commit message: ") && told.contains(file.to_str().unwrap()), "{told}");
+    assert!(save_now(win, cx).is_empty(), "told once");
+
+    // Another repository has its own message, and this one comes back.
+    with(win, cx, |app| app.description.push_str("Because\n"));
+    act(win, cx, |app| app.open(two.root.clone()));
+    assert_eq!(message(win, cx), Default::default());
+    act(win, cx, |app| app.open(one.root.clone()));
+    assert_eq!(message(win, cx), ("Newer".into(), "Why\nBecause\n".into()));
+    with(win, cx, |app| app.toasts.clear());
+    // The first failure can also happen on the way to another repository.
+    act(win, cx, |app| {
+        app.draft.problem = Default::default();
+        app.open(two.root.clone());
+    });
+    assert_eq!(unsaved(win, cx).len(), 1);
+    act(win, cx, |app| app.open(one.root.clone()));
+
+    std::fs::remove_dir_all(&file).unwrap();
+    assert!(save_now(win, cx).is_empty());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "Newer\nWhy\nBecause\n");
+    // The next problem is a new one.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    with(win, cx, |app| (app.summary, app.description) = Default::default());
+    assert_eq!(save_now(win, cx).len(), 1, "a message that cannot be removed would come back");
+    std::fs::remove_dir(&file).unwrap();
+    assert!(save_now(win, cx).is_empty());
+}
+
+#[test]
+fn settings_that_cannot_be_saved_are_reported_once_and_tried_again() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let file = session_file_path();
+    let _ = std::fs::remove_file(&file);
+    std::fs::create_dir(&file).unwrap();
+    std::fs::write(file.join("inside"), "").unwrap();
+    with(win, cx, |app| {
+        app.detached_window = false; // Only the main window saves the settings.
+        app.session.preferences.tab_size = 7;
+        app.save();
+    });
+    let [told] = save_now(win, cx).try_into().unwrap();
+    assert!(told.starts_with("Could not save the settings: ") && told.contains(file.to_str().unwrap()), "{told}");
+    with(win, cx, |app| app.save());
+    assert!(save_now(win, cx).is_empty(), "told once");
+
+    std::fs::remove_dir_all(&file).unwrap();
+    assert!(save_now(win, cx).is_empty());
+    assert_eq!(Session::load().preferences.tab_size, 7, "saved without another change");
+    let folder: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(folder.iter().all(|name| !name.to_string_lossy().ends_with(".tmp")), "{folder:?}");
+}
+
 #[test]
 fn an_amend_and_undo_survive_a_look_at_another_repository() {
     let (one, two) = (started(), started());

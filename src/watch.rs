@@ -159,7 +159,8 @@ impl RepoWatcher {
     /// `None` when the path cannot affect what the app shows.
     fn classify(&mut self, path: &Path) -> Option<Duration> {
         if let Some(rel) = relative_to(path, &self.git_dirs) {
-            if rel.ends_with(".lock") || rel.starts_with("lfs/tmp") || rel.ends_with(crate::git::DRAFT_FILE) {
+            let name = rel.rsplit('/').next().unwrap_or(&rel);
+            if rel.ends_with(".lock") || rel.starts_with("lfs/tmp") || name.starts_with(crate::git::DRAFT_FILE) {
                 return None;
             }
             if rel == "info/exclude" {
@@ -256,6 +257,9 @@ mod tests {
         let mut watcher = classifier(&root);
         *watcher.ignored.lock().unwrap() = Some(Ignored::from_git_list(vec!["target/".into()]));
         assert_eq!(watcher.classify(&dir.path().join(".git/index.lock")), None);
+        for draft in ["GITSCYLLA_DRAFT", "GITSCYLLA_DRAFTa1b2c3.tmp", "worktrees/one/GITSCYLLA_DRAFTa1b2c3.tmp"] {
+            assert_eq!(watcher.classify(&dir.path().join(".git").join(draft)), None, "{draft}");
+        }
         assert_eq!(watcher.classify(&dir.path().join(".git/refs/heads/main")), Some(GIT_DIR_DEBOUNCE));
         assert_eq!(watcher.classify(&dir.path().join("target/debug/x")), None);
         assert_eq!(watcher.classify(&dir.path().join("src/lib.rs")), Some(WORK_TREE_DEBOUNCE));

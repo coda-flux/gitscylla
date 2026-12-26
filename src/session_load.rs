@@ -39,7 +39,7 @@ fn recover(path: &std::path::Path, bytes: &[u8]) -> Session {
     };
     let where_ = if kept { format!(" The old file is kept as {}.", copy.display()) } else { " The old file could not be copied.".into() };
     if kept {
-        session.write();
+        let _ = session.write(); // A later save says so if this one failed.
     }
     session.load_problem = Some(what + &where_);
     session
@@ -127,7 +127,7 @@ mod tests {
         ai.api_key = "anthropic-key".into();
         ai.select_provider(AiProvider::OpenAi);
         ai.api_key = "openai-key".into();
-        session.write();
+        session.write().unwrap();
         assert!(Session::load().load_problem.is_none() && copies().is_empty());
 
         let mut saved = serde_json::to_value(&session).unwrap();
@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(limits(), (90, 131_072), "chosen values stay");
         let mut session = Session::load();
         (session.preferences.ai.timeout_secs, session.preferences.ai.max_tokens) = (60, 4096);
-        session.write();
+        session.write().unwrap();
         assert_eq!(limits(), (60, 4096), "the old values can still be chosen");
     }
 }

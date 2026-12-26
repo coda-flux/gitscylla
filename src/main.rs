@@ -1163,17 +1163,9 @@ impl SavedWorkspaceWindow {
 }
 
 impl Session {
-    fn write(&self) {
-        let path = session_file_path();
-        let directory = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        if let Ok(mut file) = tempfile::NamedTempFile::new_in(directory) {
-            if serde_json::to_writer_pretty(file.as_file_mut(), self).is_ok() {
-                let _ = file.persist(path);
-            }
-        }
+    fn write(&self) -> Result<(), String> {
+        let settings = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
+        app::drafts::replace_file(&session_file_path(), &settings)
     }
 
     fn workspace_window(&self) -> SavedWorkspaceWindow {
@@ -1717,6 +1709,7 @@ struct App {
     sync_retry_delay: Duration,
     /// True only when the user explicitly invoked Refresh Repository (not internal refreshes).
     manual_refresh_toast: bool,
+    settings_problem: RefCell<app::drafts::SaveProblem>,
 }
 /// Each test gets its own settings file, so tests never read or change the real one.
 #[cfg(test)]
@@ -1753,10 +1746,11 @@ impl App {
         detached_window: bool,
     ) -> Self {
         let mut session = session;
+        let mut settings_problem = app::drafts::SaveProblem::default();
         if !detached_window {
             git::set_selected_ssh_key(&session.preferences.ssh_key_path);
             if shot.is_none() && session.preferences.give_tokens_own_entries() {
-                session.write();
+                settings_problem.update(session.write());
             }
         }
         let mut app = Self {
@@ -2076,6 +2070,7 @@ impl App {
             sync_retry_at: None,
             sync_retry_delay: SYNC_RETRY_MIN,
             manual_refresh_toast: false,
+            settings_problem: settings_problem.into(),
         };
         if let Some(problem) = app.session.load_problem.take().filter(|_| !detached_window) {
             app.push_toast(ToastVariant::Error, "Some settings were reset", problem, 120_000);
@@ -2166,7 +2161,7 @@ impl App {
 
     fn save(&self) {
         if !self.detached_window && self.shot.is_none() {
-            self.session.write();
+            self.settings_problem.borrow_mut().update(self.session.write());
         }
     }
     fn open(&mut self, path: String) {
@@ -3304,7 +3299,7 @@ impl App {
             let mut session = Session::load();
             self.session.workspace_window().apply(&mut session);
             session.additional_windows.clear();
-            session.write();
+            let _ = session.write(); // The window is gone, so nothing can be shown.
         } else {
             self.save();
         }
@@ -6407,7 +6402,7 @@ fn save_open_workspace_windows(cx: &mut gpui::App) {
         }
     };
     session.additional_windows = additional;
-    session.write();
+    let _ = session.write(); // The app is quitting, so nothing can be shown.
 }
 
 fn main() {
