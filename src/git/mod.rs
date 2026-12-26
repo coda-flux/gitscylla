@@ -4771,11 +4771,12 @@ fn git_command_output(
     }
     let started = std::time::Instant::now();
     let o = if args.first().is_some_and(|arg| arg.as_ref() == "commit") {
-        crate::terminal::capture_command(cmd)
+        crate::terminal::capture_command(cmd).map_err(|e| e.to_string())?
+    } else if args.first().is_some_and(|arg| arg.as_ref() == "grep") {
+        network::output(&mut cmd, "grep")?
     } else {
-        cmd.output()
-    }
-    .map_err(|e| e.to_string())?;
+        cmd.output().map_err(|e| e.to_string())?
+    };
     let display_args: Vec<_> = args
         .iter()
         .map(|arg| arg.as_ref().to_string_lossy())

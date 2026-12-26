@@ -1212,8 +1212,8 @@ impl App {
                         true,
                     )),
             )
-            .when_some(self.grep_rx.as_ref(), |modal, (query, _)| {
-                modal.child(label(format!("Searching for “{query}”…"), MUTED).text_size(crate::tpx(11.)).truncate())
+            .when_some(self.grep_rx.as_ref(), |modal, search| {
+                modal.child(label(format!("Searching for “{}”…", search.query), MUTED).text_size(crate::tpx(11.)).truncate())
             })
             .when_some(self.grep_searched.as_ref().filter(|_| self.grep_rx.is_none()), |modal, query| {
                 let found = match self.grep_results.len() {

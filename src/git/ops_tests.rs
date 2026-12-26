@@ -2570,3 +2570,35 @@ fn unfinished_operations_are_found_in_a_folder_with_a_line_break() {
         assert_eq!(git_state_paths(root, &names).unwrap(), names.map(|name| git_state_path(root, name).unwrap()));
     }
 }
+
+#[test]
+fn a_search_is_stopped_when_it_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_owned();
+    run(&root, &["init"]).unwrap();
+    commit_file(&root, "a.txt", "needle\n", "first");
+    // Git waits for this file forever, like a very long search.
+    let endless = dir.path().join("endless");
+    assert!(Command::new("mkfifo").arg(&endless).status().unwrap().success());
+    run(&root, &["config", "include.path", endless.to_str().unwrap()]).unwrap();
+    let cancel = Cancel::default();
+    let search = std::thread::spawn({
+        let (root, cancel) = (root.clone(), cancel.clone());
+        move || {
+            cancel.watch_this_thread();
+            grep_files(&root, "needle")
+        }
+    });
+    let running = || {
+        let list = Command::new("ps").args(["-A", "-o", "args="]).output().unwrap();
+        String::from_utf8_lossy(&list.stdout).lines().any(|line| line.contains(&root) && line.contains(" grep "))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !running() {
+        assert!(std::time::Instant::now() < deadline, "the search did not start");
+    }
+    assert!(!search.is_finished());
+    cancel.request();
+    assert_eq!(search.join().unwrap().unwrap_err(), CANCELLED);
+    assert!(!running());
+}

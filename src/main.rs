@@ -494,6 +494,19 @@ pub(crate) struct RebaseStep {
 /// The file, line number and text of each match.
 type GrepResults = Vec<(String, usize, String)>;
 
+/// A running search, which is stopped when this is dropped.
+struct GrepSearch {
+    query: String,
+    rx: mpsc::Receiver<Result<GrepResults, String>>,
+    cancel: git::Cancel,
+}
+
+impl Drop for GrepSearch {
+    fn drop(&mut self) {
+        self.cancel.request();
+    }
+}
+
 struct PendingHistory {
     owner: ShownChanges,
     file: String,
@@ -1456,8 +1469,8 @@ struct App {
     grep_searched: Option<String>,
     /// The repository the results are from.
     grep_root: String,
-    /// A search that is still running, and what for.
-    grep_rx: Option<(String, mpsc::Receiver<Result<GrepResults, String>>)>,
+    /// A search that is still running.
+    grep_rx: Option<GrepSearch>,
     file_filter: String,
     resizing: Option<(ResizeTarget, f32, f32)>,
     staging_resize_next_initial: Option<f32>,
@@ -3695,15 +3708,20 @@ impl App {
             return;
         }
         let (root, query) = (self.repo.root.clone(), self.grep_query.clone());
-        if self.grep_rx.as_ref().is_some_and(|(running, _)| *running == query) {
+        if self.grep_rx.as_ref().is_some_and(|search| search.query == query) {
             return;
         }
         self.grep_root = root.clone();
         self.grep_rx = None;
-        let search = query.clone();
-        match soon(move || git::grep_files(&root, &search)) {
+        let (search, cancel) = (query.clone(), git::Cancel::default());
+        let stoppable = cancel.clone();
+        let search = move || {
+            stoppable.watch_this_thread();
+            git::grep_files(&root, &search)
+        };
+        match soon(search) {
             Ok(results) => self.show_grep_results(query, results),
-            Err(rx) => self.grep_rx = Some((query, rx)),
+            Err(rx) => self.grep_rx = Some(GrepSearch { query, rx, cancel }),
         }
     }
 
@@ -3723,8 +3741,8 @@ impl App {
 
     /// Shows the results of a search that took longer, unless it was closed in the meantime.
     pub(crate) fn poll_grep(&mut self) -> bool {
-        let Some((_, rx)) = &self.grep_rx else { return false };
-        let results = match rx.try_recv() {
+        let Some(search) = &self.grep_rx else { return false };
+        let results = match search.rx.try_recv() {
             _ if !self.grep_open || self.grep_root != self.repo.root => {
                 self.grep_rx = None;
                 return true;
@@ -3733,7 +3751,8 @@ impl App {
             Ok(results) => results,
             Err(mpsc::TryRecvError::Disconnected) => Err("The search stopped unexpectedly.".into()),
         };
-        let (query, _) = self.grep_rx.take().unwrap();
+        let query = search.query.clone();
+        self.grep_rx = None;
         self.show_grep_results(query, results);
         true
     }

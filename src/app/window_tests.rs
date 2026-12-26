@@ -1146,21 +1146,22 @@ fn a_slow_search_shows_its_results_later_unless_it_was_closed() {
     let hit = || vec![("a.txt".to_string(), 1, "one".to_string())];
     for close in [true, false] {
         let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = git::Cancel::default();
         with(win, cx, |app| {
             app.open_grep();
-            app.grep_rx = Some(("one".into(), rx));
+            app.grep_rx = Some(GrepSearch { query: "one".into(), rx, cancel: cancel.clone() });
         });
         with(win, cx, |app| {
             assert!(!app.poll_grep());
             // Searching for the same again does not start another.
             app.grep_query = "one".into();
             app.run_grep();
-            assert!(app.grep_rx.is_some() && app.grep_results.is_empty());
+            assert!(app.grep_rx.is_some() && app.grep_results.is_empty() && !cancel.requested());
             app.grep_open = !close;
         });
         let _ = tx.send(Ok(hit()));
         with(win, cx, |app| {
-            assert!(app.poll_grep() && app.grep_rx.is_none());
+            assert!(app.poll_grep() && app.grep_rx.is_none() && cancel.requested());
             assert_eq!(app.grep_results, if close { vec![] } else { hit() });
             assert_eq!(app.grep_searched.is_some(), !close);
         });

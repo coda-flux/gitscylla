@@ -1,4 +1,4 @@
-//! Stopping a Git command that is waiting for a server.
+//! Stopping a Git command that is waiting for a server, or searching a large repository.
 
 use std::{
     cell::RefCell,
@@ -18,7 +18,7 @@ const POLL: Duration = Duration::from_millis(10);
 /// How many polls pass between two attempts to stop a command.
 const ATTEMPT: u32 = 20;
 
-/// Lets the user stop the network commands of one action.
+/// Lets the user stop the network commands or the search of one action.
 #[derive(Clone, Debug, Default)]
 pub struct Cancel(Arc<AtomicBool>);
 
@@ -35,13 +35,13 @@ impl Cancel {
         self.0.load(Ordering::Relaxed)
     }
 
-    /// Makes the network commands that this thread runs from now on stoppable.
+    /// Makes the network commands and searches that this thread runs from now on stoppable.
     pub fn watch_this_thread(&self) {
         CURRENT.with(|current| *current.borrow_mut() = Some(self.clone()));
     }
 }
 
-/// Runs a network command, stopping it when the user cancels.
+/// Runs a network command or a search, stopping it when the user cancels.
 pub(super) fn output(cmd: &mut Command, operation: &str) -> Result<Output, String> {
     let Some(cancel) = CURRENT.with(|current| current.borrow().clone()) else {
         return cmd.output().map_err(|error| error.to_string());
