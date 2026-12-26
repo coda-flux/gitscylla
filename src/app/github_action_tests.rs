@@ -190,7 +190,7 @@ fn pull_request_states_become_one_status() {
             body = body.replace(from, to);
         }
         server.route(GRAPHQL, 200, &graphql(&body, "null"));
-        let pr = account.merge_requests(&project()).unwrap().remove(0);
+        let pr = account.merge_requests(&project()).unwrap()[0].clone();
         (pr.status_label(), pr.launchpad_bucket("nobody"))
     };
     use gitlab::LaunchpadMrBucket::*;
@@ -598,7 +598,8 @@ fn a_list_that_never_ends_is_given_up() {
     }
     let issue = issue(3, "OPEN", &format!(r#","talk":{}"#, lost(&says("one"))));
     let server = TestServer::start(vec![(200, format!(r#"{{"data":{{"repository":{{"issue":{issue}}}}}}}"#))]);
-    assert_eq!(account(&server).issue(&project(), 3).unwrap().notes.len(), 1);
+    let detail = account(&server).issue(&project(), 3).unwrap();
+    assert_eq!((detail.notes.len(), detail.notes_complete), (1, false));
 
     let files = vec![r#"{"filename":"a.rs"}"#; 100].join(",");
     let server = TestServer::with_routes(&[(&format!("{REPO}/pulls/5/files"), &format!("[{files}]"))]);
@@ -606,8 +607,15 @@ fn a_list_that_never_ends_is_given_up() {
     assert!(error.contains("more pages than expected"), "{error}");
     let repos = vec![REPO_JSON; 100].join(",");
     server.route("/api/v3/user/repos", 200, &format!("[{repos}]"));
-    assert_eq!(account(&server).projects("app").unwrap().len(), 500);
+    let found = account(&server).projects("app").unwrap();
+    assert!(found.len() == 500 && found.cut);
     assert_eq!(server.requests().len(), 10);
+    let newest = account(&server).projects("").unwrap();
+    assert!(newest.len() == 100 && GitHost::GitHub.browse_note(&newest).unwrap().contains("repositories"));
+    // A server that names the next page is believed.
+    server.set_last_page(5);
+    assert!(!account(&server).projects("app").unwrap().cut);
+    assert_eq!(account(&server).changes(&project(), 5).unwrap().len(), 500);
 }
 
 #[test]
@@ -651,8 +659,52 @@ fn launchpad_shows_whatever_the_token_may_read() {
     server.route(GRAPHQL, 200, &data(&format!(r#"{{"nodes":[{}]}}"#, issue(3, "OPEN", ""))));
     let found = account(&server).launchpad().unwrap();
     assert!(found.issues.len() == 1 && found.merge_requests.is_empty());
+    assert_eq!(found.problem.unwrap(), "Some GitHub items may be missing. GitHub: Not allowed");
     server.route(GRAPHQL, 200, &data("null"));
     assert_eq!(account(&server).launchpad().unwrap_err(), "GitHub: Not allowed");
+}
+
+#[test]
+fn a_list_with_more_than_one_page_says_so() {
+    let server = server();
+    let load = || {
+        let account = account(&server);
+        (
+            account.merge_requests(&project()).unwrap().note(),
+            account.issues(&project(), "opened").unwrap().note(),
+            account.launchpad().unwrap().problem,
+        )
+    };
+    assert_eq!(load(), (None, None, None));
+    let more = graphql(&pull(5, ""), "null")
+        .replace(r#""created":{"nodes""#, r#""created":{"pageInfo":{"hasNextPage":true,"endCursor":"a"},"nodes""#)
+        .replace(r#""pullRequests":{"nodes""#, r#""pullRequests":{"pageInfo":{"hasNextPage":true,"endCursor":"a"},"nodes""#)
+        .replace(r#""issues":{"nodes""#, r#""issues":{"pageInfo":{"hasNextPage":true,"endCursor":"a"},"nodes""#);
+    server.route(GRAPHQL, 200, &more);
+    let note = Some("Only the 1 most recently updated are shown.".to_string());
+    assert_eq!(load(), (note.clone(), note, Some("Only the newest 50 items of a long GitHub list are shown.".into())));
+    for request in server.requests() {
+        assert!(request.contains("hasNextPage"), "{request}");
+    }
+}
+
+#[test]
+fn a_run_that_left_the_newest_page_is_not_shown_as_running() {
+    let server = server();
+    let path = format!("{REPO}/actions/runs");
+    server.route(&path, 200, &runs(&[run(1, "CI", "in_progress", "null")]));
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    server.route(&path, 200, &runs(&[run(2, "CI", "completed", "\"success\"")]));
+    app.update(cx, |app, _| {
+        assert!(app.has_active_gitlab_pipelines());
+        app.fetch_gitlab_pipelines();
+    });
+    settle(&app, cx);
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.gitlab_pipelines_by_sha["aaa"].iter().map(|run| run.id).collect::<Vec<_>>(), [2]);
+        assert!(!app.has_active_gitlab_pipelines());
+    });
 }
 
 #[test]

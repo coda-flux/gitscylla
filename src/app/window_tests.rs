@@ -458,6 +458,59 @@ fn service_data_moves_with_a_tab_but_never_replaces_another_windows() {
     });
     move_doc(cx, same, DocTab::GitLabMr, win);
     with(win, cx, |app| assert_eq!(name(app), "from", "this window keeps its own"));
+
+    // A request belongs to its repository, so a window with another one refuses it.
+    move_doc(cx, win, DocTab::GitLabMr, other);
+    with(other, cx, |app| {
+        assert!(app.gitlab_mr_viewer.is_none() && name(app).is_empty() && app.gitlab_pipelines_by_sha.is_empty());
+        assert_eq!(app.gitlab_repo_checked_root, checked);
+    });
+    with(win, cx, |app| assert!(app.gitlab_mr_viewer.is_some()));
+
+    // What still loads here is not copied, because the answer would never reach the other window.
+    let remote = gitlab::DetectedRemote { host: GitHost::GitLab, remote_name: "late".into(), project_path: "group/app".into() };
+    for detecting in [true, false] {
+        with(same, cx, |app| {
+            app.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
+            app.gitlab_pipelines_by_sha.clear();
+        });
+        let (_tx, rx) = std::sync::mpsc::channel();
+        with(win, cx, |app| {
+            if detecting {
+                app.gitlab_repo_state = gitlab::GitLabRepoState::Detecting(remote.clone());
+            } else {
+                connect(app, "from");
+                app.gitlab_mrs_bg_rx = Some(rx);
+            }
+        });
+        move_doc(cx, win, DocTab::GitLabMr, same);
+        with(same, cx, |app| {
+            assert!(app.gitlab_mr_viewer.is_some());
+            assert_eq!(app.gitlab_repo_state, gitlab::GitLabRepoState::NotConfigured);
+        });
+        move_doc(cx, same, DocTab::GitLabMr, win);
+    }
+}
+
+#[test]
+fn a_cut_list_says_so() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let data = gitlab::sample_launchpad_data();
+    for (requests, issues) in [(false, false), (true, false), (false, true)] {
+        with(win, cx, |app| {
+            app.tab = "Graph".into();
+            app.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
+                remote: gitlab::DetectedRemote { host: GitHost::GitLab, remote_name: "origin".into(), project_path: "group/app".into() },
+                project: Box::new(gitlab::sample_browse_projects().remove(0)),
+            };
+            app.gitlab_mrs = Listing::new(data.merge_requests[..1].to_vec(), requests);
+            app.gitlab_issues = Listing::new(data.issues[..1].to_vec(), issues);
+        });
+        with(win, cx, |_| {});
+        assert_eq!(super::mouse_tests::bounds(win, cx, "list-cut").is_some(), requests || issues, "{requests} {issues}");
+    }
 }
 
 #[test]
@@ -964,8 +1017,8 @@ fn preferences_and_gitlab_screens_can_be_drawn() {
         show(win, cx, "repository list", |app| {
             app.tab = "Repository Management".into();
             app.repo_mgmt_tab = tab;
-            app.gitlab_account.browse_projects = gitlab::sample_browse_projects();
-            app.github_account.browse_projects = gitlab::sample_browse_projects();
+            app.gitlab_account.browse_projects = Listing::new(gitlab::sample_browse_projects(), true);
+            app.github_account.browse_projects = Listing::new(gitlab::sample_browse_projects(), true);
             app.github_account.has_saved_token = true;
         });
     }

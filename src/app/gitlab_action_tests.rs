@@ -234,14 +234,14 @@ fn replies_for_another_repository_are_ignored() {
     app.update(cx, |app, _| {
         let elsewhere = "/another/repository".to_string();
         let (tx, rx) = mpsc::channel();
-        tx.send((elsewhere.clone(), Ok(vec![mr(99)]))).unwrap();
+        tx.send((elsewhere.clone(), Ok(Listing::new(vec![mr(99)], false)))).unwrap();
         app.gitlab_mrs_bg_rx = Some(rx);
         let (tx, rx) = mpsc::channel();
         let other = serde_json::from_str(&pipeline(9, "zzz", "failed", "")).unwrap();
-        tx.send((elsewhere.clone(), Ok(vec![other]))).unwrap();
+        tx.send((elsewhere.clone(), Ok(Listing::new(vec![other], false)))).unwrap();
         app.gitlab_pipelines_bg_rx = Some(rx);
         let (tx, rx) = mpsc::channel();
-        tx.send((elsewhere, "opened", Ok(Vec::new()))).unwrap();
+        tx.send((elsewhere, "opened", Ok(Listing::default()))).unwrap();
         app.gitlab_issues_bg_rx = Some(rx);
         app.poll();
         assert_eq!(app.gitlab_mrs[0].iid, 5);
@@ -684,6 +684,8 @@ fn a_request_that_dies_does_not_leave_the_refresh_running() {
         app.poll();
         assert!(app.gitlab_refresh_progress.is_none() && !app.gitlab_mrs_loading && !app.gitlab_issues_loading);
         assert!(app.notice.contains("stopped unexpectedly"), "{}", app.notice);
+        let toast = app.toasts.last().unwrap();
+        assert_eq!((toast.variant, toast.title.as_str()), (ToastVariant::Warning, "GitLab Partly Refreshed"));
         assert!(app.gitlab_mrs_error.is_some() && app.gitlab_issues_error.is_some());
 
         app.detect_gitlab_project(true);
@@ -711,6 +713,29 @@ fn replies_from_the_other_service_do_not_fill_the_open_tab() {
         app.poll();
         let viewer = app.gitlab_mr_viewer.as_ref().unwrap();
         assert!(viewer.loading && viewer.error.is_none());
+
+        let project = viewer.project.clone();
+        app.open_gitlab_issue(app.gitlab_issues[0].clone());
+        app.open_gitlab_pipeline(app.gitlab_pipelines_by_sha["aaa"][0].clone());
+        app.gitlab_pipeline_viewer.as_mut().unwrap().selected_job =
+            serde_json::from_str(r#"{"id":10,"name":"build","status":"running"}"#).unwrap();
+        app.gitlab_pipeline_viewer.as_mut().unwrap().loading_log = true;
+        let github = || (GitHost::GitHub, project.clone());
+        let (tx, rx) = mpsc::channel();
+        tx.send((github(), 3, Err("wrong".into()))).unwrap();
+        app.gitlab_issue_detail_rx = Some(rx);
+        let (tx, rx) = mpsc::channel();
+        tx.send((github(), 1, false, Err("wrong".into()))).unwrap();
+        app.gitlab_pipeline_jobs_rx = Some(rx);
+        let (tx, rx) = mpsc::channel();
+        tx.send((github(), 10, Err("wrong".into()))).unwrap();
+        app.gitlab_job_log_rx = Some(rx);
+        app.poll();
+        assert!(app.gitlab_issue_detail_rx.is_none() && app.gitlab_pipeline_jobs_rx.is_none() && app.gitlab_job_log_rx.is_none());
+        let (issue, pipeline) = (app.gitlab_issue_viewer.as_ref().unwrap(), app.gitlab_pipeline_viewer.as_ref().unwrap());
+        assert!(issue.loading && issue.error.is_none());
+        assert!(pipeline.loading_jobs && pipeline.jobs_error.is_none());
+        assert!(pipeline.loading_log && pipeline.log_error.is_none());
 
         // Without a project there is nothing to ask for.
         let before = server.requests().len();
@@ -800,5 +825,65 @@ fn choosing_another_request_in_launchpad_ends_the_wait_for_the_first() {
         fork.from_fork = true;
         app.clone_launchpad_mr_repo(&fork);
         assert_eq!(app.dialog.as_ref().unwrap().clone_branch, None, "the branch is in the fork");
+    });
+}
+
+#[test]
+fn a_gap_between_refreshes_starts_the_pipeline_list_again() {
+    let list = |ids: std::ops::RangeInclusive<u64>, day: &str| {
+        let all: Vec<_> = ids.rev().map(|id| pipeline(id, &format!("sha{id}"), "success", &format!("2026-01-{day}T00:00:00Z"))).collect();
+        format!("[{}]", all.join(","))
+    };
+    let server = server();
+    server.route(PIPELINES, 200, &format!("[{}]", pipeline(1, "aaa", "running", "2026-01-01T00:00:00Z")));
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    let refresh = |cx: &mut TestAppContext| {
+        app.update(cx, |app, _| app.fetch_gitlab_pipelines());
+        settle(&app, cx);
+    };
+    // Few changes: the old one is still what it was.
+    server.route(PIPELINES, 200, &list(2..=5, "02"));
+    refresh(cx);
+    app.read_with(cx, |app, _| assert!(app.gitlab_pipelines_by_sha.len() == 5 && app.has_active_gitlab_pipelines()));
+    // A full page of changes: the running one can have finished behind it.
+    server.route(PIPELINES, 200, &list(6..=105, "03"));
+    refresh(cx);
+    app.read_with(cx, |app, _| {
+        assert!(!app.gitlab_pipelines_by_sha.contains_key("aaa") && !app.has_active_gitlab_pipelines());
+        assert_eq!(app.gitlab_pipelines_by_sha.len(), 100);
+    });
+    // The same when nothing was running, after the most pages allowed.
+    server.route(PIPELINES, 200, &list(106..=205, "04"));
+    refresh(cx);
+    app.read_with(cx, |app, _| {
+        assert!(app.gitlab_pipelines_by_sha.contains_key("sha205") && !app.gitlab_pipelines_by_sha.contains_key("sha6"));
+    });
+    // A full page that reaches back to what is known leaves no gap.
+    let joined = format!("{},{}", list(206..=304, "05").trim_end_matches(']'), &list(205..=205, "04")[1..]);
+    server.route(PIPELINES, 200, &joined);
+    refresh(cx);
+    app.read_with(cx, |app, _| assert_eq!(app.gitlab_pipelines_by_sha.len(), 199));
+}
+
+#[test]
+fn a_tested_name_is_not_used_for_another_token() {
+    let server = server();
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = open_with_remote(&server, cx);
+    app.update(cx, |app, cx| {
+        app.gitlab_account.token_input = TOKEN.into();
+        app.test_host_connection(GitHost::GitLab, cx);
+    });
+    cx.run_until_parked();
+    server.route("/api/v4/user", 200, r#"{"id":2,"username":"alex","name":"Alex"}"#);
+    app.update(cx, |app, _| {
+        app.gitlab_account.token_input = format!("{TOKEN}-other");
+        app.save_host_token(GitHost::GitLab);
+        assert_eq!(app.session.preferences.gitlab.connected_username, None);
+    });
+    settle(&app, cx);
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.session.preferences.gitlab.connected_username.as_deref(), Some("alex"));
     });
 }

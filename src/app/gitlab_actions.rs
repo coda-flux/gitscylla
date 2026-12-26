@@ -206,18 +206,18 @@ impl App {
         };
         let name = host.name();
         let token = self.account(host).token_input.trim().to_string();
-        let message = if token.is_empty() {
-            if !matches!(gitlab::load_token_keychain(host, &server_url), Ok(Some(_))) {
+        let (token, message) = if token.is_empty() {
+            let Ok(Some(saved)) = gitlab::load_token_keychain(host, &server_url) else {
                 self.account_error(host, format!("Enter a {name} Personal Access Token first"));
                 return;
-            }
-            format!("{name} settings saved")
+            };
+            (saved, format!("{name} settings saved"))
         } else {
             if let Err(error) = gitlab::save_token_keychain(host, &server_url, &token) {
                 self.account_error(host, error);
                 return;
             }
-            format!("Saved {name} settings (token stored securely in macOS Keychain)")
+            (token, format!("Saved {name} settings (token stored securely in macOS Keychain)"))
         };
 
         let account = self.account_mut(host);
@@ -230,11 +230,14 @@ impl App {
         account.browse_loaded = false;
         account.browse_projects.clear();
         account.test_status = Some((true, message));
-        let tested = account.last_tested_user.clone().filter(|(url, ..)| url.eq_ignore_ascii_case(&server_url));
+        let tested = account
+            .last_tested_user
+            .clone()
+            .filter(|tested| tested.server_url.eq_ignore_ascii_case(&server_url) && tested.token == token);
         let config = self.session.preferences.host_mut(host);
         config.enabled = true;
         // The token or the server may be another one now, so an older name does not count.
-        let (username, display_name) = tested.map_or((None, None), |(_, username, name)| (Some(username), name));
+        let (username, display_name) = tested.map_or((None, None), |tested| (Some(tested.username), tested.name));
         config.connected_username = username;
         config.connected_name = display_name;
         if config.connected_username.is_none() {
@@ -301,7 +304,7 @@ impl App {
         state.test_status = None;
         self.notice = format!("Testing read-only connection to {server_url}…");
         self.error = false;
-        let account = Account { host, server_url: server_url.clone(), token };
+        let account = Account { host, server_url: server_url.clone(), token: token.clone() };
         cx.spawn(async move |app, cx| {
             let res = cx.background_executor().spawn(async move { account.user() }).await;
             let _ = app.update(cx, |app, cx| {
@@ -326,7 +329,7 @@ impl App {
                         app.error = false;
                         let account = app.account_mut(host);
                         account.test_status = Some((true, message));
-                        account.last_tested_user = Some((server_url, user.username, display_name));
+                        account.last_tested_user = Some(TestedUser { server_url, token, username: user.username, name: display_name });
                     }
                     Err(error) => app.account_error(host, error),
                 }

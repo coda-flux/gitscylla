@@ -31,25 +31,25 @@ pub(crate) use fonts::{
 };
 pub(crate) use ui_metrics::{UiMetricKey, UiMetrics};
 
-use git_host::GitHost;
+use git_host::{GitHost, Listing};
 
 type GitLabDetectRx = mpsc::Receiver<(
     String,
     gitlab::DetectedRemote,
     Result<gitlab::GitLabProject, String>,
 )>;
-type GitLabMrListRx = mpsc::Receiver<(String, Result<Vec<gitlab::GitLabMergeRequest>, String>)>;
+type GitLabMrListRx = mpsc::Receiver<(String, Result<Listing<gitlab::GitLabMergeRequest>, String>)>;
 /// The project a request was for. The two services can use the same number for different projects.
 type ProjectKey = (GitHost, git_host::ProjectRef);
 type GitLabMrDetailRx = mpsc::Receiver<(ProjectKey, u64, Result<gitlab::GitLabMrDetail, String>)>;
-type GitLabPipelinesRx = mpsc::Receiver<(String, Result<Vec<gitlab::GitLabPipeline>, String>)>;
+type GitLabPipelinesRx = mpsc::Receiver<(String, Result<Listing<gitlab::GitLabPipeline>, String>)>;
 type GitLabPipelineJobsRx =
     mpsc::Receiver<(ProjectKey, u64, bool, Result<Vec<gitlab::GitLabJob>, String>)>;
 type GitLabJobLogRx = mpsc::Receiver<(ProjectKey, u64, Result<String, String>)>;
 type GitLabIssuesRx =
-    mpsc::Receiver<(String, &'static str, Result<Vec<gitlab::GitLabIssue>, String>)>;
+    mpsc::Receiver<(String, &'static str, Result<Listing<gitlab::GitLabIssue>, String>)>;
 type GitLabIssueDetailRx = mpsc::Receiver<(ProjectKey, u64, Result<gitlab::GitLabIssueDetail, String>)>;
-type GitLabBrowseRx = mpsc::Receiver<Result<Vec<gitlab::GitLabProject>, String>>;
+type GitLabBrowseRx = mpsc::Receiver<Result<Listing<gitlab::GitLabProject>, String>>;
 /// The items that loaded, and what went wrong with any service that failed.
 type LaunchpadDataRx = mpsc::Receiver<(Option<gitlab::GitLabLaunchpadData>, Option<String>)>;
 type LaunchpadDiscussionsRx =
@@ -819,19 +819,18 @@ impl Preferences {
         }
     }
 
-    /// Runs once for tokens that an earlier version kept by host name. Says whether any was moved.
+    /// Runs once for tokens that an earlier version kept by host name. Says whether the settings
+    /// changed, so that they are saved and this does not run again.
     fn give_tokens_own_entries(&mut self) -> bool {
-        let mut moved = false;
+        let mut changed = false;
         for host in GitHost::ALL {
             let config = self.host_mut(host);
-            if !config.own_token_entry {
-                if let Ok(found) = gitlab::move_old_token(host, &config.server_url) {
-                    config.own_token_entry = true;
-                    moved |= found;
-                }
+            if !config.own_token_entry && gitlab::move_old_token(host, &config.server_url).is_ok() {
+                config.own_token_entry = true;
+                changed = true;
             }
         }
-        moved
+        changed
     }
 }
 
@@ -873,6 +872,15 @@ enum WorkspaceTab {
     Document(DocTab),
 }
 
+/// Who a token belongs to, as found by a connection test.
+#[derive(Clone)]
+struct TestedUser {
+    server_url: String,
+    token: String,
+    username: String,
+    name: Option<String>,
+}
+
 /// What the window knows about the account on one service.
 #[derive(Default)]
 struct HostAccount {
@@ -883,10 +891,10 @@ struct HostAccount {
     testing: bool,
     test_status: Option<(bool, String)>,
     /// Server, username, and display name.
-    last_tested_user: Option<(String, String, Option<String>)>,
+    last_tested_user: Option<TestedUser>,
     /// The server that was asked who you are, and its answer.
     user_rx: Option<mpsc::Receiver<(String, Result<gitlab::GitLabUser, String>)>>,
-    browse_projects: Vec<gitlab::GitLabProject>,
+    browse_projects: Listing<gitlab::GitLabProject>,
     browse_loading: bool,
     browse_error: Option<String>,
     browse_loaded: bool,
@@ -1612,7 +1620,7 @@ struct App {
     gitlab_refresh_progress: Option<GitLabRefreshProgress>,
     gitlab_cache: gitlab::GitLabProjectCache,
     gitlab_bg_rx: Option<GitLabDetectRx>,
-    gitlab_mrs: Vec<gitlab::GitLabMergeRequest>,
+    gitlab_mrs: Listing<gitlab::GitLabMergeRequest>,
     gitlab_mrs_loading: bool,
     gitlab_mrs_error: Option<String>,
     gitlab_mrs_open: bool,
@@ -1625,7 +1633,7 @@ struct App {
     gitlab_pipeline_viewer: Option<GitLabPipelineViewerState>,
     gitlab_pipeline_jobs_rx: Option<GitLabPipelineJobsRx>,
     gitlab_job_log_rx: Option<GitLabJobLogRx>,
-    gitlab_issues: Vec<gitlab::GitLabIssue>,
+    gitlab_issues: Listing<gitlab::GitLabIssue>,
     gitlab_issues_loading: bool,
     gitlab_issues_error: Option<String>,
     gitlab_issues_open: bool,
@@ -1972,7 +1980,7 @@ impl App {
             gitlab_refresh_progress: None,
             gitlab_cache: gitlab::GitLabProjectCache::default(),
             gitlab_bg_rx: None,
-            gitlab_mrs: Vec::new(),
+            gitlab_mrs: Listing::default(),
             gitlab_mrs_loading: false,
             gitlab_mrs_error: None,
             gitlab_mrs_open: true,
@@ -1985,7 +1993,7 @@ impl App {
             gitlab_pipeline_viewer: None,
             gitlab_pipeline_jobs_rx: None,
             gitlab_job_log_rx: None,
-            gitlab_issues: Vec::new(),
+            gitlab_issues: Listing::default(),
             gitlab_issues_loading: false,
             gitlab_issues_error: None,
             gitlab_issues_open: true,
@@ -4424,11 +4432,13 @@ impl App {
             let pipe_n: usize = self.gitlab_pipelines_by_sha.values().map(Vec::len).sum();
             let issue_n = self.gitlab_issues.len();
             let mut summary = format!("{mr_n} {requests} · {pipe_n} {pipelines} · {issue_n} issues");
+            let failed = prog.error.is_some();
             if let Some(err) = prog.error {
                 summary.push_str(&format!(" ({err})"));
             }
             self.toasts.retain(|t| t.id != prog.toast_id);
-            self.push_toast(ToastVariant::Success, format!("{} Refreshed", host.name()), summary.clone(), 3500);
+            let (variant, title) = if failed { (ToastVariant::Warning, "Partly Refreshed") } else { (ToastVariant::Success, "Refreshed") };
+            self.push_toast(variant, format!("{} {title}", host.name()), summary.clone(), if failed { 5000 } else { 3500 });
             self.notice = format!("{} refreshed · {summary}", host.name());
             self.error = false;
             return;
@@ -6261,7 +6271,7 @@ fn open_workspace_window(
                     app.dialog("Clone repository", "");
                     app.gitlab_account.has_saved_token = true;
                     app.gitlab_account.browse_loaded = true;
-                    app.gitlab_account.browse_projects = projects;
+                    app.gitlab_account.browse_projects = Listing::new(projects, false);
                     if let Some(d) = app.dialog.as_mut() {
                         d.clone_source_tab = "GitLab";
                         if let Some(proj) = first {

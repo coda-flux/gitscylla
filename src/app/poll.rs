@@ -226,7 +226,16 @@ impl App {
                         let mut failure = None;
                         match res {
                             Ok(pipelines) => {
+                                let github = self.repo_host() == Some(GitHost::GitHub);
                                 let by_sha = &mut self.gitlab_pipelines_by_sha;
+                                // More can have changed than one answer holds. The older ones may
+                                // then show a status that is long gone, so start again. GitHub
+                                // always answers with its newest runs, whatever changed.
+                                let known = by_sha.values().flatten().map(|pipeline| &pipeline.updated_at).max();
+                                let oldest = pipelines.iter().map(|pipeline| &pipeline.updated_at).min();
+                                if github || pipelines.cut && oldest > known {
+                                    by_sha.clear();
+                                }
                                 for pipeline in pipelines {
                                     if pipeline.sha.is_empty() {
                                         continue;

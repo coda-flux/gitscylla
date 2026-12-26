@@ -2236,14 +2236,15 @@ impl App {
                                                             )
                                                     },
                                                 ))
-                                                .when(self.gitlab_mrs.len() >= host.list_limit(), |list| {
+                                                .when_some(self.gitlab_mrs.note(), |list, note| {
                                                     list.child(
-                                                        label(format!("Only the {} most recently updated are shown.", host.list_limit()), MUTED)
+                                                        label(note, MUTED)
+.debug_selector(|| "list-cut".into())
                                                             .px_2p5()
                                                             .py_1()
                                                             .text_size(crate::tpx(11.))
                                                             .whitespace_normal(),
-                                                        )
+                                                    )
                                                 }),
                                         )
                                     }),
@@ -2478,14 +2479,15 @@ impl App {
                                                         },
                                                     ),
                                                 )
-                                                .when(self.gitlab_issues.len() >= host.list_limit(), |list| {
+                                                .when_some(self.gitlab_issues.note(), |list, note| {
                                                     list.child(
-                                                        label(format!("Only the {} most recently updated are shown.", host.list_limit()), MUTED)
+                                                        label(note, MUTED)
+.debug_selector(|| "list-cut".into())
                                                             .px_2p5()
                                                             .py_1()
                                                             .text_size(crate::tpx(11.))
                                                             .whitespace_normal(),
-                                                        )
+                                                    )
                                                 }),
                                         )
                                     })

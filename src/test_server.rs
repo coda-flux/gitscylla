@@ -9,6 +9,8 @@ pub(crate) struct TestServer {
     pub(crate) url: String,
     requests: Arc<Mutex<Vec<String>>>,
     routes: Arc<Mutex<HashMap<String, (u16, String)>>>,
+    /// The last page of every list, for a server that says so in a `Link` header.
+    last_page: Arc<Mutex<Option<usize>>>,
 }
 
 impl TestServer {
@@ -26,7 +28,7 @@ impl TestServer {
                 respond(&mut stream, status, &body);
             }
         });
-        Self { url, requests, routes: Arc::default() }
+        Self { url, requests, routes: Arc::default(), last_page: Arc::default() }
     }
 
     /// Answers any number of requests by path, in any order. Unknown paths get a 404.
@@ -37,15 +39,16 @@ impl TestServer {
             url: format!("http://{}", listener.local_addr().unwrap()),
             requests: Arc::default(),
             routes: Arc::default(),
+            last_page: Arc::default(),
         };
         for (path, body) in routes {
             server.route(path, 200, body);
         }
-        let (requests, routes) = (server.requests.clone(), server.routes.clone());
+        let (requests, routes, last_page) = (server.requests.clone(), server.routes.clone(), server.last_page.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
-                let (requests, routes) = (requests.clone(), routes.clone());
+                let (requests, routes, last_page) = (requests.clone(), routes.clone(), *last_page.lock().unwrap());
                 std::thread::spawn(move || {
                     let request = read_request(&mut stream);
                     let target = request.split(' ').nth(1).unwrap_or("").to_string();
@@ -61,11 +64,21 @@ impl TestServer {
                             .cloned()
                             .unwrap_or((404, String::new()))
                     };
-                    respond(&mut stream, status, &body);
+                    let page = target.rsplit_once("&page=").and_then(|(_, page)| page.parse::<usize>().ok()).unwrap_or(1);
+                    let link = last_page.map(|last| {
+                        let next = if page < last { "<http://x/?page=2>; rel=\"next\", " } else { "" };
+                        format!("Link: {next}<http://x/?page=1>; rel=\"first\", <http://x/?page={last}>; rel=\"last\"\r\n")
+                    });
+                    respond_with(&mut stream, status, &link.unwrap_or_default(), &body);
                 });
             }
         });
         server
+    }
+
+    /// Names the next page in a `Link` header until this one.
+    pub(crate) fn set_last_page(&self, last: usize) {
+        *self.last_page.lock().unwrap() = Some(last);
     }
 
     pub(crate) fn route(&self, path: &str, status: u16, body: &str) {
@@ -114,12 +127,16 @@ pub(crate) fn serve_git(bare: &std::path::Path, login: &str) -> String {
 }
 
 fn respond(stream: &mut std::net::TcpStream, status: u16, body: impl AsRef<[u8]>) {
+    respond_with(stream, status, "", body);
+}
+
+fn respond_with(stream: &mut std::net::TcpStream, status: u16, headers: &str, body: impl AsRef<[u8]>) {
     let body = body.as_ref();
     // The body of a redirect says where to go.
     let location = if status == 302 { format!("Location: {}\r\n", String::from_utf8_lossy(body)) } else { String::new() };
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} Test\r\n{location}WWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} Test\r\n{location}{headers}WWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(body);

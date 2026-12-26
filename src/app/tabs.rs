@@ -223,8 +223,15 @@ impl App {
                             app.gitlab_repo_state,
                             gitlab::GitLabRepoState::Connected { .. } | gitlab::GitLabRepoState::Detecting(_)
                         );
+                    // Requests that still run here report to this window only. The other one
+                    // then looks for the project itself.
+                    let settled = matches!(self.gitlab_repo_state, gitlab::GitLabRepoState::Connected { .. })
+                        && self.gitlab_repo_checked_root == self.repo.root
+                        && self.gitlab_mrs_bg_rx.is_none()
+                        && self.gitlab_pipelines_bg_rx.is_none()
+                        && self.gitlab_issues_bg_rx.is_none();
                     // An AI answer can go to a window with another repository.
-                    if !known && doc != DocTab::AiResult {
+                    if settled && !known && doc != DocTab::AiResult {
                         app.gitlab_repo_state = self.gitlab_repo_state.clone();
                         app.gitlab_repo_checked_root = self.gitlab_repo_checked_root.clone();
                         app.gitlab_pipelines_by_sha = self.gitlab_pipelines_by_sha.clone();

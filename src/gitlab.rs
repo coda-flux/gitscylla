@@ -8,7 +8,7 @@
 //! - No network requests are made unless the user explicitly configures a token
 //!   or clicks "Test Connection".
 
-use crate::git_host::{GitHost, ProjectRef};
+use crate::git_host::{GitHost, Listing, ProjectRef};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
@@ -1442,9 +1442,9 @@ pub(crate) mod keychain {
     }
 }
 
-/// Runs one request and returns its HTTP status and body. `config` goes to curl's standard input,
+/// Runs one request and returns its HTTP status, its body, and its `Link` header. `config` goes to curl's standard input,
 /// so a token in it never appears in `ps`.
-pub(crate) fn curl(host: GitHost, url: &str, config: &str) -> Result<(u16, String), String> {
+pub(crate) fn curl(host: GitHost, url: &str, config: &str) -> Result<(u16, String, String), String> {
     let name = host.name();
     let mut child = Command::new("curl")
         .args([
@@ -1453,7 +1453,7 @@ pub(crate) fn curl(host: GitHost, url: &str, config: &str) -> Result<(u16, Strin
             "--max-time",
             &DEFAULT_TIMEOUT_SECS.to_string(),
             "--write-out",
-            "\n%{http_code}",
+            "\n%header{link}\n%{http_code}",
             "-K",
             "-",
             "--",
@@ -1490,11 +1490,24 @@ pub(crate) fn curl(host: GitHost, url: &str, config: &str) -> Result<(u16, Strin
         None => ("", raw.trim()),
     };
     let status: u16 = status_str.parse().unwrap_or(0);
-    Ok((status, body.to_string()))
+    let (body, link) = body.rsplit_once('\n').unwrap_or((body, ""));
+    Ok((status, body.to_string(), link.to_string()))
+}
+
+/// Whether a page of `count` items has another one after it. The `Link` header says so. Without
+/// it, a full page may have one.
+pub(crate) fn has_next_page(link: &str, count: usize) -> bool {
+    let named = |name: &str| link.contains(&format!("rel=\"{name}\""));
+    named("next") || !(named("first") || named("prev") || named("last")) && count >= 100
 }
 
 /// Strictly read-only HTTP GET helper using `curl -K -` so the token never appears in `ps`.
 fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String> {
+    gitlab_request(url, token, accept).map(|(body, _)| body)
+}
+
+/// Returns the body and the `Link` header.
+fn gitlab_request(url: &str, token: &str, accept: &str) -> Result<(String, String), String> {
     let token: String = token.trim().chars().filter(|c| !c.is_control()).collect();
     if token.is_empty() {
         return Err("No GitLab Personal Access Token configured".into());
@@ -1504,9 +1517,9 @@ fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String
         "request = \"GET\"\nheader = \"PRIVATE-TOKEN: {escaped_token}\"\nheader = \"Accept: {accept}\"\n"
     );
 
-    let (status, body) = curl(GitHost::GitLab, url, &config_stdin)?;
+    let (status, body, link) = curl(GitHost::GitLab, url, &config_stdin)?;
     match status {
-        200..=299 => Ok(body),
+        200..=299 => Ok((body, link)),
         301 | 302 | 307 | 308 => Err(format!(
             "GitLab redirected the request (HTTP {status}). Check whether your Server URL should use https:// or a different base path."
         )),
@@ -1532,7 +1545,7 @@ fn gitlab_get_json(url: &str, token: &str) -> Result<String, String> {
 const MAX_PAGES: usize = if cfg!(test) { 5 } else { 100 };
 /// How many pages of a list that can grow without end are loaded. The screens say so.
 const LIST_PAGES: usize = 5;
-pub const LIST_LIMIT: usize = LIST_PAGES * 100;
+const LIST_LIMIT: usize = LIST_PAGES * 100;
 
 struct Pages<T> {
     items: Vec<T>,
@@ -1552,34 +1565,40 @@ impl<T> Pages<T> {
         if self.more {
             return Err("GitLab sent more pages than expected, so the list could not be completed.".into());
         }
-        self.first()
+        self.error.map_or(Ok(self.items), Err)
     }
 
-    /// As much as was allowed, or an error if a request failed.
-    fn first(self) -> Result<Vec<T>, String> {
-        self.error.map_or(Ok(self.items), Err)
+    /// As much as was allowed, or an error if a request failed. `unique` removes what is there
+    /// twice, because an item can move to the next page while the pages load.
+    fn first(self, unique: impl FnOnce(Vec<T>) -> Vec<T>) -> Result<Listing<T>, String> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(Listing::new(unique(self.items), self.more)),
+        }
     }
 }
 
-/// Collects the pages of a list, up to `most`. `url` already has a query.
+/// Collects the pages of a list, up to `most`.
 fn get_pages<T>(url: &str, token: &str, most: usize, parse: fn(&str) -> Result<Vec<T>, String>) -> Pages<T> {
     let mut pages = Pages { items: Vec::new(), error: None, more: false };
+    let start = if url.contains('?') { '&' } else { '?' };
     for page in 1..=most {
-        match gitlab_get_json(&format!("{url}&per_page=100&page={page}"), token).and_then(|body| parse(&body)) {
-            Ok(batch) => {
-                let last_page = batch.len() < 100;
+        let answer = gitlab_request(&format!("{url}{start}per_page=100&page={page}"), token, "application/json");
+        match answer.and_then(|(body, link)| Ok((parse(&body)?, link))) {
+            Ok((batch, link)) => {
+                pages.more = has_next_page(&link, batch.len());
                 pages.items.extend(batch);
-                if last_page {
+                if !pages.more {
                     return pages;
                 }
             }
             Err(error) => {
                 pages.error = Some(error);
+                pages.more = false;
                 return pages;
             }
         }
     }
-    pages.more = true;
     pages
 }
 
@@ -1666,13 +1685,12 @@ pub fn fetch_merge_requests(
     server_url: &str,
     token: &str,
     project_id: u64,
-) -> Result<Vec<GitLabMergeRequest>, String> {
+) -> Result<Listing<GitLabMergeRequest>, String> {
     let base = normalize_server_url(server_url)?;
     let url = format!(
         "{base}/api/v4/projects/{project_id}/merge_requests?state=opened&order_by=updated_at&sort=desc"
     );
-    // An item can move to the next page while the pages load.
-    Ok(merge_unique_mrs(vec![get_pages(&url, token, LIST_PAGES, parse_merge_requests_json).first()?]))
+    get_pages(&url, token, LIST_PAGES, parse_merge_requests_json).first(|items| merge_unique_mrs(vec![items]))
 }
 
 /// Fetch the merge request overview and discussion.
@@ -1711,7 +1729,7 @@ pub fn fetch_merge_request_detail(
 }
 
 fn get_discussions(base: &str, token: &str, project_id: u64, mr_iid: u64) -> Pages<GitLabDiscussion> {
-    let url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/discussions?");
+    let url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/discussions");
     get_pages(&url, token, MAX_PAGES, parse_discussions_json)
 }
 
@@ -1733,7 +1751,7 @@ pub fn fetch_mr_commit_messages(
     }
 
     let base = normalize_server_url(server_url)?;
-    let url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/commits?");
+    let url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/commits");
     let commits = get_pages(&url, token, MAX_PAGES, |body| {
         serde_json::from_str::<Vec<Commit>>(body).map_err(|e| format!("Unexpected GitLab commit response: {e}"))
     });
@@ -1770,7 +1788,7 @@ pub fn fetch_pipelines(
     token: &str,
     project_id: u64,
     updated_after: Option<&str>,
-) -> Result<Vec<GitLabPipeline>, String> {
+) -> Result<Listing<GitLabPipeline>, String> {
     let base = normalize_server_url(server_url)?;
     let mut url = format!(
         "{base}/api/v4/projects/{project_id}/pipelines?order_by=updated_at&sort=desc"
@@ -1780,8 +1798,7 @@ pub fn fetch_pipelines(
         url.push_str(&percent_encode_project_path(updated_after));
     }
 
-    // The newest come first, so what the last page leaves out matters least.
-    get_pages(&url, token, if updated_after.is_some() { MAX_PAGES } else { 1 }, parse_pipelines_json).first()
+    get_pages(&url, token, if updated_after.is_some() { MAX_PAGES } else { 1 }, parse_pipelines_json).first(|items| items)
 }
 
 /// Fetch jobs for a pipeline via read-only `GET /api/v4/projects/:id/pipelines/:pipeline_id/jobs`.
@@ -1792,7 +1809,7 @@ pub fn fetch_pipeline_jobs(
     pipeline_id: u64,
 ) -> Result<Vec<GitLabJob>, String> {
     let base = normalize_server_url(server_url)?;
-    let url = format!("{base}/api/v4/projects/{project_id}/pipelines/{pipeline_id}/jobs?");
+    let url = format!("{base}/api/v4/projects/{project_id}/pipelines/{pipeline_id}/jobs");
     get_pages(&url, token, MAX_PAGES, parse_jobs_json).all()
 }
 
@@ -1827,7 +1844,7 @@ pub fn fetch_issues(
     token: &str,
     project_id: u64,
     state: &str,
-) -> Result<Vec<GitLabIssue>, String> {
+) -> Result<Listing<GitLabIssue>, String> {
     let base = normalize_server_url(server_url)?;
     let safe_state = match state {
         "closed" => "closed",
@@ -1837,7 +1854,7 @@ pub fn fetch_issues(
     let url = format!(
         "{base}/api/v4/projects/{project_id}/issues?state={safe_state}&order_by=updated_at&sort=desc"
     );
-    Ok(merge_unique_issues(vec![get_pages(&url, token, LIST_PAGES, parse_issues_json).first()?]))
+    get_pages(&url, token, LIST_PAGES, parse_issues_json).first(|items| merge_unique_issues(vec![items]))
 }
 
 /// Fetch full read-only Issue details and comments via HTTP GET only.
@@ -2262,16 +2279,17 @@ pub fn fetch_accessible_projects(
     server_url: &str,
     token: &str,
     search: &str,
-) -> Result<Vec<GitLabProject>, String> {
+) -> Result<Listing<GitLabProject>, String> {
     let base = normalize_server_url(server_url)?;
     let mut url = format!("{base}/api/v4/projects?membership=true&order_by=last_activity_at&sort=desc");
     if !search.trim().is_empty() {
         url.push_str(&format!("&search={}", percent_encode_project_path(search.trim())));
     }
-    let mut projects = get_pages(&url, token, LIST_PAGES, parse_projects_list_json).first()?;
-    let mut seen = std::collections::HashSet::new();
-    projects.retain(|project| seen.insert(project.id));
-    Ok(projects)
+    get_pages(&url, token, LIST_PAGES, parse_projects_list_json).first(|mut projects| {
+        let mut seen = std::collections::HashSet::new();
+        projects.retain(|project| seen.insert(project.id));
+        projects
+    })
 }
 
 /// Format a Merge Request's metadata, description, and file diffs into `(context, unified_diff)`
@@ -2382,6 +2400,7 @@ pub fn format_mr_explanation_input(
     if !detail.notes_complete {
         context.push_str(" Some or all comments could not be retrieved.");
     }
+    let mut wrote_comment = false;
     let mut comment = |reply: bool, author: &GitLabAuthor, place: Option<String>, resolvable: bool, resolved: Option<bool>, body: &str| {
         let status = match resolved {
             Some(true) => " (resolved)",
@@ -2390,6 +2409,7 @@ pub fn format_mr_explanation_input(
         };
         let place = place.map(|place| format!(" on {place}")).unwrap_or_default();
         let start = if reply { "\n  - Reply from" } else { "\n\n-" };
+        wrote_comment = true;
         let _ = write!(context, "{start} {}{place}{status}: {}", author.display_name(), body.trim());
     };
     // The same threads that the viewer shows. An old server only has a plain list.
@@ -2399,13 +2419,12 @@ pub fn format_mr_explanation_input(
             comment(index > 0, &note.author, place, note.resolvable, note.resolved, &note.body);
         }
     }
-    let plain: Vec<_> = detail.notes.iter().filter(|note| !note.system).collect();
     if detail.discussions.is_empty() {
-        for note in &plain {
+        for note in detail.notes.iter().filter(|note| !note.system) {
             comment(false, &note.author, None, note.resolvable, note.resolved, &note.body);
         }
     }
-    if detail.discussions.is_empty() && plain.is_empty() {
+    if !wrote_comment {
         context.push_str(" No comments available.");
     }
     (context, patch)
@@ -3075,7 +3094,7 @@ mod tests {
         let detail = fetch_merge_request_detail(&server.url, "t", 7, 5).unwrap();
         assert_eq!((detail.discussions.len(), detail.notes.len(), detail.notes_complete), (200, 200, true));
         assert_eq!(detail.discussions[199].location_label().as_deref(), Some("x.rs:200"));
-        assert!(server.requests()[2].contains("/discussions?&per_page=100&page=2 "));
+        assert!(server.requests()[2].contains("/discussions?per_page=100&page=2 "));
 
         let server = TestServer::start(vec![(200, mr.into()), (200, page(1, 100, thread)), (500, "down".into())]);
         let detail = fetch_merge_request_detail(&server.url, "t", 7, 5).unwrap();
@@ -3114,6 +3133,26 @@ mod tests {
         assert!(fetch_pipeline_jobs(url, t, 7, 3).unwrap_err().contains("more pages than expected"));
         assert!(fetch_mr_commit_messages(url, t, 7, 5).unwrap_err().contains("more pages than expected"));
         assert_eq!([0, 1, 2, 3, 4].map(|n| server.hits(&paths[n])), [5, 5, 6, 5, 5]);
+        // Each item was sent five times, so the length alone would not tell that the list is cut.
+        assert!(fetch_merge_requests(url, t, 7).unwrap().cut && fetch_issues(url, t, 7, "opened").unwrap().cut);
+        assert!(fetch_accessible_projects(url, t, "").unwrap().cut);
+        assert!(fetch_pipelines(url, t, 7, Some("2026-01-01")).unwrap().cut);
+
+        // GitLab names the next page, so a list that ends exactly at the limit is complete.
+        server.set_last_page(5);
+        assert!(!fetch_merge_requests(url, t, 7).unwrap().cut && !fetch_accessible_projects(url, t, "").unwrap().cut);
+        assert_eq!(fetch_pipeline_jobs(url, t, 7, 3).unwrap().len(), 500);
+        assert_eq!(fetch_mr_commit_messages(url, t, 7, 5).unwrap().len(), 500);
+        server.set_last_page(6);
+        assert!(fetch_issues(url, t, 7, "opened").unwrap().cut);
+        assert!(fetch_pipeline_jobs(url, t, 7, 3).is_err());
+        // Some servers send fewer items a page than asked for.
+        server.set_last_page(3);
+        server.route(&paths[3], 200, &page(1, 20, item));
+        assert_eq!(fetch_pipeline_jobs(url, t, 7, 3).unwrap().len(), 60);
+        for request in server.requests() {
+            assert!(!request.contains("?&"), "{request}");
+        }
 
         let server = TestServer::start(vec![(200, page(1, 100, item)), (200, page(101, 3, item)), (200, page(1, 100, item)), (500, String::new())]);
         assert_eq!(fetch_pipeline_jobs(&server.url, t, 7, 3).unwrap().len(), 103);
@@ -3168,6 +3207,10 @@ mod tests {
         let (context, _) = format_mr_explanation_input(&project, &detail, &[], None);
         assert!(context.contains("- Alex Rivera (@alex) on src/workspace/diff.rs:148 (unresolved): Should we"), "{context}");
         assert!(context.contains("\n  - Reply from Sam Patel (@sam) (unresolved): Good catch"), "{context}");
+        for note in detail.discussions.iter_mut().flat_map(|discussion| &mut discussion.notes) {
+            note.system = true;
+        }
+        assert!(format_mr_explanation_input(&project, &detail, &[], None).0.ends_with("No comments available."));
         detail.discussions.clear();
         assert!(format_mr_explanation_input(&project, &detail, &[], None).0.ends_with("No comments available."));
         detail.notes = parse_mr_notes_json(r#"[{"id":1,"body":"Nice","author":{"username":"sam"}}]"#).unwrap();
@@ -3192,6 +3235,11 @@ mod tests {
         assert_eq!(load_token_keychain(GitHost::GitLab, "https://moved.test").unwrap(), None);
         assert!(!move_old_token(GitHost::GitLab, server).unwrap());
         assert!(!move_old_token(GitHost::GitLab, "https://moved.test").unwrap());
+        // The settings are saved once, also when there was nothing to move.
+        let mut preferences = crate::Preferences::default();
+        assert!(preferences.give_tokens_own_entries());
+        assert!(preferences.gitlab.own_token_entry && preferences.github.own_token_entry);
+        assert!(!preferences.give_tokens_own_entries());
     }
 
     #[test]

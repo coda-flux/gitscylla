@@ -33,18 +33,10 @@ impl GitHost {
         }
     }
 
-    /// The most merge or pull requests, or issues, that a project's list holds.
-    pub fn list_limit(self) -> usize {
-        match self {
-            Self::GitLab => gitlab::LIST_LIMIT,
-            Self::GitHub => 50,
-        }
-    }
-
-    /// A note for a list of `count` repositories to browse, when it cannot hold all of them.
-    pub fn browse_note(self, count: usize) -> Option<String> {
-        (self == Self::GitLab && count >= gitlab::LIST_LIMIT)
-            .then(|| format!("Only the {} most recently active projects are shown. Search to find others.", gitlab::LIST_LIMIT))
+    /// A note for a list of repositories to browse, when it does not hold all of them.
+    pub fn browse_note(self, found: &Listing<GitLabProject>) -> Option<String> {
+        let kind = if self == Self::GitLab { "projects" } else { "repositories" };
+        found.cut.then(|| format!("Only the most recently active {kind} are shown. Search to find others."))
     }
 
     /// "Merge Request" or "Pull Request".
@@ -125,6 +117,50 @@ impl From<&GitLabProject> for ProjectRef {
     }
 }
 
+/// The part of a list that was loaded.
+#[derive(Clone, Debug)]
+pub struct Listing<T> {
+    items: Vec<T>,
+    /// The server has more.
+    pub cut: bool,
+}
+
+impl<T> Listing<T> {
+    pub fn new(items: Vec<T>, cut: bool) -> Self {
+        Self { items, cut }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A note for a list of merge or pull requests, or issues, that is not complete.
+    pub fn note(&self) -> Option<String> {
+        self.cut.then(|| format!("Only the {} most recently updated are shown.", self.items.len()))
+    }
+}
+
+impl<T> Default for Listing<T> {
+    fn default() -> Self {
+        Self::new(Vec::new(), false)
+    }
+}
+
+impl<T> std::ops::Deref for Listing<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.items
+    }
+}
+
+impl<T> IntoIterator for Listing<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter()
+    }
+}
+
 /// A signed-in server. Every request only reads.
 #[derive(Clone)]
 pub struct Account {
@@ -166,11 +202,11 @@ impl Account {
         by_host!(self, fetch_project_by_id(project.id), fetch_project(&project.path))
     }
 
-    pub fn projects(&self, search: &str) -> Result<Vec<GitLabProject>, String> {
+    pub fn projects(&self, search: &str) -> Result<Listing<GitLabProject>, String> {
         by_host!(self, fetch_accessible_projects(search), fetch_accessible_projects(search))
     }
 
-    pub fn merge_requests(&self, project: &ProjectRef) -> Result<Vec<GitLabMergeRequest>, String> {
+    pub fn merge_requests(&self, project: &ProjectRef) -> Result<Listing<GitLabMergeRequest>, String> {
         by_host!(self, fetch_merge_requests(project.id), fetch_pull_requests(&project.path))
     }
 
@@ -191,7 +227,7 @@ impl Account {
     }
 
     /// GitHub cannot list only what changed since a time, so it always returns its newest runs.
-    pub fn pipelines(&self, project: &ProjectRef, updated_after: Option<&str>) -> Result<Vec<GitLabPipeline>, String> {
+    pub fn pipelines(&self, project: &ProjectRef, updated_after: Option<&str>) -> Result<Listing<GitLabPipeline>, String> {
         by_host!(self, fetch_pipelines(project.id, updated_after), fetch_runs(&project.path))
     }
 
@@ -204,7 +240,7 @@ impl Account {
     }
 
     /// `state` is "opened" or "closed".
-    pub fn issues(&self, project: &ProjectRef, state: &str) -> Result<Vec<GitLabIssue>, String> {
+    pub fn issues(&self, project: &ProjectRef, state: &str) -> Result<Listing<GitLabIssue>, String> {
         by_host!(self, fetch_issues(project.id, state), fetch_issues(&project.path, state))
     }
 

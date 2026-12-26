@@ -974,7 +974,7 @@ impl App {
                             ),
                     )
                 })
-                .when_some(host.browse_note(account.browse_projects.len()), |c, note| {
+                .when_some(host.browse_note(&account.browse_projects), |c, note| {
                     c.child(label(note, MUTED).text_size(crate::tpx(11.)))
                 })
                 .when_some(account.browse_error.as_ref(), |c, err| {

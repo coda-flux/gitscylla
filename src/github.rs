@@ -6,7 +6,7 @@
 //! - Tokens are stored in the macOS Keychain and reach `curl` through its standard input, so they
 //!   never appear in `session.json` or a process list.
 
-use crate::git_host::GitHost;
+use crate::git_host::{GitHost, Listing};
 use crate::gitlab::*;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -48,7 +48,7 @@ fn api_urls(server_url: &str) -> Result<(String, String), String> {
 }
 
 /// Sends a GET, or a POST with `body`. Only a job log may come from another server.
-fn request(url: &str, token: &str, body: Option<&Value>, from_elsewhere: bool) -> Result<(u16, String), String> {
+fn request(url: &str, token: &str, body: Option<&Value>, from_elsewhere: bool) -> Result<(u16, String, String), String> {
     let quoted = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
     let token: String = token.trim().chars().filter(|c| !c.is_control()).collect();
     if token.is_empty() {
@@ -67,8 +67,8 @@ fn request(url: &str, token: &str, body: Option<&Value>, from_elsewhere: bool) -
     }
     // GitHub redirects requests for a repository that has been renamed. curl does not send the
     // token to another server.
-    config.push_str("location\nmax-redirs = 5\nproto-redir = \"=http,https\"\nwrite-out = \"\\n%{url_effective}\\n%{http_code}\"\n");
-    let (status, answer) = curl(GitHost::GitHub, url, &config)?;
+    config.push_str("location\nmax-redirs = 5\nproto-redir = \"=http,https\"\nwrite-out = \"\\n%{url_effective}\\n%header{link}\\n%{http_code}\"\n");
+    let (status, answer, link) = curl(GitHost::GitHub, url, &config)?;
     let (body, answered) = answer.rsplit_once('\n').unwrap_or((&answer, url));
     if !from_elsewhere && origin(answered) != origin(url) {
         return Err(format!(
@@ -76,7 +76,7 @@ fn request(url: &str, token: &str, body: Option<&Value>, from_elsewhere: bool) -
             origin(answered)
         ));
     }
-    Ok((status, body.to_string()))
+    Ok((status, body.to_string(), link))
 }
 
 fn check(status: u16, body: String) -> Result<String, String> {
@@ -101,9 +101,15 @@ fn check(status: u16, body: String) -> Result<String, String> {
 }
 
 fn get<T: DeserializeOwned>(server_url: &str, token: &str, path: &str) -> Result<T, String> {
+    get_page(server_url, token, path).map(|(answer, _)| answer)
+}
+
+/// Returns the answer and the `Link` header.
+fn get_page<T: DeserializeOwned>(server_url: &str, token: &str, path: &str) -> Result<(T, String), String> {
     let (rest, _) = api_urls(server_url)?;
-    let (status, body) = request(&format!("{rest}/{path}"), token, None, false)?;
-    serde_json::from_str(&check(status, body)?).map_err(|error| format!("Unexpected GitHub response: {error}"))
+    let (status, body, link) = request(&format!("{rest}/{path}"), token, None, false)?;
+    let answer = serde_json::from_str(&check(status, body)?).map_err(|error| format!("Unexpected GitHub response: {error}"))?;
+    Ok((answer, link))
 }
 
 /// More pages than any list has, in case a server never says that it is done.
@@ -118,8 +124,9 @@ fn get_pages<T: DeserializeOwned, I>(
 ) -> Result<Vec<I>, String> {
     let mut all = Vec::new();
     for page in 1..=MAX_PAGES {
-        let batch = items(get(server_url, token, &format!("{path}?per_page=100&page={page}"))?);
-        let last_page = batch.len() < 100;
+        let (answer, link) = get_page(server_url, token, &format!("{path}?per_page=100&page={page}"))?;
+        let batch = items(answer);
+        let last_page = !has_next_page(&link, batch.len());
         all.extend(batch);
         if last_page {
             return Ok(all);
@@ -145,7 +152,7 @@ struct AnswerError {
 /// them, so the explanation comes back beside whatever data there is.
 fn query<T: DeserializeOwned>(server_url: &str, token: &str, query: &str, variables: Value) -> Result<(T, String), String> {
     let (_, graphql) = api_urls(server_url)?;
-    let (status, body) = request(&graphql, token, Some(&json!({ "query": query, "variables": variables })), false)?;
+    let (status, body, _) = request(&graphql, token, Some(&json!({ "query": query, "variables": variables })), false)?;
     let answer: Answer<T> =
         serde_json::from_str(&check(status, body)?).map_err(|error| format!("Unexpected GitHub response: {error}"))?;
     let mut reasons: Vec<String> = answer.errors.into_iter().map(|error| error.message).collect();
@@ -186,6 +193,15 @@ struct List<T> {
 struct PageInfo {
     has_next_page: bool,
     end_cursor: Option<String>,
+}
+
+fn has_more<T>(list: &List<T>) -> bool {
+    list.page_info.as_ref().is_some_and(|page| page.has_next_page)
+}
+
+fn listing<T, U: From<T>>(list: List<T>) -> Listing<U> {
+    let cut = has_more(&list);
+    Listing::new(items(Some(list)).into_iter().map(U::from).collect(), cut)
 }
 
 fn items<T>(list: Option<List<T>>) -> Vec<T> {
@@ -444,21 +460,22 @@ pub fn fetch_project(server_url: &str, token: &str, path: &str) -> Result<GitLab
 }
 
 /// The most recently pushed repositories, or with a search, those the token can read that match.
-pub fn fetch_accessible_projects(server_url: &str, token: &str, search: &str) -> Result<Vec<GitLabProject>, String> {
+pub fn fetch_accessible_projects(server_url: &str, token: &str, search: &str) -> Result<Listing<GitLabProject>, String> {
     let search = search.trim().to_lowercase();
     let mut found = Vec::new();
+    let mut cut = false;
     for page in 1..=MAX_PAGES {
-        let batch: Vec<Repository> = get(server_url, token, &format!("user/repos?sort=pushed&per_page=100&page={page}"))?;
-        let last_page = batch.len() < 100;
+        let (batch, link): (Vec<Repository>, _) = get_page(server_url, token, &format!("user/repos?sort=pushed&per_page=100&page={page}"))?;
+        cut = has_next_page(&link, batch.len());
         found.extend(batch.into_iter().map(GitLabProject::from).filter(|repo| {
             repo.path_with_namespace.to_lowercase().contains(&search)
                 || repo.description.as_deref().unwrap_or("").to_lowercase().contains(&search)
         }));
-        if last_page || search.is_empty() {
+        if !cut || search.is_empty() {
             break;
         }
     }
-    Ok(found)
+    Ok(Listing::new(found, cut))
 }
 
 // ---- Pull requests ----
@@ -468,7 +485,7 @@ struct InRepository<T> {
     repository: Option<T>,
 }
 
-pub fn fetch_pull_requests(server_url: &str, token: &str, path: &str) -> Result<Vec<GitLabMergeRequest>, String> {
+pub fn fetch_pull_requests(server_url: &str, token: &str, path: &str) -> Result<Listing<GitLabMergeRequest>, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Found {
@@ -476,11 +493,11 @@ pub fn fetch_pull_requests(server_url: &str, token: &str, path: &str) -> Result<
     }
     let text = format!(
         "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ \
-         pullRequests(states: OPEN, first: 50, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ {PULL_REQUEST} }} }} }} }}"
+         pullRequests(states: OPEN, first: 50, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ {PAGE} nodes {{ {PULL_REQUEST} }} }} }} }}"
     );
     let (found, reason) = query::<InRepository<Found>>(server_url, token, &text, repo_variables(path))?;
     let list = found.repository.and_then(|repo| repo.pull_requests).ok_or(reason)?;
-    Ok(items(Some(list)).into_iter().map(Into::into).collect())
+    Ok(listing(list))
 }
 
 #[derive(Deserialize)]
@@ -718,7 +735,7 @@ fn run_status(status: Option<&str>, conclusion: Option<&str>) -> String {
     .into()
 }
 
-pub fn fetch_runs(server_url: &str, token: &str, path: &str) -> Result<Vec<GitLabPipeline>, String> {
+pub fn fetch_runs(server_url: &str, token: &str, path: &str) -> Result<Listing<GitLabPipeline>, String> {
     #[derive(Deserialize)]
     struct Runs {
         workflow_runs: Vec<Run>,
@@ -740,8 +757,9 @@ pub fn fetch_runs(server_url: &str, token: &str, path: &str) -> Result<Vec<GitLa
         #[serde(default)]
         updated_at: String,
     }
-    let runs: Runs = get(server_url, token, &format!("{}/actions/runs?per_page=100", repo_path(path)))?;
-    Ok(runs
+    let (runs, link): (Runs, _) = get_page(server_url, token, &format!("{}/actions/runs?per_page=100", repo_path(path)))?;
+    let cut = has_next_page(&link, runs.workflow_runs.len());
+    let runs = runs
         .workflow_runs
         .into_iter()
         .map(|run| GitLabPipeline {
@@ -756,7 +774,8 @@ pub fn fetch_runs(server_url: &str, token: &str, path: &str) -> Result<Vec<GitLa
             created_at: run.created_at,
             updated_at: run.updated_at,
         })
-        .collect())
+        .collect();
+    Ok(Listing::new(runs, cut))
 }
 
 /// Seconds since 1970 for a time such as `2026-12-26T00:32:18Z`, which can have fractions of a second.
@@ -817,7 +836,7 @@ pub fn fetch_jobs(server_url: &str, token: &str, path: &str, run: u64) -> Result
 
 pub fn fetch_job_log(server_url: &str, token: &str, path: &str, job: u64) -> Result<String, String> {
     let (rest, _) = api_urls(server_url)?;
-    let (status, body) = request(&format!("{rest}/{}/actions/jobs/{job}/logs", repo_path(path)), token, None, true)?;
+    let (status, body, _) = request(&format!("{rest}/{}/actions/jobs/{job}/logs", repo_path(path)), token, None, true)?;
     match status {
         404 => Err("GitHub has no log for this job. Logs appear when a job finishes.".into()),
         410 => Err("GitHub has deleted this job's log because it is too old.".into()),
@@ -848,7 +867,7 @@ fn tidy_log(raw: &str) -> String {
 
 // ---- Issues ----
 
-pub fn fetch_issues(server_url: &str, token: &str, path: &str, state: &str) -> Result<Vec<GitLabIssue>, String> {
+pub fn fetch_issues(server_url: &str, token: &str, path: &str, state: &str) -> Result<Listing<GitLabIssue>, String> {
     #[derive(Deserialize)]
     struct Found {
         issues: Option<List<Issue>>,
@@ -856,11 +875,11 @@ pub fn fetch_issues(server_url: &str, token: &str, path: &str, state: &str) -> R
     let states = if state == "closed" { "CLOSED" } else { "OPEN" };
     let text = format!(
         "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ \
-         issues(states: {states}, first: 50, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ {ISSUE} }} }} }} }}"
+         issues(states: {states}, first: 50, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ {PAGE} nodes {{ {ISSUE} }} }} }} }}"
     );
     let (found, reason) = query::<InRepository<Found>>(server_url, token, &text, repo_variables(path))?;
     let list = found.repository.and_then(|repo| repo.issues).ok_or(reason)?;
-    Ok(items(Some(list)).into_iter().map(Into::into).collect())
+    Ok(listing(list))
 }
 
 pub fn fetch_issue_detail(server_url: &str, token: &str, path: &str, number: u64) -> Result<GitLabIssueDetail, String> {
@@ -924,7 +943,7 @@ pub fn fetch_launchpad(server_url: &str, token: &str) -> Result<GitLabLaunchpadD
     let search = |name: &str, filter: &str, kind: &str, fields: &str| {
         format!(
             "{name}: search(type: ISSUE, first: 50, query: \"is:open archived:false sort:updated-desc {filter}\") \
-             {{ nodes {{ ... on {kind} {{ {fields} }} }} }} "
+             {{ {PAGE} nodes {{ ... on {kind} {{ {fields} }} }} }} "
         )
     };
     let text = format!(
@@ -942,6 +961,14 @@ pub fn fetch_launchpad(server_url: &str, token: &str) -> Result<GitLabLaunchpadD
     }
     let lists = [found.to_review.is_none(), found.created.is_none(), found.assigned.is_none()];
     let missing = lists.contains(&true) || found.assigned_issues.is_none() || found.created_issues.is_none();
+    let requests = [&found.to_review, &found.created, &found.assigned];
+    let cut = requests.into_iter().flatten().any(has_more)
+        || [&found.assigned_issues, &found.created_issues].into_iter().flatten().any(has_more);
+    let problems = [
+        missing.then(|| format!("Some GitHub items may be missing. {reason}")),
+        cut.then(|| "Only the newest 50 items of a long GitHub list are shown.".into()),
+    ];
+    let problems: Vec<String> = problems.into_iter().flatten().collect();
     let me = author(Some(found.viewer));
     let requests = |list| items(list).into_iter().map(GitLabMergeRequest::from).collect::<Vec<_>>();
     let mut to_review = requests(found.to_review);
@@ -954,7 +981,7 @@ pub fn fetch_launchpad(server_url: &str, token: &str) -> Result<GitLabLaunchpadD
     let issues = |list| items(list).into_iter().map(GitLabIssue::from).collect::<Vec<_>>();
     Ok(GitLabLaunchpadData {
         usernames: vec![(GitHost::GitHub, me.username)],
-        problem: missing.then(|| format!("Some GitHub items may be missing. {reason}")),
+        problem: (!problems.is_empty()).then(|| problems.join(" ")),
         merge_requests: merge_unique_mrs(vec![to_review, requests(found.created), requests(found.assigned)]),
         issues: merge_unique_issues(vec![issues(found.assigned_issues), issues(found.created_issues)]),
     })
