@@ -34,6 +34,7 @@ impl App {
             ("Cmd + K", "Toggle Right Commit / Staging Panel"),
             ("Ctrl + `", "Toggle In-App Terminal"),
             ("Cmd + Shift + F", "Search in Repository Files (git grep)"),
+            ("Cmd + Shift + A", "Ask the AI About This Codebase"),
             ("Cmd + Option + F", "Filter References in Left Panel"),
             ("Cmd + + / − / 0", "Zoom In / Out / Reset (50%–200%)"),
             ("Cmd + T / Cmd + Option + O", "Open Repository Management"),
@@ -170,7 +171,7 @@ impl App {
             ("Toggle In-App Terminal", Self::open_or_toggle_terminal),
             ("Open Git Console (Live Commands)", Self::open_git_console),
             ("Open AI Log (Prompts, Thinking and Replies)", Self::open_ai_log),
-            ("Past AI Reviews and Explanations", Self::open_past_ai_answers),
+            ("Past AI Reviews, Explanations and Answers", Self::open_past_ai_answers),
             ("Toggle Activity Log", |app| {
                 app.activity_open = !app.activity_open;
             }),
@@ -204,7 +205,8 @@ impl App {
         type AiAction = (&'static str, bool, fn(&mut App, &mut Context<App>));
         let commit = self.real() && self.selected.is_some();
         let staged = self.real() && self.repo.files.iter().any(git::File::is_staged);
-        let ai_actions: [AiAction; 6] = [
+        let ai_actions: [AiAction; 7] = [
+            ("✦ Ask About This Codebase…", self.real(), |app, _| app.open_ai_question()),
             ("✦ Explain Selected Commit", commit, Self::explain_commit_ai),
             ("✦ Review Selected Commit", commit, Self::review_selected_commit_ai),
             ("✦ Recompose Selected Commit", commit, Self::recompose_commit_ai),
@@ -1252,12 +1254,10 @@ impl App {
                     .font_family(crate::code_font())
                     .text_size(crate::tpx(12.))
                     .children(self.grep_results.iter().enumerate().map(|(idx, (path, line_no, snippet))| {
-                        let target = path.clone();
+                        let (target, line_no) = (path.clone(), *line_no);
                         simple(("grep-hit", idx), "", cx, move |app| {
                             app.grep_open = false;
-                            app.working_tree();
-                            app.select_file(target.clone(), false);
-                            app.show_selected_file();
+                            app.open_file_at(&target, line_no);
                         })
                         .h(px(26.))
                         .px_2()
@@ -1374,6 +1374,7 @@ impl App {
             .child(
                 column()
                     .id("ai-result-body")
+                    .track_scroll(&self.ai_result_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -1397,7 +1398,8 @@ impl App {
                             )
                             .child(edge("resize-ai-result-right", false)),
                     ),
-            ))
+            )
+            .when(result.talk, |page| page.child(self.ai_talk_bar(result, width, cx))))
     }
 
     fn ai_past_answers_list(&self, answers: &[ai_answers::AiAnswer], width: f32, cx: &Context<Self>) -> gpui::Stateful<Div> {
@@ -1418,7 +1420,7 @@ impl App {
                         if answers.is_empty() {
                             "No answers are kept.".to_string()
                         } else {
-                            format!("The last {} AI reviews and explanations are kept on this computer.", ai_answers::MOST)
+                            format!("The last {} AI reviews, explanations and answers are kept on this computer.", ai_answers::MOST)
                         },
                         MUTED,
                     ))

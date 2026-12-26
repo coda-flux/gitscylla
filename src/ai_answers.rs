@@ -21,6 +21,10 @@ pub(crate) struct AiAnswer {
     pub(crate) repo: String,
     /// Seconds since 1970.
     pub(crate) at: u64,
+    /// This is a conversation about the repository, which can go on.
+    pub(crate) talk: bool,
+    /// The files that a conversation names, each with a line or 0.
+    pub(crate) files: Vec<(String, usize)>,
 }
 
 fn file() -> PathBuf {
@@ -81,6 +85,19 @@ pub(crate) fn add(answer: &mut AiAnswer) -> std::io::Result<()> {
     })?;
     *answer = kept;
     Ok(())
+}
+
+/// Keeps a conversation that went on, in place of its earlier version.
+pub(crate) fn replace(answer: &mut AiAnswer) -> std::io::Result<()> {
+    // The first version could not be saved.
+    if answer.id == 0 {
+        return add(answer);
+    }
+    change(|answers| {
+        answers.retain(|other| other.id != answer.id);
+        answers.insert(0, answer.clone());
+        answers.truncate(MOST);
+    })
 }
 
 pub(crate) fn remove(id: u64) -> std::io::Result<()> {

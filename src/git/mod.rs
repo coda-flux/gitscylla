@@ -1,4 +1,5 @@
 mod aside;
+mod ask;
 mod binary;
 mod cleanup;
 mod console;
@@ -6,6 +7,7 @@ mod conflicts;
 mod network;
 mod undo;
 pub use aside::*;
+pub use ask::*;
 pub use network::{Cancel, CANCELLED};
 pub use conflicts::*;
 pub use undo::{guard_saved, put_back, save_file, save_index, Saved};

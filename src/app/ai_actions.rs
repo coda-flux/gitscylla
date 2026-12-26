@@ -271,7 +271,27 @@ impl App {
         }
     }
 
+    /// The result is dropped when another repository was opened in the meantime.
     pub(crate) fn spawn_ai_with_status<T: Send + 'static>(
+        &mut self,
+        title: &str,
+        work: impl FnOnce(ai::StatusReporter) -> Result<T, String> + Send + 'static,
+        on_done: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let origin_root = self.repo.root.clone();
+        let on_done = move |app: &mut Self, result, cx: &mut Context<Self>| {
+            if !origin_root.is_empty() && app.repo.root != origin_root {
+                app.drop_ai_progress();
+            } else {
+                on_done(app, result, cx);
+            }
+        };
+        self.spawn_ai_anywhere(title, work, on_done, cx);
+    }
+
+    /// As above, but `on_done` runs whatever repository is open then.
+    pub(crate) fn spawn_ai_anywhere<T: Send + 'static>(
         &mut self,
         title: &str,
         work: impl FnOnce(ai::StatusReporter) -> Result<T, String> + Send + 'static,
@@ -280,7 +300,6 @@ impl App {
     ) {
         self.start_ai_generation(title);
         cx.notify();
-        let origin_root = self.repo.root.clone();
         let (status_tx, status_rx) = mpsc::channel::<String>();
         let (result_tx, result_rx) = mpsc::channel::<Result<T, String>>();
         let reporter: ai::StatusReporter = std::sync::Arc::new(move |phase| {
@@ -311,22 +330,14 @@ impl App {
                 match result_rx.try_recv() {
                     Ok(res) => {
                         let _ = app.update(cx, |app, cx| {
-                            if !origin_root.is_empty() && app.repo.root != origin_root {
-                                app.drop_ai_progress();
-                            } else {
-                                on_done(app, res, cx);
-                            }
+                            on_done(app, res, cx);
                             cx.notify();
                         });
                         break;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         let _ = app.update(cx, |app, cx| {
-                            if !origin_root.is_empty() && app.repo.root != origin_root {
-                                app.drop_ai_progress();
-                            } else {
-                                on_done(app, Err("AI task ended unexpectedly.".into()), cx);
-                            }
+                            on_done(app, Err("AI task ended unexpectedly.".into()), cx);
                             cx.notify();
                         });
                         break;

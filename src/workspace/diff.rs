@@ -42,6 +42,7 @@ impl App {
                 && text.times == times
                 && text.lines.iter().map(String::as_str).eq(lines.clone())
             {
+                self.show_wanted_line(text.lines.len());
                 return text.clone();
             }
         }
@@ -72,8 +73,15 @@ impl App {
         if saved.as_ref().is_some_and(|old| old.file == text.file) && place.item_ix < text.lines.len() {
             self.wrapped_list.scroll_to(place);
         }
+        self.show_wanted_line(text.lines.len());
         *saved = Some(text.clone());
         text
+    }
+
+    fn show_wanted_line(&self, lines: usize) {
+        if let Some(line) = self.open_at_line.take().filter(|line| *line < lines) {
+            self.wrapped_list.scroll_to(gpui::ListOffset { item_ix: line, offset_in_item: px(0.) });
+        }
     }
 
     /// The text of one line, which wraps or scrolls sideways.

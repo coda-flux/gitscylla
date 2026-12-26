@@ -2,6 +2,7 @@ mod agy;
 mod ai;
 mod ai_limits;
 mod ai_answers;
+mod ai_ask;
 mod ai_log;
 mod ai_merge;
 mod app;
@@ -1546,6 +1547,13 @@ struct App {
     ai_result_tab: Option<ai_answers::AiAnswer>,
     /// The kept answers, while their list is shown in the AI tab.
     ai_past_answers: Option<Vec<ai_answers::AiAnswer>>,
+    ai_result_scroll: ScrollHandle,
+    /// The box for a question about the repository.
+    ai_ask_open: bool,
+    ai_question: String,
+    ai_follow_up: String,
+    /// The line to show when a file opens in a view with wrapped lines, counted from 0.
+    open_at_line: std::cell::Cell<Option<usize>>,
     sample_mr_pending: bool,
     dragging_slider: Option<(UiMetricKey, f32, f32)>,
     dragging_graph_col: Option<GraphColumn>,
@@ -1905,6 +1913,11 @@ impl App {
             dragging_tuner_resize: None,
             ai_result_tab: None,
             ai_past_answers: None,
+            ai_result_scroll: ScrollHandle::new(),
+            ai_ask_open: false,
+            ai_question: String::new(),
+            ai_follow_up: String::new(),
+            open_at_line: Default::default(),
             sample_mr_pending: false,
             dragging_slider: None,
             dragging_graph_col: None,
@@ -5640,6 +5653,16 @@ impl App {
         }
     }
 
+    /// Shows a tracked file as it is on disk, at a line counted from 1. Line 0 is no line.
+    pub(crate) fn open_file_at(&mut self, path: &str, line: usize) {
+        self.settings = false;
+        self.working_tree();
+        self.select_file(path.into(), false);
+        self.show_selected_file();
+        self.open_at_line.set(line.checked_sub(1));
+        self.file_view_scroll.scroll_to_item(line.saturating_sub(1), gpui::ScrollStrategy::Center);
+    }
+
     fn select_file(&mut self, path: String, staged: bool) {
         self.comparison_hunk = None;
         self.comparison_data = None;
@@ -6091,6 +6114,8 @@ pub(crate) enum Field {
     AiCommitInstructions,
     AiExplainInstructions,
     AiMergeGuidance,
+    AiQuestion,
+    AiFollowUp,
     GitLabServerUrl,
     GitLabToken,
     GitHubServerUrl,

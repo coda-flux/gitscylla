@@ -1,6 +1,7 @@
 //! Feature-focused `impl App` submodules split out of `main.rs`.
 
 pub(crate) mod ai_actions;
+mod ai_ask_actions;
 pub(crate) mod auto_fetch;
 pub(crate) mod branch_cleanup;
 pub(crate) mod ai_merge_actions;
@@ -58,3 +59,6 @@ mod panel_tests;
 mod ui_tests;
 #[cfg(test)]
 mod upkeep_tests;
+
+#[cfg(test)]
+mod ai_ask_tests;

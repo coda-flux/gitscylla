@@ -79,6 +79,8 @@ impl App {
             Field::ConfigVal => Some(self.config_val_input.as_str()),
             Field::GrepQuery => Some(self.grep_query.as_str()),
             Field::AiMergeGuidance => Some(self.ai_merge.guidance.as_str()),
+            Field::AiQuestion => Some(self.ai_question.as_str()),
+            Field::AiFollowUp => Some(self.ai_follow_up.as_str()),
             Field::FileFilter => Some(self.file_filter.as_str()),
             Field::StashMessage => Some(self.stash_message.as_str()),
             Field::UpstreamBranch => Some(self.upstream_branch_input.as_str()),
@@ -150,6 +152,8 @@ impl App {
             Field::ConfigVal => Some(&mut self.config_val_input),
             Field::GrepQuery => Some(&mut self.grep_query),
             Field::AiMergeGuidance => Some(&mut self.ai_merge.guidance),
+            Field::AiQuestion => Some(&mut self.ai_question),
+            Field::AiFollowUp => Some(&mut self.ai_follow_up),
             Field::FileFilter => Some(&mut self.file_filter),
             Field::StashMessage => Some(&mut self.stash_message),
             Field::UpstreamBranch => Some(&mut self.upstream_branch_input),
@@ -975,6 +979,7 @@ impl App {
                 || std::mem::take(&mut self.bisect_open)
                 || self.git_config_entries.take().is_some()
                 || std::mem::take(&mut self.grep_open)
+                || std::mem::take(&mut self.ai_ask_open)
                 || self.branch_cleanup.take().is_some()
                 || std::mem::take(&mut self.actions_open)
                 || {
@@ -1451,6 +1456,7 @@ impl App {
                 "f" | "F" if key.modifiers.shift => {
                     self.open_grep();
                 }
+                "a" | "A" if key.modifiers.shift => self.open_ai_question(),
                 "f" | "F" => {
                     if self.file_editor.is_some() {
                         self.open_editor_find(false);
@@ -1704,6 +1710,15 @@ impl App {
                 && !key.modifiers.control
             {
                 self.run_grep();
+                cx.notify();
+                return false;
+            }
+            if matches!(field, Field::AiQuestion | Field::AiFollowUp)
+                && key.key == "enter"
+                && !key.modifiers.platform
+                && !key.modifiers.control
+            {
+                self.ask_codebase_ai(field == Field::AiFollowUp, cx);
                 cx.notify();
                 return false;
             }

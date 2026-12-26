@@ -1,3 +1,4 @@
+mod ai_ask;
 mod ai_log;
 mod ai_merge;
 mod branch_cleanup;

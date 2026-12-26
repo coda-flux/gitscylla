@@ -420,7 +420,7 @@ impl App {
     }
 
     pub(crate) fn open_ai_result_tab(&mut self, title: &str, text: &str, warning: Option<String>) {
-        let mut answer = AiAnswer {
+        let answer = AiAnswer {
             title: title.to_string(),
             text: text.to_string(),
             warning,
@@ -428,12 +428,18 @@ impl App {
             at: ai_answers::now(),
             ..Default::default()
         };
-        if let Err(error) = ai_answers::add(&mut answer) {
+        let answer = self.keep_ai_answer(answer);
+        self.show_ai_answer(Some(answer));
+        self.activate_doc_tab(DocTab::AiResult);
+    }
+
+    /// Saves an answer, or a longer version of one, and gives it its number.
+    pub(crate) fn keep_ai_answer(&mut self, mut answer: AiAnswer) -> AiAnswer {
+        if let Err(error) = ai_answers::replace(&mut answer) {
             let detail = format!("It will be gone when you quit GitScylla. {error}");
             self.push_toast(ToastVariant::Error, "Could not keep the AI answer", detail, 10000);
         }
-        self.show_ai_answer(Some(answer));
-        self.activate_doc_tab(DocTab::AiResult);
+        answer
     }
 
     /// Shows an answer in the AI tab, and remembers it for the next start.
@@ -442,6 +448,7 @@ impl App {
         self.session.ai_answer = answer.as_ref().map(|answer| answer.id).filter(|id| *id != 0);
         self.ai_result_tab = answer;
         self.ai_past_answers = None;
+        self.ai_result_scroll.set_offset(gpui::point(px(0.), px(0.)));
         self.save();
     }
 
@@ -462,7 +469,7 @@ impl App {
             }
         };
         let Some(newest) = answers.first() else {
-            self.notice = "There are no AI reviews or explanations yet".into();
+            self.notice = "There are no AI reviews, explanations or answers yet".into();
             self.error = false;
             return;
         };

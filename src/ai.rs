@@ -1330,7 +1330,7 @@ pub fn stop_when(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
 
 pub const CANCELLED: &str = "The AI request was cancelled.";
 
-fn check_stopped() -> Result<(), String> {
+pub fn check_stopped() -> Result<(), String> {
     if STOP.with_borrow(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
         return Err(CANCELLED.into());
     }

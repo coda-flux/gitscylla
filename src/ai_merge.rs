@@ -121,12 +121,41 @@ impl FilePlan {
 
 /// Something the AI wants to see before it answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Lookup {
+pub(crate) enum Lookup {
     Read(String),
     Search(String),
     Commit(String, Option<String>),
     History(String),
     Changed(String),
+}
+
+impl Lookup {
+    /// An id, which a path can follow.
+    pub(crate) fn commit(value: &str) -> Self {
+        let (id, path) = value.split_once(' ').unwrap_or((value, ""));
+        let path = Some(path.trim().trim_matches('`')).filter(|path| !path.is_empty());
+        Self::Commit(id.trim_matches('`').into(), path.map(str::to_owned))
+    }
+
+    /// A title and what was found. `opened` gets the name of a commit that was shown.
+    pub(crate) fn find(&self, root: &str, tips: &[String], commits: usize, opened: impl FnOnce(String)) -> (String, String) {
+        match self {
+            Self::Read(path) => (path.clone(), git::read_for_ai(root, path)),
+            Self::Search(text) => (format!("Search for: {text}"), git::search_for_ai(root, text)),
+            Self::History(path) => (format!("History of {path}"), git::file_history_for_ai(root, tips, path)),
+            Self::Changed(text) => (format!("Commits that added or removed: {text}"), git::text_history_for_ai(root, tips, text, commits)),
+            Self::Commit(id, path) => {
+                let title = format!("Commit {id} {}", path.as_deref().unwrap_or_default());
+                match git::commit_for_ai(root, tips, id, path.as_deref()) {
+                    Ok((name, found)) => {
+                        opened(name);
+                        (title, found)
+                    }
+                    Err(reason) => (title, reason),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -257,9 +286,7 @@ fn parse(raw: &str, marker: &str) -> Answer {
                 Into::Nothing
             }
             "COMMIT" => {
-                let (id, path) = value.split_once(' ').unwrap_or((value, ""));
-                let path = Some(path.trim().trim_matches('`')).filter(|path| !path.is_empty());
-                answer.lookups.push(Lookup::Commit(id.trim_matches('`').into(), path.map(str::to_owned)));
+                answer.lookups.push(Lookup::commit(value));
                 Into::Nothing
             }
             "HISTORY" => {
@@ -554,26 +581,15 @@ impl Work<'_> {
             if self.cancelled.load(Ordering::Relaxed) {
                 break;
             }
-            let (title, found) = match lookup {
-                Lookup::Read(path) => (path.clone(), git::read_for_ai(root, path)),
-                Lookup::Search(text) if text.is_empty() => continue,
-                Lookup::Search(text) => (format!("Search for: {text}"), git::search_for_ai(root, text)),
-                Lookup::History(path) => (format!("History of {path}"), git::file_history_for_ai(root, tips, path)),
-                Lookup::Changed(text) => (format!("Commits that added or removed: {text}"), git::text_history_for_ai(root, tips, text, SEARCHED_COMMITS)),
-                Lookup::Commit(id, path) => {
-                    let title = format!("Commit {id} {}", path.as_deref().unwrap_or_default());
-                    match git::commit_for_ai(root, tips, id, path.as_deref()) {
-                        Ok((name, found)) => {
-                            let mut opened = self.opened.borrow_mut();
-                            if !opened.contains(&name) {
-                                opened.push(name);
-                            }
-                            (title, found)
-                        }
-                        Err(reason) => (title, reason),
-                    }
+            if matches!(lookup, Lookup::Search(text) if text.is_empty()) {
+                continue;
+            }
+            let (title, found) = lookup.find(root, tips, SEARCHED_COMMITS, |name| {
+                let mut opened = self.opened.borrow_mut();
+                if !opened.contains(&name) {
+                    opened.push(name);
                 }
-            };
+            });
             text.push_str(&format!("### {}\n{}\n\n", title.trim(), git::shorten(&found, share)));
         }
         text

@@ -1387,6 +1387,10 @@ impl App {
                         "Terminal & Git Console".into(),
                         "Toggle the integrated shell and live Git command log".into(),
                     ),
+                    "ask-ai" => (
+                        "Ask About This Codebase".into(),
+                        "The AI searches and reads the files to answer your question (⌘⇧A)".into(),
+                    ),
                     "actions" => (
                         "Actions".into(),
                         "Open repository actions menu (⌘P for Fuzzy Finder)".into(),

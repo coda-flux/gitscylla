@@ -510,6 +510,7 @@ impl App {
             || self.bisect_open
             || self.git_config_entries.is_some()
             || self.grep_open
+            || self.ai_ask_open
             || self.branch_cleanup.is_some()
             || self.actions_open
             || self.dialog.is_some()
@@ -537,6 +538,7 @@ impl App {
             Some(Field::GitFlowName) => self.gitflow_open,
             Some(Field::ConfigKey | Field::ConfigVal) => self.git_config_entries.is_some(),
             Some(Field::GrepQuery) => self.grep_open,
+            Some(Field::AiQuestion) => self.ai_ask_open,
             Some(Field::AiMergeGuidance) => self.ai_merge_open(),
             Some(Field::RebaseReword(_)) => self.interactive_rebase.is_some(),
             Some(Field::Value | Field::Extra | Field::CloneRepoSearch | Field::WorktreeSearch) => self.dialog.is_some(),
@@ -662,6 +664,9 @@ impl App {
         }
         if self.grep_open {
             return Some(self.grep_modal(cx));
+        }
+        if self.ai_ask_open {
+            return Some(self.ai_question_modal(cx));
         }
         if let Some(cleanup) = &self.branch_cleanup {
             return Some(self.branch_cleanup_modal(cleanup, cx));

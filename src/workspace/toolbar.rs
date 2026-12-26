@@ -592,6 +592,7 @@ impl App {
                                 "Terminal" => 865.,
                                 "actions" => 1160.,
                                 "commit-search-btn" => 1220.,
+                                "ask-ai" => 1100.,
                                 _ => 600.,
                             };
                             app.hovered_tab = Some((HoveredTab::Toolbar(id), fallback_x));
@@ -795,6 +796,9 @@ impl App {
                         Self::open_or_toggle_terminal,
                     ))
                     .child(spacer())
+                    .when(self.session.preferences.ai.enabled, |bar| {
+                        bar.child(icon_btn("ask-ai", "Ask AI", "icons/sparkle.svg", true, self.ai_ask_open, Self::open_ai_question))
+                    })
                     .child(icon_btn(
                         "actions",
                         "Actions",

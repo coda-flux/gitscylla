@@ -296,7 +296,8 @@ fn ai_actions_are_in_the_details_and_in_the_menu() {
         with(win, cx, |app| {
             app.palette_query = "✦".into();
             let names = app.palette_items().into_iter().filter_map(|entry| match entry {
-                crate::panels::PaletteEntry::Ai(name, _) => Some(name),
+                // A question can always be asked.
+                crate::panels::PaletteEntry::Ai(name, _) => Some(name).filter(|name| !name.contains("Ask About")),
                 _ => None,
             });
             let names: Vec<_> = names.collect();

@@ -813,7 +813,12 @@ fn every_dialog_and_tool_can_be_drawn() {
     }
     keys(win, cx, "escape");
     type Open = fn(&mut App);
-    let tools: [(&str, Open); 11] = [
+    let tools: [(&str, Open); 12] = [
+        ("question", |app| {
+            app.session.preferences.ai.enabled = true;
+            app.ai_question = "wo ist é?".into();
+            app.open_ai_question();
+        }),
         ("palette", App::toggle_command_palette),
         ("shortcuts", |app| app.shortcuts_open = true),
         ("reflog", App::open_reflog),
