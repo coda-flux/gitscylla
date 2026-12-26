@@ -54,17 +54,18 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
                 let files = status(root, None, false)?;
                 let clean = read(&["clean", "-nd"])?;
                 // Cleaning also removes empty folders, which the status leaves out.
+                // Sorted, because there can be tens of thousands of both.
+                let untracked: std::collections::BTreeSet<&str> = files
+                    .lines()
+                    .filter_map(|file| Some(file.strip_prefix("Untracked   ")?.trim_start().trim_matches('"')))
+                    .collect();
+                let listed = |path: &str| {
+                    let next = untracked.range(path..).next();
+                    next.is_some_and(|file| *file == path || (path.ends_with('/') && file.starts_with(path)))
+                };
                 let extra: Vec<&str> = clean
                     .lines()
-                    .filter(|line| {
-                        let path = line.strip_prefix("Would remove ").unwrap_or(line).trim_matches('"');
-                        !files.lines().any(|file| {
-                            file.strip_prefix("Untracked   ").is_some_and(|file| {
-                                let file = file.trim_start().trim_matches('"');
-                                file == path || (path.ends_with('/') && file.starts_with(path))
-                            })
-                        })
-                    })
+                    .filter(|line| !listed(line.strip_prefix("Would remove ").unwrap_or(line).trim_matches('"')))
                     .collect();
                 format!("{}\n{}", section("Local changes to discard", files), extra.join("\n"))
             }

@@ -397,3 +397,22 @@ fn merging_a_remote_branch_asks_first() {
     super::window_tests::settle(win, cx);
     assert_eq!(repo.git(&["rev-parse", "HEAD"]), topic);
 }
+
+/// Build output that is not ignored yet.
+#[test]
+fn the_discard_preview_is_quick_with_many_new_files() {
+    let repo = started();
+    for folder in 0..20 {
+        std::fs::create_dir_all(repo.dir.path().join(format!("out/{folder}"))).unwrap();
+        repo.write(&format!("out/{folder}/first"), "");
+        for file in 0..1_000 {
+            std::fs::write(repo.dir.path().join(format!("out/{folder}/{file}.txt")), "").unwrap();
+        }
+    }
+    repo.git(&["add", "out/0/first", "out/1/first", "out/2/first", "out/3/first", "out/4/first", "out/5/first"]);
+    std::fs::create_dir(repo.dir.path().join("empty")).unwrap();
+    let start = std::time::Instant::now();
+    let text = git::impact(&repo.root, "Discard all changes", "").unwrap().unwrap();
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    assert!(text.ends_with("\nWould remove empty/"), "only the empty folder is extra: {}", &text[text.len().saturating_sub(200)..]);
+}
