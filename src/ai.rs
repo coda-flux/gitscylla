@@ -1320,9 +1320,11 @@ const NO_MAX_TOKENS: &str = "The model does not accept the max_tokens setting.";
 const NO_TEMPERATURE: &str = "The model does not accept the temperature setting.";
 
 /// How the providers say that a prompt does not fit.
+const TOO_LONG: &str = "The prompt is longer than the model can take. Choose Auto or a smaller Max Diff Size in Preferences → AI.";
+
 fn too_long(body: &str) -> bool {
     let body = body.to_lowercase();
-    ["context_length", "context length", "context window", "prompt is too long", "token count exceeds", "exceeds the maximum number of tokens"].iter().any(|text| body.contains(text))
+    ["context_length", "context length", "context window", "prompt is too long", "token count exceeds", "input exceeds the maximum length", "exceeds the maximum number of tokens"].iter().any(|text| body.contains(text))
 }
 
 fn check_ai_http_response(stderr: &str, body: &str) -> Result<(), String> {
@@ -1337,7 +1339,7 @@ fn check_ai_http_response(stderr: &str, body: &str) -> Result<(), String> {
         401 | 403 => "Check your API key and model permissions in Preferences → AI.",
         400 | 422 if body.contains("max_completion_tokens") => return Err(NO_MAX_TOKENS.into()),
         400 | 422 if body.contains("temperature") => return Err(NO_TEMPERATURE.into()),
-        400 | 413 | 422 if too_long(body) => "The prompt is longer than the model can take. Choose Auto or a smaller Max Diff Size in Preferences → AI.",
+        400 | 413 | 422 if too_long(body) => TOO_LONG,
         413 => "The request is too large for this server. Choose a smaller Max Diff Size in Preferences → AI.",
         404 | 405 => "The model may no longer be available. Fetch Models in Preferences → AI and choose another, and check that the endpoint is the provider’s API URL.",
         429 => "Check your provider’s usage limits or try again later.",
@@ -2091,9 +2093,13 @@ fn coding_agent_args(cfg: &AiConfig, review: bool) -> Vec<String> {
         }
         AiProvider::CodexCli if review => {
             args.extend([
-                "--ask-for-approval=never".into(),
                 "exec".into(),
                 "--sandbox=read-only".into(),
+                // `exec` ignores --ask-for-approval.
+                "--config=approval_policy=\"never\"".into(),
+                // Their tools run outside the sandbox. MCP servers are turned off by name, see `without_codex_servers`.
+                "--disable=apps".into(),
+                "--disable=plugins".into(),
                 "-".into(),
             ]);
             "--model"
@@ -2124,6 +2130,28 @@ fn coding_agent_args(cfg: &AiConfig, review: bool) -> Vec<String> {
     args
 }
 
+/// The option that turns off every MCP server in the settings of Codex. An empty list would not do that,
+/// because Codex adds it to its own.
+fn without_codex_servers(program: &std::path::Path, folder: Option<&str>) -> Result<Option<String>, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(["--disable=apps", "--disable=plugins", "mcp", "list", "--json"]).env("PATH", extended_path_env()).stdin(Stdio::null());
+    if let Some(folder) = folder {
+        cmd.current_dir(folder);
+    }
+    let failed = |reason: &str| format!("Could not turn off the MCP servers of Codex for this review: {}", reason.trim());
+    let output = cmd.output().map_err(|error| failed(&error.to_string()))?;
+    if !output.status.success() {
+        return Err(failed(&String::from_utf8_lossy(&output.stderr)));
+    }
+    let servers: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).map_err(|error| failed(&error.to_string()))?;
+    let off = servers
+        .iter()
+        .map(|server| server["name"].as_str().map(|_| format!("{}={{enabled=false}}", server["name"])))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| failed("a server has no name"))?;
+    Ok((!off.is_empty()).then(|| format!("--config=mcp_servers={{{}}}", off.join(","))))
+}
+
 fn call_coding_agent(
     cfg: &AiConfig,
     prompt: &str,
@@ -2143,13 +2171,18 @@ fn call_coding_agent(
     })?;
     let agy = cfg.provider == AiProvider::AntigravityCli;
     let input = if agy { crate::agy::messages(prompt) } else { prompt.to_owned() };
+    let folder = repo_root.filter(|r| !r.is_empty());
+    let mut args = coding_agent_args(cfg, review);
+    if review && cfg.provider == AiProvider::CodexCli {
+        args.extend(without_codex_servers(&resolved, folder)?);
+    }
     let mut cmd = Command::new(&resolved);
-    cmd.args(coding_agent_args(cfg, review))
+    cmd.args(args)
         .env("PATH", extended_path_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(root) = repo_root.filter(|r| !r.is_empty()) {
+    if let Some(root) = folder {
         cmd.current_dir(root);
     }
     let mut child = cmd
@@ -2174,6 +2207,10 @@ fn call_coding_agent(
         }
     }
     if !exit_status.success() {
+        // Claude Code writes this to the usual output.
+        if too_long(&stdout) || too_long(&stderr) {
+            return Err(format!("`{binary}` failed: {TOO_LONG}"));
+        }
         return Err(if !stderr.is_empty() {
             format!("`{binary}` failed: {stderr}")
         } else if !stdout.is_empty() {
@@ -2295,7 +2332,7 @@ mod tests {
             (
                 AiProvider::CodexCli,
                 &["exec", "-", "-m", "test-model"],
-                &["--ask-for-approval=never", "exec", "--sandbox=read-only", "-", "--model=test-model"],
+                &["exec", "--sandbox=read-only", "--config=approval_policy=\"never\"", "--disable=apps", "--disable=plugins", "-", "--model=test-model"],
             ),
             (
                 AiProvider::AntigravityCli,
@@ -2335,6 +2372,45 @@ mod tests {
                 .unwrap_err()
                 .contains("tool-free API provider"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_review_turns_off_every_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("codex");
+        let cfg = AiConfig {
+            provider: AiProvider::CodexCli,
+            allow_agent_reviews: true,
+            agent_command: script.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        // Lists its servers, or repeats the options of the review.
+        let review = |list: &str| {
+            let body = format!("#!/bin/sh\nfor a; do [ \"$a\" = mcp ] && {{ {list}; exit; }}; done\ncat >/dev/null\nprintf '%s\\n' \"$@\"\n");
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            call_review_ai(&cfg, "review input", ".")
+        };
+        let options = review(r#"echo '[{"name":"files"},{"name":"odd.name"}]'"#).unwrap();
+        assert!(options.ends_with(r#"--config=mcp_servers={"files"={enabled=false},"odd.name"={enabled=false}}"#), "{options}");
+        assert!(!review("echo '[]'").unwrap().contains("mcp_servers"));
+        // Without the list the review does not start.
+        assert!(review("echo broken >&2; exit 1").unwrap_err().contains("Could not turn off the MCP servers of Codex for this review"));
+        assert!(review("echo '[{}]'").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_too_long_for_an_agent_is_explained() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("claude");
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\necho 'Prompt is too long'\nexit 1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = AiConfig { provider: AiProvider::ClaudeCode, agent_command: script.to_string_lossy().into_owned(), ..Default::default() };
+        assert!(call_ai(&cfg, "hello", None).unwrap_err().contains("smaller Max Diff Size"));
     }
 
     #[test]

@@ -147,13 +147,22 @@ fn room(cfg: &AiConfig, context: u64) -> usize {
     ((context - answer.min(context / 4)) * 5 / 2) as usize
 }
 
+/// Bytes that a tool accepts in one prompt, whatever its model can take. Both refuse a longer one.
+fn accepted(cfg: &AiConfig) -> usize {
+    match cfg.provider {
+        AiProvider::CodexCli => 1_048_576,
+        AiProvider::ClaudeCode => 10_000_000,
+        _ => usize::MAX,
+    }
+}
+
 /// Bytes for one request of an AI merge. Several can follow in the same conversation.
 pub fn merge_limit(cfg: &AiConfig, status: Option<&StatusReporter>) -> usize {
     let limit = match cfg.diff_limit() {
         Some(limit) => limit,
         None => room(cfg, ask(cfg, status).unwrap_or_else(|| assumed(cfg))) * 2 / 5,
     };
-    limit.clamp(16_000, 10_000_000)
+    limit.min(accepted(cfg) / 5 * 2).clamp(16_000, 10_000_000)
 }
 
 /// Builds a prompt with as much of `diff` as may be sent, and a warning if that is not all of it.
@@ -164,7 +173,7 @@ pub fn fit(cfg: &AiConfig, diff: &str, status: Option<&StatusReporter>, build: i
         "" => "its default model".to_owned(),
         model => model.to_owned(),
     };
-    let (limit, advice) = match cfg.diff_limit() {
+    let (mut limit, mut advice) = match cfg.diff_limit() {
         Some(limit) => (limit, "To send more, choose Auto or a larger Max Diff Size in Preferences → AI.".to_owned()),
         None if small => (usize::MAX, String::new()),
         None => {
@@ -182,6 +191,11 @@ pub fn fit(cfg: &AiConfig, diff: &str, status: Option<&StatusReporter>, build: i
             (room(cfg, context).saturating_sub(rest).max(2_000), advice)
         }
     };
+    let accepted = accepted(cfg).saturating_sub(rest).max(2_000);
+    if accepted < limit {
+        limit = accepted;
+        advice = format!("{} accepts no longer prompt. To send more, choose another provider in Preferences → AI.", cfg.provider.label());
+    }
     if diff.len() > limit {
         let end = diff.floor_char_boundary(limit);
         // A whole number of lines, unless a single line is very long.
@@ -252,7 +266,7 @@ pub fn describe_auto(cfg: &AiConfig) -> String {
         "" => "the default model",
         model => model,
     };
-    let most = |context| size(room(cfg, context));
+    let most = |context| size(room(cfg, context).min(accepted(cfg)));
     match known(cfg) {
         Some(context) => format!("Auto sends up to about {}, because {model} has a context of {} tokens.", most(context), thousands(context)),
         None if cfg.provider.is_agent() || reported(|all| all.contains_key(&key(cfg))) => {
@@ -373,5 +387,20 @@ mod tests {
         assert_eq!(size(AiProvider::ClaudeCode, ""), 200_000);
         assert_eq!(size(AiProvider::ClaudeCode, "opus[1m]"), 1_000_000);
         assert!(describe_auto(&config(AiProvider::ClaudeCode, "", "")).contains("does not tell the context size of the default model"));
+    }
+
+    #[test]
+    fn a_tool_never_gets_a_longer_prompt_than_it_accepts() {
+        let diff = format!("diff --git a/big b/big\n{}", "+line\n".repeat(400_000));
+        let mut cfg = config(AiProvider::CodexCli, "", "");
+        for size in [Some(0), Some(5_000_000)] {
+            cfg.max_diff_size = size;
+            let (prompt, warning) = fit(&cfg, &diff, None, |diff| format!("Review this:\n{diff}"));
+            assert!(prompt.len() > 1_000_000 && prompt.len() <= 1_048_576);
+            assert!(warning.unwrap().contains("accepts no longer prompt"));
+        }
+        assert!(merge_limit(&cfg, None) < 500_000);
+        cfg.provider = AiProvider::ClaudeCode;
+        assert!(fit(&cfg, &diff, None, str::to_owned).1.is_none());
     }
 }
