@@ -960,6 +960,25 @@ pub fn read_working_tree_file(root: &str, path: &str) -> Result<(String, &'stati
     editor_snapshot(root, path).map(|(text, eol, _)| (text, eol))
 }
 
+/// Whether the built-in editor can open this. It leaves links alone.
+pub fn is_editable_file(root: &str, path: &str) -> bool {
+    Path::new(root).join(path).symlink_metadata().is_ok_and(|meta| meta.is_file())
+}
+
+fn explain_open_error(error: std::io::Error) -> String {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return "This is a symbolic link, or is in a linked folder. Edit the original file instead.".into();
+    }
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "This file no longer exists on disk.".into(),
+        std::io::ErrorKind::PermissionDenied => {
+            "You don't have permission to open this file. Check its permissions and try again.".into()
+        }
+        _ => error.to_string(),
+    }
+}
+
 pub fn editor_snapshot(root: &str, path: &str) -> Result<(String, &'static str, String), String> {
     use std::io::Read;
     if !is_own_git_repo_root(root) {
@@ -990,7 +1009,7 @@ pub fn editor_snapshot(root: &str, path: &str) -> Result<(String, &'static str, 
             return Err("Only regular files can be edited here.".into());
         }
     }
-    let mut file = options.open(&full).map_err(|e| e.to_string())?;
+    let mut file = options.open(&full).map_err(explain_open_error)?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("Only regular files can be edited here.".into());
@@ -1027,6 +1046,10 @@ pub fn save_working_tree_file(
 
 pub fn save_editor_snapshot(root: &str, path: &str, text_lf: &str, eol: &str, original: &str) -> Result<String, String> {
     let verify = || -> Result<(), String> {
+        let on_disk = Path::new(root).join(path).symlink_metadata();
+        if on_disk.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            return Err("The file was deleted on disk. Your draft is still open. Copy it if you want to keep it.".into());
+        }
         if editor_snapshot(root, path)?.2 != original {
             return Err("The file changed on disk. Your draft is still open. Copy it before reopening the file.".into());
         }
@@ -1042,6 +1065,7 @@ pub fn save_editor_snapshot(root: &str, path: &str, text_lf: &str, eol: &str, or
     {
         return Err("Invalid file path.".into());
     }
+    verify()?;
     let full = Path::new(root)
         .canonicalize()
         .map_err(|e| e.to_string())?

@@ -2602,3 +2602,39 @@ fn a_search_is_stopped_when_it_is_cancelled() {
     assert_eq!(search.join().unwrap().unwrap_err(), CANCELLED);
     assert!(!running());
 }
+
+#[cfg(unix)]
+#[test]
+fn files_that_cannot_be_edited_are_explained() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    run(root, &["init"]).unwrap();
+    let write = |name: &str| std::fs::write(dir.path().join(name), "text\n").unwrap();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+    ["plain", "locked", "draft", "folder/draft"].into_iter().for_each(write);
+    std::os::unix::fs::symlink("plain", dir.path().join("link")).unwrap();
+    std::fs::set_permissions(dir.path().join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    for (path, editable, reason) in [
+        ("plain", true, None),
+        ("link", false, Some("symbolic link")),
+        ("gone", false, Some("no longer exists")),
+        ("locked", true, Some("permission")),
+        ("folder", false, Some("Only regular files")),
+    ] {
+        assert_eq!(is_editable_file(root, path), editable, "{path}");
+        match (editor_snapshot(root, path), reason) {
+            (Ok(_), None) => {}
+            (Err(error), Some(reason)) => assert!(error.contains(reason) && !error.contains("os error"), "{error}"),
+            (result, _) => panic!("{path}: {result:?}"),
+        }
+    }
+    // A file, or its whole folder, can be deleted while it is being edited.
+    std::fs::remove_file(dir.path().join("draft")).unwrap();
+    std::fs::remove_dir_all(dir.path().join("folder")).unwrap();
+    for path in ["draft", "folder/draft"] {
+        let error = save_editor_snapshot(root, path, "new\n", "\n", "text\n").unwrap_err();
+        assert!(error.contains("deleted on disk"), "{error}");
+        assert!(!dir.path().join(path).exists());
+    }
+}

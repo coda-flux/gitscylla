@@ -1517,9 +1517,7 @@ impl App {
                 let can_edit_in_app = is_wip_file
                     && !is_conflicted_file
                     && self.binary_file.is_none()
-                    && std::path::Path::new(&self.repo.root)
-                        .join(&self.file)
-                        .is_file();
+                    && git::is_editable_file(&self.repo.root, &self.file);
                 header
                     .when(is_editing_file, |hdr| {
                         hdr.child(outlined(

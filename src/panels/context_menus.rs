@@ -748,7 +748,8 @@ impl App {
                 },
             ))
             .when(!is_dir, |col| {
-                col.when(allow_wip_file_actions && self.real(), |col| {
+                let editable = self.real() && git::is_editable_file(&self.repo.root, &path);
+                col.when(allow_wip_file_actions && editable, |col| {
                     col.child(f_item("fctx-edit", "Edit File".into(), cx, move |app, _, _| {
                         app.open_file_editor(p_edit.clone());
                     }))

@@ -1095,3 +1095,32 @@ fn a_problem_with_the_settings_is_shown() {
         });
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn only_files_that_can_be_edited_offer_it() {
+    let repo = started();
+    for name in ["gone.txt", "plain.txt"] {
+        commit_file(&repo.root, name, "text\n", name);
+    }
+    std::fs::remove_file(repo.dir.path().join("gone.txt")).unwrap();
+    repo.write("plain.txt", "changed\n");
+    std::os::unix::fs::symlink("plain.txt", repo.dir.path().join("link.txt")).unwrap();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    for (path, offered) in [("plain.txt", true), ("gone.txt", false), ("link.txt", false)] {
+        with(win, cx, |app| {
+            let path = path.into();
+            app.file_menu = Some(FileContextMenu { path, staged: false, untracked: false, commit_sha: None, x: 300., y: 60. });
+        });
+        cx.run_until_parked();
+        assert!(bounds(win, cx, "fctx-diff").is_some(), "{path}");
+        assert_eq!(bounds(win, cx, "fctx-edit").is_some(), offered, "{path}");
+        with(win, cx, |app| {
+            app.file_menu = None;
+            app.select_file(path.into(), false);
+        });
+        cx.run_until_parked();
+        assert_eq!(bounds(win, cx, "diff-hdr-edit-file").is_some(), offered, "{path}");
+    }
+}
