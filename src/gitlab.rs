@@ -369,6 +369,8 @@ impl GitLabMergeRequest {
     pub fn launchpad_key(&self) -> String {
         match self.host {
             GitHost::GitLab => format!("mr:{}:{}", self.project_id, self.iid),
+            // GitHub can leave out the number of a repository.
+            GitHost::GitHub if self.project_id == 0 => format!("github-pr:{}:{}", self.project_path(), self.iid),
             GitHost::GitHub => format!("github-pr:{}:{}", self.project_id, self.iid),
         }
     }
@@ -681,6 +683,8 @@ impl GitLabIssue {
     pub fn launchpad_key(&self) -> String {
         match self.host {
             GitHost::GitLab => format!("issue:{}:{}", self.project_id, self.iid),
+            // GitHub can leave out the number of a repository.
+            GitHost::GitHub if self.project_id == 0 => format!("github-issue:{}:{}", self.project_path(), self.iid),
             GitHost::GitHub => format!("github-issue:{}:{}", self.project_id, self.iid),
         }
     }
@@ -911,7 +915,7 @@ pub struct GitLabProjectCache {
 
 impl GitLabProjectCache {
     pub fn get(&self, server_url: &str, project_path: &str, ttl: Duration) -> Option<GitLabProject> {
-        let key = (server_url.to_lowercase(), project_path.to_lowercase());
+        let key = (Self::server_key(server_url), project_path.to_lowercase());
         self.entries.get(&key).and_then(|(ts, project)| {
             if ts.elapsed() < ttl {
                 Some(project.clone())
@@ -922,12 +926,17 @@ impl GitLabProjectCache {
     }
 
     pub fn insert(&mut self, server_url: &str, project_path: &str, project: GitLabProject) {
-        let key = (server_url.to_lowercase(), project_path.to_lowercase());
+        let key = (Self::server_key(server_url), project_path.to_lowercase());
         self.entries.insert(key, (Instant::now(), project));
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
+    fn server_key(server_url: &str) -> String {
+        server_url.trim().trim_end_matches('/').to_lowercase()
+    }
+
+    pub fn forget_server(&mut self, server_url: &str) {
+        let server = Self::server_key(server_url);
+        self.entries.retain(|(url, _), _| *url != server);
     }
 }
 
@@ -2782,7 +2791,12 @@ mod tests {
         assert!(cache
             .get("https://gitlab.example.com", "team/app", Duration::ZERO)
             .is_none());
-        cache.clear();
+        cache.forget_server("https://github.com");
+        assert!(
+            cache.get(" https://GitLab.example.com/ ", "team/app", Duration::from_secs(60)).is_some(),
+            "one server, however it is written"
+        );
+        cache.forget_server("https://gitlab.example.com/");
         assert!(cache
             .get("https://gitlab.example.com", "team/app", Duration::from_secs(60))
             .is_none());

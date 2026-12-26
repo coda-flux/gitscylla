@@ -490,12 +490,12 @@ fn browsing_projects_sends_the_search_and_reports_errors() {
     let cx = &mut TestAppContext::single();
     let (_repo, app) = open_with_remote(&server, cx);
     app.update(cx, |app, _| {
-        app.fetch_browse_projects(GitHost::GitLab);
+        app.fetch_browse_projects(GitHost::GitLab, &app.repo_search.clone());
         assert!(app.gitlab_account.browse_error.as_ref().unwrap().contains("Connect your GitLab account"));
         assert!(!app.gitlab_account.browse_loading);
         gitlab::save_token_keychain(GitHost::GitLab, &server.url, TOKEN).unwrap();
         app.repo_search = " my app ".into();
-        app.fetch_browse_projects(GitHost::GitLab);
+        app.fetch_browse_projects(GitHost::GitLab, &app.repo_search.clone());
         assert!(app.gitlab_account.browse_loading);
     });
     settle(&app, cx);
@@ -504,7 +504,7 @@ fn browsing_projects_sends_the_search_and_reports_errors() {
     app.update(cx, |app, _| {
         assert_eq!(app.gitlab_account.browse_projects[0].path_with_namespace, "group/app");
         assert!(app.gitlab_account.browse_error.is_none() && !app.gitlab_account.browse_loading);
-        app.fetch_browse_projects(GitHost::GitLab);
+        app.fetch_browse_projects(GitHost::GitLab, &app.repo_search.clone());
     });
     settle(&app, cx);
     app.read_with(cx, |app, _| assert!(app.gitlab_account.browse_error.as_ref().unwrap().contains("403")));

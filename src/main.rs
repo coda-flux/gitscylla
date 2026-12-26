@@ -870,6 +870,8 @@ struct HostAccount {
     browse_loading: bool,
     browse_error: Option<String>,
     browse_loaded: bool,
+    /// What the loaded repositories were searched for.
+    browse_search: String,
     browse_rx: Option<GitLabBrowseRx>,
 }
 
@@ -3016,7 +3018,7 @@ impl App {
         {
             return;
         }
-        if project.id == 0 {
+        if !project.is_known(host) {
             return;
         }
         let account = match self.saved_account(host) {
@@ -3049,7 +3051,7 @@ impl App {
         }
         // Upgrade the fallback HTTPS URL to the project's preferred clone URL (SSH/HTTP)
         // in the background if the user has not edited the URL field.
-        if project.id == 0 {
+        if !project.is_known(host) {
             return;
         }
         let Ok(account) = self.saved_account(host) else {
@@ -4442,7 +4444,7 @@ impl App {
             }
             let connected = GitHost::ALL.into_iter().find(|host| self.account(*host).has_saved_token);
             if let Some(host) = connected.filter(|_| value.trim().is_empty()) {
-                self.browse_host_if_needed(host);
+                self.browse_host_if_needed(host, "");
                 clone_source_tab = host.name();
             }
         }

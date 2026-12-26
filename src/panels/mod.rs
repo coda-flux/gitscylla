@@ -850,7 +850,7 @@ impl App {
                                 outlined(
                                     simple(gpui::SharedString::from(format!("rm-tab:{}", host.name())), "", cx, move |app| {
                                         app.repo_mgmt_tab = host.name();
-                                        app.browse_host_if_needed(host);
+                                        app.browse_host_if_needed(host, &app.repo_search.clone());
                                     })
                                     .gap_1p5()
                                     .text_size(crate::tpx(12.))
@@ -929,7 +929,7 @@ impl App {
                                     "Search / Refresh"
                                 },
                                 cx,
-                                move |app| app.fetch_browse_projects(host),
+                                move |app| app.fetch_browse_projects(host, &app.repo_search.clone()),
                             )
                             .text_size(crate::tpx(12.)),
                             true,

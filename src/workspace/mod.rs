@@ -1020,7 +1020,8 @@ impl App {
                                     if let Some(d) = app.dialog.as_mut() {
                                         d.clone_source_tab = host.name();
                                     }
-                                    app.browse_host_if_needed(host);
+                                    let search = app.dialog.as_ref().map(|dialog| dialog.clone_repo_search.clone());
+                                    app.browse_host_if_needed(host, &search.unwrap_or_default());
                                     app.editing = Some(Field::CloneRepoSearch);
                                 })
                                 .gap_1p5()
@@ -1076,7 +1077,7 @@ impl App {
                                                 "Refresh"
                                             },
                                             cx,
-                                            move |app| app.fetch_browse_projects(host),
+                                            move |app| app.search_projects_to_clone(host),
                                         )
                                         .text_size(crate::tpx(11.))
                                         .text_color(rgb(TEAL)),

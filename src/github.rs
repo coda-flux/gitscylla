@@ -22,8 +22,18 @@ pub fn normalize_server_url(raw: &str) -> Result<String, String> {
     let url = crate::gitlab::normalize_server_url(raw).map_err(|error| error.replace("GitLab", "GitHub").replace("gitlab", "github"))?;
     match extract_host(&url).as_deref() {
         Some("github.com" | "www.github.com" | "api.github.com") => Ok(DEFAULT_SERVER_URL.into()),
+        // The API of a company on ghe.com has its own address.
+        Some(host) if host.ends_with(".ghe.com") => Ok(format!("https://{}", host.strip_prefix("api.").unwrap_or(host))),
         _ => Ok(url),
     }
+}
+
+/// The scheme, host and port of an address.
+fn origin(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
+    let server = rest.split(['/', '?']).next().unwrap_or("").to_ascii_lowercase();
+    let usual_port = if scheme.eq_ignore_ascii_case("https") { ":443" } else { ":80" };
+    format!("{}://{}", scheme.to_ascii_lowercase(), server.strip_suffix(usual_port).unwrap_or(&server))
 }
 
 /// The REST and GraphQL addresses of a server.
@@ -37,7 +47,8 @@ fn api_urls(server_url: &str) -> Result<(String, String), String> {
     })
 }
 
-fn request(url: &str, token: &str, body: Option<&Value>) -> Result<(u16, String), String> {
+/// Sends a GET, or a POST with `body`. Only a job log may come from another server.
+fn request(url: &str, token: &str, body: Option<&Value>, from_elsewhere: bool) -> Result<(u16, String), String> {
     let quoted = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
     let token: String = token.trim().chars().filter(|c| !c.is_control()).collect();
     if token.is_empty() {
@@ -52,11 +63,20 @@ fn request(url: &str, token: &str, body: Option<&Value>) -> Result<(u16, String)
             "request = \"POST\"\nheader = \"Content-Type: application/json\"\ndata-raw = \"{}\"\n",
             quoted(&body.to_string())
         ));
-    } else {
-        // Job logs are on another server. curl does not send the token there.
-        config.push_str("location\n");
+        return curl(GitHost::GitHub, url, &config);
     }
-    curl(GitHost::GitHub, url, &config)
+    // GitHub redirects requests for a repository that has been renamed. curl does not send the
+    // token to another server.
+    config.push_str("location\nmax-redirs = 5\nproto-redir = \"=http,https\"\nwrite-out = \"\\n%{url_effective}\\n%{http_code}\"\n");
+    let (status, answer) = curl(GitHost::GitHub, url, &config)?;
+    let (body, answered) = answer.rsplit_once('\n').unwrap_or((&answer, url));
+    if !from_elsewhere && origin(answered) != origin(url) {
+        return Err(format!(
+            "GitHub redirected the request to {}. Check the server URL in Preferences → Integrations.",
+            origin(answered)
+        ));
+    }
+    Ok((status, body.to_string()))
 }
 
 fn check(status: u16, body: String) -> Result<String, String> {
@@ -68,6 +88,7 @@ fn check(status: u16, body: String) -> Result<String, String> {
         .and_then(|value| value["message"].as_str().map(str::to_string))
         .unwrap_or_else(|| body.trim().chars().take(160).collect());
     Err(match status {
+        300..=399 => format!("GitHub redirected the request (HTTP {status}). Check the server URL in Preferences → Integrations."),
         401 => "GitHub rejected the token (401 Unauthorized). Check that your Personal Access Token is valid and not expired.".into(),
         403 | 429 if message.to_lowercase().contains("rate limit") => {
             "GitHub's request limit has been reached. Try again later, or check less often in Preferences → Integrations.".into()
@@ -81,9 +102,12 @@ fn check(status: u16, body: String) -> Result<String, String> {
 
 fn get<T: DeserializeOwned>(server_url: &str, token: &str, path: &str) -> Result<T, String> {
     let (rest, _) = api_urls(server_url)?;
-    let (status, body) = request(&format!("{rest}/{path}"), token, None)?;
+    let (status, body) = request(&format!("{rest}/{path}"), token, None, false)?;
     serde_json::from_str(&check(status, body)?).map_err(|error| format!("Unexpected GitHub response: {error}"))
 }
+
+/// More pages than any list has, in case a server never says that it is done.
+const MAX_PAGES: usize = if cfg!(test) { 5 } else { 100 };
 
 /// Collects every page of a REST list. `page` turns one response into its items.
 fn get_pages<T: DeserializeOwned, I>(
@@ -93,15 +117,15 @@ fn get_pages<T: DeserializeOwned, I>(
     items: impl Fn(T) -> Vec<I>,
 ) -> Result<Vec<I>, String> {
     let mut all = Vec::new();
-    for page in 1.. {
+    for page in 1..=MAX_PAGES {
         let batch = items(get(server_url, token, &format!("{path}?per_page=100&page={page}"))?);
         let last_page = batch.len() < 100;
         all.extend(batch);
         if last_page {
-            break;
+            return Ok(all);
         }
     }
-    Ok(all)
+    Err("GitHub sent more pages than expected, so the list could not be completed.".into())
 }
 
 #[derive(Deserialize)]
@@ -121,7 +145,7 @@ struct AnswerError {
 /// them, so the explanation comes back beside whatever data there is.
 fn query<T: DeserializeOwned>(server_url: &str, token: &str, query: &str, variables: Value) -> Result<(T, String), String> {
     let (_, graphql) = api_urls(server_url)?;
-    let (status, body) = request(&graphql, token, Some(&json!({ "query": query, "variables": variables })))?;
+    let (status, body) = request(&graphql, token, Some(&json!({ "query": query, "variables": variables })), false)?;
     let answer: Answer<T> =
         serde_json::from_str(&check(status, body)?).map_err(|error| format!("Unexpected GitHub response: {error}"))?;
     let mut reasons: Vec<String> = answer.errors.into_iter().map(|error| error.message).collect();
@@ -419,11 +443,11 @@ pub fn fetch_project(server_url: &str, token: &str, path: &str) -> Result<GitLab
     get::<Repository>(server_url, token, &repo_path(path)).map(Into::into)
 }
 
-/// The most recently pushed repositories, or with a search, every one the token can read that matches.
+/// The most recently pushed repositories, or with a search, those the token can read that match.
 pub fn fetch_accessible_projects(server_url: &str, token: &str, search: &str) -> Result<Vec<GitLabProject>, String> {
     let search = search.trim().to_lowercase();
     let mut found = Vec::new();
-    for page in 1.. {
+    for page in 1..=MAX_PAGES {
         let batch: Vec<Repository> = get(server_url, token, &format!("user/repos?sort=pushed&per_page=100&page={page}"))?;
         let last_page = batch.len() < 100;
         found.extend(batch.into_iter().map(GitLabProject::from).filter(|repo| {
@@ -494,15 +518,38 @@ struct PullRequestTalk {
 const PAGE: &str = "pageInfo { hasNextPage endCursor }";
 const COMMENT: &str = "body createdAt author { login ... on User { name } }";
 
-/// Moves `cursor` past this page. True while there are more pages.
-fn next_page<T>(list: &Option<List<T>>, cursor: &mut Option<String>) -> bool {
-    let Some(page) = list.as_ref().and_then(|list| list.page_info.as_ref()) else {
-        return false;
-    };
-    if page.end_cursor.is_some() {
-        cursor.clone_from(&page.end_cursor);
+/// Collects a list that comes in pages.
+struct Paged<T> {
+    all: Vec<T>,
+    after: Option<String>,
+    /// There is another page to ask for.
+    more: bool,
+    complete: bool,
+}
+
+impl<T> Paged<T> {
+    fn new() -> Self {
+        Self { all: Vec::new(), after: None, more: true, complete: true }
     }
-    page.has_next_page
+
+    fn add(&mut self, list: Option<List<T>>) {
+        if !self.more {
+            return;
+        }
+        self.more = false;
+        let Some(list) = list else {
+            self.complete = false;
+            return;
+        };
+        let page = list.page_info.as_ref().filter(|page| page.has_next_page);
+        if let Some(page) = page {
+            // Without a new place to go on from, the same page would come back for ever.
+            self.more = page.end_cursor.as_ref().is_some_and(|end| !end.is_empty()) && page.end_cursor != self.after;
+            self.complete &= self.more;
+            self.after.clone_from(&page.end_cursor);
+        }
+        self.all.extend(items(Some(list)));
+    }
 }
 
 pub fn fetch_pull_request_detail(server_url: &str, token: &str, path: &str, number: u64) -> Result<GitLabMrDetail, String> {
@@ -512,35 +559,39 @@ pub fn fetch_pull_request_detail(server_url: &str, token: &str, path: &str, numb
         pull_request: Option<PullRequestTalk>,
     }
     let text = format!(
-        "query($owner: String!, $name: String!, $number: Int!, $comments: String, $reviews: String, $threads: String) {{ \
+        "query($owner: String!, $name: String!, $number: Int!, $comments: String, $reviews: String, $threads: String, \
+         $moreComments: Boolean!, $moreReviews: Boolean!, $moreThreads: Boolean!) {{ \
          repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ {PULL_REQUEST} \
-         comments(first: 100, after: $comments) {{ {PAGE} nodes {{ {COMMENT} }} }} \
-         reviews(first: 100, after: $reviews) {{ {PAGE} nodes {{ {COMMENT} state }} }} \
-         reviewThreads(first: 50, after: $threads) {{ {PAGE} nodes {{ isResolved path line diffSide \
+         comments(first: 100, after: $comments) @include(if: $moreComments) {{ {PAGE} nodes {{ {COMMENT} }} }} \
+         reviews(first: 100, after: $reviews) @include(if: $moreReviews) {{ {PAGE} nodes {{ {COMMENT} state }} }} \
+         reviewThreads(first: 50, after: $threads) @include(if: $moreThreads) {{ {PAGE} nodes {{ isResolved path line diffSide \
          comments(first: 100) {{ {PAGE} nodes {{ {COMMENT} }} }} }} }} }} }} }}"
     );
-    let (mut comments, mut reviews, mut threads) = (None, None, None);
-    let (mut general, mut inline) = (Vec::new(), Vec::new());
-    let mut complete = true;
+    let (mut comments, mut reviews, mut threads) = (Paged::new(), Paged::new(), Paged::new());
+    let mut pages = 1..=MAX_PAGES;
     let pull_request = loop {
+        let last = pages.next().is_none_or(|page| page == MAX_PAGES);
         let mut variables = repo_variables(path);
         variables["number"] = json!(number);
-        variables["comments"] = json!(comments);
-        variables["reviews"] = json!(reviews);
-        variables["threads"] = json!(threads);
+        variables["comments"] = json!(comments.after);
+        variables["reviews"] = json!(reviews.after);
+        variables["threads"] = json!(threads.after);
+        variables["moreComments"] = json!(comments.more);
+        variables["moreReviews"] = json!(reviews.more);
+        variables["moreThreads"] = json!(threads.more);
         let (found, reason) = query::<InRepository<Found>>(server_url, token, &text, variables)?;
         let talk = found.repository.and_then(|repo| repo.pull_request).ok_or(reason)?;
-        let more = next_page(&talk.comments, &mut comments)
-            | next_page(&talk.reviews, &mut reviews)
-            | next_page(&talk.review_threads, &mut threads);
-        complete &= talk.comments.is_some() && talk.reviews.is_some() && talk.review_threads.is_some();
-        general.extend(items(talk.comments));
-        general.extend(items(talk.reviews));
-        inline.extend(items(talk.review_threads));
-        if !more {
+        comments.add(talk.comments);
+        reviews.add(talk.reviews);
+        threads.add(talk.review_threads);
+        if last || !(comments.more || reviews.more || threads.more) {
             break talk.pull_request;
         }
     };
+    let more = comments.more || reviews.more || threads.more;
+    let mut complete = !more && comments.complete && reviews.complete && threads.complete;
+    let mut general = comments.all;
+    general.extend(reviews.all);
 
     general.sort_by(|a, b| a.created_at.cmp(&b.created_at));
     let mut ids = 1..;
@@ -571,8 +622,8 @@ pub fn fetch_pull_request_detail(server_url: &str, token: &str, path: &str, numb
         let note = note(comment, None);
         discussions.push(GitLabDiscussion { id: format!("comment-{}", note.id), individual_note: true, notes: vec![note] });
     }
-    for thread in inline {
-        complete &= !next_page(&thread.comments, &mut None);
+    for thread in threads.all {
+        complete &= !thread.comments.as_ref().and_then(|list| list.page_info.as_ref()).is_some_and(|page| page.has_next_page);
         let mut notes: Vec<_> =
             items(thread.comments).into_iter().map(|comment| note(comment, Some(thread.is_resolved))).collect();
         let Some(first) = notes.first_mut() else { continue };
@@ -708,14 +759,24 @@ pub fn fetch_runs(server_url: &str, token: &str, path: &str) -> Result<Vec<GitLa
         .collect())
 }
 
-/// Seconds since 1970 for a time such as `2026-12-26T00:32:18Z`.
+/// Seconds since 1970 for a time such as `2026-12-26T00:32:18Z`, which can have fractions of a second.
 fn epoch_seconds(time: &str) -> Option<i64> {
+    let shaped = time.len() >= 20
+        && time.bytes().zip(*b"0000-00-00T00:00:00").all(|(byte, like)| if like == b'0' { byte.is_ascii_digit() } else { byte == like });
+    let fraction = time.get(19..).filter(|_| shaped)?.strip_suffix('Z')?;
+    if !fraction.is_empty() && !fraction.strip_prefix('.').is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
     let number = |range: std::ops::Range<usize>| time.get(range)?.parse::<i64>().ok();
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
     // Count years from March, so a leap day is the last day of its year.
     let (year, month) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
     let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + day - 719_469;
-    Some(days * 86_400 + number(11..13)? * 3600 + number(14..16)? * 60 + number(17..19)?)
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
 pub fn fetch_jobs(server_url: &str, token: &str, path: &str, run: u64) -> Result<Vec<GitLabJob>, String> {
@@ -756,7 +817,7 @@ pub fn fetch_jobs(server_url: &str, token: &str, path: &str, run: u64) -> Result
 
 pub fn fetch_job_log(server_url: &str, token: &str, path: &str, job: u64) -> Result<String, String> {
     let (rest, _) = api_urls(server_url)?;
-    let (status, body) = request(&format!("{rest}/{}/actions/jobs/{job}/logs", repo_path(path)), token, None)?;
+    let (status, body) = request(&format!("{rest}/{}/actions/jobs/{job}/logs", repo_path(path)), token, None, true)?;
     match status {
         404 => Err("GitHub has no log for this job. Logs appear when a job finishes.".into()),
         410 => Err("GitHub has deleted this job's log because it is too old.".into()),
@@ -770,8 +831,8 @@ fn tidy_log(raw: &str) -> String {
     let lines: Vec<String> = plain
         .lines()
         .map(|line| match line.split_once(' ') {
-            Some((time, rest)) if time.ends_with('Z') && epoch_seconds(time).is_some() => rest,
-            _ if line.ends_with('Z') && epoch_seconds(line).is_some() => "",
+            Some((time, rest)) if epoch_seconds(time).is_some() => rest,
+            _ if epoch_seconds(line).is_some() => "",
             _ => line,
         })
         .filter(|line| *line != "##[endgroup]")
@@ -817,22 +878,22 @@ pub fn fetch_issue_detail(server_url: &str, token: &str, path: &str, number: u64
         "query($owner: String!, $name: String!, $number: Int!, $comments: String) {{ repository(owner: $owner, name: $name) {{ \
          issue(number: $number) {{ {ISSUE} talk: comments(first: 100, after: $comments) {{ {PAGE} nodes {{ {COMMENT} }} }} }} }} }}"
     );
-    let mut cursor = None;
-    let mut comments = Vec::new();
+    let mut comments = Paged::new();
+    let mut pages = 1..=MAX_PAGES;
     let issue = loop {
+        let last = pages.next().is_none_or(|page| page == MAX_PAGES);
         let mut variables = repo_variables(path);
         variables["number"] = json!(number);
-        variables["comments"] = json!(cursor);
+        variables["comments"] = json!(comments.after);
         let (found, reason) = query::<InRepository<Found>>(server_url, token, &text, variables)?;
         let talk = found.repository.and_then(|repo| repo.issue).ok_or(reason)?;
-        let more = next_page(&talk.talk, &mut cursor);
-        comments.extend(items(talk.talk));
-        if !more {
+        comments.add(talk.talk);
+        if last || !comments.more {
             break talk.issue;
         }
     };
     let notes = (1..)
-        .zip(comments)
+        .zip(comments.all)
         .map(|(id, comment)| GitLabMrNote {
             id,
             body: comment.body,
@@ -874,7 +935,8 @@ pub fn fetch_launchpad(server_url: &str, token: &str) -> Result<GitLabLaunchpadD
         search("createdIssues", "is:issue author:@me", "Issue", ISSUE),
     );
     let (found, reason) = query::<Found>(server_url, token, &text, json!({}))?;
-    if found.to_review.is_none() && found.created.is_none() && found.assigned.is_none() && found.assigned_issues.is_none() {
+    let no_requests = found.to_review.is_none() && found.created.is_none() && found.assigned.is_none();
+    if no_requests && found.assigned_issues.is_none() && found.created_issues.is_none() {
         return Err(reason);
     }
     let me = author(Some(found.viewer));

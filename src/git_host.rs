@@ -86,6 +86,16 @@ pub struct ProjectRef {
     pub path: String,
 }
 
+impl ProjectRef {
+    /// Whether requests to `host` can find the project.
+    pub fn is_known(&self, host: GitHost) -> bool {
+        match host {
+            GitHost::GitLab => self.id != 0,
+            GitHost::GitHub => self.path.contains('/'),
+        }
+    }
+}
+
 impl From<&GitLabProject> for ProjectRef {
     fn from(project: &GitLabProject) -> Self {
         Self { id: project.id, path: project.path_with_namespace.clone() }

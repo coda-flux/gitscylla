@@ -1222,7 +1222,7 @@ impl App {
             return;
         };
         let (host, project) = (viewer.mr.host, viewer.project.clone());
-        if project.id == 0 {
+        if !project.is_known(host) {
             return;
         }
         let cached_project = match &self.gitlab_repo_state {
@@ -1294,7 +1294,7 @@ impl App {
         let mr = viewer.mr.clone();
         let loaded_changes = viewer.changes.as_ref();
         let (host, project) = (mr.host, viewer.project.clone());
-        if project.id == 0 {
+        if !project.is_known(host) {
             return;
         }
         let server_url = self.session.preferences.host(host).server_url.clone();

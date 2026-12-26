@@ -379,8 +379,10 @@ fn browsing_searches_every_repository() {
         assert_eq!(app.dialog.as_ref().unwrap().clone_source_tab, "GitHub", "the connected service opens first");
         assert_eq!(app.github_account.browse_projects.len(), 100, "without a search, only the newest");
         assert!(app.gitlab_account.browse_projects.is_empty());
-        app.repo_search = "TEAM/APP".into();
-        app.fetch_browse_projects(GitHost::GitHub);
+        // The Clone dialog has a search of its own.
+        app.repo_search = "something else".into();
+        app.dialog.as_mut().unwrap().clone_repo_search = "TEAM/APP".into();
+        app.search_projects_to_clone(GitHost::GitHub);
     });
     settle(&app, cx);
     app.read_with(cx, |app, _| {
@@ -429,10 +431,30 @@ fn both_services_work_together() {
     app.update(cx, |app, _| {
         assert!(app.launchpad_error.as_ref().unwrap().contains("GitLab rejected the token"));
         assert_eq!(app.launchpad_data.as_ref().unwrap().merge_requests.len(), 1);
-        // Leaving GitLab does not disturb the repository on GitHub.
-        app.clear_host_token(GitHost::GitLab);
+        // Leaving GitLab does not disturb the repository on GitHub, or what is open from there.
+        app.open_gitlab_mr(app.gitlab_mrs[0].clone());
+        app.open_gitlab_issue(app.gitlab_issues[0].clone());
+    });
+    let asked = github.hits(REPO);
+    app.update(cx, |app, _| {
+        app.toggle_host(GitHost::GitLab);
+        assert!(app.gitlab_mrs.len() == 1 && app.gitlab_issues.len() == 1 && !app.gitlab_pipelines_by_sha.is_empty());
+        assert!(app.gitlab_mr_detail_rx.is_some() && app.gitlab_issue_detail_rx.is_some(), "still loading");
+        app.toggle_host(GitHost::GitLab);
     });
     settle(&app, cx);
+    app.update(cx, |app, _| {
+        assert!(app.gitlab_issue_viewer.as_ref().unwrap().detail.is_some());
+        let mut from_gitlab = app.gitlab_mrs[0].clone();
+        from_gitlab.host = GitHost::GitLab;
+        app.open_gitlab_mr_in_project(project(), from_gitlab);
+        app.clear_host_token(GitHost::GitLab);
+        assert!(app.gitlab_mr_viewer.is_none() && app.gitlab_mr_detail_rx.is_none(), "it came from GitLab");
+        assert!(app.gitlab_issue_viewer.is_some());
+        app.detect_gitlab_project(false);
+    });
+    settle(&app, cx);
+    assert_eq!(github.hits(REPO), asked, "the project is still remembered");
     app.read_with(cx, |app, _| {
         assert!(app.repo_host() == Some(GitHost::GitHub) && app.gitlab_mrs.len() == 1);
         assert!(app.github_account.has_saved_token && app.launchpad_error.is_none());
@@ -447,6 +469,9 @@ fn server_addresses_and_remotes_are_understood() {
     let normal = |url| GitHost::GitHub.normalize_server_url(url);
     for url in ["", "github.com", "https://www.github.com/", "https://api.github.com", "https://github.com/settings"] {
         assert_eq!(normal(url).unwrap(), "https://github.com", "{url}");
+    }
+    for url in ["corp.ghe.com", "https://api.corp.ghe.com/", "https://corp.ghe.com/team"] {
+        assert_eq!(normal(url).unwrap(), "https://corp.ghe.com", "{url}");
     }
     assert_eq!(normal("code.corp.test:8443/").unwrap(), "https://code.corp.test:8443");
     let error = normal("https://bad host").unwrap_err();
@@ -510,4 +535,175 @@ fn a_fork_with_the_same_branch_name_is_not_your_branch() {
         assert_eq!(app.dialog.as_ref().unwrap().clone_branch, None, "the branch is not in the repository to clone");
     });
     settle(&app, cx);
+}
+
+/// A pull request with these parts of its discussion.
+fn talk(parts: &[(&str, String)]) -> (u16, String) {
+    let parts: String = parts.iter().map(|(name, list)| format!(r#","{name}":{list}"#)).collect();
+    (200, graphql("", &pull(5, &parts)))
+}
+
+fn says(body: &str) -> String {
+    format!(r#"{{"body":"{body}","author":{{"login":"lee"}},"createdAt":"2026-05-01T10:00:00Z"}}"#)
+}
+
+fn thread(body: &str) -> String {
+    format!(r#"{{"isResolved":false,"path":"a.rs","line":1,"diffSide":"RIGHT","comments":{}}}"#, page(&says(body), None))
+}
+
+/// A list that says there is more, but not where.
+fn lost(nodes: &str) -> String {
+    page(nodes, Some("")).replace(r#""endCursor":"""#, r#""endCursor":null"#)
+}
+
+#[test]
+fn lists_of_different_lengths_are_each_read_once() {
+    let server = TestServer::start(vec![
+        talk(&[
+            ("comments", page(&says("one"), Some("c1"))),
+            ("reviews", page(&says("review"), None)),
+            ("reviewThreads", page(&thread("first"), Some("t1"))),
+        ]),
+        talk(&[("comments", page(&says("two"), None)), ("reviewThreads", page("", Some("t2")))]),
+        // A server that sends a finished list again anyway must not repeat it.
+        talk(&[("comments", page(&says("one"), Some("c1"))), ("reviewThreads", page(&thread("last"), None))]),
+    ]);
+    let detail = account(&server).merge_request(&project(), 5).unwrap();
+    let said: Vec<_> = detail.notes.iter().map(|note| note.body.as_str()).collect();
+    assert_eq!(said, ["one", "two", "review", "first", "last"]);
+    assert!(detail.notes_complete);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    for (request, more) in requests.iter().zip([[true, true, true], [true, false, true], [false, false, true]]) {
+        for (name, more) in ["moreComments", "moreReviews", "moreThreads"].into_iter().zip(more) {
+            assert!(request.contains(&format!(r#""{name}":{more}"#)), "{name} {request}");
+        }
+    }
+    assert!(requests[2].contains(r#""threads":"t2""#));
+}
+
+#[test]
+fn a_list_that_never_ends_is_given_up() {
+    // Each server stops after these answers, so one request more would fail.
+    let quiet = || [("reviews", page("", None)), ("reviewThreads", page("", None))];
+    let with = |comments: String| talk(&[&[("comments", comments)], &quiet()[..]].concat());
+    for (answers, said) in [
+        (vec![with(lost(&says("one")))], 1),
+        (vec![with(page(&says("one"), Some("")))], 1),
+        (vec![with(page(&says("one"), Some("same"))), with(page(&says("two"), Some("same")))], 2),
+        ((1..=5).map(|n| with(page(&says("more"), Some(&n.to_string())))).collect(), 5),
+    ] {
+        let detail = account(&TestServer::start(answers)).merge_request(&project(), 5).unwrap();
+        assert_eq!((detail.notes.len(), detail.notes_complete), (said, false), "it is marked as incomplete");
+    }
+    let issue = issue(3, "OPEN", &format!(r#","talk":{}"#, lost(&says("one"))));
+    let server = TestServer::start(vec![(200, format!(r#"{{"data":{{"repository":{{"issue":{issue}}}}}}}"#))]);
+    assert_eq!(account(&server).issue(&project(), 3).unwrap().notes.len(), 1);
+
+    let files = vec![r#"{"filename":"a.rs"}"#; 100].join(",");
+    let server = TestServer::with_routes(&[(&format!("{REPO}/pulls/5/files"), &format!("[{files}]"))]);
+    let error = account(&server).changes(&project(), 5).unwrap_err();
+    assert!(error.contains("more pages than expected"), "{error}");
+    let repos = vec![REPO_JSON; 100].join(",");
+    server.route("/api/v3/user/repos", 200, &format!("[{repos}]"));
+    assert_eq!(account(&server).projects("app").unwrap().len(), 500);
+    assert_eq!(server.requests().len(), 10);
+}
+
+#[test]
+fn redirects_stay_on_the_same_server() {
+    let other = TestServer::with_routes(&[("/elsewhere", REPO_JSON)]);
+    let server = server();
+    // GitHub answers this way for a renamed repository.
+    let old = git_host::ProjectRef { id: 9, path: "team/old".into() };
+    server.route("/api/v3/repos/team/old", 302, &format!("{}{REPO}", server.url));
+    assert_eq!(account(&server).project(&old).unwrap().path_with_namespace, "team/app");
+    server.route("/api/v3/repos/team/old", 302, &format!("{}/elsewhere", other.url));
+    let error = account(&server).project(&old).unwrap_err();
+    assert!(error.contains(&other.url) && error.contains("Check the server URL"), "{error}");
+    assert!(!other.requests().iter().any(|request| request.contains(TOKEN)));
+    server.route(GRAPHQL, 302, &format!("{}/elsewhere", other.url));
+    let error = account(&server).merge_requests(&project()).unwrap_err();
+    assert!(error.contains("redirected the request (HTTP 302)"), "{error}");
+}
+
+#[test]
+fn job_logs_can_be_gone_and_only_real_times_are_removed() {
+    let server = server();
+    let log = format!("{REPO}/actions/jobs/70/logs");
+    server.route(&log, 410, r#"{"message":"Gone"}"#);
+    assert!(account(&server).job_log(&project(), 70).unwrap_err().contains("because it is too old"));
+    let kept = [
+        "2026x05x02x10x00x00Z a", "2026-13-02T10:00:00Z b", "2026-05-32T10:00:00Z c", "2026-05-02T24:00:00Z d",
+        "2026-05-02T10:00:00.Z e", "2026-05-02T10:00:00junkZ f", "+026-05-02T10:00:00Z g", "2026-05-02T10:00Z",
+    ]
+    .join("\n");
+    server.route(&log, 200, &format!("{kept}\n2026-05-02T10:00:00.25Z real"));
+    assert_eq!(account(&server).job_log(&project(), 70).unwrap(), format!("{kept}\nreal"));
+}
+
+#[test]
+fn launchpad_shows_whatever_the_token_may_read() {
+    let server = server();
+    let data = |created: &str| {
+        format!(r#"{{"data":{{"viewer":{{"login":"sam"}},"createdIssues":{created}}},"errors":[{{"message":"Not allowed"}}]}}"#)
+    };
+    server.route(GRAPHQL, 200, &data(&format!(r#"{{"nodes":[{}]}}"#, issue(3, "OPEN", ""))));
+    let found = account(&server).launchpad().unwrap();
+    assert!(found.issues.len() == 1 && found.merge_requests.is_empty());
+    server.route(GRAPHQL, 200, &data("null"));
+    assert_eq!(account(&server).launchpad().unwrap_err(), "GitHub: Not allowed");
+}
+
+#[test]
+fn a_repository_without_a_number_still_opens() {
+    let server = server();
+    let pr = pull(5, &format!(r#","comments":{},"reviews":{1},"reviewThreads":{1}"#, page(&says("Hello"), None), page("", None)))
+        .replace(r#""databaseId":9"#, r#""databaseId":null"#);
+    server.route(GRAPHQL, 200, &graphql(&pr, &pr));
+    server.route(&format!("{REPO}/pulls/5/files"), 200, r#"[{"filename":"a.rs","patch":"@@ -1 +1 @@\n-a\n+b"}]"#);
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    app.update(cx, |app, _| {
+        let pr = app.gitlab_mrs[0].clone();
+        assert_eq!((pr.project_id, pr.launchpad_key().as_str()), (0, "github-pr:team/app:5"));
+        app.open_gitlab_mr_in_project(pr.project_ref(), pr.clone());
+        app.show_gitlab_mr_changes();
+        app.select_launchpad_mr(pr);
+    });
+    settle(&app, cx);
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.gitlab_mr_viewer.as_ref().unwrap().changes.as_ref().unwrap().len(), 1);
+        assert_eq!(app.launchpad_mr_discussions.len(), 1, "{:?}", app.launchpad_mr_discussions_error);
+    });
+    // GitLab finds a project only by its number.
+    assert!(!git_host::ProjectRef { id: 0, path: "a/b".into() }.is_known(GitHost::GitLab));
+    assert!(!git_host::ProjectRef { id: 9, path: String::new() }.is_known(GitHost::GitHub));
+}
+
+#[test]
+fn a_token_removed_outside_the_app_is_noticed() {
+    let server = server();
+    server.route("/api/v3/user/repos", 200, "[]");
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    app.update(cx, |app, _| {
+        assert_eq!(app.github_account.keychain_checked_url, server.url);
+        gitlab::delete_token_keychain(GitHost::GitHub, &server.url).unwrap();
+        app.fetch_browse_projects(GitHost::GitHub, "");
+        assert!(!app.github_account.has_saved_token && !app.github_account.browse_loading);
+        // A token found again counts at once, without another look at the keychain.
+        gitlab::save_token_keychain(GitHost::GitHub, &server.url, TOKEN).unwrap();
+        app.github_account.keychain_checked_url.clear();
+        app.detect_gitlab_project(true);
+        assert!(app.github_account.has_saved_token && app.github_account.keychain_checked_url == server.url);
+        // Each search box loads what it asks for.
+        app.browse_host_if_needed(GitHost::GitHub, "one");
+        app.browse_host_if_needed(GitHost::GitHub, " one ");
+    });
+    settle(&app, cx);
+    assert_eq!(server.hits("/api/v3/user/repos"), 1);
+    app.update(cx, |app, _| app.browse_host_if_needed(GitHost::GitHub, ""));
+    settle(&app, cx);
+    assert_eq!(server.hits("/api/v3/user/repos"), 2);
 }

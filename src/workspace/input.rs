@@ -1714,14 +1714,14 @@ impl App {
             {
                 let tab = self.dialog.as_ref().map_or("", |dialog| dialog.clone_source_tab);
                 if let Some(host) = GitHost::from_name(tab) {
-                    self.fetch_browse_projects(host);
+                    self.search_projects_to_clone(host);
                 }
                 cx.notify();
                 return false;
             }
             if let (Field::RepoSearch, Some(host)) = (field, GitHost::from_name(self.repo_mgmt_tab)) {
                 if key.key == "enter" && !key.modifiers.platform && !key.modifiers.control {
-                    self.fetch_browse_projects(host);
+                    self.fetch_browse_projects(host, &self.repo_search.clone());
                     cx.notify();
                     return false;
                 }

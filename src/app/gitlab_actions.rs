@@ -63,6 +63,12 @@ impl App {
         account.keychain_checked_url = server_url;
     }
 
+    fn set_token_status(&mut self, host: GitHost, server_url: &str, saved: bool) {
+        let account = self.account_mut(host);
+        account.has_saved_token = saved;
+        account.keychain_checked_url = server_url.into();
+    }
+
     /// Opens Preferences at the settings for one service.
     pub(crate) fn open_integration(&mut self, host: GitHost) {
         self.open_preferences();
@@ -121,7 +127,39 @@ impl App {
         config.enabled = !config.enabled;
         self.save();
         self.reload_launchpad();
-        self.detect_gitlab_project(false);
+        self.host_changed(host, false);
+    }
+
+    /// Call after `host` was connected, changed or left. What came from the other service stays.
+    fn host_changed(&mut self, host: GitHost, force_refresh: bool) {
+        let open = self.repo_host();
+        let same_repo = self.real() && self.gitlab_repo_checked_root == self.repo.root;
+        let unaffected = same_repo
+            && open.is_some_and(|open| open != host)
+            && self.matching_remotes().first().map(|remote| remote.host) == open;
+        if unaffected {
+            if self.gitlab_mr_viewer.take_if(|viewer| viewer.mr.host == host).is_some() {
+                self.gitlab_mr_detail_rx = None;
+            }
+            if self.gitlab_issue_viewer.take_if(|viewer| viewer.issue.host == host).is_some() {
+                self.gitlab_issue_detail_rx = None;
+            }
+            return;
+        }
+        // These can be open from Launchpad.
+        let request = self.gitlab_mr_viewer.take_if(|viewer| viewer.mr.host != host);
+        let request = request.map(|viewer| (viewer, self.gitlab_mr_detail_rx.take()));
+        let issue = self.gitlab_issue_viewer.take_if(|viewer| viewer.issue.host != host);
+        let issue = issue.map(|viewer| (viewer, self.gitlab_issue_detail_rx.take()));
+        self.detect_gitlab_project(force_refresh);
+        if let Some((viewer, rx)) = request {
+            self.gitlab_mr_viewer = Some(viewer);
+            self.gitlab_mr_detail_rx = rx;
+        }
+        if let Some((viewer, rx)) = issue {
+            self.gitlab_issue_viewer = Some(viewer);
+            self.gitlab_issue_detail_rx = rx;
+        }
     }
 
     fn account_error(&mut self, host: GitHost, error: String) {
@@ -170,6 +208,8 @@ impl App {
         account.token_input.clear();
         account.has_saved_token = true;
         account.keychain_checked_url.clone_from(&server_url);
+        account.browse_rx = None;
+        account.browse_loading = false;
         account.browse_loaded = false;
         account.browse_projects.clear();
         account.test_status = Some((true, message));
@@ -183,18 +223,19 @@ impl App {
             config.connected_username = None;
             config.connected_name = None;
         }
-        self.gitlab_cache.clear();
+        self.gitlab_cache.forget_server(&server_url);
         self.notice = format!("{name} settings saved");
         self.error = false;
         self.save();
         self.reload_launchpad();
-        self.detect_gitlab_project(true);
+        self.host_changed(host, true);
     }
 
     pub(crate) fn clear_host_token(&mut self, host: GitHost) {
         let server_url = self.session.preferences.host(host).server_url.clone();
         let _ = gitlab::delete_token_keychain(host, &server_url);
         let name = host.name();
+        self.gitlab_cache.forget_server(&server_url);
         *self.account_mut(host) = HostAccount {
             keychain_checked_url: server_url,
             test_status: Some((true, format!("Disconnected from {name} and removed Keychain token"))),
@@ -204,13 +245,8 @@ impl App {
         config.enabled = false;
         config.connected_username = None;
         config.connected_name = None;
-        self.gitlab_cache.clear();
-        self.clear_gitlab_repo_runtime();
-        self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
         self.reload_launchpad();
-        if self.any_host_enabled() {
-            self.detect_gitlab_project(false);
-        }
+        self.host_changed(host, false);
         self.notice = format!("Disconnected from {name}");
         self.error = false;
         self.save();
@@ -291,19 +327,8 @@ impl App {
         ) || !self.gitlab_pipelines_by_sha.is_empty()
     }
 
-    pub(crate) fn detect_gitlab_project(&mut self, force_refresh: bool) {
-        if !self.real() {
-            self.gitlab_repo_checked_root.clear();
-            self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
-            self.clear_gitlab_repo_runtime();
-            return;
-        }
-        self.gitlab_repo_checked_root = self.repo.root.clone();
-        if !self.any_host_enabled() {
-            self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
-            self.clear_gitlab_repo_runtime();
-            return;
-        }
+    /// The remotes on the connected services, the one the repository belongs to first.
+    fn matching_remotes(&self) -> Vec<gitlab::DetectedRemote> {
         let mut remotes = gitlab::parse_git_remote_v_lines(&self.repo.remotes);
         if remotes.is_empty() {
             remotes = self
@@ -324,6 +349,23 @@ impl App {
             .collect();
         // A repository can be on both services. Its origin is the one it belongs to.
         matches.sort_by_key(|remote| remote.remote_name != "origin");
+        matches
+    }
+
+    pub(crate) fn detect_gitlab_project(&mut self, force_refresh: bool) {
+        if !self.real() {
+            self.gitlab_repo_checked_root.clear();
+            self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
+            self.clear_gitlab_repo_runtime();
+            return;
+        }
+        self.gitlab_repo_checked_root = self.repo.root.clone();
+        if !self.any_host_enabled() {
+            self.gitlab_repo_state = gitlab::GitLabRepoState::NotConfigured;
+            self.clear_gitlab_repo_runtime();
+            return;
+        }
+        let matches = self.matching_remotes();
         self.clear_gitlab_repo_runtime();
         self.gitlab_repo_state = if matches.is_empty() {
             gitlab::GitLabRepoState::NoMatchingRemote
@@ -346,13 +388,16 @@ impl App {
                     return;
                 }
             }
-            match gitlab::load_token_keychain(remote.host, &server_url) {
+            let token = gitlab::load_token_keychain(remote.host, &server_url);
+            if let Ok(token) = &token {
+                self.set_token_status(remote.host, &server_url, token.is_some());
+            }
+            match token {
                 Ok(Some(token)) => {
-                    self.account_mut(remote.host).has_saved_token = true;
                     signed_in = Some((Account { host: remote.host, server_url, token }, remote));
                     break;
                 }
-                Ok(None) => self.account_mut(remote.host).has_saved_token = false,
+                Ok(None) => {}
                 Err(message) => {
                     self.gitlab_repo_state = gitlab::GitLabRepoState::Error { remote, message };
                     return;
@@ -459,7 +504,7 @@ impl App {
         let Some(viewer) = self.gitlab_mr_viewer.as_mut() else {
             return;
         };
-        if viewer.project.id == 0 {
+        if !viewer.project.is_known(viewer.mr.host) {
             return;
         }
         viewer.active_tab = "Changes";
@@ -672,26 +717,40 @@ impl App {
     }
 
     /// Loads the repositories to browse, unless that already happened.
-    pub(crate) fn browse_host_if_needed(&mut self, host: GitHost) {
+    pub(crate) fn browse_host_if_needed(&mut self, host: GitHost, search: &str) {
         self.load_account_status(host);
         let account = self.account(host);
-        if account.has_saved_token && !account.browse_loaded && !account.browse_loading {
-            self.fetch_browse_projects(host);
+        let wanted = (account.browse_loaded || account.browse_loading) && account.browse_search == search.trim();
+        if account.has_saved_token && !wanted {
+            self.fetch_browse_projects(host, search);
         }
     }
 
-    pub(crate) fn fetch_browse_projects(&mut self, host: GitHost) {
+    /// Searches for what is typed in the Clone dialog.
+    pub(crate) fn search_projects_to_clone(&mut self, host: GitHost) {
+        let search = self.dialog.as_ref().map(|dialog| dialog.clone_repo_search.clone());
+        self.fetch_browse_projects(host, &search.unwrap_or_default());
+    }
+
+    pub(crate) fn fetch_browse_projects(&mut self, host: GitHost, search: &str) {
         let server_url = self.session.preferences.host(host).server_url.clone();
-        let search = self.repo_search.trim().to_string();
+        let search = search.trim().to_string();
+        let account = Account::saved(host, &server_url);
+        if account.is_ok() {
+            self.set_token_status(host, &server_url, true);
+        } else if matches!(gitlab::load_token_keychain(host, &server_url), Ok(None)) {
+            // It was removed outside the app.
+            self.set_token_status(host, &server_url, false);
+        }
         let state = self.account_mut(host);
-        let account = match Account::saved(host, &server_url) {
+        let account = match account {
             Ok(account) => account,
             Err(error) => {
                 state.browse_error = Some(error);
                 return;
             }
         };
-        state.has_saved_token = true;
+        state.browse_search.clone_from(&search);
         state.browse_loading = true;
         state.browse_error = None;
         let (tx, rx) = mpsc::channel();

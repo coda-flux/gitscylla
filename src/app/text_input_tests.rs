@@ -239,9 +239,10 @@ fn hidden_secrets_are_never_given_to_the_system() {
     with(win, cx, |app| {
         app.open_preferences();
         app.gitlab_account.token_input = "glpat-1".into();
+        app.github_account.token_input = "ghp-1".into();
         app.session.preferences.ai.api_key = "sk-1".into();
     });
-    for field in [Field::AiApiKey, Field::GitLabToken] {
+    for field in [Field::AiApiKey, Field::GitLabToken, Field::GitHubToken] {
         with(win, cx, |app| app.editing = Some(field));
         let found = system(win, cx, |app, window, cx| app.text_for_range(0..99, &mut None, window, cx));
         assert_eq!(found, None);
