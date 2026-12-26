@@ -691,11 +691,7 @@ impl App {
                                     {
                                         if let Ok(val) = String::from_utf8(bytes) {
                                             if !val.contains('\0') {
-                                                edit.text = if edit.eol == "\r\n" {
-                                                    val.replace("\r\n", "\n")
-                                                } else {
-                                                    val
-                                                };
+                                                edit.set_text(if edit.eol == "\r\n" { val.replace("\r\n", "\n") } else { val });
                                             }
                                         }
                                     }
@@ -717,11 +713,7 @@ impl App {
                                     {
                                         if let Ok(val) = String::from_utf8(bytes) {
                                             if !val.contains('\0') {
-                                                edit.text = if edit.eol == "\r\n" {
-                                                    val.replace("\r\n", "\n")
-                                                } else {
-                                                    val
-                                                };
+                                                edit.set_text(if edit.eol == "\r\n" { val.replace("\r\n", "\n") } else { val });
                                             }
                                         }
                                     }

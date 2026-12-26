@@ -1,6 +1,7 @@
 use super::code_text::{CodeText, FieldLayout};
 use super::text_input::{self, InputSpot};
 use super::*;
+use crate::text_history::Snapshot;
 
 /// Whether a key on its own types text.
 fn is_typing(event: &KeyDownEvent) -> bool {
@@ -189,17 +190,16 @@ impl App {
 
     /// Replaces part of a field's text, puts the cursor after it, and updates what depends on the text.
     /// `undo_step` is false while text is being composed, so that undo skips the steps in between.
-    pub(super) fn replace_text(&mut self, field: Field, range: std::ops::Range<usize>, text: &str, undo_step: bool) {
+    pub(crate) fn replace_text(&mut self, field: Field, range: std::ops::Range<usize>, text: &str, undo_step: bool) {
         self.composition = None;
         let cursor = self.cursor;
-        let before = (field == Field::FileEditor && undo_step)
-            .then(|| self.file_editor.as_ref().map(|editor| editor.text.clone()))
-            .flatten();
         let Some(value) = self.field_text_mut(field) else {
             return;
         };
+        let before = value.clone();
         let end = range.start + text.len();
         value.replace_range(range, text);
+        let after = value.clone();
         self.cursor = end;
         self.selection_anchor = end;
         match field {
@@ -235,7 +235,7 @@ impl App {
             Field::FileEditor => {
                 if let Some(editor) = self.file_editor.as_mut() {
                     editor.preferred_col = None;
-                    if let Some(before) = before {
+                    if undo_step {
                         if editor.undo_stack.last().is_none_or(|(text, _)| text != &before) {
                             editor.undo_stack.push((before, cursor));
                             editor.limit_undo();
@@ -253,9 +253,51 @@ impl App {
                 }
                 self.editor_reveal_cursor.set(true);
                 self.scroll_editor_to_cursor();
+                return;
+            }
+            Field::Merge => {
+                if let Some(edit) = self.merge.as_mut() {
+                    edit.typed(before, cursor, undo_step);
+                }
+                return;
             }
             _ => {}
         }
+        if self.keeps_history(field) {
+            let kept = self.text_history.take().filter(|(shown, _)| *shown == field);
+            let (_, history) = self.text_history.insert(kept.unwrap_or_else(|| (field, Default::default())));
+            history.record(Snapshot { text: before, cursor: Some(cursor), choices: Vec::new() }, &after, undo_step);
+        }
+    }
+
+    /// Passwords and tokens are not kept around.
+    fn keeps_history(&self, field: Field) -> bool {
+        let credentials = field == Field::Extra && self.dialog.as_ref().is_some_and(|d| d.kind == "Git Credentials");
+        !credentials && field != Field::AiApiKey && !self.is_hidden_text(field)
+    }
+
+    /// Undoes or redoes typing in a field. The file editor has its own history.
+    fn step_text_history(&mut self, field: Field, redo: bool) {
+        if field == Field::Merge {
+            let cursor = self.cursor;
+            if let Some((edit, cursor)) = self.merge.as_mut().and_then(|edit| edit.step_history(cursor, redo).map(|at| (edit, at))) {
+                self.cursor = edit.text.floor_char_boundary(cursor.min(edit.text.len()));
+                self.selection_anchor = self.cursor;
+                self.composition = None;
+                self.reveal_cursor.set(true);
+            }
+            return;
+        }
+        let Some((_, mut history)) = self.text_history.take_if(|(shown, _)| *shown == field) else { return };
+        let text = self.field_text(field).unwrap_or_default().to_owned();
+        let length = text.len();
+        if let Some(target) = history.step(Snapshot { text, cursor: Some(self.cursor), choices: Vec::new() }, redo) {
+            self.replace_text(field, 0..length, &target.text, false);
+            self.cursor = target.text.floor_char_boundary(target.cursor.unwrap_or(0).min(target.text.len()));
+            self.selection_anchor = self.cursor;
+            self.reveal_cursor.set(true);
+        }
+        self.text_history = Some((field, history));
     }
 
     pub(super) fn text_index_from_position(
@@ -1287,11 +1329,7 @@ impl App {
             if self.file_editor.is_some() {
                 self.editing = Some(Field::FileEditor);
             } else if self.merge.is_some() {
-                self.notice = "Save or close the merge editor before undoing a Git action.".into();
-                self.error = true;
-                cx.stop_propagation();
-                cx.notify();
-                return false;
+                self.editing = Some(Field::Merge);
             }
         }
         'shortcut: {
@@ -2035,6 +2073,11 @@ impl App {
                         return false;
                     }
                 }
+                if command && matches!(key.key.as_str(), "z" | "Z" | "y" | "Y") {
+                    self.step_text_history(field, key.modifiers.shift || matches!(key.key.as_str(), "y" | "Y"));
+                    cx.notify();
+                    return false;
+                }
                 if !command && key.key == "tab" && key.modifiers.shift && matches!(field, Field::FileEditor | Field::Merge) {
                     let line_start = value[..cursor].rfind('\n').map_or(0, |i| i + 1);
                     let line_end = value[line_start..]
@@ -2047,29 +2090,10 @@ impl App {
                         line.bytes().take(4).take_while(|&b| b == b' ').count()
                     };
                     if remove_len > 0 {
-                        let before_snapshot = value.clone();
-                        if let Some(text) = self.field_text_mut(field) {
-                            text.replace_range(line_start..(line_start + remove_len), "");
-                        }
-                        self.cursor = if cursor >= line_start + remove_len {
-                            cursor - remove_len
-                        } else {
-                            line_start
-                        };
+                        self.replace_text(field, line_start..line_start + remove_len, "", true);
+                        self.cursor = if cursor >= line_start + remove_len { cursor - remove_len } else { line_start };
                         self.selection_anchor = self.cursor;
                         self.reveal_cursor.set(true);
-                        self.editor_reveal_cursor.set(true);
-                        if field == Field::FileEditor {
-                            if let Some(editor) = self.file_editor.as_mut() {
-                                editor.undo_stack.push((before_snapshot, cursor));
-                                editor.limit_undo();
-                                editor.redo_stack.clear();
-                                editor.dirty = editor.text != editor.original;
-                                editor.preferred_col = None;
-                                editor.refresh_highlights();
-                                editor.recompute_matches(self.cursor);
-                            }
-                        }
                     }
                     cx.notify();
                     return false;

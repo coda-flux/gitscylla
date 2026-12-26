@@ -125,6 +125,7 @@ impl App {
     /// Call before another repository replaces the open one.
     pub(crate) fn park_repo(&mut self) {
         self.branch_cleanup = None;
+        self.text_history = None;
         self.save_draft();
         self.report_unsaved();
         let summary = std::mem::take(&mut self.summary);

@@ -18,6 +18,7 @@ mod platform;
 mod review;
 mod syntax;
 mod terminal;
+mod text_history;
 mod session_load;
 #[cfg(test)]
 mod test_server;
@@ -1376,6 +1377,8 @@ struct App {
     diff: String,
     ref_filter: String,
     draft_before_amend: Option<AmendDraft>,
+    /// The summary and description of the commit being made.
+    committing: Option<(String, String)>,
     summary: String,
     description: String,
     notice: String,
@@ -1588,6 +1591,8 @@ struct App {
     active_text_layout: std::rc::Rc<std::cell::RefCell<Option<(Field, workspace::code_text::FieldLayout)>>>,
     input_spot: std::rc::Rc<std::cell::RefCell<Option<workspace::text_input::InputSpot>>>,
     composition: Option<workspace::text_input::Composition>,
+    /// Undo for the fields without their own. Only the field typed in last keeps its steps.
+    text_history: Option<(Field, text_history::TextHistory)>,
     summary_scroll: ScrollHandle,
     description_scroll: ScrollHandle,
     reveal_cursor: std::rc::Rc<std::cell::Cell<bool>>,
@@ -1763,6 +1768,7 @@ impl App {
             diff: String::new(),
             ref_filter: String::new(),
             draft_before_amend: None,
+            committing: None,
             summary: String::new(),
             description: String::new(),
             notice: "Ready · Your work stays yours".into(),
@@ -1966,6 +1972,7 @@ impl App {
             active_text_layout: std::rc::Rc::new(std::cell::RefCell::new(None)),
             input_spot: Default::default(),
             composition: None,
+            text_history: None,
             summary_scroll: ScrollHandle::new(),
             description_scroll: ScrollHandle::new(),
             reveal_cursor: std::rc::Rc::new(std::cell::Cell::new(false)),

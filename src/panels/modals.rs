@@ -50,7 +50,7 @@ impl App {
             ("Cmd + F", "Search Commits / In-File Search"),
             ("Cmd + L", "Fetch All"),
             ("Cmd + Shift + S / U", "Stage / Unstage All Changes"),
-            ("Cmd + Z / Cmd + Shift + Z", "Undo / Redo Last Git Action"),
+            ("Cmd + Z / Cmd + Shift + Z", "Undo / Redo Typing, or the Last Git Action"),
             ("Cmd + R", "Refresh Repository"),
             ("Cmd + ,", "Open Preferences"),
             ("Escape", "Close Active Overlay / Dialog"),

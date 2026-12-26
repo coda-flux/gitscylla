@@ -223,12 +223,99 @@ fn undo_leaves_the_repository_alone_during_a_merge_resolution() {
     assert!(git::run(&repo.root, &["merge", "topic"]).is_err());
     act(win, cx, |app| app.start("Refresh", app.repo.root.clone(), vec![], true));
     act(win, cx, |app| app.resolve_file("a.txt".into()));
-    with(win, cx, |app| app.editing = None);
-    for key in ["cmd-z", "cmd-shift-z", "cmd-y"] {
-        with(win, cx, |app| app.error = false);
-        keys(win, cx, key);
+    // A click on a choice leaves no field active. Undo still belongs to the result.
+    let result = |cx: &mut TestAppContext| with(win, cx, |app| app.merge.as_ref().map(|edit| (edit.text.clone(), edit.resolved_hunks())).unwrap());
+    let start = result(cx);
+    with(win, cx, |app| {
+        app.editing = None;
+        app.merge.as_mut().unwrap().set_hunk_choice(0, git::HunkChoice::Ours);
+    });
+    assert_eq!(result(cx), ("ours\n".into(), 1));
+    keys(win, cx, "cmd-z");
+    assert_eq!(result(cx), start);
+    keys(win, cx, "cmd-shift-z");
+    assert_eq!(result(cx), ("ours\n".into(), 1));
+    keys(win, cx, "cmd-z cmd-z cmd-z cmd-z cmd-y cmd-y cmd-y cmd-y");
+    assert_eq!(result(cx), ("ours\n".into(), 1));
+    with(win, cx, |app| assert!(app.task.is_none(), "{}", app.notice));
+    assert_eq!(repo.git(&["branch", "--show-current"]), "work");
+}
+
+#[test]
+fn undo_brings_back_text_in_every_field() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let edit = |cx: &mut TestAppContext, field| {
         with(win, cx, |app| {
-            assert!(app.task.is_none() && app.merge.is_some() && app.notice.contains("merge editor"), "{key}: {}", app.notice);
+            app.editing = Some(field);
+            app.cursor = app.field_text(field).unwrap().len();
+            app.selection_anchor = app.cursor;
         });
-    }
+    };
+    let text = |cx: &mut TestAppContext, field| with(win, cx, |app| app.field_text(field).unwrap().to_owned());
+    edit(cx, Field::Description);
+    type_text(win, cx, "why");
+    keys(win, cx, "enter");
+    type_text(win, cx, "so");
+    // Everything is replaced by one key.
+    keys(win, cx, "cmd-a");
+    type_text(win, cx, "x");
+    assert_eq!(text(cx, Field::Description), "x");
+    keys(win, cx, "cmd-z");
+    assert_eq!(text(cx, Field::Description), "why\nso");
+    keys(win, cx, "cmd-z cmd-z cmd-z");
+    assert_eq!(text(cx, Field::Description), "why");
+    keys(win, cx, "cmd-y cmd-shift-z cmd-shift-z cmd-y cmd-y");
+    assert_eq!(text(cx, Field::Description), "x");
+    // New text ends what could be redone.
+    keys(win, cx, "cmd-z");
+    type_text(win, cx, "!");
+    keys(win, cx, "cmd-shift-z");
+    assert_eq!(text(cx, Field::Description), "why\nso!");
+
+    // Another field, or a text that the app put there, never gets these steps.
+    edit(cx, Field::Summary);
+    keys(win, cx, "cmd-z");
+    assert_eq!((text(cx, Field::Summary), text(cx, Field::Description)), (String::new(), "why\nso!".into()));
+    type_text(win, cx, "mine");
+    keys(win, cx, "cmd-z");
+    assert_eq!(text(cx, Field::Summary), "min");
+    with(win, cx, |app| app.summary = "from the AI".into());
+    keys(win, cx, "cmd-z");
+    assert_eq!(text(cx, Field::Summary), "from the AI");
+
+    // Passwords are not kept.
+    with(win, cx, |app| app.session.preferences.ai.api_key.clear());
+    edit(cx, Field::AiApiKey);
+    with(win, cx, |app| {
+        app.replace_text(Field::AiApiKey, 0..0, "secret", true);
+        assert!(app.text_history.as_ref().is_none_or(|(field, _)| *field != Field::AiApiKey));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_message_typed_while_a_commit_runs_is_kept_for_the_next_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = started();
+    let hook = repo.dir.path().join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    // The hook ends when the test has typed.
+    std::fs::write(&hook, "#!/bin/sh\nfor i in $(seq 1000); do [ -e typed ] && exit 0; sleep 0.01; done; exit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    repo.write("a.txt", "changed\n");
+    repo.git(&["add", "a.txt"]);
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, |app| {
+        (app.summary, app.description) = ("First".into(), "Because".into());
+        app.execute_commit();
+        assert!(app.task.is_some(), "{}", app.notice);
+        app.summary = "Second".into();
+    });
+    repo.write("typed", "");
+    settle(win, cx);
+    assert_eq!(repo.git(&["log", "-1", "--format=%s %b"]), "First Because");
+    with(win, cx, |app| assert_eq!((app.summary.as_str(), app.description.as_str()), ("Second", "")));
 }

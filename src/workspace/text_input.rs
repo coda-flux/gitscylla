@@ -99,7 +99,7 @@ impl App {
     }
 
     /// Hidden passwords and tokens are never handed to the system.
-    fn is_hidden_text(&self, field: Field) -> bool {
+    pub(super) fn is_hidden_text(&self, field: Field) -> bool {
         match field {
             Field::AiApiKey => !self.ai_show_key,
             Field::GitLabToken | Field::GitHubToken => true,

@@ -631,8 +631,13 @@ impl App {
                 if self.draft_before_amend.is_some() {
                     self.cancel_amend();
                 } else {
-                    self.summary.clear();
-                    self.description.clear();
+                    // Hooks can take a while. What was typed in the meantime is for the next commit.
+                    let (summary, description) = self.committing.take().unwrap_or_default();
+                    for (text, committed) in [(&mut self.summary, summary), (&mut self.description, description)] {
+                        if *text == committed {
+                            text.clear();
+                        }
+                    }
                 }
                 self.save_draft();
             }

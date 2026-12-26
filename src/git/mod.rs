@@ -4,6 +4,7 @@ mod binary;
 mod cleanup;
 mod console;
 mod conflicts;
+mod hand_edits;
 mod network;
 mod undo;
 pub use aside::*;
@@ -423,9 +424,14 @@ pub fn parse_conflict_segments_with_size(text: &str, min_marker_len: usize) -> V
 }
 
 pub fn render_conflict_segments(segments: &[ConflictSegment], trailing_newline: bool) -> String {
-    let mut out: Vec<String> = Vec::new();
-    for seg in segments {
-        match seg {
+    join_lines(&conflict_lines(segments).concat(), trailing_newline)
+}
+
+/// The result of each part of the file, with the choices made so far.
+fn conflict_lines(segments: &[ConflictSegment]) -> Vec<Vec<String>> {
+    let lines_of = |segment: &ConflictSegment| {
+        let mut out: Vec<String> = Vec::new();
+        match segment {
             ConflictSegment::Common(lines) => out.extend(lines.iter().cloned()),
             ConflictSegment::Conflict(hunk) => match hunk.choice {
                 HunkChoice::Ours => out.extend(hunk.ours.iter().cloned()),
@@ -461,8 +467,13 @@ pub fn render_conflict_segments(segments: &[ConflictSegment], trailing_newline: 
                 }
             },
         }
-    }
-    let mut joined = out.join("\n");
+        out
+    };
+    segments.iter().map(lines_of).collect()
+}
+
+fn join_lines(lines: &[String], trailing_newline: bool) -> String {
+    let mut joined = lines.join("\n");
     if trailing_newline && !joined.is_empty() {
         joined.push('\n');
     }
@@ -485,6 +496,7 @@ pub struct ConflictEdit {
     pub marker_size: usize,
     /// Lines identical to a conflict separator that the merged file may contain.
     separator_lines: usize,
+    history: crate::text_history::TextHistory,
 }
 
 impl ConflictEdit {
@@ -580,6 +592,7 @@ impl ConflictEdit {
             active_hunk: 0,
             marker_size,
             separator_lines,
+            history: Default::default(),
         })
     }
 
@@ -598,69 +611,25 @@ impl ConflictEdit {
     }
 
     pub fn set_hunk_choice(&mut self, hunk_id: usize, choice: HunkChoice) {
-        for seg in &mut self.segments {
-            if let ConflictSegment::Conflict(h) = seg {
-                if h.id == hunk_id {
-                    h.choice = choice;
-                    self.active_hunk = hunk_id;
-                    break;
-                }
-            }
-        }
-        self.text = render_conflict_segments(&self.segments, self.trailing_newline);
+        self.active_hunk = hunk_id;
+        self.choose(|hunk| (hunk.id == hunk_id).then_some(choice));
     }
 
     pub fn toggle_hunk_side(&mut self, hunk_id: usize, side_theirs: bool) {
-        for seg in &mut self.segments {
-            if let ConflictSegment::Conflict(h) = seg {
-                if h.id == hunk_id {
-                    h.choice = if !side_theirs {
-                        match h.choice {
-                            HunkChoice::Unresolved | HunkChoice::Neither => HunkChoice::Ours,
-                            HunkChoice::Ours => HunkChoice::Unresolved,
-                            HunkChoice::Theirs => HunkChoice::BothOursFirst,
-                            HunkChoice::BothOursFirst | HunkChoice::BothTheirsFirst => {
-                                HunkChoice::Theirs
-                            }
-                        }
-                    } else {
-                        match h.choice {
-                            HunkChoice::Unresolved | HunkChoice::Neither => HunkChoice::Theirs,
-                            HunkChoice::Theirs => HunkChoice::Unresolved,
-                            HunkChoice::Ours => HunkChoice::BothOursFirst,
-                            HunkChoice::BothOursFirst | HunkChoice::BothTheirsFirst => {
-                                HunkChoice::Ours
-                            }
-                        }
-                    };
-                    self.active_hunk = hunk_id;
-                    break;
-                }
-            }
-        }
-        self.text = render_conflict_segments(&self.segments, self.trailing_newline);
+        self.active_hunk = hunk_id;
+        let (this, other) = if side_theirs { (HunkChoice::Theirs, HunkChoice::Ours) } else { (HunkChoice::Ours, HunkChoice::Theirs) };
+        self.choose(|hunk| {
+            (hunk.id == hunk_id).then(|| match hunk.choice {
+                HunkChoice::Unresolved | HunkChoice::Neither => this,
+                HunkChoice::BothOursFirst | HunkChoice::BothTheirsFirst => other,
+                choice if choice == this => HunkChoice::Unresolved,
+                _ => HunkChoice::BothOursFirst,
+            })
+        });
     }
 
     pub fn accept_all(&mut self, choice: HunkChoice) {
-        for seg in &mut self.segments {
-            if let ConflictSegment::Conflict(h) = seg {
-                h.choice = choice;
-            }
-        }
-        self.text = render_conflict_segments(&self.segments, self.trailing_newline);
-    }
-
-    pub fn reset_choices(&mut self) {
-        for seg in &mut self.segments {
-            if let ConflictSegment::Conflict(h) = seg {
-                h.choice = HunkChoice::Unresolved;
-            }
-        }
-        self.text = if self.eol == "\r\n" {
-            self.original.replace("\r\n", "\n")
-        } else {
-            self.original.clone()
-        };
+        self.choose(|_| Some(choice));
     }
 
     /// A heading underline can look exactly like a conflict separator. Count
@@ -812,6 +781,7 @@ impl SyncEngine {
             active_hunk: 0,
             marker_size: 7,
             separator_lines: 0,
+            history: Default::default(),
         };
         edit.set_hunk_choice(1, HunkChoice::Theirs);
         edit.active_hunk = 0;

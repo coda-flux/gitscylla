@@ -114,6 +114,7 @@ impl App {
             args.push("--no-gpg-sign");
         }
         args.extend(["-m", &message]);
+        self.committing = Some((self.summary.clone(), self.description.clone()));
         self.action("Commit", &args);
     }
     pub(crate) fn confirm_dialog(&mut self) {
