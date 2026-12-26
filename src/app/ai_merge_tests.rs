@@ -26,6 +26,7 @@ fn enable(win: Win, cx: &mut TestAppContext, server: &TestServer) {
         config.model = "test-model".into();
         config.api_key = "test-key".into();
         config.timeout_secs = 10;
+        config.max_diff_size = Some(100_000); // Auto would also ask the server about the model.
     });
 }
 
@@ -434,7 +435,7 @@ fn cancelling_stops_between_requests() {
     let server = answers(&["@@GS READ lib.rs\n@@GS DONE", GOOD]);
     let request = crate::ai_merge::Request {
         root: repo.root.clone(),
-        config: ai::AiConfig { enabled: true, endpoint: format!("{}/v1", server.url), model: "test-model".into(), ..Default::default() },
+        config: ai::AiConfig { enabled: true, endpoint: format!("{}/v1", server.url), model: "test-model".into(), max_diff_size: Some(100_000), ..Default::default() },
         guidance: String::new(),
         previous: String::new(),
         decisions: Vec::new(),
@@ -678,9 +679,32 @@ fn endless_lookups_end_with_an_answer() {
     let sent = prompt(&server);
     assert!(sent.contains("You cannot look at any more."));
     // The first request may use the limit once, and everything looked up may use it once more.
-    let limit = with(win, cx, |app| app.session.preferences.ai.effective_max_prompt_chars());
+    let limit = with(win, cx, |app| ai_limits::merge_limit(&app.session.preferences.ai, None));
     assert!(sent.len() < limit * 2 + 2000, "{} bytes", sent.len());
     with(win, cx, |app| assert!(app.error && app.ai_merge_plan().is_none(), "{}", app.notice));
+}
+
+#[test]
+fn a_shortened_prompt_is_mentioned_in_the_review() {
+    let repo = conflicted();
+    let server = TestServer::with_routes(&[("/v1/models", r#"{"data":[{"id":"test-model","context_length":8000}]}"#)]);
+    server.route(CHAT, 200, &body(GOOD));
+    let cx = &mut TestAppContext::single();
+    let win = merging(cx, &repo, &server);
+    ask(win, cx);
+    with(win, cx, |app| assert!(app.ai_merge_plan().unwrap().shortened.is_empty()));
+    assert!(bounds(win, cx, "ai-merge-shortened").is_none());
+    with(win, cx, |app| {
+        let config = &mut app.session.preferences.ai;
+        config.max_diff_size = None;
+        config.global_instructions = "Keep it short.\n".repeat(2_000);
+        app.ai_merge.guidance = "Prefer main".into();
+        app.ask_ai_merge_again();
+    });
+    finish(win, cx);
+    assert!(prompt(&server).contains("Prefer main") && prompt(&server).len() <= 16_000, "the size follows the model");
+    with(win, cx, |app| assert_eq!(app.ai_merge_plan().unwrap().shortened[0], "Instructions from the developer"));
+    assert!(bounds(win, cx, "ai-merge-shortened").is_some());
 }
 
 #[test]

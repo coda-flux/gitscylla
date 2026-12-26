@@ -874,7 +874,7 @@ fn number_settings_are_kept_within_limits() {
     let cases = [
         (Field::AiTimeout, [("0", 1), ("99999", 3600), ("words", 300), ("45", 45)]),
         (Field::AiMaxTokens, [("1", 256), ("9999999", 131_072), ("-5", 16_384), ("8000", 8000)]),
-        (Field::AiMaxPromptChars, [("0", 0), ("5", 4_000), ("words", 100_000), ("99999999", 10_000_000)]),
+        (Field::AiMaxPromptChars, [("0", 0), ("5", 4_000), ("words", usize::MAX), ("99999999", 10_000_000)]),
     ];
     with(win, cx, App::open_preferences);
     for (field, inputs) in cases {
@@ -888,7 +888,7 @@ fn number_settings_are_kept_within_limits() {
                 let kept = match field {
                     Field::AiTimeout => ai.timeout_secs as usize,
                     Field::AiMaxTokens => ai.max_tokens as usize,
-                    _ => ai.max_prompt_chars,
+                    _ => ai.max_diff_size.unwrap_or(usize::MAX), // Auto
                 };
                 assert_eq!(kept, expected, "{typed}");
                 assert!(app.editing.is_none());

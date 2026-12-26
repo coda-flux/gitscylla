@@ -3130,6 +3130,10 @@ impl Render for App {
                                     0xd9413d,
                                     icons::icon("icons/toast-error.svg", 20., 0xffffff),
                                 ),
+                                crate::ToastVariant::Warning => (
+                                    0xb7791f,
+                                    icons::icon("icons/toast-error.svg", 20., 0xffffff),
+                                ),
                                 crate::ToastVariant::Loading => (
                                     0x2d6cdf,
                                     icons::toast_spinner_icon(spinner_frame, 20., 0xffffff),

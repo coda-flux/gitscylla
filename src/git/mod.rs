@@ -3632,7 +3632,8 @@ fn show_file(root: &str, revision: &str, path: &str) -> Result<String, String> {
 
 pub struct ReviewDiff {
     pub patch: String,
-    pub rename_warning: Option<String>,
+    /// Why the patch is not complete.
+    pub warning: Option<String>,
 }
 
 pub fn staged_review_diff(root: &str, path: Option<&str>) -> Result<ReviewDiff, String> {
@@ -3773,7 +3774,7 @@ fn staged_review_diff_with(
     let (stdout, stderr) = snapshot_diff(&args)?;
     Ok(ReviewDiff {
         patch: String::from_utf8_lossy(&stdout).into_owned(),
-        rename_warning: rename_warning.or_else(|| skipped_rename_warning(&stderr)),
+        warning: rename_warning.or_else(|| skipped_rename_warning(&stderr)),
     })
 }
 
@@ -3781,7 +3782,7 @@ fn skipped_rename_warning(stderr: &[u8]) -> Option<String> {
     let stderr = String::from_utf8_lossy(stderr);
     stderr
         .contains("exhaustive rename detection was skipped")
-        .then(|| stderr.trim().to_owned())
+        .then(|| format!("Modified renames may appear as additions or deletions. {}", stderr.trim()))
 }
 
 fn exact_diff_pathspec(path: &[u8]) -> Result<OsString, String> {

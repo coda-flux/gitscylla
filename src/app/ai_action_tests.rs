@@ -1018,3 +1018,62 @@ fn text_written_while_waiting_is_kept() {
     });
     app.read_with(cx, |app, _| assert!(app.summary.is_empty() && app.ai_suggestion.is_some()));
 }
+
+#[test]
+fn a_cut_diff_is_never_silent() {
+    let server = TestServer::with_routes(&[]);
+    let repo = Fixture::new();
+    commit_file(&repo.root, "a.txt", "one\n", "one");
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        repo.write(name, &format!("line of {name}\n").repeat(400));
+    }
+    repo.git(&["add", "."]);
+    let cx = &mut TestAppContext::single();
+    let app = open(&repo, &server, cx);
+    app.update(cx, |app, _| app.session.preferences.ai.max_diff_size = Some(8_000));
+    let toast = |app: &Ui, cx: &mut TestAppContext| {
+        app.update(cx, |app, _| {
+            let shown = app.toasts.iter().find(|toast| toast.variant == ToastVariant::Warning).map(|toast| toast.content.clone());
+            app.toasts.clear();
+            shown
+        })
+    };
+    let missing = "Left out: the end of b.txt, and all of c.txt.";
+
+    // A message has no page of its own, so the warning stays in the corner.
+    reply(&server, "<summary>Add lines</summary>");
+    for action in [App::generate_commit_message_ai as fn(&mut App, &mut Context<App>), App::generate_stash_message_ai] {
+        ai(&app, cx, action);
+        assert_ok(&app, cx);
+        assert!(toast(&app, cx).unwrap().contains(missing));
+    }
+    app.read_with(cx, |app, _| assert!(app.summary == "Add lines" && app.stash_message == "Add lines"));
+    let sent = server.requests().pop().unwrap();
+    assert!(sent.contains("The diff was cut here to fit") && !sent.contains("line of c.txt"));
+
+    // The plan for commits, reviews and explanations show it above the result.
+    reply(&server, r#"{"commits":[{"summary":"All","hunks":["H1","H2","H3"]}]}"#);
+    ai(&app, cx, |app, cx| app.compose_commits_ai(cx));
+    app.update(cx, |app, _| assert!(app.ai_compose.take().unwrap().warning.unwrap().contains("the first 8 KB")));
+    reply(&server, "Looks good.");
+    ai(&app, cx, |app, cx| app.review_staged_ai(None, cx));
+    let warning = |app: &Ui, cx: &mut TestAppContext| app.read_with(cx, |app, _| app.ai_result_tab.as_ref().unwrap().warning.clone());
+    assert!(warning(&app, cx).unwrap().contains(missing));
+    repo.git(&["commit", "-qm", "big"]);
+    refresh(&app, cx);
+    for action in [App::explain_commit_ai as fn(&mut App, &mut Context<App>), App::review_selected_commit_ai, App::recompose_commit_ai] {
+        app.update(cx, |app, _| app.select_commit(0));
+        reply(&server, r#"{"commits":[{"summary":"All","hunks":["H1","H2","H3"]}]}"#);
+        ai(&app, cx, action);
+        assert!(warning(&app, cx).unwrap().contains("the first"));
+    }
+    app.update(cx, |app, _| assert!(app.ai_compose.take().unwrap().warning.is_some()));
+
+    // With room for all of it there is nothing to warn about.
+    app.update(cx, |app, _| app.session.preferences.ai.max_diff_size = None);
+    ai(&app, cx, App::review_selected_commit_ai);
+    assert_ok(&app, cx);
+    assert_eq!(warning(&app, cx), None);
+    assert!(server.requests().pop().unwrap().contains("line of c.txt"));
+    assert_eq!(toast(&app, cx), None);
+}

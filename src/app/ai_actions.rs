@@ -3,6 +3,24 @@
 use crate::git_host::Account;
 use crate::*;
 
+/// Sends a prompt with as much of `diff` as fits. Returns the reply, and a warning if that was not all.
+fn ask_about_diff(
+    cfg: &ai::AiConfig,
+    diff: &str,
+    root: &str,
+    status: ai::StatusReporter,
+    build: impl Fn(&str) -> String,
+) -> Result<(String, Option<String>), String> {
+    let (prompt, warning) = ai_limits::fit(cfg, diff, Some(&status), build);
+    Ok((ai::call_ai_with_status(cfg, &prompt, Some(root), Some(status))?, warning))
+}
+
+/// Joins what is missing for several reasons.
+fn join_warnings(warnings: [Option<String>; 2]) -> Option<String> {
+    let all: Vec<String> = warnings.into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join("\n"))
+}
+
 type CommittedDeltas = HashMap<String, Vec<(isize, isize)>>;
 
 /// Composed commits that are being made.
@@ -319,6 +337,13 @@ impl App {
         .detach();
     }
 
+    /// For results that are not shown in a view of their own, where the warning would stand.
+    fn warn_about_diff(&mut self, warning: &Option<String>) {
+        if let Some(warning) = warning {
+            self.push_toast(ToastVariant::Warning, "The AI did not see the whole diff", warning, 300_000);
+        }
+    }
+
     pub(crate) fn generate_stash_message_ai(&mut self, cx: &mut Context<Self>) {
         if !self.real() {
             return;
@@ -344,14 +369,14 @@ impl App {
         let cfg = self.session.preferences.ai.clone();
         let root = self.repo.root.clone();
         let instructions = ai::combine_instructions(&cfg.global_instructions, "");
-        let prompt =
-            ai::build_stash_message_prompt(&diff, &instructions, cfg.effective_max_prompt_chars());
+        let build = move |diff: &str| ai::build_stash_message_prompt(diff, &instructions);
         let (saved_work, typed) = (self.saved_work(), self.stash_message.clone());
         self.spawn_ai_with_status(
             "Generating stash message…",
-            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            move |status| ask_about_diff(&cfg, &diff, &root, status, build),
             move |app, res, _cx| match res {
-                Ok(raw) => {
+                Ok((raw, warning)) => {
+                    app.warn_about_diff(&warning);
                     let (summary, _) = ai::parse_tagged_response(&raw);
                     let title = "Generated stash message";
                     if (app.saved_work(), &app.stash_message) == (saved_work, &typed) {
@@ -420,20 +445,22 @@ impl App {
         let root = self.repo.root.clone();
         let instructions =
             ai::combine_instructions(&cfg.global_instructions, &cfg.commit_instructions);
-        let prompt = ai::build_commit_message_prompt(
-            &diff,
-            &branch,
-            &prior_repo_messages,
-            &prior_author_messages,
-            &instructions,
-            cfg.effective_max_prompt_chars(),
-        );
+        let build = move |diff: &str| {
+            ai::build_commit_message_prompt(
+                diff,
+                &branch,
+                &prior_repo_messages,
+                &prior_author_messages,
+                &instructions,
+            )
+        };
         let (saved_work, typed) = (self.saved_work(), (self.summary.clone(), self.description.clone()));
         self.spawn_ai_with_status(
             "Generating commit message…",
-            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            move |status| ask_about_diff(&cfg, &diff, &root, status, build),
             move |app, res, _cx| match res {
-                Ok(raw) => {
+                Ok((raw, warning)) => {
+                    app.warn_about_diff(&warning);
                     let (summary, body) = ai::parse_commit_message_response(&raw);
                     let title = "Generated commit message";
                     if (app.saved_work(), &app.summary, &app.description) == (saved_work, &typed.0, &typed.1) {
@@ -503,17 +530,18 @@ impl App {
         let root = self.repo.root.clone();
         let instructions =
             ai::combine_instructions(&cfg.global_instructions, &cfg.explain_instructions);
-        let prompt = ai::build_explain_commit_prompt(
-            &diff,
-            &message,
-            &instructions,
-            cfg.effective_max_prompt_chars(),
-        );
+        let build = move |diff: &str| {
+            ai::build_explain_commit_prompt(
+                diff,
+                &message,
+                &instructions,
+            )
+        };
         self.spawn_ai_with_status(
             &format!("Explaining commit {short}…"),
-            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            move |status| ask_about_diff(&cfg, &diff, &root, status, build),
             move |app, res, _cx| match res {
-                Ok(raw) => {
+                Ok((raw, warning)) => {
                     let (summary, body) = ai::parse_tagged_response(&raw);
                     let formatted = if body.is_empty() {
                         summary
@@ -524,7 +552,7 @@ impl App {
                     };
                     app.finish_ai_generation(&format!("Explained commit {short}"), None);
                     let title = format!("Commit explanation · {short}");
-                    app.open_ai_result_tab(&title, &formatted);
+                    app.open_ai_result_tab(&title, &formatted, warning);
                 }
                 Err(err) => {
                     app.finish_ai_generation(&format!("Could not explain commit {short}"), Some(err));
@@ -580,18 +608,19 @@ impl App {
         let root = self.repo.root.clone();
         let instructions =
             ai::combine_instructions(&cfg.global_instructions, &cfg.explain_instructions);
-        let prompt = ai::build_explain_stash_prompt(
-            &diff,
-            &label_name,
-            &instructions,
-            cfg.effective_max_prompt_chars(),
-        );
+        let build = move |diff: &str| {
+            ai::build_explain_stash_prompt(
+                diff,
+                &label_name,
+                &instructions,
+            )
+        };
         let sref_title = stash_ref.clone();
         self.spawn_ai_with_status(
             &format!("Explaining stash {stash_ref}…"),
-            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            move |status| ask_about_diff(&cfg, &diff, &root, status, build),
             move |app, res, _cx| match res {
-                Ok(raw) => {
+                Ok((raw, warning)) => {
                     let (summary, body) = ai::parse_tagged_response(&raw);
                     let formatted = if body.is_empty() {
                         summary
@@ -602,7 +631,7 @@ impl App {
                     };
                     app.finish_ai_generation(&format!("Explained stash {sref_title}"), None);
                     let title = format!("Stash explanation · {sref_title}");
-                    app.open_ai_result_tab(&title, &formatted);
+                    app.open_ai_result_tab(&title, &formatted, warning);
                 }
                 Err(err) => {
                     app.finish_ai_generation(
@@ -681,19 +710,21 @@ impl App {
         let branch = self.repo.branch.clone();
         let instructions =
             ai::combine_instructions(&cfg.global_instructions, &cfg.commit_instructions);
-        let prompt = ai::build_compose_commits_prompt(
-            &hunk_summaries,
-            &annotated_diff,
-            &branch,
-            &instructions,
-            cfg.effective_max_prompt_chars(),
-        );
+        let listed_hunks = hunk_summaries.clone();
+        let build = move |diff: &str| {
+            ai::build_compose_commits_prompt(
+                &listed_hunks,
+                diff,
+                &branch,
+                &instructions,
+            )
+        };
         let compose_root = self.repo.root.clone();
         self.spawn_ai_with_status(
             "Composing commits with AI…",
-            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            move |status| ask_about_diff(&cfg, &annotated_diff, &root, status, build),
             move |app, res, _| match res {
-                Ok(raw) => match ai::parse_composed_commits_response(&raw, &hunk_summaries) {
+                Ok((raw, warning)) => match ai::parse_composed_commits_response(&raw, &hunk_summaries) {
                     Ok(plan) => {
                         let used: std::collections::HashSet<&str> = plan
                             .iter()
@@ -724,6 +755,7 @@ impl App {
                             can_apply: true,
                             recompose_head: false,
                             ungrouped_files,
+                            warning,
                         });
                     }
                     Err(err) => {
@@ -802,19 +834,22 @@ impl App {
         let root = self.repo.root.clone();
         let instructions =
             ai::combine_instructions(&cfg.global_instructions, &cfg.commit_instructions);
-        let prompt = ai::build_recompose_commit_prompt(
-            &short,
-            &original_message,
-            &hunk_summaries,
-            &annotated_diff,
-            &instructions,
-            cfg.effective_max_prompt_chars(),
-        );
+        let listed_hunks = hunk_summaries.clone();
+        let short_id = short.clone();
+        let build = move |diff: &str| {
+            ai::build_recompose_commit_prompt(
+                &short_id,
+                &original_message,
+                &listed_hunks,
+                diff,
+                &instructions,
+            )
+        };
         self.spawn_ai_with_status(
             &format!("Recomposing commit {short}…"),
-            move |status| ai::call_ai_with_status(&cfg, &prompt, Some(&root), Some(status)),
+            move |status| ask_about_diff(&cfg, &annotated_diff, &root, status, build),
             move |app, res, _| match res {
-                Ok(raw) => match ai::parse_composed_commits_response(&raw, &hunk_summaries) {
+                Ok((raw, warning)) => match ai::parse_composed_commits_response(&raw, &hunk_summaries) {
                     Ok(plan) => {
                         let used: std::collections::HashSet<&str> = plan
                             .iter()
@@ -864,6 +899,7 @@ impl App {
                             can_apply,
                             recompose_head: can_apply,
                             ungrouped_files,
+                            warning,
                         });
                     }
                     Err(err) => {
@@ -1162,7 +1198,7 @@ impl App {
                 )
                 .map(|patch| git::ReviewDiff {
                     patch,
-                    rename_warning: None,
+                    warning: None,
                 })
             },
             cx,
@@ -1237,23 +1273,20 @@ impl App {
                     gitlab::format_mr_explanation_input(&details, &detail, &changes, commits.as_deref());
                 let instructions =
                     ai::combine_instructions(&cfg.global_instructions, &cfg.explain_instructions);
-                let prompt = ai::build_explain_mr_prompt(
-                    host.request(),
-                    &context,
-                    &patch,
-                    &instructions,
-                    cfg.effective_max_prompt_chars(),
-                );
+                let (prompt, warning) = ai_limits::fit(&cfg, &patch, Some(&status), |diff| {
+                    ai::build_explain_mr_prompt(host.request(), &context, diff, &instructions)
+                });
+                let warning = join_warnings([gitlab::missing_patches(host, &changes), warning]);
                 let response = ai::call_ai_with_status(&cfg, &prompt, None, Some(status))?;
                 if response.trim().is_empty() {
                     return Err("The AI service returned an empty explanation.".into());
                 }
-                Ok(format!("# {}\n\n{}", detail.mr.title, response.trim()))
+                Ok((format!("# {}\n\n{}", detail.mr.title, response.trim()), warning))
             },
             move |app, result, _cx| match result {
-                Ok(text) => {
+                Ok((text, warning)) => {
                     app.finish_ai_generation(&format!("Explained {target}"), None);
-                    app.open_ai_result_tab(&result_title, &text);
+                    app.open_ai_result_tab(&result_title, &text, warning);
                 }
                 Err(err) => {
                     app.finish_ai_generation(&format!("Could not explain {target}"), Some(err));
@@ -1277,7 +1310,7 @@ impl App {
         let target = format!("{} {} ({})", host.request_title(), mr.number(), mr.title);
         let (context, preloaded_patch) = if let Some(changes) = loaded_changes {
             let (ctx, patch) = gitlab::format_mr_review_input(&mr, changes);
-            (ctx, Some(patch))
+            (ctx, Some(git::ReviewDiff { patch, warning: gitlab::missing_patches(host, changes) }))
         } else {
             let (ctx, _) = gitlab::format_mr_review_input(&mr, &[]);
             (ctx, None)
@@ -1300,18 +1333,12 @@ impl App {
             context,
             false,
             move |_root| {
-                if let Some(patch) = preloaded_patch {
-                    return Ok(git::ReviewDiff {
-                        patch,
-                        rename_warning: None,
-                    });
+                if let Some(diff) = preloaded_patch {
+                    return Ok(diff);
                 }
                 let changes = Account::saved(host, &server_url)?.changes(&project, mr_iid)?;
                 let (_, patch) = gitlab::format_mr_review_input(&mr, &changes);
-                Ok(git::ReviewDiff {
-                    patch,
-                    rename_warning: None,
-                })
+                Ok(git::ReviewDiff { patch, warning: gitlab::missing_patches(host, &changes) })
             },
             cx,
         );
@@ -1358,39 +1385,29 @@ impl App {
             &review_title,
             move |status| {
                 let diff = load_diff(&root)?;
-                let limitation = diff.rename_warning.map(|warning| {
-                    format!("Review input is incomplete. Modified renames may appear as additions or deletions.\n{warning}")
-                });
                 if diff.patch.trim().is_empty() {
-                    return Err(limitation.unwrap_or_else(|| "There are no changes to review.".into()));
+                    return Err(diff.warning.unwrap_or_else(|| "There are no changes to review.".into()));
                 }
-                let context = match &limitation {
-                    Some(warning) => format!("{context}\n\n{warning}"),
+                let context = match &diff.warning {
+                    Some(warning) => format!("{context}\n\nThe patch below is incomplete. {warning}"),
                     None => context,
                 };
                 let instructions = ai::combine_instructions(&cfg.global_instructions, "");
-                let prompt = ai::build_review_prompt(
-                    subject,
-                    &context,
-                    &diff.patch,
-                    &instructions,
-                    cfg.effective_max_prompt_chars(),
-                );
+                let (prompt, cut) = ai_limits::fit(&cfg, &diff.patch, Some(&status), |diff| {
+                    ai::build_review_prompt(subject, &context, diff, &instructions)
+                });
+                let warning = join_warnings([diff.warning, cut]);
                 let review = ai::call_review_ai_with_status(&cfg, &prompt, &root, Some(status))?;
                 if review.trim().is_empty() {
                     return Err("The AI returned an empty review.".into());
                 }
-                Ok((review, limitation))
+                Ok((review, warning))
             },
             move |app, result, _cx| match result {
-                Ok((review, limitation)) => {
+                Ok((review, warning)) => {
                     app.finish_ai_generation(&format!("Reviewed {target}"), None);
-                    let heading = match limitation {
-                        Some(warning) => format!("{target}\n\n{warning}"),
-                        None => target,
-                    };
-                    let text = format!("{heading}\n\n{}", review.trim());
-                    app.open_ai_result_tab(title, &text);
+                    let text = format!("{target}\n\n{}", review.trim());
+                    app.open_ai_result_tab(title, &text, warning);
                 }
                 Err(err) => app.finish_ai_generation(&format!("Could not review {target}"), Some(err)),
             },

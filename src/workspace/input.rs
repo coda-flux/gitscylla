@@ -214,9 +214,11 @@ impl App {
                 }
             }
             Field::AiMaxPromptChars => {
-                if let Ok(parsed) = self.prefs_ai_max_prompt_text.trim().parse::<usize>() {
-                    self.session.preferences.ai.max_prompt_chars =
-                        if parsed == 0 { 0 } else { parsed.clamp(4_000, 10_000_000) };
+                let text = self.prefs_ai_max_prompt_text.trim();
+                let size = text.parse().ok().map(ai::clamp_diff_size);
+                // An empty field means Auto. Anything else that is no number is not finished yet.
+                if text.is_empty() || size.is_some() {
+                    self.session.preferences.ai.max_diff_size = size;
                     self.save();
                 }
             }
@@ -1933,14 +1935,9 @@ impl App {
                     return false;
                 }
                 if !command && key.key == "enter" && field == Field::AiMaxPromptChars {
-                    let raw = self.prefs_ai_max_prompt_text.trim();
-                    let parsed = match raw.parse::<usize>() {
-                        Ok(0) => 0,
-                        Ok(n) => n.clamp(4_000, 10_000_000),
-                        Err(_) => 100_000,
-                    };
-                    self.session.preferences.ai.max_prompt_chars = parsed;
-                    self.prefs_ai_max_prompt_text = parsed.to_string();
+                    let size = self.prefs_ai_max_prompt_text.trim().parse().ok().map(ai::clamp_diff_size);
+                    self.session.preferences.ai.max_diff_size = size;
+                    self.prefs_ai_max_prompt_text = size.map(|size| size.to_string()).unwrap_or_default();
                     self.editing = None;
                     self.save();
                     cx.notify();

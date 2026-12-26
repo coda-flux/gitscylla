@@ -34,6 +34,8 @@ pub struct Plan {
     pub left: Vec<(String, String)>,
     /// Earlier commits whose changes were sent to the AI because it asked for them.
     pub opened: Vec<String>,
+    /// Parts of the prompt that were cut or left out because of the limit.
+    pub shortened: Vec<String>,
     /// The AI's own words, for a second try.
     pub answer: String,
 }
@@ -423,13 +425,20 @@ Answer every conflict of every file listed under "Files to resolve", and always 
 struct Prompt {
     text: String,
     limit: usize,
+    shortened: Vec<String>,
 }
 
 impl Prompt {
     fn add(&mut self, title: &str, body: &str) {
         let body = body.trim_end();
         let room = self.limit.saturating_sub(self.text.len() + title.len() + 8);
-        if body.is_empty() || room < 200 {
+        if body.is_empty() {
+            return;
+        }
+        if room < body.len() || body.ends_with(git::SHORTENED) {
+            self.shortened.push(title.to_owned());
+        }
+        if room < 200 {
             return;
         }
         self.text.push_str(&format!("\n\n## {title}\n{}", git::shorten(body, room)));
@@ -477,6 +486,7 @@ struct Work<'a> {
     status: ai::StatusReporter,
     cancelled: Arc<AtomicBool>,
     opened: std::cell::RefCell<Vec<String>>,
+    shortened: std::cell::RefCell<Vec<String>>,
 }
 
 impl Work<'_> {
@@ -496,9 +506,9 @@ impl Work<'_> {
     }
 
     fn prompt(&self, group: &[&git::ConflictFile], done: &[FilePlan]) -> String {
-        let mut prompt = Prompt { text: rules(&self.marker), limit: self.limit };
+        let mut prompt = Prompt { text: rules(&self.marker), limit: self.limit, shortened: Vec::new() };
         prompt.add("What is happening", &self.context.overview);
-        prompt.add("Instructions from the developer", self.request.config.global_instructions.trim());
+        prompt.add("Instructions from the developer", &git::shorten(self.request.config.global_instructions.trim(), self.limit / 5));
         if !self.request.guidance.trim().is_empty() {
             prompt.add("The developer reviewed your earlier answer and wants this instead", &self.request.guidance);
             let previous = self.request.previous.replace(&self.marker, "earlier:");
@@ -523,6 +533,12 @@ impl Work<'_> {
         prompt.add("Files that merged without a conflict", &git::shorten(&names.join("\n"), self.limit / 10));
         for (title, patch) in &self.context.related {
             prompt.add(&format!("Merged without a conflict: {title}"), &git::shorten(patch, self.limit / 8));
+        }
+        let mut all = self.shortened.borrow_mut();
+        for title in prompt.shortened {
+            if !all.contains(&title) {
+                all.push(title);
+            }
         }
         prompt.text
     }
@@ -667,15 +683,12 @@ pub fn resolve(request: &Request, status: ai::StatusReporter, cancelled: Arc<Ato
             None => "There are no conflicts left to resolve.".into(),
         });
     }
-    let limit = match request.config.effective_max_prompt_chars() {
-        0 => 10_000_000,
-        limit => limit.max(16_000),
-    };
+    let limit = crate::ai_limits::merge_limit(&request.config, Some(&status));
     // Repository text must not be mistaken for a command.
     let marker = (0..).map(|n| if n == 0 { "@@GS".into() } else { format!("@@GS{n}") }).find(|marker| {
         !context.files.iter().any(|file| file.describe(true).contains(marker.as_str()))
     });
-    let work = Work { marker: marker.unwrap_or("@@GS".into()), limit, request, context: &context, status, cancelled, opened: Default::default() };
+    let work = Work { marker: marker.unwrap_or("@@GS".into()), limit, request, context: &context, status, cancelled, opened: Default::default(), shortened: Default::default() };
     let answer_limit = request.config.effective_max_tokens() as usize * 2;
     let groups = groups(&context.files, limit / 2, answer_limit);
     let mut files = Vec::new();
@@ -702,6 +715,7 @@ pub fn resolve(request: &Request, status: ai::StatusReporter, cancelled: Arc<Ato
     }
     summaries.retain(|summary| !summary.is_empty());
     let opened = work.opened.take();
+    let shortened = work.shortened.take();
     // The least certain files need the most attention.
     files.sort_by_key(|file| (file.is_follow_up(), file.confidence));
     Ok(Plan {
@@ -713,6 +727,7 @@ pub fn resolve(request: &Request, status: ai::StatusReporter, cancelled: Arc<Ato
         files,
         left,
         opened,
+        shortened,
         answer: words,
     })
 }

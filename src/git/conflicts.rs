@@ -270,13 +270,16 @@ fn describe_side(root: &str, side: Option<&(String, String)>, other: &str) -> St
 }
 
 /// Cuts text at a line end and says so.
+/// Every shortened text ends with this.
+pub const SHORTENED: &str = "more bytes left out ...]";
+
 pub fn shorten(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.into();
     }
     let cut = &text[..text.floor_char_boundary(limit)];
     let cut = cut.rfind('\n').map_or(cut, |end| &cut[..end]);
-    format!("{cut}\n[... {} more bytes left out ...]", text.len() - cut.len())
+    format!("{cut}\n[... {} {SHORTENED}", text.len() - cut.len())
 }
 
 fn file_changes(root: &str, [base, ours, theirs]: &Stages) -> String {

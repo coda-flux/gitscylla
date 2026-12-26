@@ -394,6 +394,8 @@ impl App {
             new_file: false,
             renamed_file: false,
             deleted_file: false,
+            too_large: false,
+            collapsed: false,
             diff: "@@ -145,6 +145,8 @@ fn stage_hunk(hunks: &[Hunk]) {\n     let mut out = Vec::new();\n-    for hunk in hunks {\n-        out.push(hunk.patch());\n+    if hunks.is_empty() {\n+        return;\n+    }\n+    for hunk in hunks {\n+        out.push(hunk.patch_cached());\n     }\n }\n".into(),
         }];
         self.gitlab_mr_viewer = Some(GitLabMrViewerState {
@@ -415,10 +417,11 @@ impl App {
         self.activate_doc_tab(DocTab::GitLabMr);
     }
 
-    pub(crate) fn open_ai_result_tab(&mut self, title: &str, text: &str) {
+    pub(crate) fn open_ai_result_tab(&mut self, title: &str, text: &str, warning: Option<String>) {
         self.ai_result_tab = Some(AiResultTab {
             title: title.to_string(),
             text: text.to_string(),
+            warning,
         });
         self.activate_doc_tab(DocTab::AiResult);
     }

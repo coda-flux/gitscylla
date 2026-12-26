@@ -199,7 +199,13 @@ fn an_ai_explanation_is_a_centred_column_that_either_edge_resizes() {
     let cx = &mut TestAppContext::single();
     let win = open(cx, &[&repo.root]);
     let text = "A long explanation that wraps. ".repeat(40);
-    with(win, cx, |app| app.open_ai_result_tab("Commit explanation", &text));
+    with(win, cx, |app| app.open_ai_result_tab("Commit explanation", &text, None));
+    assert!(bounds(win, cx, "ai-result-warning").is_none());
+    let warning = "The AI saw only the first part. ".repeat(20);
+    with(win, cx, |app| app.open_ai_result_tab("Commit explanation", &text, Some(warning)));
+    let (shown, page) = (bounds(win, cx, "ai-result-warning").unwrap(), bounds(win, cx, "ai-result-column").unwrap());
+    assert!(shown.bottom() <= page.top() && f32::from(shown.size.height) > 40., "it wraps, above the text");
+    with(win, cx, |app| app.open_ai_result_tab("Commit explanation", &text, None));
     let column = |cx: &mut TestAppContext| {
         with(win, cx, |_| {});
         let found = bounds(win, cx, "ai-result-column").unwrap();

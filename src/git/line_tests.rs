@@ -246,7 +246,7 @@
         run(root, &["config", "diff.renameLimit", "1"]).unwrap();
         for path in [Some("alpha-moved.txt"), Some("alpha.txt"), None] {
             let diff = staged_review_diff(root, path).unwrap();
-            let warning = diff.rename_warning.unwrap();
+            let warning = diff.warning.unwrap();
             assert!(warning.contains("exhaustive rename detection was skipped"));
             assert!(warning.contains("diff.renameLimit"));
             assert!(!diff.patch.contains("rename from"));
@@ -258,7 +258,7 @@
 
         run(root, &["config", "diff.renameLimit", "10"]).unwrap();
         let diff = staged_review_diff(root, Some("alpha-moved.txt")).unwrap();
-        assert!(diff.rename_warning.is_none());
+        assert!(diff.warning.is_none());
         assert!(diff.patch.contains("rename from alpha.txt\n"));
         assert!(diff.patch.contains("\n-old value\n+new value\n"));
     }

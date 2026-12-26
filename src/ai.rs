@@ -232,8 +232,12 @@ pub struct AiConfig {
     pub timeout_secs: u64,
     #[serde(default = "default_ai_max_tokens")]
     pub max_tokens: u32,
-    #[serde(default = "default_ai_max_prompt_chars")]
-    pub max_prompt_chars: usize,
+    /// The most of a diff that is sent, in bytes. `None` follows the model's context size, and 0 is unlimited.
+    #[serde(default)]
+    pub max_diff_size: Option<usize>,
+    /// Where earlier versions kept that size.
+    #[serde(default, rename = "max_prompt_chars", skip_serializing)]
+    pub old_diff_size: Option<usize>,
     /// The raised default limits were taken over, so the values above are the user's choice.
     #[serde(default)]
     pub limits_raised: bool,
@@ -250,10 +254,6 @@ fn default_ai_timeout_secs() -> u64 {
 
 fn default_ai_max_tokens() -> u32 {
     DEFAULT_MAX_TOKENS
-}
-
-fn default_ai_max_prompt_chars() -> usize {
-    100_000
 }
 
 fn default_ai_endpoint() -> String {
@@ -277,15 +277,35 @@ impl Default for AiConfig {
             explain_instructions: String::new(),
             timeout_secs: default_ai_timeout_secs(),
             max_tokens: default_ai_max_tokens(),
-            max_prompt_chars: default_ai_max_prompt_chars(),
+            max_diff_size: None,
+            old_diff_size: None,
             limits_raised: true,
         }
+    }
+}
+
+/// Keeps a chosen size useful. 0 means unlimited.
+pub fn clamp_diff_size(size: usize) -> usize {
+    if size == 0 { 0 } else { size.clamp(4_000, 10_000_000) }
+}
+
+/// The first few names, and how many more there are.
+pub fn name_some(names: &[String], what: &str) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first @ .., last] if names.len() <= 4 => format!("{} and {last}", first.join(", ")),
+        _ => format!("{} and {} more {what}s", names[..3].join(", "), names.len() - 3),
     }
 }
 
 impl AiConfig {
     /// Settings saved by earlier versions contain the old defaults, which are too low for a large merge.
     pub fn raise_old_limits(&mut self) {
+        // The old default size was nobody's choice.
+        if let Some(size) = self.old_diff_size.take().filter(|size| *size != 100_000) {
+            self.max_diff_size = Some(size);
+        }
         if !std::mem::replace(&mut self.limits_raised, true) {
             if self.timeout_secs == 60 {
                 self.timeout_secs = DEFAULT_TIMEOUT_SECS;
@@ -312,13 +332,9 @@ impl AiConfig {
         }
     }
 
-    /// Maximum diff bytes included in AI prompts (`0` means unlimited / no truncation).
-    pub fn effective_max_prompt_chars(&self) -> usize {
-        if self.max_prompt_chars == 0 {
-            0
-        } else {
-            self.max_prompt_chars.clamp(4_000, 10_000_000)
-        }
+    /// The chosen size, or `None` if it follows the model.
+    pub fn diff_limit(&self) -> Option<usize> {
+        self.max_diff_size.map(|size| if size == 0 { usize::MAX } else { clamp_diff_size(size) })
     }
 
     /// Switches the provider. Each one keeps its own key, endpoint and model for when it is chosen again.
@@ -480,7 +496,7 @@ fn curl_header_config(headers: &[(&str, String)]) -> String {
         .collect()
 }
 
-fn get_json_curl(
+pub fn get_json_curl(
     url: &str,
     headers: &[(&str, String)],
     timeout_secs: u64,
@@ -677,7 +693,7 @@ fn read_json_model_field(path: &std::path::Path) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
-fn read_toml_model_field(path: &std::path::Path) -> Option<String> {
+pub fn read_toml_model_field(path: &std::path::Path) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     for line in raw.lines() {
         let l = line.trim();
@@ -694,6 +710,12 @@ fn read_toml_model_field(path: &std::path::Path) -> Option<String> {
     None
 }
 
+pub fn codex_home() -> std::path::PathBuf {
+    std::env::var("CODEX_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".codex"))
+}
+
 pub fn query_cli_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
     let binary = cfg.resolved_agent_command();
     if binary.is_empty() {
@@ -708,9 +730,7 @@ pub fn query_cli_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
 
     match cfg.provider {
         AiProvider::CodexCli => {
-            let codex_home = std::env::var("CODEX_HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| home.join(".codex"));
+            let codex_home = codex_home();
             if let Ok(raw) = std::fs::read_to_string(codex_home.join("models_cache.json")) {
                 models.extend(parse_codex_models_cache(&raw));
             }
@@ -758,15 +778,15 @@ pub fn query_cli_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
     }
 }
 
-/// Fetches the live list of available models from the selected AI provider or installed CLI.
-/// Never runs automatically; only called on explicit user action.
-pub fn fetch_available_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
-    if cfg.provider.is_agent() {
-        return query_cli_models(cfg);
-    }
-    let url = models_list_url(cfg.provider, &cfg.endpoint);
+/// The endpoint of a local server without the path of its OpenAI-compatible part.
+pub fn server_root(endpoint: &str) -> &str {
+    endpoint.trim().trim_end_matches('/').trim_end_matches("/chat/completions").trim_end_matches("/v1")
+}
+
+/// The headers for reading the list of models.
+pub fn model_headers(cfg: &AiConfig) -> Result<Vec<(&'static str, String)>, String> {
     let key = cfg.resolved_api_key();
-    let mut headers: Vec<(&str, String)> = Vec::new();
+    let mut headers = Vec::new();
     match cfg.provider {
         AiProvider::Anthropic => {
             if key.is_empty() {
@@ -798,20 +818,30 @@ pub fn fetch_available_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
         }
         _ => {}
     }
+    Ok(headers)
+}
+
+/// Fetches the live list of available models from the selected AI provider or installed CLI.
+/// Never runs automatically; only called on explicit user action.
+pub fn fetch_available_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
+    if cfg.provider.is_agent() {
+        return query_cli_models(cfg);
+    }
+    let url = models_list_url(cfg.provider, &cfg.endpoint);
+    let headers = model_headers(cfg)?;
     // A list is short, so a server that takes longer than this is not answering.
     let timeout_secs = cfg.effective_timeout_secs().min(30);
     match get_json_curl(&url, &headers, timeout_secs)
-        .and_then(|body| parse_models_list(cfg.provider, &body))
+        .and_then(|body| {
+            let models = parse_models_list(cfg.provider, &body)?;
+            crate::ai_limits::remember(cfg, &body);
+            Ok(models)
+        })
     {
         Ok(list) => Ok(list),
         Err(primary_err) if cfg.provider == AiProvider::OpenAiCompatible => {
             // Fallback for local Ollama servers (/api/tags) if /v1/models fails.
-            let root = cfg
-                .endpoint
-                .trim()
-                .trim_end_matches('/')
-                .trim_end_matches("/chat/completions")
-                .trim_end_matches("/v1");
+            let root = server_root(&cfg.endpoint);
             let ollama_url = format!("{root}/api/tags");
             get_json_curl(&ollama_url, &[], timeout_secs)
                 .and_then(|body| parse_models_list(cfg.provider, &body))
@@ -819,18 +849,6 @@ pub fn fetch_available_models(cfg: &AiConfig) -> Result<Vec<String>, String> {
         }
         Err(err) => Err(err),
     }
-}
-
-fn truncate_diff(diff: &str, max_bytes: usize) -> String {
-    if max_bytes == 0 || diff.len() <= max_bytes {
-        return diff.to_string();
-    }
-    let cut = diff.floor_char_boundary(max_bytes);
-    format!(
-        "{}\n\n[diff truncated at {} bytes — increase Max Prompt Diff Size in Preferences → AI]",
-        &diff[..cut],
-        cut
-    )
 }
 
 pub fn combine_instructions(global: &str, specific: &str) -> String {
@@ -848,11 +866,9 @@ pub fn build_commit_message_prompt(
     prior_repo_messages: &str,
     prior_author_messages: &str,
     instructions: &str,
-    max_diff_bytes: usize,
 ) -> String {
-    let diff = truncate_diff(diff, max_diff_bytes);
     COMMIT_MESSAGE_TEMPLATE
-        .replace("${input.diff}", &diff)
+        .replace("${input.diff}", diff)
         .replace("${input.branch}", branch)
         .replace("${input.prior_repo_messages}", prior_repo_messages)
         .replace("${input.prior_author_messages}", prior_author_messages)
@@ -863,11 +879,9 @@ pub fn build_explain_commit_prompt(
     diff: &str,
     message: &str,
     instructions: &str,
-    max_diff_bytes: usize,
 ) -> String {
-    let diff = truncate_diff(diff, max_diff_bytes);
     EXPLAIN_COMMIT_TEMPLATE
-        .replace("${input.diff}", &diff)
+        .replace("${input.diff}", diff)
         .replace("${input.message}", message)
         .replace("${instructions}", instructions)
 }
@@ -877,9 +891,7 @@ pub fn build_review_prompt(
     context: &str,
     diff: &str,
     instructions: &str,
-    max_diff_bytes: usize,
 ) -> String {
-    let diff = truncate_diff(diff, max_diff_bytes);
     format!(
         "Review {subject} for bugs, regressions, maintainability problems, and missing tests.
 Report concrete issues introduced by the shown changes, ordered by severity. For each finding,
@@ -907,12 +919,11 @@ pub fn build_explain_mr_prompt(
     context: &str,
     diff: &str,
     instructions: &str,
-    max_diff_bytes: usize,
 ) -> String {
     let changes = if diff.trim().is_empty() {
-        "No file changes were returned.".into()
+        "No file changes were returned."
     } else {
-        truncate_diff(diff, max_diff_bytes)
+        diff
     };
     format!(
         "Explain this {request} to a reader who does not write code.
@@ -945,11 +956,9 @@ File patches:
 pub fn build_stash_message_prompt(
     diff: &str,
     instructions: &str,
-    max_diff_bytes: usize,
 ) -> String {
-    let diff = truncate_diff(diff, max_diff_bytes);
     STASH_MESSAGE_TEMPLATE
-        .replace("${input.diff}", &diff)
+        .replace("${input.diff}", diff)
         .replace("${instructions}", instructions)
 }
 
@@ -957,9 +966,7 @@ pub fn build_explain_stash_prompt(
     diff: &str,
     message: &str,
     instructions: &str,
-    max_diff_bytes: usize,
 ) -> String {
-    let diff = truncate_diff(diff, max_diff_bytes);
     format!(
         "You are a concise, helpful Git assistant. Explain what this stashed set of changes does.\n\
          Respond with a clear summary followed by bullet points describing the key modifications, affected areas, and any risks or reminders before applying/popping the stash.\n\
@@ -984,9 +991,7 @@ pub fn build_compose_commits_prompt(
     annotated_diff: &str,
     branch: &str,
     instructions: &str,
-    max_diff_bytes: usize,
 ) -> String {
-    let diff = truncate_diff(annotated_diff, max_diff_bytes);
     let hunk_list = hunks
         .iter()
         .map(|(id, path, header)| format!("- {id}: {path} {header}"))
@@ -1001,7 +1006,7 @@ pub fn build_compose_commits_prompt(
          {{\"commits\":[{{\"summary\":\"Short imperative subject\",\"body\":\"Optional details\",\"hunks\":[\"H1\",\"H3\"]}}]}}\n\n\
          Commit message instructions: {instructions}\n\n\
          Hunks:\n{hunk_list}\n\n\
-         Annotated Diff:\n{diff}"
+         Annotated Diff:\n{annotated_diff}"
     )
 }
 
@@ -1011,9 +1016,7 @@ pub fn build_recompose_commit_prompt(
     hunks: &[(String, String, String)],
     annotated_diff: &str,
     instructions: &str,
-    max_diff_bytes: usize,
 ) -> String {
-    let diff = truncate_diff(annotated_diff, max_diff_bytes);
     let hunk_list = hunks
         .iter()
         .map(|(id, path, header)| format!("- {id}: {path} {header}"))
@@ -1029,7 +1032,7 @@ pub fn build_recompose_commit_prompt(
          Commit message instructions: {instructions}\n\n\
          Original commit message:\n{original_message}\n\n\
          Hunks:\n{hunk_list}\n\n\
-         Annotated Diff:\n{diff}"
+         Annotated Diff:\n{annotated_diff}"
     )
 }
 
@@ -1281,7 +1284,7 @@ fn append_commit_paragraph(result: &mut String, lines: &mut Vec<&str>) {
 
 pub type StatusReporter = std::sync::Arc<dyn Fn(String) + Send + Sync>;
 
-fn report_status(status: Option<&StatusReporter>, phase: impl Into<String>) {
+pub fn report_status(status: Option<&StatusReporter>, phase: impl Into<String>) {
     if let Some(cb) = status {
         cb(phase.into());
     }
@@ -1316,6 +1319,12 @@ const HTTP_STATUS_MARKER: &str = "\nGitScylla HTTP status: ";
 const NO_MAX_TOKENS: &str = "The model does not accept the max_tokens setting.";
 const NO_TEMPERATURE: &str = "The model does not accept the temperature setting.";
 
+/// How the providers say that a prompt does not fit.
+fn too_long(body: &str) -> bool {
+    let body = body.to_lowercase();
+    ["context_length", "context length", "context window", "prompt is too long", "token count exceeds", "exceeds the maximum number of tokens"].iter().any(|text| body.contains(text))
+}
+
 fn check_ai_http_response(stderr: &str, body: &str) -> Result<(), String> {
     let code = stderr
         .rsplit_once(HTTP_STATUS_MARKER)
@@ -1328,6 +1337,8 @@ fn check_ai_http_response(stderr: &str, body: &str) -> Result<(), String> {
         401 | 403 => "Check your API key and model permissions in Preferences → AI.",
         400 | 422 if body.contains("max_completion_tokens") => return Err(NO_MAX_TOKENS.into()),
         400 | 422 if body.contains("temperature") => return Err(NO_TEMPERATURE.into()),
+        400 | 413 | 422 if too_long(body) => "The prompt is longer than the model can take. Choose Auto or a smaller Max Diff Size in Preferences → AI.",
+        413 => "The request is too large for this server. Choose a smaller Max Diff Size in Preferences → AI.",
         404 | 405 => "The model may no longer be available. Fetch Models in Preferences → AI and choose another, and check that the endpoint is the provider’s API URL.",
         429 => "Check your provider’s usage limits or try again later.",
         500..=599 => "The provider could not complete the request. Try again later.",
@@ -1460,7 +1471,7 @@ fn post_json_curl_streaming(
     Ok(body.into_owned())
 }
 
-fn post_json_curl(
+pub fn post_json_curl(
     url: &str,
     headers: &[(&str, String)],
     payload: &str,
@@ -2547,12 +2558,11 @@ mod tests {
     }
 
     #[test]
-    fn mr_explanation_prompt_uses_plain_language_and_marks_diff_limits() {
+    fn mr_explanation_prompt_uses_plain_language() {
         let prompt = build_explain_mr_prompt("merge request", 
             "Keep drafts\nRestore a draft after restart.\nDiscussion: queue failures\nChanged files: drafts.rs",
-            "+é\n+removed by limit",
+            "+é",
             "Use British English",
-            2,
         );
         for expected in [
             "## Summary",
@@ -2564,12 +2574,10 @@ mod tests {
             "Changed files: drafts.rs",
             "Keep drafts\nRestore a draft after restart.\nDiscussion: queue failures\nChanged files: drafts.rs",
             "Use British English",
-            "diff truncated at 1 bytes",
         ] {
             assert!(prompt.contains(expected), "missing {expected:?}");
         }
-        assert!(!prompt.contains("removed by limit"));
-        assert!(build_explain_mr_prompt("merge request", "Drafts", "", "", 0)
+        assert!(build_explain_mr_prompt("merge request", "Drafts", "", "")
             .contains("No file changes were returned."));
     }
 
@@ -2581,7 +2589,6 @@ mod tests {
             "Add foo",
             "Add bar",
             "Be concise",
-            100_000,
         );
         assert!(p1.contains("+hello"));
         assert!(p1.contains("feat/ai"));
@@ -2593,26 +2600,19 @@ mod tests {
             "-old\n+new",
             "Update greeting",
             "Focus on impact",
-            100_000,
         );
         assert!(p2.contains("-old\n+new"));
         assert!(p2.contains("Update greeting"));
         assert!(p2.contains("Focus on impact"));
         assert!(p2.contains("```diff"));
 
-        let p_rev = build_review_prompt("this Git commit", "Commit: abc", "-a\n+b", "", 100_000);
+        let p_rev = build_review_prompt("this Git commit", "Commit: abc", "-a\n+b", "");
         assert!(p_rev.contains("Markdown"));
         assert!(p_rev.contains("```diff"));
 
-        let p3 = build_stash_message_prompt("+wip", "Keep short", 100_000);
+        let p3 = build_stash_message_prompt("+wip", "Keep short");
         assert!(p3.contains("+wip"));
         assert!(p3.contains("Keep short"));
-
-        let big = "+x\n".repeat(10_000);
-        let unlimited = build_review_prompt("big", "ctx", &big, "", 0);
-        assert!(!unlimited.contains("[diff truncated"));
-        let capped = build_review_prompt("big", "ctx", &big, "", 5_000);
-        assert!(capped.contains("[diff truncated at 5000 bytes"));
     }
 
     #[test]
@@ -2685,7 +2685,7 @@ mod tests {
         assert_eq!(legacy.effective_max_tokens(), 16_384);
         assert_eq!(legacy.model, "");
         assert_eq!(legacy.effective_timeout_secs(), 300);
-        assert_eq!(legacy.effective_max_prompt_chars(), 100_000);
+        assert_eq!(legacy.diff_limit(), None);
 
         let mut cfg = AiConfig {
             max_tokens: 0,
@@ -2697,36 +2697,35 @@ mod tests {
         cfg.max_tokens = 999_999;
         assert_eq!(cfg.effective_max_tokens(), 131_072);
 
-        cfg.max_prompt_chars = 0;
-        assert_eq!(cfg.effective_max_prompt_chars(), 0);
-        cfg.max_prompt_chars = 100;
-        assert_eq!(cfg.effective_max_prompt_chars(), 4_000);
-        cfg.max_prompt_chars = 50_000_000;
-        assert_eq!(cfg.effective_max_prompt_chars(), 10_000_000);
-
-        // Multi-byte UTF-8 boundary safe truncation
-        let utf8_diff = "é".repeat(50); // 100 bytes
-        let truncated = truncate_diff(&utf8_diff, 15);
-        assert!(truncated.contains("[diff truncated at 14 bytes"));
+        for (chosen, limit) in [(0, usize::MAX), (100, 4_000), (50_000_000, 10_000_000)] {
+            cfg.max_diff_size = Some(chosen);
+            assert_eq!(cfg.diff_limit(), Some(limit));
+        }
     }
 
     #[test]
-    fn review_and_stash_prompts_respect_max_prompt_chars_and_unlimited_mode() {
-        let large_diff = "a".repeat(200);
-        // Unlimited (0) keeps entire diff without truncation banner
-        let unlimited = build_review_prompt("PR #1", "ctx", &large_diff, "Be brief", 0);
-        assert!(unlimited.contains(&large_diff));
-        assert!(!unlimited.contains("[diff truncated"));
+    fn an_old_default_size_becomes_auto_and_a_chosen_one_stays() {
+        for (saved, expected) in [("100000", None), ("512000", Some(512_000)), ("0", Some(0))] {
+            let mut cfg: AiConfig = serde_json::from_str(&format!(r#"{{"max_prompt_chars":{saved}}}"#)).unwrap();
+            cfg.raise_old_limits();
+            assert_eq!(cfg.max_diff_size, expected);
+            let mut again: AiConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            again.raise_old_limits();
+            assert_eq!(again.max_diff_size, expected);
+        }
+    }
 
-        // Explicit cap truncates diff and preserves context & instructions
-        let capped = build_review_prompt("PR #1", "ctx", &large_diff, "Be brief", 50);
-        assert!(capped.contains("PR #1"));
-        assert!(capped.contains("Be brief"));
-        assert!(capped.contains("[diff truncated at 50 bytes"));
+    #[test]
+    fn a_prompt_that_does_not_fit_is_explained() {
+        let status = format!("{HTTP_STATUS_MARKER}400");
+        for body in [r#"{"error":{"code":"context_length_exceeded"}}"#, "prompt is too long: 210000 tokens", "The input token count exceeds the maximum"] {
+            assert!(check_ai_http_response(&status, body).unwrap_err().contains("Max Diff Size"), "{body}");
+        }
+        assert!(!check_ai_http_response(&status, "bad model").unwrap_err().contains("Max Diff Size"));
+    }
 
-        let stash = build_stash_message_prompt(&large_diff, "short", 40);
-        assert!(stash.contains("[diff truncated at 40 bytes"));
-
+    #[test]
+    fn instructions_are_combined() {
         assert_eq!(combine_instructions("", ""), "None");
         assert_eq!(combine_instructions("Global", ""), "Global");
         assert_eq!(combine_instructions("", "Specific"), "Specific");
@@ -2843,7 +2842,7 @@ mod tests {
 
     #[test]
     fn explain_stash_and_compose_recompose_prompts_and_json_parser() {
-        let stash_p = build_explain_stash_prompt("+let a = 1;", "WIP auth", "Be concise", 1000);
+        let stash_p = build_explain_stash_prompt("+let a = 1;", "WIP auth", "Be concise");
         assert!(stash_p.contains("WIP auth"));
         assert!(stash_p.contains("+let a = 1;"));
 
@@ -2852,14 +2851,14 @@ mod tests {
             ("H2".to_string(), "src/a.rs".to_string(), "@@ -40,2 +42,4 @@ fn two()".to_string()),
             ("H3".to_string(), "README.md".to_string(), "@@ -1,1 +1,2 @@".to_string()),
         ];
-        let compose_p = build_compose_commits_prompt(&hunks, "[H1] +diff", "main", "Imperative", 1000);
+        let compose_p = build_compose_commits_prompt(&hunks, "[H1] +diff", "main", "Imperative");
         assert!(compose_p.contains("H1: src/a.rs"));
         assert!(compose_p.contains("H2: src/a.rs"));
         assert!(compose_p.contains("main"));
         assert!(compose_p.contains("complete feature"));
 
         let recompose_p =
-            build_recompose_commit_prompt("abc1234", "Big commit", &hunks, "[H1] +diff", "None", 1000);
+            build_recompose_commit_prompt("abc1234", "Big commit", &hunks, "[H1] +diff", "None");
         assert!(recompose_p.contains("abc1234"));
         assert!(recompose_p.contains("Big commit"));
         assert!(recompose_p.contains("complete feature"));

@@ -1131,7 +1131,7 @@ impl App {
                 .child(
                     column()
                         .gap_1p5()
-                        .child(label("Max Prompt Diff Size (bytes)", MUTED).text_size(crate::tpx(12.)))
+                        .child(label("Max Diff Size (bytes)", MUTED).text_size(crate::tpx(12.)))
                         .child(
                             row()
                                 .gap_2()
@@ -1139,7 +1139,7 @@ impl App {
                                 .child(
                                     self.input(
                                         Field::AiMaxPromptChars,
-                                        "100000",
+                                        "Auto",
                                         &self.prefs_ai_max_prompt_text,
                                         cx,
                                     )
@@ -1147,29 +1147,29 @@ impl App {
                                 )
                                 .children(
                                     [
-                                        (24_000usize, "24 KB"),
-                                        (64_000, "64 KB"),
-                                        (128_000, "128 KB"),
-                                        (256_000, "256 KB"),
-                                        (512_000, "512 KB"),
-                                        (1_000_000, "1 MB"),
-                                        (0, "Unlimited"),
+                                        (None, "Auto"),
+                                        (Some(64_000usize), "64 KB"),
+                                        (Some(128_000), "128 KB"),
+                                        (Some(256_000), "256 KB"),
+                                        (Some(512_000), "512 KB"),
+                                        (Some(1_000_000), "1 MB"),
+                                        (Some(0), "Unlimited"),
                                     ]
                                     .into_iter()
                                     .enumerate()
                                     .map(|(pi, (preset, lbl))| {
                                         let active =
-                                            prefs.ai.effective_max_prompt_chars() == preset;
+                                            prefs.ai.max_diff_size.map(ai::clamp_diff_size) == preset;
                                         outlined(
                                             simple(
                                                 ("ai-max-prompt-preset", pi),
                                                 lbl,
                                                 cx,
                                                 move |app| {
-                                                    app.session.preferences.ai.max_prompt_chars =
+                                                    app.session.preferences.ai.max_diff_size =
                                                         preset;
                                                     app.prefs_ai_max_prompt_text =
-                                                        preset.to_string();
+                                                        preset.map(|size| size.to_string()).unwrap_or_default();
                                                     app.save();
                                                 },
                                             )
@@ -1182,9 +1182,14 @@ impl App {
                         )
                         .child(
                             label(
-                                "Maximum diff size sent to AI for reviews, commit messages, and explanations (4000–10000000 bytes, or 0 for Unlimited).",
+                                format!(
+                                    "The most of a diff that is sent for reviews, messages, explanations and merges (4000–10000000 bytes, or 0 for Unlimited). If a diff does not fit, a warning says what was left out. {}",
+                                    ai_limits::describe_auto(&prefs.ai),
+                                ),
                                 MUTED,
                             )
+                            .debug_selector(|| "ai-diff-size-note".into())
+                            .whitespace_normal()
                             .text_size(crate::tpx(11.)),
                         ),
                 )

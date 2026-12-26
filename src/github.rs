@@ -615,6 +615,8 @@ pub fn fetch_changes(server_url: &str, token: &str, path: &str, number: u64) -> 
         status: String,
         /// Missing for binary and very large files.
         patch: Option<String>,
+        #[serde(default)]
+        changes: u64,
     }
     get_pages(server_url, token, &format!("{}/pulls/{number}/files", repo_path(path)), |files: Vec<File>| {
         files
@@ -625,6 +627,9 @@ pub fn fetch_changes(server_url: &str, token: &str, path: &str, number: u64) -> 
                 new_file: file.status == "added",
                 renamed_file: file.status == "renamed",
                 deleted_file: file.status == "removed",
+                // A binary file has no changed lines.
+                too_large: file.patch.is_none() && file.changes > 0,
+                collapsed: false,
                 diff: file.patch.unwrap_or_default(),
             })
             .collect()

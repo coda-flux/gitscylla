@@ -417,7 +417,7 @@ fn moving_a_document_tab_takes_its_content_along() {
     };
     with(win, cx, |app| {
         app.show_sample_mr_tab();
-        app.open_ai_result_tab("Summary", "# Result");
+        app.open_ai_result_tab("Summary", "# Result", None);
     });
     move_doc(cx, DocTab::AiResult, target);
     with(target, cx, |app| {
@@ -438,7 +438,7 @@ fn moving_a_document_tab_takes_its_content_along() {
         assert!(app.toasts.iter().any(|toast| toast.title == "Tab kept in this window"));
     });
     // So does a window that already has such a tab.
-    with(win, cx, |app| app.open_ai_result_tab("Second", "second"));
+    with(win, cx, |app| app.open_ai_result_tab("Second", "second", None));
     move_doc(cx, DocTab::AiResult, target);
     with(target, cx, |app| assert_eq!(app.ai_result_tab.as_ref().unwrap().title, "Summary"));
     with(win, cx, |app| assert_eq!(app.ai_result_tab.as_ref().unwrap().title, "Second"));
@@ -624,7 +624,7 @@ fn graph_sidebar_and_menus_can_be_drawn() {
     show(win, cx, "git console and toasts", |app| {
         app.toolbar_prompt = Some(ToolbarPrompt::NoRemote { op: "push" });
         app.open_git_console();
-        for variant in [ToastVariant::Success, ToastVariant::Error, ToastVariant::Info, ToastVariant::Loading] {
+        for variant in [ToastVariant::Success, ToastVariant::Error, ToastVariant::Info, ToastVariant::Warning, ToastVariant::Loading] {
             app.push_toast(variant, "Title é", "Content 🎉", 5000);
         }
     });
@@ -752,6 +752,7 @@ fn every_dialog_and_tool_can_be_drawn() {
             can_apply: true,
             recompose_head: false,
             ungrouped_files: vec!["H2 (b.txt)".into()],
+            warning: Some("Cut".into()),
         });
     });
     assert_eq!(repo.git(&["status", "--porcelain"]).lines().count(), 5, "drawing changes nothing");
@@ -837,7 +838,7 @@ fn preferences_and_gitlab_screens_can_be_drawn() {
         });
         app.activate_doc_tab(DocTab::GitLabIssue);
     });
-    show(win, cx, "AI result", |app| app.open_ai_result_tab("Résumé", "# é\n\n- a\n\n```rust\nfn x() {}\n```"));
+    show(win, cx, "AI result", |app| app.open_ai_result_tab("Résumé", "# é\n\n- a\n\n```rust\nfn x() {}\n```", Some("Cut".into())));
 }
 
 #[test]

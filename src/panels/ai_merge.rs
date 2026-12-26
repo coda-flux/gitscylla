@@ -106,6 +106,15 @@ impl App {
                     .py_4()
                     .gap_3()
                     .when(!plan.summary.is_empty(), |body| body.child(label(plan.summary.clone(), TEXT).text_size(crate::tpx(12.5)).whitespace_normal()))
+                    .when(!plan.shortened.is_empty(), |body| {
+                        body.child(super::modals::ai_warning(
+                            "ai-merge-shortened",
+                            format!(
+                                "Not everything fitted, so the AI saw only a part of: {}. To send more, choose a larger Max Diff Size or a model with a larger context in Preferences → AI.",
+                                ai::name_some(&plan.shortened, "section"),
+                            ),
+                        ))
+                    })
                     .children(plan.files.iter().enumerate().map(|(index, file)| self.ai_merge_file(index, file, cx)))
                     .when(!plan.left.is_empty(), |body| {
                         body.child(

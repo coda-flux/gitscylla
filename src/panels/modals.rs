@@ -6,6 +6,26 @@ type RepoAction = (&'static str, bool, fn(&mut App));
 /// The height of a commit in the interactive rebase, and of the line for its new subject.
 const REBASE_ROW_H: f32 = 36.;
 
+/// Says what the AI did not see, where it cannot be overlooked.
+pub(crate) fn ai_warning(id: &'static str, text: String) -> Div {
+    column()
+        .debug_selector(move || id.into())
+        .flex_shrink_0()
+        .p_3()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(0x8a6a2c))
+        .bg(rgb(0x3a2f1d))
+        .child(label(format!("⚠ {text}"), 0xf2c97d).text_size(crate::tpx(12.)).whitespace_normal())
+}
+
+fn with_warning(text: &str, warning: Option<&str>) -> String {
+    match warning {
+        Some(warning) => format!("> ⚠ {}\n\n{text}", warning.replace('\n', "\n> ")),
+        None => text.to_owned(),
+    }
+}
+
 impl App {
     pub(crate) fn shortcuts_modal(&self, cx: &Context<Self>) -> Div {
         let bindings = [
@@ -1263,9 +1283,10 @@ impl App {
         };
         let title = result.title.clone();
         let text = result.text.clone();
-        let copy_text = text.clone();
+        let copy_text = with_warning(&text, result.warning.as_deref());
         let window_title = title.clone();
-        let window_text = text.clone();
+        // The copy and the window need the warning too.
+        let window_text = with_warning(&text, result.warning.as_deref());
         let width = super::ai_result_width(self.session.preferences.ai_result_width, win_w);
         let edge = |id, left| self.v_resize_handle(id, ResizeTarget::AiResult(left), width, cx).h_auto();
         column()
@@ -1335,6 +1356,7 @@ impl App {
                             )),
                     ),
             )
+            .children(result.warning.clone().map(|warning| ai_warning("ai-result-warning", warning)))
             .child(
                 column()
                     .id("ai-result-body")
@@ -1474,6 +1496,7 @@ impl App {
                             .py_4()
                             .gap_3()
                             .child(label(state.subtitle.clone(), MUTED).text_size(crate::tpx(12.)))
+                            .children(state.warning.clone().map(|warning| ai_warning("ai-compose-warning", warning)))
                             .children(state.commits.iter().enumerate().map(|(idx, c)| {
                                 column()
                                     .p_3()

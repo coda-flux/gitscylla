@@ -696,7 +696,7 @@ fn tabs_keep_their_order_when_moved() {
     app.update(cx, |app, _| {
         let tab = |path: &str| WorkspaceTab::Repo(path.into());
         app.session.open_tabs = vec!["/a".into(), "/b".into(), "/c".into()];
-        app.open_ai_result_tab("Summary", "text");
+        app.open_ai_result_tab("Summary", "text", None);
         let document = WorkspaceTab::Document(DocTab::AiResult);
         assert_eq!(app.ordered_tabs(), [tab("/a"), tab("/b"), tab("/c"), document.clone()]);
         assert!(!app.in_repo_view());

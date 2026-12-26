@@ -585,6 +585,17 @@ pub struct GitLabMrChange {
     pub deleted_file: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub diff: String,
+    /// The service leaves out the patch of a very large file.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub too_large: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub collapsed: bool,
+}
+
+/// Names the files that the service sent without their changes.
+pub fn missing_patches(host: GitHost, changes: &[GitLabMrChange]) -> Option<String> {
+    let files: Vec<String> = changes.iter().filter(|file| file.diff.trim().is_empty() && (file.too_large || file.collapsed)).map(|file| file.new_path.clone()).collect();
+    (!files.is_empty()).then(|| format!("{} did not send the changes of {}, because they are too large, so the AI did not see them.", host.name(), crate::ai::name_some(&files, "file")))
 }
 
 #[derive(Deserialize)]
@@ -2680,6 +2691,8 @@ mod tests {
             new_file: false,
             renamed_file: false,
             deleted_file: false,
+            too_large: false,
+            collapsed: false,
             diff: "@@ -1,2 +1,3 @@\n fn run() {}\n+fn guard() {}\n".into(),
         }];
         let (ctx, patch) = format_mr_review_input(&mr, &changes);
@@ -2687,6 +2700,9 @@ mod tests {
         assert!(ctx.contains("fix/race → main"));
         assert!(ctx.contains("Prevents duplicate requests."));
         assert!(patch.contains("diff --git a/src/app.rs b/src/app.rs"));
+        assert_eq!(missing_patches(GitHost::GitLab, &changes), None);
+        let large = parse_mr_changes_json(r#"{"changes":[{"new_path":"big.json","diff":"","too_large":true},{"new_path":"logo.png","diff":""},{"new_path":"more.json","diff":"","collapsed":true}]}"#).unwrap();
+        assert!(missing_patches(GitHost::GitLab, &large).unwrap().starts_with("GitLab did not send the changes of big.json and more.json, because"));
         assert!(patch.contains("+fn guard() {}"));
     }
 

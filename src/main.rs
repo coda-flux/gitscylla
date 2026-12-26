@@ -1,4 +1,5 @@
 mod ai;
+mod ai_limits;
 mod ai_log;
 mod ai_merge;
 mod app;
@@ -599,6 +600,7 @@ pub(crate) enum ToastVariant {
     Success,
     Error,
     Info,
+    Warning,
     Loading,
 }
 
@@ -855,6 +857,8 @@ enum WorkspaceTab {
 pub(crate) struct AiResultTab {
     pub(crate) title: String,
     pub(crate) text: String,
+    /// What the AI did not see.
+    pub(crate) warning: Option<String>,
 }
 
 /// What the window knows about the account on one service.
@@ -1305,6 +1309,8 @@ pub(crate) struct AiComposeState {
     pub(crate) can_apply: bool,
     pub(crate) recompose_head: bool,
     pub(crate) ungrouped_files: Vec<String>,
+    /// What the AI did not see.
+    pub(crate) warning: Option<String>,
 }
 
 struct App {
@@ -1780,7 +1786,7 @@ impl App {
             prefs_initial_commits_text: "2000".into(),
             prefs_ai_timeout_text: ai::DEFAULT_TIMEOUT_SECS.to_string(),
             prefs_ai_max_tokens_text: ai::DEFAULT_MAX_TOKENS.to_string(),
-            prefs_ai_max_prompt_text: "100000".into(),
+            prefs_ai_max_prompt_text: String::new(),
             git_version: git::git_version(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -1996,8 +2002,9 @@ impl App {
             .session
             .preferences
             .ai
-            .effective_max_prompt_chars()
-            .to_string();
+            .max_diff_size
+            .map(|size| size.to_string())
+            .unwrap_or_default();
         let is_git_dir = |p: &str| {
             !p.is_empty()
                 && git::is_own_git_repo_root(p)
