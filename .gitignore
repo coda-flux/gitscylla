@@ -13,6 +13,7 @@
 # Local runtime state, secrets, logs, and temporary captures
 /session.json
 /session.unreadable-*.json
+/ai-answers*.json
 /shots/
 /checks/
 *.log

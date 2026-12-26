@@ -1,7 +1,7 @@
 //! Drives real workspace windows off screen: keyboard input, moving tabs, and drawing every screen.
 //! Each test has its own settings file and clipboard.
 
-use super::state_tests::Fixture;
+use super::{mouse_tests::click, state_tests::Fixture};
 use crate::*;
 use git::ops_tests::commit_file;
 use gpui::{TestAppContext, WindowHandle};
@@ -470,6 +470,62 @@ fn all_windows_are_saved_and_restored() {
     let saved = Session::load();
     assert!(saved.additional_windows.is_empty());
     assert_eq!(saved.open_tabs, [repos[1].root.clone()]);
+}
+
+#[test]
+fn ai_answers_come_back_after_a_restart() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let restart = |cx: &mut TestAppContext| {
+        cx.update(save_open_workspace_windows);
+        let mut session = Session::load();
+        if let Some(extra) = session.additional_windows.pop() {
+            extra.apply(&mut session);
+        }
+        let bounds = WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1400.), px(900.))));
+        for old in cx.windows() {
+            old.update(cx, |_, window, _| window.remove_window()).unwrap();
+        }
+        let win = cx.update(|cx| open_workspace_window(cx, session, bounds, true, None, None, false)).unwrap();
+        settle(win, cx);
+        win
+    };
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, App::open_past_ai_answers);
+    with(win, cx, |app| assert!(app.notice.contains("no AI reviews") && app.ai_result_tab.is_none()));
+    with(win, cx, |app| {
+        app.open_ai_result_tab("Commit review", "# Commit a\n\nFirst.", Some("Cut".into()));
+        app.open_ai_result_tab("Commit review", "# Commit b\n\nSecond.", None);
+    });
+    let win = restart(cx);
+    let ids = with(win, cx, |app| {
+        assert_eq!(app.ai_result_tab.as_ref().unwrap().text, "# Commit b\n\nSecond.");
+        assert_eq!(app.open_doc_tabs(), [DocTab::AiResult]);
+        app.open_past_ai_answers();
+        app.ai_past_answers.as_ref().unwrap().iter().map(|answer| answer.id).collect::<Vec<_>>()
+    });
+
+    // An older answer opens with its warning, and is the one that comes back.
+    click(win, cx, &format!("ai-past-answer-{}", ids[1]));
+    let win = restart(cx);
+    with(win, cx, |app| {
+        let answer = app.ai_result_tab.as_ref().unwrap();
+        assert!(answer.subject() == "Commit a" && answer.warning.as_deref() == Some("Cut") && answer.repo == app.repo.root);
+        app.open_past_ai_answers();
+    });
+    click(win, cx, &format!("ai-past-delete-{}", ids[0]));
+    with(win, cx, |app| assert_eq!(app.ai_past_answers.as_ref().unwrap().len(), 1));
+    assert_eq!(ai_answers::load().len(), 1);
+
+    // A closed tab stays closed, but its answer is still there.
+    with(win, cx, |app| app.activate_doc_tab(DocTab::AiResult));
+    keys(win, cx, "ctrl-w");
+    let win = restart(cx);
+    with(win, cx, |app| {
+        assert!(app.ai_result_tab.is_none());
+        app.open_past_ai_answers();
+        assert_eq!(app.ai_result_tab.as_ref().unwrap().subject(), "Commit a");
+    });
 }
 
 #[test]

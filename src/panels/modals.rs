@@ -102,7 +102,7 @@ impl App {
     pub(crate) fn palette_items(&self) -> Vec<PaletteEntry> {
         let q = self.palette_query.trim().to_lowercase();
         type PaletteAction = (&'static str, fn(&mut App));
-        let actions: [PaletteAction; 37] = [
+        let actions: [PaletteAction; 38] = [
             ("Fetch All", |app| {
                 let args = PullMode::FetchAll.args(app.session.preferences.auto_prune);
                 app.action("Fetch", &args);
@@ -170,6 +170,7 @@ impl App {
             ("Toggle In-App Terminal", Self::open_or_toggle_terminal),
             ("Open Git Console (Live Commands)", Self::open_git_console),
             ("Open AI Log (Prompts, Thinking and Replies)", Self::open_ai_log),
+            ("Past AI Reviews and Explanations", Self::open_past_ai_answers),
             ("Toggle Activity Log", |app| {
                 app.activity_open = !app.activity_open;
             }),
@@ -1288,6 +1289,8 @@ impl App {
         // The copy and the window need the warning too.
         let window_text = with_warning(&text, result.warning.as_deref());
         let width = super::ai_result_width(self.session.preferences.ai_result_width, win_w);
+        let past = self.ai_past_answers.as_deref();
+        let origin = result.origin(ai_answers::now());
         let edge = |id, left| self.v_resize_handle(id, ResizeTarget::AiResult(left), width, cx).h_auto();
         column()
             .relative()
@@ -1320,12 +1323,21 @@ impl App {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate(),
-                            ),
+                            )
+                            .child(label(origin, MUTED).text_size(crate::tpx(12.)).flex_shrink_0()),
                     )
                     .child(
                         row()
                             .gap_2()
                             .flex_shrink_0()
+                            .child(outlined(
+                                simple("ai-result-past", "Past Answers", cx, |app| {
+                                    if app.ai_past_answers.take().is_none() {
+                                        app.open_past_ai_answers();
+                                    }
+                                }),
+                                past.is_some(),
+                            ))
                             .child(outlined(
                                 button("ai-result-copy", "Copy", cx, move |app, _, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -1356,6 +1368,8 @@ impl App {
                             )),
                     ),
             )
+            .when_some(past, |page, answers| page.child(self.ai_past_answers_list(answers, width, cx)))
+            .when(past.is_none(), |page| page
             .children(result.warning.clone().map(|warning| ai_warning("ai-result-warning", warning)))
             .child(
                 column()
@@ -1379,10 +1393,68 @@ impl App {
                                     .flex_shrink_0()
                                     .p_4()
                                     .bg(rgb(0x1c1e24))
-                                    .child(review::render_markdown(&text)),
+                                    .child(review::render_answer(&text)),
                             )
                             .child(edge("resize-ai-result-right", false)),
                     ),
+            ))
+    }
+
+    fn ai_past_answers_list(&self, answers: &[ai_answers::AiAnswer], width: f32, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let open = self.ai_result_tab.as_ref().map(|answer| answer.id);
+        let now = ai_answers::now();
+        column()
+            .id("ai-past-answers")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .items_center()
+            .child(
+                column()
+                    .w(px(width))
+                    .flex_shrink_0()
+                    .gap_2()
+                    .child(label(
+                        if answers.is_empty() {
+                            "No answers are kept.".to_string()
+                        } else {
+                            format!("The last {} AI reviews and explanations are kept on this computer.", ai_answers::MOST)
+                        },
+                        MUTED,
+                    ))
+                    .children(answers.iter().map(|answer| {
+                        let (id, shown) = (answer.id, answer.clone());
+                        row()
+                            .w_full()
+                            .gap_2()
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(if open == Some(id) { TEAL } else { BORDER }))
+                            .child(
+                                column()
+                                    .id(("ai-past-answer", id as usize))
+                                    .debug_selector(move || format!("ai-past-answer-{id}"))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .cursor_pointer()
+                                    .child(label(answer.subject().to_owned(), TEXT).truncate())
+                                    .child(
+                                        label(format!("{} · {}", answer.title, answer.origin(now)), MUTED)
+                                            .text_size(crate::tpx(12.))
+                                            .truncate(),
+                                    )
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.show_ai_answer(Some(shown.clone()));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                simple(("ai-past-delete", id as usize), "", cx, move |app| app.delete_ai_answer(id))
+                                    .debug_selector(move || format!("ai-past-delete-{id}"))
+                                    .child(crate::icons::icon("icons/trash.svg", 13., MUTED)),
+                            )
+                    })),
             )
     }
 

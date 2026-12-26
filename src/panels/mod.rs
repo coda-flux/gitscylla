@@ -593,6 +593,11 @@ impl App {
                             |app| app.ai_log_search.clear(),
                             cx,
                         ))
+                        .child(
+                            simple("ai-log-past-answers", "Past Answers", cx, Self::open_past_ai_answers)
+                                .text_size(crate::tpx(11.))
+                                .text_color(rgb(MUTED)),
+                        )
                         .child(self.panel_autoscroll("ai-log-autoscroll", cx))
                     })
                     .when(self.real() && on_terminal, |bar| {

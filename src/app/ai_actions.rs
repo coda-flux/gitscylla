@@ -15,6 +15,11 @@ fn ask_about_diff(
     Ok((ai::call_ai_with_status(cfg, &prompt, Some(root), Some(status))?, warning))
 }
 
+fn capitalised(text: &str) -> String {
+    let mut rest = text.chars();
+    rest.next().map_or_else(String::new, |first| first.to_uppercase().chain(rest).collect())
+}
+
 /// Joins what is missing for several reasons.
 fn join_warnings(warnings: [Option<String>; 2]) -> Option<String> {
     let all: Vec<String> = warnings.into_iter().flatten().collect();
@@ -542,14 +547,7 @@ impl App {
             move |status| ask_about_diff(&cfg, &diff, &root, status, build),
             move |app, res, _cx| match res {
                 Ok((raw, warning)) => {
-                    let (summary, body) = ai::parse_tagged_response(&raw);
-                    let formatted = if body.is_empty() {
-                        summary
-                    } else if summary.is_empty() {
-                        body
-                    } else {
-                        format!("{summary}\n\n{body}")
-                    };
+                    let formatted = ai::explanation_text(&raw);
                     app.finish_ai_generation(&format!("Explained commit {short}"), None);
                     let title = format!("Commit explanation · {short}");
                     app.open_ai_result_tab(&title, &formatted, warning);
@@ -621,14 +619,7 @@ impl App {
             move |status| ask_about_diff(&cfg, &diff, &root, status, build),
             move |app, res, _cx| match res {
                 Ok((raw, warning)) => {
-                    let (summary, body) = ai::parse_tagged_response(&raw);
-                    let formatted = if body.is_empty() {
-                        summary
-                    } else if summary.is_empty() {
-                        body
-                    } else {
-                        format!("{summary}\n\n{body}")
-                    };
+                    let formatted = ai::explanation_text(&raw);
                     app.finish_ai_generation(&format!("Explained stash {sref_title}"), None);
                     let title = format!("Stash explanation · {sref_title}");
                     app.open_ai_result_tab(&title, &formatted, warning);
@@ -1179,7 +1170,7 @@ impl App {
         );
         self.review_changes_ai(
             "Commit review",
-            format!("commit {short}"),
+            format!("commit {short} ({})", commit.subject),
             "this Git commit",
             context,
             move |root| {
@@ -1406,7 +1397,7 @@ impl App {
             move |app, result, _cx| match result {
                 Ok((review, warning)) => {
                     app.finish_ai_generation(&format!("Reviewed {target}"), None);
-                    let text = format!("{target}\n\n{}", review.trim());
+                    let text = format!("# {}\n\n{}", capitalised(&target), review.trim());
                     app.open_ai_result_tab(title, &text, warning);
                 }
                 Err(err) => app.finish_ai_generation(&format!("Could not review {target}"), Some(err)),

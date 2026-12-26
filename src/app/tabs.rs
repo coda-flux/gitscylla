@@ -1,6 +1,7 @@
 //! Workspace tab ordering, multi-window tab dragging, and document tab management on `App`.
 
 use crate::*;
+use ai_answers::AiAnswer;
 
 impl App {
     pub(crate) fn ordered_tabs(&self) -> Vec<WorkspaceTab> {
@@ -185,6 +186,7 @@ impl App {
             session.open_tabs = if path.is_empty() { Vec::new() } else { vec![path] };
             let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
             session.window_bounds = None;
+            session.ai_answer = None;
             match open_workspace_window(
                 cx,
                 session,
@@ -231,7 +233,7 @@ impl App {
                             app.gitlab_issue_viewer = self.gitlab_issue_viewer.take();
                             app.gitlab_issue_detail_rx = self.gitlab_issue_detail_rx.take();
                         }
-                        DocTab::AiResult => app.ai_result_tab = self.ai_result_tab.take(),
+                        DocTab::AiResult => app.show_ai_answer(self.take_ai_answer()),
                     }
                     if let Some((_, index)) = target {
                         app.place_transferred_tab(WorkspaceTab::Document(doc), index);
@@ -315,7 +317,7 @@ impl App {
                 self.gitlab_issue_viewer = None;
                 self.gitlab_issue_detail_rx = None;
             }
-            DocTab::AiResult => self.ai_result_tab = None,
+            DocTab::AiResult => drop(self.take_ai_answer()),
         }
         self.finish_closing_doc_tab(tab, open, window, cx);
     }
@@ -418,12 +420,65 @@ impl App {
     }
 
     pub(crate) fn open_ai_result_tab(&mut self, title: &str, text: &str, warning: Option<String>) {
-        self.ai_result_tab = Some(AiResultTab {
+        let mut answer = AiAnswer {
             title: title.to_string(),
             text: text.to_string(),
             warning,
-        });
+            repo: self.repo.root.clone(),
+            at: ai_answers::now(),
+            ..Default::default()
+        };
+        if let Err(error) = ai_answers::add(&mut answer) {
+            let detail = format!("It will be gone when you quit GitScylla. {error}");
+            self.push_toast(ToastVariant::Error, "Could not keep the AI answer", detail, 10000);
+        }
+        self.show_ai_answer(Some(answer));
         self.activate_doc_tab(DocTab::AiResult);
+    }
+
+    /// Shows an answer in the AI tab, and remembers it for the next start.
+    pub(crate) fn show_ai_answer(&mut self, answer: Option<AiAnswer>) {
+        self.session.ai_answer = answer.as_ref().map(|answer| answer.id);
+        self.ai_result_tab = answer;
+        self.ai_past_answers = None;
+        self.save();
+    }
+
+    fn take_ai_answer(&mut self) -> Option<AiAnswer> {
+        let answer = self.ai_result_tab.take();
+        self.show_ai_answer(None);
+        answer
+    }
+
+    /// Lists the kept answers in the AI tab.
+    pub(crate) fn open_past_ai_answers(&mut self) {
+        let answers = ai_answers::load();
+        let Some(newest) = answers.first() else {
+            self.notice = "There are no AI reviews or explanations yet".into();
+            self.error = false;
+            return;
+        };
+        if self.ai_result_tab.is_none() {
+            self.show_ai_answer(Some(newest.clone()));
+        }
+        self.ai_past_answers = Some(answers);
+        self.activate_doc_tab(DocTab::AiResult);
+    }
+
+    pub(crate) fn delete_ai_answer(&mut self, id: u64) {
+        match ai_answers::remove(id) {
+            Ok(()) => {
+                if let Some(answers) = &mut self.ai_past_answers {
+                    answers.retain(|answer| answer.id != id);
+                }
+                self.notice = "Deleted the AI answer".into();
+                self.error = false;
+            }
+            Err(error) => {
+                self.notice = format!("Could not delete the AI answer: {error}");
+                self.error = true;
+            }
+        }
     }
 
 }

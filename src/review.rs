@@ -43,6 +43,8 @@ enum MdBlock {
     Blockquote { text: String },
     HorizontalRule,
     Paragraph { text: String },
+    /// Something that belongs to the list item above it, `indent` levels deep.
+    Nested { indent: usize, block: Box<MdBlock> },
 }
 
 pub(crate) fn show(title: &str, text: &str, cx: &mut App) -> gpui::Result<()> {
@@ -124,6 +126,61 @@ impl ReviewContent {
     }
 }
 
+/// The character and length of a line that opens a code block, and its language.
+fn opening_fence(trimmed: &str) -> Option<(char, usize, &str)> {
+    let mark = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~'))?;
+    let rest = trimmed.trim_start_matches(mark);
+    let length = trimmed.len() - rest.len();
+    // A line such as ```code``` is inline code.
+    (length >= 3 && !(mark == '`' && rest.contains('`'))).then(|| (mark, length, rest.trim()))
+}
+
+fn closes_fence(trimmed: &str, (mark, length): (char, usize)) -> bool {
+    trimmed.len() >= length && trimmed.chars().all(|ch| ch == mark)
+}
+
+fn leading_columns(line: &str) -> usize {
+    line.chars().take_while(|ch| ch.is_whitespace()).map(|ch| if ch == '\t' { 4 } else { 1 }).sum()
+}
+
+/// `**Impact:** …` or `**Impact**: …`. Models put these on lines of their own, without a blank line between.
+fn starts_with_label(trimmed: &str) -> bool {
+    trimmed.strip_prefix("**").and_then(|rest| rest.split_once("**")).is_some_and(|(name, rest)| {
+        name.len() <= 40 && (name.ends_with(':') || rest.starts_with(':'))
+    })
+}
+
+/// Whether line `i` starts something other than plain text.
+fn starts_block(lines: &[&str], i: usize) -> bool {
+    let (line, trimmed) = (lines[i], lines[i].trim());
+    trimmed.is_empty()
+        || opening_fence(trimmed).is_some()
+        || is_horizontal_rule(trimmed)
+        || parse_heading(trimmed).is_some()
+        || (trimmed.contains('|') && lines.get(i + 1).is_some_and(|next| is_table_separator(next)))
+        || trimmed.starts_with('>')
+        || parse_bullet_item(line).is_some()
+        || parse_numbered_item(line).is_some()
+}
+
+/// Adds the lines that continue `text`, and moves `i` past them.
+fn continue_text(mut text: String, lines: &[&str], i: &mut usize) -> String {
+    let hard_break = |text: &mut String| {
+        let kept = text.trim_end_matches('\\').trim_end();
+        let hard = text.ends_with("  ") || text.ends_with('\\');
+        text.truncate(kept.len());
+        hard
+    };
+    while *i < lines.len() && !starts_block(lines, *i) {
+        let hard = hard_break(&mut text) || starts_with_label(lines[*i].trim());
+        text.push(if hard { '\n' } else { ' ' });
+        text.push_str(lines[*i].trim_start());
+        *i += 1;
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
 fn is_horizontal_rule(trimmed: &str) -> bool {
     let chars: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
     chars.len() >= 3
@@ -148,7 +205,7 @@ fn parse_bullet_item(line: &str) -> Option<(usize, String)> {
     let rest = &line[leading..];
     for prefix in ["- ", "* ", "+ "] {
         if let Some(body) = rest.strip_prefix(prefix) {
-            return Some((leading / 2, body.trim_end().to_string()));
+            return Some((leading_columns(line), body.to_string()));
         }
     }
     None
@@ -162,9 +219,9 @@ fn parse_numbered_item(line: &str) -> Option<(usize, String, String)> {
         let after = &rest[digits..];
         if let Some(body) = after.strip_prefix(". ").or_else(|| after.strip_prefix(") ")) {
             return Some((
-                leading / 2,
+                leading_columns(line),
                 rest[..digits].to_string(),
-                body.trim_end().to_string(),
+                body.to_string(),
             ));
         }
     }
@@ -442,26 +499,22 @@ fn normalize_gitlab_html(input: &str) -> String {
 fn normalize_gitlab_html_preserving_fences(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prose_buf = String::new();
-    let mut active_fence: Option<&'static str> = None;
+    let mut active_fence: Option<(char, usize)> = None;
 
     for raw_line in input.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
         let trimmed = raw_line.trim();
-        if let Some(marker) = active_fence {
+        if let Some(fence) = active_fence {
             out.push_str(raw_line);
             out.push('\n');
-            if trimmed.starts_with(marker) {
+            if closes_fence(trimmed, fence) {
                 active_fence = None;
             }
-        } else if let Some(marker) = trimmed
-            .starts_with("```")
-            .then_some("```")
-            .or_else(|| trimmed.starts_with("~~~").then_some("~~~"))
-        {
+        } else if let Some((mark, length, _)) = opening_fence(trimmed) {
             if !prose_buf.is_empty() {
                 out.push_str(&normalize_gitlab_html(&prose_buf));
                 prose_buf.clear();
             }
-            active_fence = Some(marker);
+            active_fence = Some((mark, length));
             out.push_str(raw_line);
             out.push('\n');
         } else {
@@ -479,139 +532,157 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
     let normalized = normalize_gitlab_html_preserving_fences(input);
     let lines: Vec<&str> = normalized.lines().collect();
     let mut blocks = Vec::new();
+    // The column of each list item that is still open, outermost first.
+    let mut items: Vec<usize> = Vec::new();
     let mut i = 0usize;
 
     while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-
-        if trimmed.is_empty() {
+        if lines[i].trim().is_empty() {
             i += 1;
             continue;
         }
-
-        if let Some((fence_marker, fence_rest)) = trimmed
-            .strip_prefix("```")
-            .map(|r| ("```", r))
-            .or_else(|| trimmed.strip_prefix("~~~").map(|r| ("~~~", r)))
-        {
-            let lang = fence_rest.trim().to_string();
-            i += 1;
-            let mut code_lines = Vec::new();
-            while i < lines.len() {
-                if lines[i].trim().starts_with(fence_marker) {
-                    i += 1;
-                    break;
-                }
-                code_lines.push(lines[i]);
-                i += 1;
+        let column = leading_columns(lines[i]);
+        while items.last().is_some_and(|item| column < item + 2) {
+            items.pop();
+        }
+        let level = items.len();
+        let block = match parse_block(&lines, &mut i) {
+            MdBlock::BulletItem { text, .. } => MdBlock::BulletItem { indent: level, text },
+            MdBlock::TaskItem { checked, text, .. } => MdBlock::TaskItem { indent: level, checked, text },
+            MdBlock::NumberedItem { number, text, .. } => MdBlock::NumberedItem { indent: level, number, text },
+            block if level > 0 => {
+                blocks.push(MdBlock::Nested { indent: level, block: Box::new(block) });
+                continue;
             }
-            blocks.push(MdBlock::CodeBlock {
-                lang,
-                code: code_lines.join("\n"),
-            });
-            continue;
-        }
-
-        if is_horizontal_rule(trimmed) {
-            blocks.push(MdBlock::HorizontalRule);
-            i += 1;
-            continue;
-        }
-
-        if let Some((level, text)) = parse_heading(trimmed) {
-            blocks.push(MdBlock::Heading { level, text });
-            i += 1;
-            continue;
-        }
-
-        if trimmed.contains('|') && i + 1 < lines.len() && is_table_separator(lines[i + 1]) {
-            let headers = split_table_row(trimmed);
-            i += 2;
-            let mut rows = Vec::new();
-            while i < lines.len() {
-                let row_line = lines[i].trim();
-                if row_line.is_empty() || !row_line.contains('|') {
-                    break;
-                }
-                rows.push(split_table_row(row_line));
-                i += 1;
+            block => {
+                blocks.push(block);
+                continue;
             }
-            blocks.push(MdBlock::Table { headers, rows });
-            continue;
-        }
-
-        if trimmed.starts_with('>') {
-            let mut quote_lines = Vec::new();
-            while i < lines.len() {
-                let t = lines[i].trim();
-                if let Some(rest) = t.strip_prefix('>') {
-                    quote_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            blocks.push(MdBlock::Blockquote {
-                text: quote_lines.join("\n"),
-            });
-            continue;
-        }
-
-        if let Some((indent, checked, text)) = parse_task_item(line) {
-            blocks.push(MdBlock::TaskItem {
-                indent,
-                checked,
-                text,
-            });
-            i += 1;
-            continue;
-        }
-
-        if let Some((indent, text)) = parse_bullet_item(line) {
-            blocks.push(MdBlock::BulletItem { indent, text });
-            i += 1;
-            continue;
-        }
-
-        if let Some((indent, number, text)) = parse_numbered_item(line) {
-            blocks.push(MdBlock::NumberedItem {
-                indent,
-                number,
-                text,
-            });
-            i += 1;
-            continue;
-        }
-
-        let mut para_lines = vec![line.trim_end()];
-        i += 1;
-        while i < lines.len() {
-            let next = lines[i];
-            let next_trimmed = next.trim();
-            if next_trimmed.is_empty()
-                || next_trimmed.starts_with("```")
-                || next_trimmed.starts_with("~~~")
-                || is_horizontal_rule(next_trimmed)
-                || parse_heading(next_trimmed).is_some()
-                || (next_trimmed.contains('|')
-                    && i + 1 < lines.len()
-                    && is_table_separator(lines[i + 1]))
-                || next_trimmed.starts_with('>')
-                || parse_bullet_item(next).is_some()
-                || parse_numbered_item(next).is_some()
-            {
-                break;
-            }
-            para_lines.push(next.trim_end());
-            i += 1;
-        }
-        blocks.push(MdBlock::Paragraph {
-            text: para_lines.join(" "),
-        });
+        };
+        items.push(column);
+        blocks.push(block);
     }
 
     blocks
+}
+
+/// Reads the block that starts at line `i`, which is not empty, and moves `i` past it.
+fn parse_block(lines: &[&str], i: &mut usize) -> MdBlock {
+    let line = lines[*i];
+    let trimmed = line.trim();
+    *i += 1;
+
+    if let Some((mark, length, lang)) = opening_fence(trimmed) {
+        let indent = line.len() - line.trim_start().len();
+        let mut code_lines = Vec::new();
+        while *i < lines.len() {
+            let code = lines[*i];
+            *i += 1;
+            if closes_fence(code.trim(), (mark, length)) {
+                break;
+            }
+            // Code in a list is indented like the fence around it.
+            let spaces = code.bytes().take(indent).take_while(|b| matches!(b, b' ' | b'\t')).count();
+            code_lines.push(&code[spaces..]);
+        }
+        return MdBlock::CodeBlock { lang: lang.to_string(), code: code_lines.join("\n") };
+    }
+    if is_horizontal_rule(trimmed) {
+        return MdBlock::HorizontalRule;
+    }
+    if let Some((level, text)) = parse_heading(trimmed) {
+        return MdBlock::Heading { level, text };
+    }
+    if trimmed.contains('|') && lines.get(*i).is_some_and(|next| is_table_separator(next)) {
+        let headers = split_table_row(trimmed);
+        *i += 1;
+        let mut rows = Vec::new();
+        while let Some(row_line) = lines.get(*i).map(|line| line.trim()).filter(|line| line.contains('|')) {
+            rows.push(split_table_row(row_line));
+            *i += 1;
+        }
+        return MdBlock::Table { headers, rows };
+    }
+    if let Some(first) = trimmed.strip_prefix('>') {
+        let unquote = |rest: &str| rest.strip_prefix(' ').unwrap_or(rest).to_owned();
+        let mut quote_lines = vec![unquote(first)];
+        while let Some(rest) = lines.get(*i).and_then(|line| line.trim().strip_prefix('>')) {
+            quote_lines.push(unquote(rest));
+            *i += 1;
+        }
+        return MdBlock::Blockquote { text: quote_lines.join("\n") };
+    }
+    if let Some((indent, checked, text)) = parse_task_item(line) {
+        return MdBlock::TaskItem { indent, checked, text: continue_text(text, lines, i) };
+    }
+    if let Some((indent, text)) = parse_bullet_item(line) {
+        return MdBlock::BulletItem { indent, text: continue_text(text, lines, i) };
+    }
+    if let Some((indent, number, text)) = parse_numbered_item(line) {
+        return MdBlock::NumberedItem { indent, number, text: continue_text(text, lines, i) };
+    }
+    MdBlock::Paragraph { text: continue_text(line.trim_start().to_string(), lines, i) }
+}
+
+/// Adds `inner`, which can hold more Markdown such as code, in `style`.
+fn push_styled(
+    plain: &mut String,
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    inner: &str,
+    style: HighlightStyle,
+) {
+    let (text, styles) = parse_inline_markdown(inner);
+    let start = plain.len();
+    plain.push_str(&text);
+    let mut at = start;
+    for (range, own) in styles {
+        let range = start + range.start..start + range.end;
+        if at < range.start {
+            highlights.push((at..range.start, style));
+        }
+        at = range.end;
+        highlights.push((range, style.highlight(own)));
+    }
+    if at < plain.len() {
+        highlights.push((at..plain.len(), style));
+    }
+}
+
+const SEVERITIES: [(&str, u32, u32); 4] = [
+    ("Critical", 0xffd9d6, 0x8f2f2b),
+    ("High", 0xffd2b8, 0x7a3b1d),
+    ("Medium", 0xffe3a3, 0x5f4a17),
+    ("Low", 0xc9d8ee, 0x33455f),
+];
+
+/// Splits `High: title`, `[High] title` or `**High** – title` into the severity and the title.
+fn split_severity(text: &str) -> Option<(usize, String)> {
+    let bare = text.trim_start_matches(['*', '[', '(']);
+    let opened = &text[..text.len() - bare.len()];
+    let which = SEVERITIES.iter().position(|(name, ..)| {
+        bare.get(..name.len()).is_some_and(|start| start.eq_ignore_ascii_case(name))
+    })?;
+    let mut rest = &bare[SEVERITIES[which].0.len()..];
+    for word in [" severity", " priority"] {
+        if rest.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word)) {
+            rest = &rest[word.len()..];
+        }
+    }
+    let closed = rest.trim_start_matches(['*', ']', ')', ':']);
+    let marks = &rest[..rest.len() - closed.len()];
+    let title = closed.trim_start();
+    let dash = ["– ", "— ", "- ", "· ", ": "].iter().find_map(|dash| title.strip_prefix(dash));
+    let bracket = marks.contains([']', ')']) && opened.contains(['[', '(']);
+    let separated = marks.contains(':') || bracket || (dash.is_some() && closed.starts_with(' '));
+    // “High” can also be all there is, as the heading of a group.
+    let alone = title.is_empty();
+    if !(separated || alone) || (opened.is_empty() && marks.contains(['*', ']', ')'])) {
+        return None;
+    }
+    let title = dash.unwrap_or(title);
+    // `**High: title**` leaves the title bold.
+    let still_bold = opened.contains("**") && !marks.contains("**");
+    Some((which, format!("{}{title}", if still_bold && !alone { "**" } else { "" })))
 }
 
 fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
@@ -649,18 +720,13 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
             if let Some(end_rel) = input[i + 3..].find("***") {
                 if end_rel > 0 {
                     let inner = &input[i + 3..i + 3 + end_rel];
-                    let start = plain.len();
-                    plain.push_str(inner);
-                    let end = plain.len();
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
+                    let style = HighlightStyle {
                             color: Some(rgb(0xf4f7fb).into()),
                             font_weight: Some(FontWeight::BOLD),
                             font_style: Some(FontStyle::Italic),
                             ..Default::default()
-                        },
-                    ));
+                        };
+                    push_styled(&mut plain, &mut highlights, inner, style);
                     i += end_rel + 6;
                     continue;
                 }
@@ -673,17 +739,12 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
             if let Some(end_rel) = input[i + 2..].find(delim) {
                 if end_rel > 0 {
                     let inner = &input[i + 2..i + 2 + end_rel];
-                    let start = plain.len();
-                    plain.push_str(inner);
-                    let end = plain.len();
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
+                    let style = HighlightStyle {
                             color: Some(rgb(0xf4f7fb).into()),
                             font_weight: Some(FontWeight::BOLD),
                             ..Default::default()
-                        },
-                    ));
+                        };
+                    push_styled(&mut plain, &mut highlights, inner, style);
                     i += end_rel + 4;
                     continue;
                 }
@@ -695,20 +756,15 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
             if let Some(end_rel) = input[i + 2..].find("~~") {
                 if end_rel > 0 {
                     let inner = &input[i + 2..i + 2 + end_rel];
-                    let start = plain.len();
-                    plain.push_str(inner);
-                    let end = plain.len();
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
+                    let style = HighlightStyle {
                             color: Some(rgb(MUTED).into()),
                             strikethrough: Some(StrikethroughStyle {
                                 thickness: px(1.),
                                 color: Some(rgb(MUTED).into()),
                             }),
                             ..Default::default()
-                        },
-                    ));
+                        };
+                    push_styled(&mut plain, &mut highlights, inner, style);
                     i += end_rel + 4;
                     continue;
                 }
@@ -791,16 +847,11 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
             if let Some(end_rel) = input[i + 1..].find('*') {
                 if end_rel > 0 && !input[i + 1..i + 1 + end_rel].starts_with(' ') {
                     let inner = &input[i + 1..i + 1 + end_rel];
-                    let start = plain.len();
-                    plain.push_str(inner);
-                    let end = plain.len();
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
+                    let style = HighlightStyle {
                             font_style: Some(FontStyle::Italic),
                             ..Default::default()
-                        },
-                    ));
+                        };
+                    push_styled(&mut plain, &mut highlights, inner, style);
                     i += end_rel + 2;
                     continue;
                 }
@@ -827,16 +878,11 @@ fn parse_inline_markdown(input: &str) -> (String, Vec<(Range<usize>, HighlightSt
                     && !input[i + 1..i + 1 + end_rel].ends_with(' ')
                 {
                     let inner = &input[i + 1..i + 1 + end_rel];
-                    let start = plain.len();
-                    plain.push_str(inner);
-                    let end = plain.len();
-                    highlights.push((
-                        start..end,
-                        HighlightStyle {
+                    let style = HighlightStyle {
                             font_style: Some(FontStyle::Italic),
                             ..Default::default()
-                        },
-                    ));
+                        };
+                    push_styled(&mut plain, &mut highlights, inner, style);
                     i = after_end;
                     continue;
                 }
@@ -992,23 +1038,8 @@ fn selectable_markdown_text(
     separator: &'static str,
     sel_ctx: Option<&SelectionRenderCtx>,
 ) -> StyledText {
-    let (plain, mut highlights) = parse_inline_markdown(input);
-    if let Some(ctx) = sel_ctx {
-        let mut segs = ctx.segments.borrow_mut();
-        let seg_id = segs.len();
-        if let Some(sel_range) = segment_selection_range(ctx.selection, seg_id, plain.len()) {
-            highlights = apply_selection_highlight(highlights, sel_range);
-        }
-        let styled = StyledText::new(plain.clone()).with_highlights(highlights);
-        segs.push(SegmentLayout {
-            text: plain,
-            layout: styled.layout().clone(),
-            separator,
-        });
-        styled
-    } else {
-        StyledText::new(plain).with_highlights(highlights)
-    }
+    let (plain, highlights) = parse_inline_markdown(input);
+    selectable_text(plain, highlights, separator, sel_ctx)
 }
 
 fn selectable_plain_text(
@@ -1016,63 +1047,163 @@ fn selectable_plain_text(
     separator: &'static str,
     sel_ctx: Option<&SelectionRenderCtx>,
 ) -> StyledText {
-    if let Some(ctx) = sel_ctx {
-        let mut segs = ctx.segments.borrow_mut();
-        let seg_id = segs.len();
-        let highlights = segment_selection_range(ctx.selection, seg_id, plain.len())
-            .map(|r| apply_selection_highlight(Vec::new(), r))
-            .unwrap_or_default();
-        let styled = StyledText::new(plain.clone()).with_highlights(highlights);
-        segs.push(SegmentLayout {
-            text: plain,
-            layout: styled.layout().clone(),
-            separator,
-        });
-        styled
-    } else {
-        StyledText::new(plain)
+    selectable_text(plain, Vec::new(), separator, sel_ctx)
+}
+
+fn selectable_text(
+    plain: String,
+    mut highlights: Vec<(Range<usize>, HighlightStyle)>,
+    separator: &'static str,
+    sel_ctx: Option<&SelectionRenderCtx>,
+) -> StyledText {
+    let Some(ctx) = sel_ctx else {
+        return StyledText::new(plain).with_highlights(highlights);
+    };
+    let mut segs = ctx.segments.borrow_mut();
+    if let Some(range) = segment_selection_range(ctx.selection, segs.len(), plain.len()) {
+        highlights = apply_selection_highlight(highlights, range);
     }
+    let styled = StyledText::new(plain.clone()).with_highlights(highlights);
+    segs.push(SegmentLayout {
+        text: plain,
+        layout: styled.layout().clone(),
+        separator,
+    });
+    styled
 }
 
 pub(crate) fn render_markdown(text: &str) -> gpui::Div {
-    let blocks = parse_markdown_blocks(text);
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_1p5()
-        .text_size(crate::tpx(12.5))
-        .children(
-            blocks
-                .iter()
-                .map(|b| render_markdown_block_with_selection(b, None)),
-        )
+    render_blocks(&parse_markdown_blocks(text), 12.5, None)
 }
 
-fn render_markdown_block_with_selection(
-    block: &MdBlock,
-    sel_ctx: Option<&SelectionRenderCtx>,
-) -> gpui::AnyElement {
+/// An AI answer, in the text size chosen for reviews.
+pub(crate) fn render_answer(text: &str) -> gpui::Div {
+    render_blocks(&parse_markdown_blocks(text), crate::current_render_review_font(), None)
+}
+
+fn render_blocks(blocks: &[MdBlock], font: f32, sel_ctx: Option<&SelectionRenderCtx>) -> gpui::Div {
+    let mut above: Option<&MdBlock> = None;
+    column().w_full().min_w_0().text_size(crate::tpx(font)).children(blocks.iter().map(|block| {
+        let gap = above.map_or(0., |above| space_between(above, block));
+        above = Some(block);
+        div().w_full().min_w_0().pt(crate::tpx_exact(gap)).child(render_block(block, font, sel_ctx))
+    }))
+}
+
+fn is_list_part(block: &MdBlock) -> bool {
+    matches!(
+        block,
+        MdBlock::BulletItem { .. } | MdBlock::TaskItem { .. } | MdBlock::NumberedItem { .. } | MdBlock::Nested { .. }
+    )
+}
+
+/// Room above a block: most before a heading, least between the items of a list.
+fn space_between(above: &MdBlock, block: &MdBlock) -> f32 {
+    match (above, block) {
+        (_, MdBlock::Heading { level: 1 | 2, .. }) => 22.,
+        (_, MdBlock::Heading { .. }) => 18.,
+        (MdBlock::Heading { .. }, _) => 8.,
+        (_, MdBlock::HorizontalRule) | (MdBlock::HorizontalRule, _) => 14.,
+        // Numbered findings with details below them read as separate parts.
+        (MdBlock::Nested { .. }, MdBlock::NumberedItem { indent: 0, .. }) => 14.,
+        (above, block) if is_list_part(above) && is_list_part(block) => 5.,
+        _ => 11.,
+    }
+}
+
+const LIST_STEP: f32 = 22.;
+
+fn severity_badge(which: usize, separator: &'static str, sel_ctx: Option<&SelectionRenderCtx>) -> gpui::Div {
+    let (name, text, background) = SEVERITIES[which];
+    div()
+        .flex_shrink_0()
+        .px_1p5()
+        .rounded_sm()
+        .bg(rgb(background))
+        .text_color(rgb(text))
+        .font_weight(FontWeight::BOLD)
+        .child(selectable_plain_text(name.into(), separator, sel_ctx))
+}
+
+/// Text that can start with a severity, which is shown as a badge.
+fn badged_text(text: &str, separator: &'static str, sel_ctx: Option<&SelectionRenderCtx>) -> gpui::Div {
+    match split_severity(text) {
+        // On its own it is a badge in a heading, but only a word in a list.
+        Some((which, rest)) if rest.is_empty() && separator == "\n\n" => div().flex().child(severity_badge(which, separator, sel_ctx)),
+        Some((which, rest)) if !rest.is_empty() => div()
+            .flex()
+            .items_start()
+            .gap_2()
+            .child(severity_badge(which, ": ", sel_ctx))
+            .child(div().flex_1().min_w_0().child(selectable_markdown_text(&rest, separator, sel_ctx))),
+        _ => div().child(selectable_markdown_text(text, separator, sel_ctx)),
+    }
+}
+
+fn list_item(indent: usize, marker: gpui::Div, text: gpui::Div) -> gpui::AnyElement {
+    div()
+        .flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .pl(crate::tpx_exact(indent as f32 * LIST_STEP))
+        .child(marker.flex_shrink_0().min_w(crate::tpx_exact(LIST_STEP)).pr_1p5())
+        .child(text.flex_1().min_w_0())
+        .into_any_element()
+}
+
+/// The colours of the code in a block that names its language.
+fn code_colors(lang: &str, code: &str) -> Vec<(Range<usize>, HighlightStyle)> {
+    let name = lang.split(|ch: char| !ch.is_alphanumeric() && !matches!(ch, '+' | '#')).next().unwrap_or_default();
+    let name = name.to_ascii_lowercase();
+    let extension = match name.as_str() {
+        "rust" => "rs",
+        "python" => "py",
+        "javascript" => "js",
+        "typescript" => "ts",
+        "c++" => "cpp",
+        "c#" | "csharp" => "cs",
+        "golang" => "go",
+        "kotlin" => "kt",
+        "objc" => "m",
+        "shell" | "console" => "sh",
+        other => other,
+    };
+    let colors = crate::syntax::highlight_document(code, &format!("code.{extension}"));
+    let mut end = 0;
+    colors
+        .into_iter()
+        .filter(|(range, _)| {
+            let apart = range.start >= end;
+            end = range.end.max(end);
+            apart
+        })
+        .map(|(range, color)| (range, HighlightStyle { color: Some(rgb(color).into()), ..Default::default() }))
+        .collect()
+}
+
+fn render_block(block: &MdBlock, font: f32, sel_ctx: Option<&SelectionRenderCtx>) -> gpui::AnyElement {
     match block {
+        MdBlock::Nested { indent, block } => div()
+            .w_full()
+            .min_w_0()
+            .pl(crate::tpx_exact(*indent as f32 * LIST_STEP))
+            .child(render_block(block, font, sel_ctx))
+            .into_any_element(),
         MdBlock::Heading { level, text } => {
-            let (size_px, top_pad, divider) = match level {
-                1 => (18.0, 6.0, true),
-                2 => (15.5, 5.0, true),
-                3 => (14.0, 4.0, false),
-                _ => (13.0, 3.0, false),
+            let (scale, divider) = match level {
+                1 => (1.4, true),
+                2 => (1.2, true),
+                3 => (1.1, false),
+                _ => (1., false),
             };
-            let mut el = div()
-                .pt(px(top_pad))
-                .pb(px(if divider { 4. } else { 1. }))
-                .text_size(crate::tpx(size_px))
+            div()
+                .text_size(crate::tpx(font * scale))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(0xf4f7fb))
-                .child(selectable_markdown_text(text, "\n\n", sel_ctx));
-            if divider {
-                el = el.border_b_1().border_color(rgb(BORDER));
-            }
-            el.into_any_element()
+                .when(divider, |heading| heading.pb_1().border_b_1().border_color(rgb(BORDER)))
+                .child(badged_text(text, "\n\n", sel_ctx))
+                .into_any_element()
         }
         MdBlock::CodeBlock { lang, code } => {
             let is_diff = lang.eq_ignore_ascii_case("diff") || lang.eq_ignore_ascii_case("patch");
@@ -1147,51 +1278,21 @@ fn render_markdown_block_with_selection(
                         .font_family(crate::code_font())
                         .text_size(crate::tpx(12.))
                         .text_color(rgb(0xdbe3ee))
-                        .child(selectable_plain_text(code.clone(), "\n\n", sel_ctx))
+                        .child(selectable_text(code.clone(), code_colors(lang, code), "\n\n", sel_ctx))
                         .into_any_element()
                 })
                 .into_any_element()
         }
-        MdBlock::BulletItem { indent, text } => row()
-            .w_full()
-            .min_w_0()
-            .items_start()
-            .pl(px((*indent as f32) * 16.0))
-            .gap_2()
-            .child(label("•", TEAL).flex_shrink_0())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(rgb(TEXT))
-                    .child(selectable_markdown_text(text, "\n", sel_ctx)),
-            )
-            .into_any_element(),
-        MdBlock::TaskItem {
-            indent,
-            checked,
-            text,
-        } => row()
-            .w_full()
-            .min_w_0()
-            .items_start()
-            .pl(px((*indent as f32) * 16.0))
-            .gap_2()
-            .child(
-                label(
-                    if *checked { "☑" } else { "☐" },
-                    if *checked { 0x8de8a8 } else { MUTED },
-                )
-                .flex_shrink_0(),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(rgb(if *checked { MUTED } else { TEXT }))
-                    .child(selectable_markdown_text(text, "\n", sel_ctx)),
-            )
-            .into_any_element(),
+        MdBlock::BulletItem { indent, text } => {
+            list_item(*indent, label("•", TEAL), badged_text(text, "\n", sel_ctx).text_color(rgb(TEXT)))
+        }
+        MdBlock::TaskItem { indent, checked, text } => list_item(
+            *indent,
+            if *checked { label("☑", 0x8de8a8) } else { label("☐", MUTED) },
+            div()
+                .text_color(rgb(if *checked { MUTED } else { TEXT }))
+                .child(selectable_markdown_text(text, "\n", sel_ctx)),
+        ),
         MdBlock::Table { headers, rows } => column()
             .w_full()
             .rounded_md()
@@ -1242,23 +1343,11 @@ fn render_markdown_block_with_selection(
                     }))
             }))
             .into_any_element(),
-        MdBlock::NumberedItem {
-            indent,
-            number,
-            text,
-        } => row()
-            .items_start()
-            .pl(px((*indent as f32) * 16.0))
-            .gap_2()
-            .child(label(format!("{number}."), TEAL).flex_shrink_0())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(rgb(TEXT))
-                    .child(selectable_markdown_text(text, "\n", sel_ctx)),
-            )
-            .into_any_element(),
+        MdBlock::NumberedItem { indent, number, text } => list_item(
+            *indent,
+            label(format!("{number}."), TEAL),
+            badged_text(text, "\n", sel_ctx).text_color(rgb(TEXT)),
+        ),
         MdBlock::Blockquote { text } => div()
             .w_full()
             .pl_3()
@@ -1274,7 +1363,6 @@ fn render_markdown_block_with_selection(
         MdBlock::HorizontalRule => div()
             .w_full()
             .h(px(1.))
-            .my_1()
             .bg(rgb(BORDER))
             .into_any_element(),
         MdBlock::Paragraph { text } => div()
@@ -1398,12 +1486,7 @@ impl Render for Review {
             selection: norm_sel,
             segments: self.segments.clone(),
         };
-        let rendered_blocks: Vec<gpui::AnyElement> = self
-            .content
-            .blocks
-            .iter()
-            .map(|b| render_markdown_block_with_selection(b, Some(&sel_ctx)))
-            .collect();
+        let rendered = render_blocks(&self.content.blocks, crate::current_render_review_font(), Some(&sel_ctx));
 
         column()
             .size_full()
@@ -1491,7 +1574,7 @@ impl Render for Review {
                             }
                         }
                     }))
-                    .child(column().w_full().gap_2().children(rendered_blocks)),
+                    .child(rendered),
             )
             .child(
                 row()
@@ -1711,6 +1794,75 @@ let x = 1;\r\n\
     }
 
     #[test]
+    fn details_of_a_list_item_stay_under_it() {
+        let md = "1. **High:** first\n   goes on\n\n   More.\n\n   ```rust\n   fn x() {\n       y();\n   }\n   ```\n   - inner\n     - deepest\n2. second\n\nEnd";
+        let nested = |block| MdBlock::Nested { indent: 1, block: Box::new(block) };
+        assert_eq!(
+            parse_markdown_blocks(md),
+            [
+                MdBlock::NumberedItem { indent: 0, number: "1".into(), text: "**High:** first goes on".into() },
+                nested(MdBlock::Paragraph { text: "More.".into() }),
+                nested(MdBlock::CodeBlock { lang: "rust".into(), code: "fn x() {\n    y();\n}".into() }),
+                MdBlock::BulletItem { indent: 1, text: "inner".into() },
+                MdBlock::BulletItem { indent: 2, text: "deepest".into() },
+                MdBlock::NumberedItem { indent: 0, number: "2".into(), text: "second".into() },
+                MdBlock::Paragraph { text: "End".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_break_where_the_text_asks_for_it() {
+        let text = |md: &str| match parse_markdown_blocks(md).remove(0) {
+            MdBlock::Paragraph { text } | MdBlock::BulletItem { text, .. } => text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(text("one\ntwo"), "one two");
+        assert_eq!(text("one  \ntwo\\\nthree  "), "one\ntwo\nthree");
+        assert_eq!(text("**Where:** `a.rs`\n**Impact**: it\nbreaks"), "**Where:** `a.rs`\n**Impact**: it breaks");
+        assert_eq!(text("- one\n  **Fix:** two"), "one\n**Fix:** two");
+        // A longer fence can hold a shorter one.
+        let blocks = parse_markdown_blocks("````md\n```rust\n<b>x</b>\n```\n````\nend");
+        assert_eq!(blocks[0], MdBlock::CodeBlock { lang: "md".into(), code: "```rust\n<b>x</b>\n```".into() });
+        assert_eq!(blocks.len(), 2);
+    }
+
+    #[test]
+    fn code_inside_bold_text_is_still_code() {
+        let (plain, styles) = parse_inline_markdown("**Fix `foo()` now** and ~~*old*~~");
+        assert_eq!(plain, "Fix foo() now and old");
+        let shown: Vec<_> = styles.iter().map(|(range, style)| (&plain[range.clone()], style)).collect();
+        assert!(shown[0].0 == "Fix " && shown[1].0 == "foo()" && shown[2].0 == " now");
+        assert!(shown[..3].iter().all(|(_, style)| style.font_weight == Some(FontWeight::BOLD)));
+        assert!(shown[1].1.background_color.is_some() && shown[0].1.background_color.is_none());
+        assert!(shown[3].1.strikethrough.is_some() && shown[3].1.font_style == Some(FontStyle::Italic));
+    }
+
+    #[test]
+    fn severities_become_badges() {
+        let split = |text| split_severity(text).map(|(which, rest)| (SEVERITIES[which].0, rest));
+        for text in ["High: Title", "[high] Title", "**High** – Title", "**High:** Title", "[HIGH]: Title", "High severity - Title", "(High) Title"] {
+            assert_eq!(split(text), Some(("High", "Title".into())), "{text}");
+        }
+        assert_eq!(split("**Medium: Title** more"), Some(("Medium", "**Title** more".into())));
+        assert_eq!(split("Critical"), Some(("Critical", String::new())));
+        for text in ["Low-level code", "Highlight: x", "High memory use", "Title"] {
+            assert_eq!(split(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn code_is_coloured_by_its_language() {
+        for lang in ["rust", "rs", "Rust,ignore", "typescript", "c++", "shell", "json"] {
+            let code = "fn main() { let x = \"é\"; } // 1\nif true; then echo \"a\"; fi\n{\"a\": 1}";
+            let colors = code_colors(lang, code);
+            assert!(!colors.is_empty(), "{lang}");
+            assert!(colors.windows(2).all(|pair| pair[0].0.end <= pair[1].0.start), "{lang}");
+        }
+        assert!(code_colors("", "fn main() {}").is_empty());
+    }
+
+    #[test]
     fn random_markdown_is_parsed_with_valid_style_ranges() {
         use crate::git::patch_tests::Random;
         const PIECES: [&str; 40] = [
@@ -1729,11 +1881,12 @@ let x = 1;\r\n\
                 }
             };
             for block in parse_markdown_blocks(&text) {
+                let block = if let MdBlock::Nested { block, .. } = block { *block } else { block };
                 let inner = match block {
                     MdBlock::Heading { text, .. } | MdBlock::BulletItem { text, .. } | MdBlock::TaskItem { text, .. }
                     | MdBlock::NumberedItem { text, .. } | MdBlock::Blockquote { text } | MdBlock::Paragraph { text } => vec![text],
                     MdBlock::Table { headers, rows } => headers.into_iter().chain(rows.into_iter().flatten()).collect(),
-                    MdBlock::CodeBlock { .. } | MdBlock::HorizontalRule => vec![],
+                    MdBlock::CodeBlock { .. } | MdBlock::HorizontalRule | MdBlock::Nested { .. } => vec![],
                 };
                 for inner in inner {
                     let (plain, styles) = parse_inline_markdown(&inner);

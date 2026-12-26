@@ -236,7 +236,7 @@ fn stash_messages_and_explanations_show_their_result() {
     app.read_with(cx, |app, _| {
         let tab = app.ai_result_tab.as_ref().unwrap();
         assert_eq!(tab.title, format!("Commit explanation · {}", &first[..7]));
-        assert_eq!(tab.text, "Adds a file\n\nWith one line.");
+        assert_eq!(tab.text, "# Adds a file\n\nWith one line.");
         assert_eq!(app.tab, DocTab::AiResult.key());
     });
     assert!(server.requests().last().unwrap().contains("first text"));
@@ -587,7 +587,7 @@ fn reviews_send_the_chosen_changes() {
     assert_ok(&app, cx);
     app.read_with(cx, |app, _| {
         let tab = app.ai_result_tab.as_ref().unwrap();
-        assert!(tab.title == "Commit review" && tab.text.ends_with("Looks good."), "{}", tab.text);
+        assert!(tab.title == "Commit review" && tab.text.starts_with("# Commit ") && tab.text.contains(" (one)\n\n") && tab.text.ends_with("Looks good."), "{}", tab.text);
     });
     ai(&app, cx, |app, cx| app.review_staged_ai(Some("b.txt".into()), cx));
     ai(&app, cx, |app, cx| app.review_staged_ai(None, cx));

@@ -1,6 +1,7 @@
 mod agy;
 mod ai;
 mod ai_limits;
+mod ai_answers;
 mod ai_log;
 mod ai_merge;
 mod app;
@@ -854,14 +855,6 @@ enum WorkspaceTab {
     Document(DocTab),
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct AiResultTab {
-    pub(crate) title: String,
-    pub(crate) text: String,
-    /// What the AI did not see.
-    pub(crate) warning: Option<String>,
-}
-
 /// What the window knows about the account on one service.
 #[derive(Default)]
 struct HostAccount {
@@ -1074,6 +1067,9 @@ struct Session {
     preferences: Preferences,
     #[serde(default)]
     window_bounds: Option<SavedWindowBounds>,
+    /// The number of the AI answer in the open tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ai_answer: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     additional_windows: Vec<SavedWorkspaceWindow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1093,6 +1089,8 @@ struct SavedWorkspaceWindow {
     active: String,
     open_tabs: Vec<String>,
     bounds: Option<SavedWindowBounds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ai_answer: Option<u64>,
 }
 
 impl SavedWorkspaceWindow {
@@ -1100,6 +1098,7 @@ impl SavedWorkspaceWindow {
         session.active = self.active;
         session.open_tabs = self.open_tabs;
         session.window_bounds = self.bounds;
+        session.ai_answer = self.ai_answer;
     }
 }
 
@@ -1122,6 +1121,7 @@ impl Session {
             active: self.active.clone(),
             open_tabs: self.open_tabs.clone(),
             bounds: self.window_bounds,
+            ai_answer: self.ai_answer,
         }
     }
 }
@@ -1541,7 +1541,9 @@ struct App {
     ui_tuner_size: (f32, f32),
     dragging_tuner_move: Option<(f32, f32, f32, f32)>,
     dragging_tuner_resize: Option<(f32, f32, f32, f32)>,
-    ai_result_tab: Option<AiResultTab>,
+    ai_result_tab: Option<ai_answers::AiAnswer>,
+    /// The kept answers, while their list is shown in the AI tab.
+    ai_past_answers: Option<Vec<ai_answers::AiAnswer>>,
     sample_mr_pending: bool,
     dragging_slider: Option<(UiMetricKey, f32, f32)>,
     dragging_graph_col: Option<GraphColumn>,
@@ -1900,6 +1902,7 @@ impl App {
             dragging_tuner_move: None,
             dragging_tuner_resize: None,
             ai_result_tab: None,
+            ai_past_answers: None,
             sample_mr_pending: false,
             dragging_slider: None,
             dragging_graph_col: None,
@@ -2029,9 +2032,13 @@ impl App {
             let title = if lost.len() == 1 { "Could not reopen a repository" } else { "Could not reopen some repositories" };
             app.push_toast(ToastVariant::Error, title, reasons.join("\n"), 15000);
         }
+        if let Some(id) = app.session.ai_answer.filter(|_| app.session.preferences.remember_tabs) {
+            app.ai_result_tab = ai_answers::load().into_iter().find(|answer| answer.id == id);
+        }
         if !detached_window && !app.session.preferences.remember_tabs {
             app.session.open_tabs.clear();
             app.session.active.clear();
+            app.session.ai_answer = None;
             app.show_repository_management();
         } else {
             if !app.session.active.is_empty() && !is_git_dir(&app.session.active) {
@@ -5892,6 +5899,11 @@ pub(crate) fn current_render_review_font() -> f32 {
 
 pub(crate) fn current_render_zoom() -> f32 {
     RENDER_ZOOM.get()
+}
+
+/// A distance that follows the zoom, without the smallest size that text has.
+pub(crate) fn tpx_exact(size: f32) -> gpui::Pixels {
+    px(size * current_render_zoom())
 }
 
 pub(crate) fn tpx(size: f32) -> gpui::Pixels {
