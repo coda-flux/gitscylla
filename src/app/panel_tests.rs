@@ -170,9 +170,9 @@ fn keys_typed_in_the_terminal_reach_the_shell_and_nothing_else() {
     add_terminal(win, cx, &program, "one");
     type_text(win, cx, "git é");
     keys(win, cx, "enter backspace tab escape up down right left home end delete ctrl-c ctrl-d ctrl-z ctrl-s");
-    cx.write_to_clipboard(ClipboardItem::new_string("pasted text".into()));
+    cx.write_to_clipboard(ClipboardItem::new_string("pasted\n\u{1b}text".into()));
     keys(win, cx, "cmd-v");
-    let expected = "git é\r\x7f\t\x1b\x1b[A\x1b[B\x1b[C\x1b[D\x1b[H\x1b[F\x1b[3~\x03\x04\x1a\x13pasted text";
+    let expected = "git é\r\x7f\t\x1b\x1b[A\x1b[B\x1b[C\x1b[D\x1b[H\x1b[F\x1b[3~\x03\x04\x1a\x13pasted\rtext";
     received(cx, &log, expected.as_bytes());
     with(win, cx, |app| {
         assert!(app.terminal_open && app.editing == Some(Field::Terminal), "escape belongs to the shell");

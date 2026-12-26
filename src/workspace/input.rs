@@ -1223,7 +1223,7 @@ impl App {
             if let Some(pty) = self.terminals.get(self.active_terminal) {
                 if key.modifiers.platform && key.key == "v" {
                     if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        pty.write_bytes(text.as_bytes());
+                        pty.paste(&text);
                     }
                     cx.notify();
                     return false;

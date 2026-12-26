@@ -1,18 +1,23 @@
 #[cfg(unix)]
 use std::os::unix::{io::FromRawFd, process::CommandExt};
 use std::{
+    collections::VecDeque,
     io::{self, Read, Write},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
 #[link(name = "util")]
 extern "C" {}
+
+#[cfg(unix)]
+const CTRL_C: u8 = 3;
 
 pub const DEFAULT_FG: u32 = 0xd3d6de;
 pub const DEFAULT_BG: u32 = 0x14171c;
@@ -107,6 +112,8 @@ pub struct TerminalScreen {
     pub cursor_row: usize,
     pub cursor_col: usize,
     pub cursor_visible: bool,
+    /// The program wants to know which text was pasted.
+    marks_pastes: bool,
     fg: u32,
     bg: Option<u32>,
     bold: bool,
@@ -132,6 +139,7 @@ impl TerminalScreen {
             cursor_row: 0,
             cursor_col: 0,
             cursor_visible: true,
+            marks_pastes: false,
             fg: DEFAULT_FG,
             bg: None,
             bold: false,
@@ -399,6 +407,7 @@ impl TerminalScreen {
                                 }
                             }
                             25 => self.cursor_visible = true,
+                            2004 => self.marks_pastes = true,
                             _ => {}
                         }
                     }
@@ -428,6 +437,7 @@ impl TerminalScreen {
                                 }
                             }
                             25 => self.cursor_visible = false,
+                            2004 => self.marks_pastes = false,
                             _ => {}
                         }
                     }
@@ -845,10 +855,84 @@ fn xterm256(n: usize) -> u32 {
     }
 }
 
+/// The bytes a terminal sends for pasted text. Marked text waits in a shell until Enter is pressed.
+/// Hidden control characters could end the mark or press keys, so they are left out.
+fn pasted_bytes(text: &str, marked: bool) -> Vec<u8> {
+    let text: String = text
+        .replace("\r\n", "\r")
+        .replace('\n', "\r")
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\r' | '\t'))
+        .collect();
+    if marked { format!("\x1b[200~{text}\x1b[201~") } else { text }.into_bytes()
+}
+
+impl PtyTerminal {
+    pub fn paste(&self, text: &str) {
+        let marked = self.screen.lock().is_ok_and(|screen| screen.marks_pastes);
+        self.write_bytes(&pasted_bytes(text, marked));
+    }
+}
+
+/// Text on its way to the program. Writing it can take as long as the program does not read,
+/// so another thread does that and the window never waits.
+#[cfg(unix)]
+#[derive(Default)]
+struct PendingInput {
+    state: Mutex<InputState>,
+    changed: Condvar,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct InputState {
+    waiting: VecDeque<u8>,
+    /// Since when the current part is being written.
+    writing: Option<Instant>,
+    closed: bool,
+}
+
+#[cfg(unix)]
+impl PendingInput {
+    /// Writes everything that arrives to `terminal`, until the tab is closed.
+    fn write_to(&self, mut terminal: std::fs::File) {
+        while let Some(part) = self.next_part() {
+            if terminal.write_all(&part).is_err() {
+                break;
+            }
+        }
+        self.close();
+    }
+
+    fn next_part(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.lock().ok()?;
+        state.writing = None;
+        while state.waiting.is_empty() && !state.closed {
+            state = self.changed.wait(state).ok()?;
+        }
+        if state.closed {
+            return None;
+        }
+        state.writing = Some(Instant::now());
+        // Small enough that Ctrl+C still fits behind it in the terminal's own buffer.
+        let size = state.waiting.len().min(256);
+        Some(state.waiting.drain(..size).collect())
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            state.waiting.clear();
+        }
+        self.changed.notify_all();
+    }
+}
+
 #[cfg(unix)]
 pub struct PtyTerminal {
     pub title: String,
     master_fd: libc::c_int,
+    input: Arc<PendingInput>,
     child: Child,
     screen: Arc<Mutex<TerminalScreen>>,
     dirty: Arc<AtomicBool>,
@@ -954,6 +1038,16 @@ impl PtyTerminal {
             });
         }
 
+        let input = Arc::new(PendingInput::default());
+        let write_fd = unsafe { libc::fcntl(master, libc::F_DUPFD_CLOEXEC, 0) };
+        if write_fd >= 0 {
+            let terminal = unsafe { std::fs::File::from_raw_fd(write_fd) };
+            let pending = input.clone();
+            thread::spawn(move || pending.write_to(terminal));
+        } else {
+            input.close();
+        }
+
         let title = std::path::Path::new(shell_bin)
             .file_name()
             .and_then(|s| s.to_str())
@@ -963,6 +1057,7 @@ impl PtyTerminal {
         Ok(Self {
             title,
             master_fd: master,
+            input,
             child,
             screen,
             dirty,
@@ -973,13 +1068,20 @@ impl PtyTerminal {
         if data.is_empty() {
             return;
         }
-        let fd = unsafe { libc::fcntl(self.master_fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if fd < 0 {
+        let Ok(mut state) = self.input.state.lock() else { return };
+        if state.closed {
             return;
         }
-        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-        let _ = f.write_all(data);
-        let _ = f.flush();
+        // Keys pressed just before Ctrl+C are only waiting for the other thread.
+        let stuck = state.waiting.len() > 4096 || state.writing.is_some_and(|since| since.elapsed() > Duration::from_millis(200));
+        if data == [CTRL_C] && stuck {
+            // The program is not reading, and has to be stopped before the rest of a paste reaches it.
+            state.waiting.clear();
+            unsafe { libc::tcflush(self.master_fd, libc::TCIOFLUSH) };
+        }
+        state.waiting.extend(data);
+        drop(state);
+        self.input.changed.notify_all();
     }
 
     pub fn clear(&self) {
@@ -1023,6 +1125,7 @@ impl PtyTerminal {
 #[cfg(unix)]
 impl Drop for PtyTerminal {
     fn drop(&mut self) {
+        self.input.close();
         let pid = self.child.id() as libc::pid_t;
         if pid > 0 {
             unsafe {
@@ -1262,6 +1365,124 @@ mod tests {
             }
         }
         assert!(found, "PTY output should contain pty-live-ok");
+    }
+
+    #[test]
+    fn pasted_text_is_marked_when_the_program_asks() {
+        let mut screen = TerminalScreen::new(4, 20);
+        assert!(!screen.marks_pastes);
+        screen.feed(b"\x1b[?2004h");
+        assert!(screen.marks_pastes);
+        screen.feed(b"\x1b[?2004l");
+        assert!(!screen.marks_pastes);
+        screen.feed(b"\x1b[?2004h\x1bc");
+        assert!(!screen.marks_pastes, "a reset ends it");
+
+        assert_eq!(pasted_bytes("a\r\nb\n\tc", false), b"a\rb\r\tc");
+        assert_eq!(pasted_bytes("é\n", true), "\x1b[200~é\r\x1b[201~".as_bytes());
+        // Text from a web page must not end the mark and then press Enter.
+        assert_eq!(pasted_bytes("ls\x1b[201~\nrm\x03\u{9b}x", true), b"\x1b[200~ls[201~\rrmx\x1b[201~");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pasted_lines_wait_for_enter() {
+        let dir = tempfile::tempdir().unwrap();
+        let pty = PtyTerminal::spawn(dir.path().to_str().unwrap(), "/bin/sh", 12, 80).unwrap();
+        // Never reads the zsh settings of whoever runs the test.
+        pty.write_bytes(b"exec /bin/zsh -f\r");
+        pty.write_bytes(b"PS1='ready '; touch started\r");
+        wait_until("zsh starts", || dir.path().join("started").exists());
+        wait_until("zsh asks for marks", || pty.screen.lock().unwrap().marks_pastes);
+        pty.paste("touch one\ntouch two\n");
+        thread::sleep(Duration::from_millis(700));
+        assert!(!dir.path().join("one").exists(), "nothing runs by itself");
+        pty.write_bytes(b"\r");
+        wait_until("both lines run", || dir.path().join("one").exists() && dir.path().join("two").exists());
+    }
+
+    #[cfg(unix)]
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn shows(pty: &PtyTerminal, text: &str) -> bool {
+        let line = |row: &RenderRow| row.spans.iter().map(|span| span.text.as_str()).collect::<String>();
+        pty.snapshot(false).iter().any(|row| line(row).trim_end() == text)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_does_not_read_never_blocks_the_window() {
+        let pty = PtyTerminal::spawn("/tmp", "/bin/sh", 12, 80).unwrap();
+        pty.write_bytes(b"echo started; sleep 60\r");
+        wait_until("the command starts", || shows(&pty, "started"));
+        let start = Instant::now();
+        pty.write_bytes("echo pasted\r".repeat(5_000).as_bytes());
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        thread::sleep(Duration::from_millis(300));
+        assert!(pty.input.state.lock().unwrap().writing.is_some(), "the paste is stuck");
+
+        pty.write_bytes(&[CTRL_C]);
+        pty.write_bytes(b"\recho stopped\r");
+        wait_until("Ctrl+C gets through", || shows(&pty, "stopped"));
+
+        // Closing the tab in the same state ends the thread too.
+        pty.write_bytes(b"echo again; sleep 60\r");
+        wait_until("the second command starts", || shows(&pty, "again"));
+        pty.write_bytes("echo pasted\r".repeat(5_000).as_bytes());
+        thread::sleep(Duration::from_millis(300));
+        let input = Arc::downgrade(&pty.input);
+        drop(pty);
+        wait_until("the writing thread ends", || input.strong_count() == 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_only_drops_input_that_is_stuck() {
+        // Nothing is written to a terminal here, so everything stays in the queue.
+        let mut pty = PtyTerminal::spawn("/tmp", "/bin/sh", 12, 80).unwrap();
+        pty.input = Default::default();
+        let waiting = |pty: &PtyTerminal| pty.input.state.lock().unwrap().waiting.iter().copied().collect::<Vec<u8>>();
+        pty.write_bytes(b"abc");
+        pty.write_bytes(&[CTRL_C]);
+        assert_eq!(waiting(&pty), b"abc\x03");
+        pty.input.state.lock().unwrap().writing = Some(Instant::now() - Duration::from_secs(1));
+        pty.write_bytes(b"d");
+        assert_eq!(waiting(&pty), b"abc\x03d");
+        pty.write_bytes(&[CTRL_C]);
+        assert_eq!(waiting(&pty), [CTRL_C]);
+        pty.input.state.lock().unwrap().writing = None;
+        pty.write_bytes(&[b'x'; 5_000]);
+        pty.write_bytes(&[CTRL_C]);
+        assert_eq!(waiting(&pty), [CTRL_C]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_paste_arrives_whole_and_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let pty = PtyTerminal::spawn(dir.path().to_str().unwrap(), "/bin/sh", 12, 80).unwrap();
+        pty.write_bytes(b"echo ready; cat > pasted\r");
+        wait_until("cat starts", || shows(&pty, "ready"));
+        let text: String = (0..3_000).map(|n| format!("line {n} é\n")).collect();
+        for part in text.replace('\n', "\r").as_bytes().chunks(7_001) {
+            pty.write_bytes(part);
+        }
+        pty.write_bytes(&[4]);
+        let file = dir.path().join("pasted");
+        wait_until("everything arrives", || std::fs::read(&file).is_ok_and(|bytes| bytes.len() >= text.len()));
+        assert!(std::fs::read_to_string(file).unwrap() == text);
+
+        // A tab that waits for keys leaves no thread behind either.
+        let input = Arc::downgrade(&pty.input);
+        drop(pty);
+        wait_until("the writing thread ends", || input.strong_count() == 0);
     }
 
     #[test]
