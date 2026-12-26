@@ -649,8 +649,30 @@ fn merge_requests_are_explained_and_reviewed_without_posting() {
     app.read_with(cx, |app, _| {
         assert_eq!(app.ai_result_tab.as_ref().unwrap().title, "Merge Request Review (Local)");
     });
+    // Someone pushes while the tab is open. The AI sees that, and then the tab shows it too.
+    let shown = |cx: &mut TestAppContext| {
+        app.update(cx, |app, _| {
+            app.poll();
+            let viewer = app.gitlab_mr_viewer.as_ref().unwrap();
+            assert!(viewer.ai_rx.is_none());
+            (viewer.mr.title.clone(), viewer.changes.as_ref().unwrap()[0].diff.contains("found it faster"), viewer.error.is_some() || viewer.changes_error.is_some())
+        })
+    };
+    app.update(cx, |app, _| app.gitlab_mr_viewer.as_mut().unwrap().error = None);
+    assert_eq!(shown(cx), ("Add search".into(), false, false));
+    server.route(base, 200, &mr.replace("Add search", "Add faster search"));
+    server.route(&changes, 200, r#"{"changes":[{"old_path":"a.txt","new_path":"a.txt","diff":"@@ -1 +1 @@\n-a\n+found it faster\n"}]}"#);
+    ai(&app, cx, |app, cx| app.review_gitlab_mr_ai(cx));
+    assert_ok(&app, cx);
+    let review = server.requests().into_iter().rfind(|request| request.contains(CHAT)).unwrap();
+    assert!(review.contains("found it faster") && review.contains("Add faster search"), "{review}");
+    assert_eq!(shown(cx), ("Add faster search".into(), true, false));
+    server.route(&changes, 500, "");
+    ai(&app, cx, |app, cx| app.review_gitlab_mr_ai(cx));
+    app.read_with(cx, |app, _| assert!(app.error, "it does not review the old version"));
+    assert_eq!(shown(cx), ("Add faster search".into(), true, false), "the AI request says what went wrong");
     let (to_ai, to_gitlab): (Vec<_>, Vec<_>) = server.requests().into_iter().partition(|request| request.contains(CHAT));
-    assert_eq!(to_ai.len(), 2);
+    assert_eq!(to_ai.len(), 3);
     assert!(to_ai[0].contains("Index the words"));
     for request in to_ai {
         assert!(request.contains("found it") && !request.contains("gitlab-token"));

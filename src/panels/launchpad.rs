@@ -715,27 +715,8 @@ impl App {
         let status_color = mr.launchpad_bucket(self.launchpad_username(mr.host)).accent();
         let clone_mr = mr.clone();
         let open_tab_mr = mr.clone();
-        let refresh_mr = mr.clone();
         let web_url = mr.web_url.clone();
-        let loading = self.launchpad_mr_discussions_loading.as_deref() == Some(key.as_str());
-        let error = self
-            .launchpad_mr_discussions_error
-            .as_ref()
-            .filter(|(k, _)| k == &key)
-            .map(|(_, e)| e.as_str());
-        let discussions = self.launchpad_mr_discussions.get(&key);
-        let unresolved_count = discussions
-            .map(|list| {
-                list.iter()
-                    .filter(|d| d.is_resolvable() && !d.is_resolved())
-                    .count()
-            })
-            .unwrap_or(0);
-        let desc = mr
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let count = self.launchpad_mr_discussions.get(&key).map_or(0, Vec::len);
 
         column()
             .w(px(400.))
@@ -847,83 +828,66 @@ impl App {
                             }),
                     ),
             )
+            // The description, a heading, and the discussions.
             .child(
-                column()
-                    .id("lp-mr-context-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_3()
-                    .gap_3()
-                    .child(
-                        column()
-                            .p_2p5()
-                            .gap_1()
-                            .rounded_sm()
-                            .bg(rgb(BACKGROUND))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .child(label("Context", MUTED).text_size(crate::tpx(11.)))
-                            .child(match desc {
-                                Some(md) => review::render_markdown(md).into_any_element(),
-                                None => label("No description provided.", MUTED)
-                                    .text_size(crate::tpx(12.))
-                                    .into_any_element(),
-                            }),
-                    )
-                    .child(
-                        row()
-                            .gap_2()
-                            .child(
-                                label(
-                                    match discussions {
-                                        Some(list) if unresolved_count > 0 => format!(
-                                            "Discussions ({} · {} unresolved)",
-                                            list.len(),
-                                            unresolved_count
-                                        ),
-                                        Some(list) => format!("Discussions ({})", list.len()),
-                                        None => "Discussions".into(),
-                                    },
-                                    TEXT,
-                                )
-                                .text_size(crate::tpx(12.))
-                                .flex_1(),
-                            )
-                            .child(
-                                simple("lp-ctx-refresh-disc", "Refresh", cx, move |app| {
-                                    let k = refresh_mr.launchpad_key();
-                                    app.launchpad_mr_discussions.remove(&k);
-                                    app.select_launchpad_mr(refresh_mr.clone());
-                                })
-                                .text_size(crate::tpx(11.))
-                                .text_color(rgb(MUTED)),
-                            ),
-                    )
-                    .when(loading, |c| {
-                        c.child(
-                            label("Loading discussions…", MUTED).text_size(crate::tpx(11.5)),
-                        )
-                    })
-                    .when_some(error, |c, err| {
-                        c.child(
-                            label(err.to_string(), 0xf28b82).text_size(crate::tpx(11.5)),
-                        )
-                    })
-                    .when_some(discussions, |c, list| {
-                        if list.is_empty() {
-                            c.child(
-                                label(format!("No discussions on this {} yet.", mr.host.request()), MUTED)
-                                    .text_size(crate::tpx(11.5)),
-                            )
-                        } else {
-                            c.children(
-                                list.iter()
-                                    .map(|disc| super::render_discussion_thread_card(disc, true, false)),
-                            )
+                super::long_list(&self.launchpad_request_list, count + 2, cx, move |app, index, cx| {
+                    let Some(mr) = app.launchpad_selected_mr.as_ref() else {
+                        return gpui::Empty.into_any_element();
+                    };
+                    let row = div().w_full().px_3().pb_3();
+                    match index {
+                        0 => row.pt_3().child(request_context(mr)),
+                        1 => row.child(app.launchpad_discussions_heading(mr, cx)),
+                        _ => {
+                            let place = index - 2;
+                            let thread = app.launchpad_mr_discussions.get(&key).and_then(|list| list.get(place));
+                            row.debug_selector(move || format!("lp-comment-{place}"))
+                                .children(thread.map(|thread| super::render_discussion_thread_card(thread, true, false)))
                         }
-                    }),
+                    }
+                    .into_any_element()
+                }),
             )
+    }
+
+    fn launchpad_discussions_heading(&self, mr: &GitLabMergeRequest, cx: &Context<Self>) -> Div {
+        let key = mr.launchpad_key();
+        let refresh_mr = mr.clone();
+        let loading = self.launchpad_mr_discussions_loading.as_deref() == Some(key.as_str());
+        let error = self.launchpad_mr_discussions_error.as_ref().filter(|(of, _)| *of == key).map(|(_, error)| error.clone());
+        let discussions = self.launchpad_mr_discussions.get(&key);
+        let unresolved = discussions.map_or(0, |list| list.iter().filter(|d| d.is_resolvable() && !d.is_resolved()).count());
+        column()
+            .gap_3()
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        label(
+                            match discussions {
+                                Some(list) if unresolved > 0 => format!("Discussions ({} · {unresolved} unresolved)", list.len()),
+                                Some(list) => format!("Discussions ({})", list.len()),
+                                None => "Discussions".into(),
+                            },
+                            TEXT,
+                        )
+                        .text_size(crate::tpx(12.))
+                        .flex_1(),
+                    )
+                    .child(
+                        simple("lp-ctx-refresh-disc", "Refresh", cx, move |app| {
+                            app.launchpad_mr_discussions.remove(&refresh_mr.launchpad_key());
+                            app.select_launchpad_mr(refresh_mr.clone());
+                        })
+                        .text_size(crate::tpx(11.))
+                        .text_color(rgb(MUTED)),
+                    ),
+            )
+            .when(loading, |col| col.child(label("Loading discussions…", MUTED).text_size(crate::tpx(11.5))))
+            .when_some(error, |col, error| col.child(label(error, 0xf28b82).text_size(crate::tpx(11.5))))
+            .when(discussions.is_some_and(Vec::is_empty), |col| {
+                col.child(label(format!("No discussions on this {} yet.", mr.host.request()), MUTED).text_size(crate::tpx(11.5)))
+            })
     }
 
     fn launchpad_mr_row(
@@ -1362,6 +1326,21 @@ fn launchpad_empty_card(title: &str, description: &str) -> Div {
         .max_w(px(500.))
         .child(label(title.to_string(), TEXT).text_size(crate::tpx(13.5)))
         .child(label(description.to_string(), MUTED).text_size(crate::tpx(12.)))
+}
+
+fn request_context(mr: &GitLabMergeRequest) -> Div {
+    column()
+        .p_2p5()
+        .gap_1()
+        .rounded_sm()
+        .bg(rgb(BACKGROUND))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .child(label("Context", MUTED).text_size(crate::tpx(11.)))
+        .child(match mr.description.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+            Some(text) => review::render_markdown(text).into_any_element(),
+            None => label("No description provided.", MUTED).text_size(crate::tpx(12.)).into_any_element(),
+        })
 }
 
 #[cfg(test)]

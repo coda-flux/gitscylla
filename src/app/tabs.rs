@@ -437,6 +437,8 @@ impl App {
             change_list: Default::default(),
             changes_error: None,
             changes_rx: None,
+            ai_rx: None,
+            overview_list: Default::default(),
         });
         self.activate_doc_tab(DocTab::GitLabMr);
     }

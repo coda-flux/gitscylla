@@ -70,6 +70,10 @@ struct StateInner {
     /// The rows at the top and bottom edge in the last layout, with fractions.
     visible_rows: (f32, f32),
     alignment: ListAlignment,
+    /// Stay at the end while the end is in view.
+    follow_end: bool,
+    /// Whether the end was in view in the last layout, and nothing scrolled away from it since.
+    at_end: bool,
     overdraw: Pixels,
     reset: bool,
     #[allow(clippy::type_complexity)]
@@ -228,6 +232,8 @@ impl ListState {
             pending_scroll: px(0.),
             visible_rows: (0., 0.),
             alignment,
+            follow_end: false,
+            at_end: false,
             overdraw,
             scroll_handler: None,
             reset: false,
@@ -244,6 +250,22 @@ impl ListState {
     pub fn measure_all(self) -> Self {
         self.0.borrow_mut().measuring_behavior = ListMeasuringBehavior::Measure(false);
         self
+    }
+
+    /// Start at the end of the list, and stay there when items are added or the size changes,
+    /// until it is scrolled away from the end. Items that do not fill the list are at its top.
+    pub fn follow_end(self) -> Self {
+        {
+            let mut state = self.0.borrow_mut();
+            state.follow_end = true;
+            state.at_end = true;
+        }
+        self
+    }
+
+    /// Whether the next layout moves to the end, because of `follow_end`.
+    pub fn is_following_end(&self) -> bool {
+        self.0.borrow().is_following_end()
     }
 
     /// Reset this instantiation of the list state.
@@ -348,6 +370,7 @@ impl ListState {
             cursor.seek(&Height(new_pixel_offset), Bias::Right);
         }
 
+        state.at_end = false;
         state.logical_scroll_top = Some(ListOffset {
             item_ix: cursor.start().count,
             offset_in_item: new_pixel_offset - cursor.start().height,
@@ -359,6 +382,7 @@ impl ListState {
         let state = &mut *self.0.borrow_mut();
         state.pending_item_alignment = None;
         state.pending_scroll = px(0.);
+        state.at_end = false;
         let item_count = state.items.summary().count;
         if scroll_top.item_ix >= item_count {
             scroll_top.item_ix = item_count;
@@ -426,6 +450,7 @@ impl ListState {
             }
         }
 
+        state.at_end = false;
         state.logical_scroll_top = Some(scroll_top);
     }
 
@@ -517,6 +542,10 @@ impl ListState {
 }
 
 impl StateInner {
+    fn is_following_end(&self) -> bool {
+        self.follow_end && self.at_end && self.pending_scroll == px(0.) && self.pending_item_alignment.is_none()
+    }
+
     fn visible_range(&self, height: Pixels, scroll_top: &ListOffset) -> Range<usize> {
         let mut cursor = self.items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
@@ -979,6 +1008,7 @@ impl StateInner {
 
             let item_ix = start.count;
             let offset_in_item = new_scroll_top - start.height;
+            self.at_end = false;
             self.logical_scroll_top = Some(ListOffset {
                 item_ix,
                 offset_in_item,
@@ -1124,6 +1154,14 @@ impl Element for List {
             state.items = new_items;
         }
 
+        let count = state.items.summary().count;
+        if state.is_following_end() {
+            state.logical_scroll_top = Some(ListOffset {
+                item_ix: count,
+                offset_in_item: px(0.),
+            });
+        }
+
         let padding = style
             .padding
             .to_pixels(bounds.size.into(), window.rem_size());
@@ -1152,6 +1190,14 @@ impl Element for List {
             }
         }
         state.visible_rows = rows;
+        // Without any height, nothing says where the user was.
+        if bounds.size.height > px(0.) {
+            state.at_end = layout
+                .item_layouts
+                .back()
+                .is_none_or(|item| item.index + 1 == count)
+                && bottom + padding.top + padding.bottom <= bounds.size.height + px(1.);
+        }
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);

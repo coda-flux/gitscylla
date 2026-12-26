@@ -919,6 +919,29 @@ pub(crate) struct GitLabMrViewerState {
     pub(crate) change_list: panels::ChangeList,
     pub(crate) changes_error: Option<String>,
     pub(crate) changes_rx: Option<mpsc::Receiver<Result<Listing<gitlab::GitLabMrChange>, String>>>,
+    /// What an AI request loaded, so that the tab shows what the AI saw.
+    pub(crate) ai_rx: Option<mpsc::Receiver<LoadedRequest>>,
+    pub(crate) overview_list: panels::LongList,
+}
+
+pub(crate) type LoadedRequest = (gitlab::GitLabMrDetail, Listing<gitlab::GitLabMrChange>);
+
+impl GitLabMrViewerState {
+    pub(crate) fn show_detail(&mut self, detail: gitlab::GitLabMrDetail) {
+        self.mr = detail.mr.clone();
+        self.detail = Some(detail);
+        self.error = None;
+    }
+
+    pub(crate) fn show_changes(&mut self, changes: Listing<gitlab::GitLabMrChange>) {
+        self.changes_error = None;
+        if self.changes.as_ref().is_some_and(|old| old[..] == changes[..] && old.cut == changes.cut) {
+            return;
+        }
+        // These go by the place of a file, which may be another file now.
+        self.shown_rows.clear();
+        self.changes = Some(std::rc::Rc::new(changes));
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -930,7 +953,8 @@ pub(crate) struct GitLabPipelineViewerState {
     pub(crate) jobs_error: Option<String>,
     pub(crate) selected_job: Option<gitlab::GitLabJob>,
     pub(crate) loading_log: bool,
-    pub(crate) log_text: Option<String>,
+    pub(crate) log_lines: Option<Vec<String>>,
+    pub(crate) log_list: panels::LongList,
     pub(crate) log_error: Option<String>,
 }
 
@@ -950,6 +974,7 @@ pub(crate) struct GitLabIssueViewerState {
     pub(crate) loading: bool,
     pub(crate) detail: Option<gitlab::GitLabIssueDetail>,
     pub(crate) error: Option<String>,
+    pub(crate) list: panels::LongList,
 }
 
 #[derive(Clone, Debug)]
@@ -1408,6 +1433,8 @@ struct App {
     graph_cache: Option<(String, usize, std::rc::Rc<workspace::GraphCache>)>,
     comparison_list: gpui::ListState,
     launchpad_list: panels::LongList,
+    /// The comments of the selected request.
+    launchpad_request_list: panels::LongList,
     browse_list: panels::LongList,
     clone_list: panels::LongList,
     /// Shows the lines of a whole file or its blame when they wrap.
@@ -1785,6 +1812,7 @@ impl App {
             comparison_data: None,
             graph_cache: None,
             launchpad_list: Default::default(),
+            launchpad_request_list: Default::default(),
             browse_list: Default::default(),
             clone_list: Default::default(),
             comparison_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(100.)),
@@ -3073,6 +3101,9 @@ impl App {
     pub(crate) fn select_launchpad_mr(&mut self, mr: gitlab::GitLabMergeRequest) {
         let key = mr.launchpad_key();
         let (host, project, iid) = (mr.host, mr.project_ref(), mr.iid);
+        if self.launchpad_selected_mr.as_ref().is_none_or(|old| old.launchpad_key() != key) {
+            self.launchpad_request_list = Default::default();
+        }
         self.launchpad_selected_mr = Some(mr);
         if self.launchpad_mr_discussions_loading.as_deref() == Some(key.as_str()) {
             return;

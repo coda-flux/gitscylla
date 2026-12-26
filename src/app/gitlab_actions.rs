@@ -494,10 +494,9 @@ impl App {
         project: ProjectRef,
         mr: gitlab::GitLabMergeRequest,
     ) {
-        let (host, iid) = (mr.host, mr.iid);
         self.activate_doc_tab(DocTab::GitLabMr);
         self.gitlab_mr_viewer = Some(GitLabMrViewerState {
-            project: project.clone(),
+            project,
             mr,
             loading: true,
             detail: None,
@@ -508,7 +507,28 @@ impl App {
             change_list: Default::default(),
             changes_error: None,
             changes_rx: None,
+            ai_rx: None,
+            overview_list: Default::default(),
         });
+        self.load_gitlab_mr();
+    }
+
+    /// Loads the open request again. What is shown stays until the new version is there.
+    pub(crate) fn refresh_gitlab_mr(&mut self) {
+        self.load_gitlab_mr();
+        // Changes that were never asked for are loaded when their tab is opened.
+        if self.gitlab_mr_viewer.as_ref().is_some_and(|viewer| viewer.changes.is_some() || viewer.changes_error.is_some()) {
+            self.load_gitlab_mr_changes();
+        }
+    }
+
+    fn load_gitlab_mr(&mut self) {
+        let Some(viewer) = self.gitlab_mr_viewer.as_mut() else {
+            return;
+        };
+        viewer.loading = true;
+        viewer.error = None;
+        let (host, project, iid) = (viewer.mr.host, viewer.project.clone(), viewer.mr.iid);
         self.gitlab_mr_detail_rx = None;
         let account = match self.account_for(host, &project, host.request()) {
             Ok(account) => account,
@@ -547,7 +567,16 @@ impl App {
             return;
         }
         viewer.active_tab = "Changes";
-        if viewer.changes.is_some() || viewer.changes_rx.is_some() {
+        if viewer.changes.is_none() {
+            self.load_gitlab_mr_changes();
+        }
+    }
+
+    fn load_gitlab_mr_changes(&mut self) {
+        let Some(viewer) = self.gitlab_mr_viewer.as_mut() else {
+            return;
+        };
+        if viewer.changes_rx.is_some() {
             return;
         }
         viewer.changes_error = None;
@@ -565,6 +594,23 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(account.changes(&project, iid));
         });
+    }
+
+    /// Loads the open request as it is now, for an AI request. The tab then shows the same version.
+    pub(crate) fn load_request_for_ai(
+        &mut self,
+    ) -> Option<impl FnOnce() -> Result<(Account, LoadedRequest), String> + Send + 'static> {
+        let viewer = self.gitlab_mr_viewer.as_mut()?;
+        let (host, project, iid) = (viewer.mr.host, viewer.project.clone(), viewer.mr.iid);
+        let server_url = self.session.preferences.host(host).server_url.clone();
+        let (tx, rx) = mpsc::channel();
+        viewer.ai_rx = Some(rx);
+        Some(move || {
+            let account = Account::saved(host, &server_url)?;
+            let loaded = (account.merge_request(&project, iid)?, account.changes(&project, iid)?);
+            let _ = tx.send(loaded.clone());
+            Ok((account, loaded))
+        })
     }
 
     pub(crate) fn has_active_gitlab_pipelines(&self) -> bool {
@@ -629,7 +675,8 @@ impl App {
             jobs_error: None,
             selected_job: None,
             loading_log: false,
-            log_text: None,
+            log_lines: None,
+            log_list: Default::default(),
             log_error: None,
         });
         self.fetch_open_gitlab_pipeline_jobs();
@@ -676,7 +723,8 @@ impl App {
         }
         if let Some(v) = self.gitlab_pipeline_viewer.as_mut() {
             v.selected_job = Some(job);
-            v.log_text = None;
+            v.log_lines = None;
+            v.log_list = crate::panels::LongList::from_the_end();
             v.log_error = None;
             self.load_gitlab_job_log();
         }
@@ -693,7 +741,7 @@ impl App {
         let Some(job_id) = viewer.selected_job.as_ref().map(|job| job.id) else {
             return;
         };
-        viewer.loading_log = viewer.log_text.is_none();
+        viewer.loading_log = viewer.log_lines.is_none();
         let account = match self.saved_account(host) {
             Ok(account) => account,
             Err(error) => {
@@ -745,15 +793,26 @@ impl App {
         project: ProjectRef,
         issue: gitlab::GitLabIssue,
     ) {
-        let (host, iid) = (issue.host, issue.iid);
         self.activate_doc_tab(DocTab::GitLabIssue);
         self.gitlab_issue_viewer = Some(GitLabIssueViewerState {
-            project: project.clone(),
+            project,
             issue,
             loading: true,
             detail: None,
             error: None,
+            list: Default::default(),
         });
+        self.load_gitlab_issue();
+    }
+
+    /// Loads the open issue. What is shown stays until the new version is there.
+    pub(crate) fn load_gitlab_issue(&mut self) {
+        let Some(viewer) = self.gitlab_issue_viewer.as_mut() else {
+            return;
+        };
+        viewer.loading = true;
+        viewer.error = None;
+        let (host, project, iid) = (viewer.issue.host, viewer.project.clone(), viewer.issue.iid);
         self.gitlab_issue_detail_rx = None;
         let account = match self.account_for(host, &project, "issue") {
             Ok(account) => account,

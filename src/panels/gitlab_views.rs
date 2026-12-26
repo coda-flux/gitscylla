@@ -11,41 +11,17 @@ impl App {
         let host = mr.host;
         let web_url = mr.web_url.clone();
         let active_tab = viewer.active_tab;
-        let all_discussions: Vec<gitlab::GitLabDiscussion> = viewer
-            .detail
-            .as_ref()
-            .map(|d| d.discussions.clone())
-            .filter(|list| !list.is_empty())
-            .or_else(|| {
-                self.launchpad_mr_discussions
-                    .get(&mr.launchpad_key())
-                    .cloned()
-            })
-            .unwrap_or_default();
-        let general_discussions: Vec<gitlab::GitLabDiscussion> = all_discussions
-            .iter()
-            .filter(|d| d.position().is_none())
-            .cloned()
-            .collect();
-        let inline_discussion_count = all_discussions
-            .iter()
-            .filter(|d| d.position().is_some())
-            .count();
+        let discussions = self.open_request_discussions(viewer);
+        let inline_discussion_count = discussions.iter().filter(|d| d.position().is_some()).count();
         // Fall back to flat `/notes` only when `/discussions` returned nothing (e.g. older GitLab).
-        let fallback_notes: Vec<gitlab::GitLabMrNote> = if all_discussions.is_empty() {
-            viewer
-                .detail
-                .as_ref()
-                .map(|d| d.notes.iter().filter(|n| !n.system).cloned().collect())
-                .unwrap_or_default()
+        let from_notes = discussions.is_empty();
+        let comments: Vec<usize> = if from_notes {
+            let notes = viewer.detail.as_ref().map_or(&[][..], |detail| &detail.notes);
+            (0..notes.len()).filter(|index| !notes[*index].system).collect()
         } else {
-            Vec::new()
+            (0..discussions.len()).filter(|index| discussions[*index].position().is_none()).collect()
         };
-        let overview_comment_count = if !all_discussions.is_empty() {
-            general_discussions.len()
-        } else {
-            fallback_notes.len()
-        };
+        let comment_count = comments.len();
         let changes_tab_label = match (viewer.changes.as_ref(), inline_discussion_count) {
             (Some(changes), 0) => format!("Changes ({})", changes.len()),
             (Some(changes), n) => format!("Changes ({} · {n} inline)", changes.len()),
@@ -141,6 +117,16 @@ impl App {
                                 ))
                             })
                             .child(outlined(
+                                simple(
+                                    "mr-refresh",
+                                    if viewer.loading || viewer.changes_rx.is_some() { "Loading…" } else { "Refresh" },
+                                    cx,
+                                    App::refresh_gitlab_mr,
+                                )
+                                .debug_selector(|| "mr-refresh".into()),
+                                false,
+                            ))
+                            .child(outlined(
                                 button("mr-close", "Close Tab", cx, |app, window, cx| {
                                     app.close_doc_tab(crate::DocTab::GitLabMr, window, cx);
                                 }),
@@ -218,7 +204,7 @@ impl App {
                     .child(outlined(
                         simple(
                             "mr-tab-overview",
-                            format!("Overview ({overview_comment_count})"),
+                            format!("Overview ({comment_count})"),
                             cx,
                             |app| {
                                 if let Some(v) = app.gitlab_mr_viewer.as_mut() {
@@ -262,106 +248,52 @@ impl App {
             .when(viewer.detail.as_ref().is_some_and(|detail| !detail.notes_complete), |col| {
                 col.child(comments_missing())
             })
-            .when(active_tab == "Changes", |col| col.child(mr_changes(viewer, &all_discussions, cx)))
-            .when(active_tab == "Overview", |col| col.child(
-                column()
-                    .id("mr-modal-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .gap_3()
-                    .pr_1()
-                    .map(|body| {
-                        let desc = mr
-                            .description
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        body.child(
-                            column()
-                                .w_full()
-                                .min_w_0()
-                                .p_3()
-                                .rounded_md()
-                                .bg(rgb(0x1c1e24))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .gap_2()
-                                .child(label("Description", MUTED).text_size(crate::tpx(11.)))
-                                .child(match desc {
-                                    Some(md) => review::render_markdown(md).into_any_element(),
-                                    None => label("No description provided.", MUTED)
-                                        .text_size(crate::tpx(12.))
-                                        .into_any_element(),
-                                }),
-                        )
-                        .child(
-                            column()
-                                .gap_2()
-                                .child(
-                                    label(
-                                        if viewer.loading {
-                                            "General Comments (loading…)".to_string()
-                                        } else {
-                                            format!("General Comments ({overview_comment_count})")
-                                        },
-                                        MUTED,
-                                    )
-                                    .text_size(crate::tpx(11.5)),
-                                )
-                                .when(!viewer.loading && overview_comment_count == 0, |col| {
-                                    col.child(
-                                        label(
-                                            if inline_discussion_count > 0 {
-                                                format!(
-                                                    "No general comments ({inline_discussion_count} inline discussion{} shown in Changes).",
-                                                    if inline_discussion_count == 1 { "" } else { "s" }
-                                                )
-                                            } else {
-                                                "No general comments yet.".into()
-                                            },
-                                            MUTED,
-                                        )
-                                        .text_size(crate::tpx(12.)),
-                                    )
-                                })
-                                .children(general_discussions.into_iter().map(|disc| {
-                                    super::render_discussion_thread_card(&disc, false, false)
-                                }))
-                                .children(fallback_notes.into_iter().map(|note| {
-                                    let resolved_tag = match (note.resolvable, note.resolved) {
-                                        (true, Some(true)) => Some(("Resolved", GREEN)),
-                                        (true, Some(false)) => Some(("Unresolved", 0xe0b25c)),
-                                        _ => None,
-                                    };
-                                    column()
-                                        .w_full()
-                                        .min_w_0()
-                                        .p_2p5()
-                                        .rounded_md()
-                                        .bg(rgb(0x1c1e24))
-                                        .border_1()
-                                        .border_color(rgb(BORDER))
-                                        .gap_1p5()
-                                        .child(
-                                            row()
-                                                .justify_between()
-                                                .items_center()
-                                                .child(
-                                                    label(note.author.display_name(), TEXT)
-                                                        .text_size(crate::tpx(11.5)),
-                                                )
-                                                .when_some(resolved_tag, |r, (tag, col)| {
-                                                    r.child(
-                                                        label(tag, col).text_size(crate::tpx(10.5)),
-                                                    )
-                                                }),
-                                        )
-                                        .child(review::render_markdown(&note.body))
-                                })),
-                        )
-                    }),
-            ))
+            .when(active_tab == "Changes", |col| col.child(mr_changes(viewer, discussions, cx)))
+            .when(active_tab == "Overview", |col| {
+                // The description, a heading, and the comments.
+                col.child(long_list(&viewer.overview_list, comment_count + 2, cx, move |app, index, _| {
+                    let Some(viewer) = app.gitlab_mr_viewer.as_ref() else {
+                        return gpui::Empty.into_any_element();
+                    };
+                    if index == 0 {
+                        return description_row(viewer.mr.description.as_deref());
+                    }
+                    if index == 1 {
+                        let empty = if inline_discussion_count > 0 {
+                            format!(
+                                "No general comments ({inline_discussion_count} inline discussion{} shown in Changes).",
+                                if inline_discussion_count == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            "No general comments yet.".into()
+                        };
+                        return comments_heading("General Comments", viewer.loading && viewer.detail.is_none(), comment_count, empty);
+                    }
+                    let place = index - 2;
+                    let card = if from_notes {
+                        let notes = viewer.detail.as_ref().map(|detail| &detail.notes);
+                        notes.and_then(|notes| notes.get(comments[place])).map(note_card)
+                    } else {
+                        app.open_request_discussions(viewer)
+                            .get(comments[place])
+                            .map(|thread| super::render_discussion_thread_card(thread, false, false))
+                    };
+                    list_row(card.unwrap_or_else(column), 8.)
+                        .debug_selector(move || format!("mr-comment-{place}"))
+                        .into_any_element()
+                }))
+            })
+    }
+
+    /// The threads of the request in the tab. Launchpad may have loaded them already.
+    fn open_request_discussions<'a>(&'a self, viewer: &'a crate::GitLabMrViewerState) -> &'a [gitlab::GitLabDiscussion] {
+        viewer
+            .detail
+            .as_ref()
+            .map(|detail| &detail.discussions)
+            .filter(|list| !list.is_empty())
+            .or_else(|| self.launchpad_mr_discussions.get(&viewer.mr.launchpad_key()))
+            .map_or(&[], |list| list)
     }
 
     pub(crate) fn gitlab_pipeline_modal(&self, cx: &Context<Self>) -> Div {
@@ -619,59 +551,40 @@ impl App {
                             )
                             .child(
                                 column()
-                                    .id("pipe-job-log")
+                                    .debug_selector(|| "pipe-job-log".into())
                                     .flex_1()
                                     .min_h_0()
-                                    .overflow_y_scroll()
                                     .p_2p5()
                                     .font_family(crate::code_font())
                                     .text_size(crate::tpx(self.session.preferences.ui_metrics.gitlab_log_font))
-                                    .child(if viewer.selected_job.is_none() {
-                                        label(
-                                            "Select a job on the left to inspect its read-only output log.",
-                                            MUTED,
-                                        )
-                                        .into_any_element()
-                                    } else if viewer.loading_log {
-                                        label("Loading job log…", TEAL).into_any_element()
-                                    } else if let Some(err) = viewer.log_error.as_ref() {
-                                        label(err.clone(), 0xe88b8b).into_any_element()
-                                    } else {
-                                        let text = viewer.log_text.as_deref().unwrap_or("");
-                                        let total_log_lines = text.lines().count();
-                                        let lines: Vec<String> = text
-                                            .lines()
-                                            .rev()
-                                            .take(400)
-                                            .collect::<Vec<_>>()
-                                            .into_iter()
-                                            .rev()
-                                            .map(str::to_string)
-                                            .collect();
-                                        if lines.is_empty() {
-                                            label("(Log is empty)", MUTED).into_any_element()
-                                        } else {
-                                            column()
-                                                .gap(px(1.))
-                                                .when(total_log_lines > 400, |col| {
-                                                    col.child(
-                                                        label(
-                                                            format!(
-                                                                "Showing last 400 of {total_log_lines} lines (open job in browser for full log)"
-                                                            ),
-                                                            MUTED,
-                                                        )
-                                                        .pb_1()
-                                                        .text_size(crate::tpx(10.5)),
-                                                    )
-                                                })
-                                                .children(lines.into_iter().map(|line| {
-                                                    gpui::div()
-                                                        .text_color(rgb(TEXT))
-                                                        .child(line)
-                                                }))
-                                                .into_any_element()
+                                    .map(|pane| {
+                                        if viewer.selected_job.is_none() {
+                                            return pane.child(label(
+                                                "Select a job on the left to inspect its read-only output log.",
+                                                MUTED,
+                                            ));
                                         }
+                                        if viewer.loading_log {
+                                            return pane.child(label("Loading job log…", TEAL));
+                                        }
+                                        if let Some(err) = viewer.log_error.as_ref() {
+                                            return pane.child(label(err.clone(), 0xe88b8b));
+                                        }
+                                        let count = viewer.log_lines.as_ref().map_or(0, Vec::len);
+                                        if count == 0 {
+                                            return pane.child(label("(Log is empty)", MUTED));
+                                        }
+                                        pane.child(long_list(&viewer.log_list, count, cx, |app, index, _| {
+                                            let lines = app.gitlab_pipeline_viewer.as_ref().and_then(|viewer| viewer.log_lines.as_ref());
+                                            let line = lines.and_then(|lines| lines.get(index)).map_or("", String::as_str);
+                                            gpui::div()
+                                                .debug_selector(move || format!("log-line-{index}"))
+                                                .w_full()
+                                                .pb(px(1.))
+                                                .text_color(rgb(TEXT))
+                                                .child(line.to_string())
+                                                .into_any_element()
+                                        }))
                                     }),
                             ),
                     ),
@@ -684,11 +597,8 @@ impl App {
         };
         let issue = &viewer.issue;
         let web_url = issue.web_url.clone();
-        let user_notes: Vec<gitlab::GitLabMrNote> = viewer
-            .detail
-            .as_ref()
-            .map(|d| d.notes.iter().filter(|n| !n.system).cloned().collect())
-            .unwrap_or_default();
+        let notes = viewer.detail.as_ref().map_or(&[][..], |detail| &detail.notes);
+        let comments: Vec<usize> = (0..notes.len()).filter(|index| !notes[*index].system).collect();
         let assignees_str = if issue.assignees.is_empty() {
             None
         } else {
@@ -779,6 +689,16 @@ impl App {
                                 ))
                             })
                             .child(outlined(
+                                simple(
+                                    "issue-refresh",
+                                    if viewer.loading { "Loading…" } else { "Refresh" },
+                                    cx,
+                                    App::load_gitlab_issue,
+                                )
+                                .debug_selector(|| "issue-refresh".into()),
+                                false,
+                            ))
+                            .child(outlined(
                                 button("issue-close", "Close Tab", cx, |app, window, cx| {
                                     app.close_doc_tab(crate::DocTab::GitLabIssue, window, cx);
                                 }),
@@ -834,71 +754,83 @@ impl App {
             .when(viewer.detail.as_ref().is_some_and(|detail| !detail.notes_complete), |col| {
                 col.child(comments_missing())
             })
-            .child(
-                column()
-                    .id("issue-modal-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .gap_3()
-                    .pr_1()
-                    .child(
-                        column()
-                            .p_3()
-                            .rounded_md()
-                            .bg(rgb(0x1c1e24))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .gap_2()
-                            .child(label("Description", MUTED).text_size(crate::tpx(11.)))
-                            .child(
-                                match issue
-                                    .description
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    Some(md) => review::render_markdown(md).into_any_element(),
-                                    None => label("No description provided.", MUTED)
-                                        .text_size(crate::tpx(12.))
-                                        .into_any_element(),
-                                },
-                            ),
-                    )
-                    .child(
-                        column()
-                            .gap_2()
-                            .child(
-                                label(
-                                    if viewer.loading {
-                                        "Comments (loading…)".to_string()
-                                    } else {
-                                        format!("Comments ({})", user_notes.len())
-                                    },
-                                    MUTED,
-                                )
-                                .text_size(crate::tpx(11.5)),
-                            )
-                            .when(!viewer.loading && user_notes.is_empty(), |col| {
-                                col.child(label("No comments yet.", MUTED).text_size(crate::tpx(12.)))
-                            })
-                            .children(user_notes.into_iter().map(|note| {
-                                column()
-                                    .p_2p5()
-                                    .rounded_md()
-                                    .bg(rgb(0x1c1e24))
-                                    .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .gap_1p5()
-                                    .child(
-                                        label(note.author.display_name(), TEXT).text_size(crate::tpx(11.5)),
-                                    )
-                                    .child(review::render_markdown(&note.body))
-                            })),
-                    ),
-            )
+            // The description, a heading, and the comments.
+            .child(long_list(&viewer.list, comments.len() + 2, cx, move |app, index, _| {
+                let Some(viewer) = app.gitlab_issue_viewer.as_ref() else {
+                    return gpui::Empty.into_any_element();
+                };
+                if index == 0 {
+                    return description_row(viewer.issue.description.as_deref());
+                }
+                if index == 1 {
+                    let loading = viewer.loading && viewer.detail.is_none();
+                    return comments_heading("Comments", loading, comments.len(), "No comments yet.".into());
+                }
+                let place = index - 2;
+                let notes = viewer.detail.as_ref().map(|detail| &detail.notes);
+                let card = notes.and_then(|notes| notes.get(comments[place])).map(note_card);
+                list_row(card.unwrap_or_else(column), 8.)
+                    .debug_selector(move || format!("issue-comment-{place}"))
+                    .into_any_element()
+            }))
     }
+}
 
+/// A row of a list, with the space below it.
+fn list_row(child: impl IntoElement, space: f32) -> Div {
+    gpui::div().w_full().pr_1().pb(px(space)).child(child)
+}
+
+fn description_row(text: Option<&str>) -> gpui::AnyElement {
+    let card = column()
+        .w_full()
+        .min_w_0()
+        .p_3()
+        .rounded_md()
+        .bg(rgb(0x1c1e24))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .gap_2()
+        .child(label("Description", MUTED).text_size(crate::tpx(11.)))
+        .child(match text.map(str::trim).filter(|text| !text.is_empty()) {
+            Some(text) => review::render_markdown(text).into_any_element(),
+            None => label("No description provided.", MUTED).text_size(crate::tpx(12.)).into_any_element(),
+        });
+    list_row(card, 12.).into_any_element()
+}
+
+fn comments_heading(title: &str, loading: bool, count: usize, empty: String) -> gpui::AnyElement {
+    let title = if loading { format!("{title} (loading…)") } else { format!("{title} ({count})") };
+    let heading = column()
+        .gap_2()
+        .child(label(title, MUTED).text_size(crate::tpx(11.5)))
+        .when(!loading && count == 0, |col| col.child(label(empty, MUTED).text_size(crate::tpx(12.))));
+    list_row(heading, 8.).into_any_element()
+}
+
+fn note_card(note: &gitlab::GitLabMrNote) -> Div {
+    let resolved = match (note.resolvable, note.resolved) {
+        (true, Some(true)) => Some(("Resolved", GREEN)),
+        (true, Some(false)) => Some(("Unresolved", 0xe0b25c)),
+        _ => None,
+    };
+    column()
+        .w_full()
+        .min_w_0()
+        .p_2p5()
+        .rounded_md()
+        .bg(rgb(0x1c1e24))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .gap_1p5()
+        .child(
+            row()
+                .justify_between()
+                .items_center()
+                .child(label(note.author.display_name(), TEXT).text_size(crate::tpx(11.5)))
+                .when_some(resolved, |row, (text, color)| row.child(label(text, color).text_size(crate::tpx(10.5)))),
+        )
+        .child(review::render_markdown(&note.body))
 }
 
 fn comments_missing() -> Div {

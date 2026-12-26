@@ -289,7 +289,7 @@ fn pipeline_updates_reach_the_open_viewer() {
     settle(&app, cx);
     app.read_with(cx, |app, _| {
         let viewer = app.gitlab_pipeline_viewer.as_ref().unwrap();
-        assert_eq!(viewer.log_text.as_deref(), Some("running tests\n"));
+        assert_eq!(viewer.log_lines.as_deref().unwrap(), ["running tests"]);
     });
 
     // The pipeline finishes. A stale job list must not turn a finished job back to running.
@@ -326,7 +326,7 @@ fn pipeline_updates_reach_the_open_viewer() {
     settle(&app, cx);
     app.read_with(cx, |app, _| {
         let viewer = app.gitlab_pipeline_viewer.as_ref().unwrap();
-        assert!(viewer.log_text.is_none() && !viewer.loading_log);
+        assert!(viewer.log_lines.is_none() && !viewer.loading_log);
         assert!(viewer.log_error.as_ref().unwrap().contains("403"));
     });
 }
@@ -917,18 +917,18 @@ fn the_log_of_a_running_job_grows() {
     };
     let log = |app: &App| {
         let viewer = app.gitlab_pipeline_viewer.as_ref().unwrap();
-        (viewer.log_text.clone().unwrap(), viewer.log_error.is_some())
+        (viewer.log_lines.as_ref().unwrap().join(" "), viewer.log_error.is_some())
     };
     set("running", "one\ntwo\n");
     refresh(cx);
-    app.read_with(cx, |app, _| assert_eq!(log(app), ("one\ntwo\n".into(), false)));
+    app.read_with(cx, |app, _| assert_eq!(log(app), ("one two".into(), false)));
     server.route(trace, 500, "");
     refresh(cx);
-    app.read_with(cx, |app, _| assert_eq!(log(app), ("one\ntwo\n".into(), false), "it is asked for again soon"));
+    app.read_with(cx, |app, _| assert_eq!(log(app), ("one two".into(), false), "it is asked for again soon"));
     // The end of the log has the reason for a failure.
     set("failed", "one\ntwo\nERROR\n");
     refresh(cx);
-    app.read_with(cx, |app, _| assert_eq!(log(app).0, "one\ntwo\nERROR\n"));
+    app.read_with(cx, |app, _| assert_eq!(log(app).0, "one two ERROR"));
     let asked = server.hits(trace);
     refresh(cx);
     assert_eq!(server.hits(trace), asked, "a finished log does not change");
@@ -964,4 +964,89 @@ fn an_open_pipeline_that_left_the_list_still_finishes() {
     });
     settle(&app, cx);
     assert_eq!(server.hits(&format!("{PIPELINES}/1")), 1, "a finished one is not asked for");
+}
+
+#[test]
+fn an_open_request_can_be_loaded_again() {
+    let server = server();
+    let detail = format!("{MRS}/5");
+    let discussions = format!("{detail}/discussions");
+    let changes = format!("{detail}/changes");
+    let file = |name: &str| format!(r#"{{"changes":[{{"old_path":"{name}","new_path":"{name}","diff":"@@ -1 +1 @@\n-a\n+b\n"}}]}}"#);
+    server.route(&detail, 200, MR_5);
+    server.route(&discussions, 200, r#"[{"id":"d","notes":[{"id":1,"body":"Nice"}]}]"#);
+    server.route(&changes, 200, &file("a.txt"));
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    app.update(cx, |app, _| app.open_gitlab_mr(mr(5)));
+    settle(&app, cx);
+    app.update(cx, |app, _| app.refresh_gitlab_mr());
+    settle(&app, cx);
+    assert_eq!((server.hits(&detail), server.hits(&changes)), (2, 0), "nobody opened the changes yet");
+    app.update(cx, |app, _| app.show_gitlab_mr_changes());
+    settle(&app, cx);
+    app.update(cx, |app, _| {
+        app.gitlab_mr_viewer.as_mut().unwrap().shown_rows.insert(0, 900);
+        app.refresh_gitlab_mr();
+        let viewer = app.gitlab_mr_viewer.as_ref().unwrap();
+        assert!(viewer.loading && viewer.changes_rx.is_some());
+        assert!(viewer.detail.is_some() && viewer.changes.is_some(), "the old version stays until the new one is there");
+    });
+    settle(&app, cx);
+    app.read_with(cx, |app, _| {
+        let viewer = app.gitlab_mr_viewer.as_ref().unwrap();
+        assert_eq!(viewer.shown_rows.get(&0), Some(&900), "nothing changed");
+    });
+
+    server.route(&detail, 200, &MR_5.replace("Add search", "Add faster search"));
+    server.route(&discussions, 200, r#"[{"id":"d","notes":[{"id":1,"body":"Nice"}]},{"id":"e","notes":[{"id":2,"body":"Wait"}]}]"#);
+    server.route(&changes, 200, &file("b.txt"));
+    app.update(cx, |app, _| app.refresh_gitlab_mr());
+    settle(&app, cx);
+    let check = |app: &App| {
+        let viewer = app.gitlab_mr_viewer.as_ref().unwrap();
+        assert!(!viewer.loading && viewer.changes_rx.is_none());
+        assert_eq!(viewer.mr.title, "Add faster search");
+        assert_eq!(viewer.detail.as_ref().unwrap().discussions.len(), 2);
+        assert_eq!(viewer.changes.as_ref().unwrap()[0].new_path, "b.txt");
+        assert!(viewer.shown_rows.is_empty(), "the first file is another one now");
+        (viewer.error.is_some(), viewer.changes_error.is_some())
+    };
+    app.read_with(cx, |app, _| assert_eq!(check(app), (false, false)));
+    server.route(&detail, 500, "");
+    server.route(&changes, 500, "");
+    app.update(cx, |app, _| app.refresh_gitlab_mr());
+    settle(&app, cx);
+    app.read_with(cx, |app, _| assert_eq!(check(app), (true, true), "a failure is shown beside the last version"));
+}
+
+#[test]
+fn an_open_issue_can_be_loaded_again() {
+    let server = server();
+    let path = format!("{ISSUES}/3");
+    let notes = format!("{path}/notes");
+    server.route(&path, 200, r#"{"iid":3,"title":"Crash","state":"opened"}"#);
+    server.route(&notes, 200, r#"[{"id":1,"body":"Here too"}]"#);
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    app.update(cx, |app, _| app.open_gitlab_issue(app.gitlab_issues[0].clone()));
+    settle(&app, cx);
+    server.route(&path, 200, r#"{"iid":3,"title":"Crash","state":"closed"}"#);
+    server.route(&notes, 200, r#"[{"id":1,"body":"Here too"},{"id":2,"body":"Fixed"}]"#);
+    app.update(cx, |app, _| {
+        app.load_gitlab_issue();
+        let viewer = app.gitlab_issue_viewer.as_ref().unwrap();
+        assert!(viewer.loading && viewer.detail.is_some());
+    });
+    settle(&app, cx);
+    server.route(&path, 500, "");
+    for failed in [false, true] {
+        app.read_with(cx, |app, _| {
+            let viewer = app.gitlab_issue_viewer.as_ref().unwrap();
+            assert!(!viewer.loading && !viewer.issue.is_open());
+            assert_eq!((viewer.detail.as_ref().unwrap().notes.len(), viewer.error.is_some()), (2, failed));
+        });
+        app.update(cx, |app, _| app.load_gitlab_issue());
+        settle(&app, cx);
+    }
 }

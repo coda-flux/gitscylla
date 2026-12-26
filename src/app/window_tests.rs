@@ -721,6 +721,175 @@ fn a_sidebar_list_scrolls_before_the_sidebar() {
 }
 
 #[test]
+fn long_threads_draw_only_the_comments_on_screen() {
+    use super::mouse_tests::bounds;
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let data = gitlab::sample_launchpad_data();
+    let thread = |position: bool| {
+        let mut thread = gitlab::sample_mr_discussions(142)[0].clone();
+        thread.notes.truncate(1);
+        thread.notes[0].system = false;
+        thread.notes[0].position = position.then(|| gitlab::GitLabDiscussionPosition {
+            old_path: None,
+            new_path: Some("a.txt".into()),
+            old_line: None,
+            new_line: Some(1),
+        });
+        thread
+    };
+    let note = |system: bool| gitlab::GitLabMrNote {
+        id: 1,
+        body: "Some **text**".into(),
+        author: data.issues[0].author.clone(),
+        created_at: String::new(),
+        system,
+        resolvable: false,
+        resolved: None,
+    };
+    // The first comments are there, the wheel moves the list, and the last one can be reached.
+    let check = |cx: &mut TestAppContext, name: &str, last: usize| {
+        with(win, cx, |_| {});
+        let get = |cx: &mut TestAppContext, index: usize| bounds(win, cx, &format!("{name}-{index}"));
+        let (one, two) = (get(cx, 0).unwrap(), get(cx, 1).unwrap());
+        assert!(one.size.height > px(30.) && two.top() == one.bottom(), "{name}: {one:?} {two:?}");
+        assert!(get(cx, 100).is_none() && get(cx, last).is_none(), "{name}");
+        wheel(win, cx, one.center(), -20.);
+        assert_eq!(get(cx, 1).unwrap().top(), two.top() - px(20.), "{name}");
+        wheel(win, cx, one.center(), -1_000_000.);
+        let end = get(cx, last).unwrap();
+        assert!(end.bottom() <= px(900.) && get(cx, last + 1).is_none() && get(cx, 0).is_none(), "{name}: {end:?}");
+    };
+    with(win, cx, |app| {
+        app.show_sample_mr_tab();
+        let viewer = app.gitlab_mr_viewer.as_mut().unwrap();
+        viewer.active_tab = "Overview";
+        // Comments on lines are in the other tab.
+        viewer.detail.as_mut().unwrap().discussions = (0..600).map(|n| thread(n % 2 == 0)).collect();
+    });
+    check(cx, "mr-comment", 299);
+    with(win, cx, |app| {
+        app.show_sample_mr_tab();
+        let viewer = app.gitlab_mr_viewer.as_mut().unwrap();
+        viewer.active_tab = "Overview";
+        let detail = viewer.detail.as_mut().unwrap();
+        detail.discussions.clear();
+        detail.notes = (0..600).map(|n| note(n % 2 == 0)).collect();
+    });
+    check(cx, "mr-comment", 299);
+    with(win, cx, |app| {
+        let issue = data.issues[0].clone();
+        app.gitlab_issue_viewer = Some(GitLabIssueViewerState {
+            project: issue.project_ref(),
+            issue: issue.clone(),
+            loading: false,
+            detail: Some(gitlab::GitLabIssueDetail { issue, notes: (0..600).map(|n| note(n % 2 == 0)).collect(), notes_complete: true }),
+            error: None,
+            list: Default::default(),
+        });
+        app.activate_doc_tab(DocTab::GitLabIssue);
+    });
+    check(cx, "issue-comment", 299);
+    let requests = [data.merge_requests[0].clone(), data.merge_requests[1].clone()];
+    with(win, cx, |app| {
+        for request in &requests {
+            app.launchpad_mr_discussions.insert(request.launchpad_key(), vec![thread(false); 300]);
+        }
+        app.gitlab_mr_viewer = None;
+        app.gitlab_issue_viewer = None;
+        app.launchpad_data = Some(data.clone());
+        app.tab = "Launchpad".into();
+    });
+    for request in &requests {
+        // Another request starts at its top.
+        with(win, cx, |app| app.select_launchpad_mr(request.clone()));
+        check(cx, "lp-comment", 299);
+    }
+    with(win, cx, |app| app.select_launchpad_mr(requests[1].clone()));
+    assert!(bounds(win, cx, "lp-comment-299").is_some(), "the same request keeps its place");
+}
+
+#[test]
+fn a_job_log_opens_at_its_end_and_follows_it() {
+    use super::mouse_tests::bounds;
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let job: gitlab::GitLabJob = serde_json::from_str(r#"{"id":1,"name":"test","stage":"test","status":"running"}"#).unwrap();
+    let set = |cx: &mut TestAppContext, lines: usize| {
+        with(win, cx, |app| {
+            let viewer = app.gitlab_pipeline_viewer.as_mut().unwrap();
+            // Some are empty, and some take more than one row.
+            viewer.log_lines = Some((0..lines).map(|n| if n % 7 == 3 { String::new() } else { format!("{n} {}", "word ".repeat(n % 90)) }).collect());
+            (viewer.loading_log, viewer.log_error) = (false, None);
+        });
+        with(win, cx, |_| {});
+    };
+    // Whether the last line is in view, and nothing is below it.
+    let ends = |cx: &mut TestAppContext, lines: usize| {
+        let pane = bounds(win, cx, "pipe-job-log").unwrap();
+        bounds(win, cx, &format!("log-line-{}", lines - 1)).is_some_and(|line| {
+            (line.bottom() - (pane.bottom() - px(10.))).abs() < px(1.)
+        })
+    };
+    with(win, cx, |app| {
+        app.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
+            remote: gitlab::DetectedRemote { host: GitHost::GitLab, remote_name: "origin".into(), project_path: "group/app".into() },
+            project: Box::new(gitlab::sample_browse_projects().remove(0)),
+        };
+        app.open_gitlab_pipeline(serde_json::from_str(r#"{"id":1,"status":"running","sha":"abc"}"#).unwrap());
+        app.select_gitlab_job(job.clone());
+        app.gitlab_job_log_rx = None;
+        app.gitlab_pipeline_jobs_rx = None;
+    });
+    set(cx, 3);
+    let pane = bounds(win, cx, "pipe-job-log").unwrap();
+    assert_eq!(bounds(win, cx, "log-line-0").unwrap().top(), pane.top() + px(10.), "a short log starts at the top");
+    set(cx, 5);
+    let height = |cx: &mut TestAppContext, line: usize| bounds(win, cx, &format!("log-line-{line}")).unwrap().size.height;
+    assert_eq!(height(cx, 3), height(cx, 0), "an empty line is as high as the others");
+    set(cx, 1000);
+    assert!(ends(cx, 1000), "it grew past the end of the pane");
+    assert!(bounds(win, cx, "log-line-0").is_none());
+    set(cx, 1200);
+    assert!(ends(cx, 1200));
+    // Other panes and the zoom change how much of it fits.
+    for zoom in [150, 80, 100] {
+        with(win, cx, |app| app.set_zoom(zoom));
+        with(win, cx, |_| {});
+        assert!(ends(cx, 1200), "{zoom}");
+    }
+
+    // Reading further up is not disturbed.
+    wheel(win, cx, pane.center(), -30.);
+    assert!(ends(cx, 1200), "there is nothing further down");
+    wheel(win, cx, pane.center(), 700.);
+    assert!(!ends(cx, 1200));
+    let place = |cx: &mut TestAppContext| {
+        (0..1500).find_map(|n| bounds(win, cx, &format!("log-line-{n}")).map(|line| (n, line.top()))).unwrap()
+    };
+    let before = place(cx);
+    set(cx, 1500);
+    assert_eq!(place(cx), before);
+    wheel(win, cx, pane.center(), 1_000_000.);
+    assert_eq!(place(cx).0, 0, "the start of a long log is there too");
+    // Back at the end, it follows again.
+    wheel(win, cx, pane.center(), -1_000_000.);
+    assert!(ends(cx, 1500));
+    set(cx, 1600);
+    assert!(ends(cx, 1600));
+    // Another job starts at its own end.
+    wheel(win, cx, pane.center(), 700.);
+    with(win, cx, |app| {
+        app.select_gitlab_job(job.clone());
+        app.gitlab_job_log_rx = None;
+    });
+    set(cx, 1600);
+    assert!(ends(cx, 1600));
+}
+
+#[test]
 fn text_is_shortened_to_the_width_it_gets() {
     use gpui::{AvailableSpace, IntoElement, ParentElement, Styled};
     let cx = &mut TestAppContext::single();
@@ -1310,7 +1479,8 @@ fn preferences_and_gitlab_screens_can_be_drawn() {
                 jobs_error: (!loaded).then(|| "offline".into()),
                 selected_job: loaded.then(|| jobs[1].clone()),
                 loading_log: false,
-                log_text: loaded.then(|| "\u{1b}[31mFAILED\u{1b}[0m 🎉\r\n".into()),
+                log_lines: loaded.then(|| vec!["\u{1b}[31mFAILED\u{1b}[0m 🎉\r".into(), String::new()]),
+                log_list: Default::default(),
                 log_error: None,
             });
             app.activate_doc_tab(DocTab::GitLabPipeline);
@@ -1324,6 +1494,7 @@ fn preferences_and_gitlab_screens_can_be_drawn() {
             loading: false,
             detail: Some(gitlab::GitLabIssueDetail { issue, notes: Vec::new(), notes_complete: true }),
             error: None,
+            list: Default::default(),
         });
         app.activate_doc_tab(DocTab::GitLabIssue);
     });

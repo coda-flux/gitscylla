@@ -67,7 +67,7 @@ impl App {
         self.gitlab_bg_rx.is_some()
             || self.gitlab_mrs_bg_rx.is_some()
             || self.gitlab_mr_detail_rx.is_some()
-            || self.gitlab_mr_viewer.as_ref().is_some_and(|viewer| viewer.changes_rx.is_some())
+            || self.gitlab_mr_viewer.as_ref().is_some_and(|viewer| viewer.changes_rx.is_some() || viewer.ai_rx.is_some())
             || self.gitlab_pipelines_bg_rx.is_some()
             || self.gitlab_pipeline_jobs_rx.is_some()
             || self.gitlab_job_log_rx.is_some()
@@ -177,11 +177,7 @@ impl App {
                         if viewer.mr.host == host && viewer.project == project && viewer.mr.iid == iid {
                             viewer.loading = false;
                             match res {
-                                Ok(detail) => {
-                                    viewer.mr = detail.mr.clone();
-                                    viewer.detail = Some(detail);
-                                    viewer.error = None;
-                                }
+                                Ok(detail) => viewer.show_detail(detail),
                                 Err(err) => {
                                     viewer.error = Some(err);
                                 }
@@ -213,10 +209,21 @@ impl App {
                     viewer.changes_rx = None;
                     gitlab_changed = true;
                     match result {
-                        Ok(changes) => viewer.changes = Some(std::rc::Rc::new(changes)),
+                        Ok(changes) => viewer.show_changes(changes),
                         Err(error) => viewer.changes_error = Some(error),
                     }
                 }
+            }
+            match viewer.ai_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok((detail, changes))) => {
+                    viewer.ai_rx = None;
+                    gitlab_changed = true;
+                    viewer.show_detail(detail);
+                    viewer.show_changes(changes);
+                }
+                // The AI request says what went wrong.
+                Some(Err(mpsc::TryRecvError::Disconnected)) => viewer.ai_rx = None,
+                Some(Err(mpsc::TryRecvError::Empty)) | None => {}
             }
         }
         if let Some(rx) = self.gitlab_pipelines_bg_rx.as_ref() {
@@ -357,13 +364,13 @@ impl App {
                                 viewer.loading_log = false;
                                 match res {
                                     Ok(log) => {
-                                        viewer.log_text = Some(log);
+                                        viewer.log_lines = Some(log.lines().map(str::to_owned).collect());
                                         viewer.log_error = None;
                                     }
                                     Err(err) => {
                                         // A running job is asked for again soon.
                                         let runs = viewer.selected_job.as_ref().is_some_and(|job| job.status == "running");
-                                        if viewer.log_text.is_none() || !runs {
+                                        if viewer.log_lines.is_none() || !runs {
                                             viewer.log_error = Some(err);
                                         }
                                     }

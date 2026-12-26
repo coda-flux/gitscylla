@@ -1,6 +1,5 @@
 //! AI model discovery, generation, review, compose, and MR explanation actions on `App`.
 
-use crate::git_host::Account;
 use crate::*;
 
 /// Sends a prompt with as much of `diff` as fits. Returns the reply, and a warning if that was not all.
@@ -1257,19 +1256,19 @@ impl App {
         }
 
         let iid = viewer.mr.iid;
-        let server_url = self.session.preferences.host(host).server_url.clone();
         let target = format!("{} {}", host.request(), viewer.mr.number());
         let result_title = format!("{} explanation · {}", if host == GitHost::GitHub { "Pull request" } else { "Merge request" }, viewer.mr.number());
+        let Some(load) = self.load_request_for_ai() else {
+            return;
+        };
         self.spawn_ai_with_status(
             &format!("Explaining {target}…"),
             move |status| {
-                let account = Account::saved(host, &server_url)?;
+                let (account, (detail, changes)) = load()?;
                 let details = match cached_project {
                     Some(p) => p,
                     None => account.project(&project)?,
                 };
-                let detail = account.merge_request(&project, iid)?;
-                let changes = account.changes(&project, iid)?;
                 let commits = account.commit_messages(&project, iid).ok();
                 let (context, patch) =
                     gitlab::format_mr_explanation_input(&details, &detail, &changes, commits.as_ref());
@@ -1308,22 +1307,18 @@ impl App {
         let Some(viewer) = self.gitlab_mr_viewer.as_ref() else {
             return;
         };
-        let mr = viewer.mr.clone();
-        let loaded_changes = viewer.changes.as_deref();
-        let (host, project) = (mr.host, viewer.project.clone());
-        if !project.is_known(host) {
+        let mr = &viewer.mr;
+        let host = mr.host;
+        if !viewer.project.is_known(host) {
             return;
         }
-        let server_url = self.session.preferences.host(host).server_url.clone();
         let target = format!("{} {} ({})", host.request_title(), mr.number(), mr.title);
-        let (context, preloaded_patch) = if let Some(changes) = loaded_changes {
-            let (ctx, patch) = gitlab::format_mr_review_input(&mr, changes);
-            (ctx, Some(git::ReviewDiff { patch, warning: gitlab::missing_patches(host, changes) }))
-        } else {
-            let (ctx, _) = gitlab::format_mr_review_input(&mr, &[]);
-            (ctx, None)
+        if self.ai_is_busy() || self.ai_is_off(&target, cx) {
+            return;
+        }
+        let Some(load) = self.load_request_for_ai() else {
+            return;
         };
-        let mr_iid = mr.iid;
         let (title, subject) = match host {
             GitHost::GitLab => (
                 "Merge Request Review (Local)",
@@ -1338,15 +1333,11 @@ impl App {
             title,
             target,
             subject,
-            context,
             false,
             move |_root| {
-                if let Some(diff) = preloaded_patch {
-                    return Ok(diff);
-                }
-                let changes = Account::saved(host, &server_url)?.changes(&project, mr_iid)?;
-                let (_, patch) = gitlab::format_mr_review_input(&mr, &changes);
-                Ok(git::ReviewDiff { patch, warning: gitlab::missing_patches(host, &changes) })
+                let (_, (detail, changes)) = load()?;
+                let (context, patch) = gitlab::format_mr_review_input(&detail.mr, &changes);
+                Ok((context, git::ReviewDiff { patch, warning: gitlab::missing_patches(host, &changes) }))
             },
             cx,
         );
@@ -1361,29 +1352,34 @@ impl App {
         load_diff: impl FnOnce(&str) -> Result<git::ReviewDiff, String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.review_changes_ai_impl(title, target, subject, context, true, load_diff, cx);
+        self.review_changes_ai_impl(title, target, subject, true, move |root| Ok((context, load_diff(root)?)), cx);
     }
 
+    /// Whether AI still has to be set up, which opens its settings.
+    fn ai_is_off(&mut self, target: &str, cx: &mut Context<Self>) -> bool {
+        if self.session.preferences.ai.enabled {
+            return false;
+        }
+        self.settings = true;
+        self.prefs_section = "AI";
+        self.notice = format!("Enable and configure AI in Preferences → AI to review {target}");
+        self.error = false;
+        cx.notify();
+        true
+    }
+
+    /// `load` gives what to say about the changes, and the changes.
     #[allow(clippy::too_many_arguments)]
     fn review_changes_ai_impl(
         &mut self,
         title: &'static str,
         target: String,
         subject: &'static str,
-        context: String,
         require_repo: bool,
-        load_diff: impl FnOnce(&str) -> Result<git::ReviewDiff, String> + Send + 'static,
+        load: impl FnOnce(&str) -> Result<(String, git::ReviewDiff), String> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if (require_repo && !self.real()) || self.ai_is_busy() {
-            return;
-        }
-        if !self.session.preferences.ai.enabled {
-            self.settings = true;
-            self.prefs_section = "AI";
-            self.notice = format!("Enable and configure AI in Preferences → AI to review {target}");
-            self.error = false;
-            cx.notify();
+        if (require_repo && !self.real()) || self.ai_is_busy() || self.ai_is_off(&target, cx) {
             return;
         }
         let cfg = self.session.preferences.ai.clone();
@@ -1392,7 +1388,7 @@ impl App {
         self.spawn_ai_with_status(
             &review_title,
             move |status| {
-                let diff = load_diff(&root)?;
+                let (context, diff) = load(&root)?;
                 if diff.patch.trim().is_empty() {
                     return Err(diff.warning.unwrap_or_else(|| "There are no changes to review.".into()));
                 }

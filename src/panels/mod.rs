@@ -183,6 +183,13 @@ impl Default for LongList {
     }
 }
 
+impl LongList {
+    /// Starts at the end, and stays there when rows are added, until the user scrolls away from it.
+    pub(crate) fn from_the_end() -> Self {
+        Self(Self::default().0.follow_end())
+    }
+}
+
 /// A list that fills the space it gets, with rows of any height. Only the rows on screen are drawn.
 pub(crate) fn long_list(
     list: &LongList,
@@ -193,8 +200,11 @@ pub(crate) fn long_list(
     let state = &list.0;
     if state.item_count() != count {
         let place = state.logical_scroll_top();
+        let follows = state.is_following_end();
         state.reset(count);
-        state.scroll_to(place);
+        if !follows {
+            state.scroll_to(place);
+        }
     }
     let entity = cx.entity();
     gpui::list(state.clone(), move |index, _, cx| entity.update(cx, |app, cx| draw(app, index, cx)))

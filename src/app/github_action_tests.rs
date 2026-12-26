@@ -337,7 +337,7 @@ fn workflow_runs_show_the_latest_of_each_and_their_logs() {
     app.read_with(cx, |app, _| {
         let viewer = app.gitlab_pipeline_viewer.as_ref().unwrap();
         assert_eq!((viewer.pipeline.status.as_str(), viewer.jobs[0].duration), ("failed", Some(90.0)));
-        assert_eq!(viewer.log_text.as_deref(), Some("Run make\nbad\n\nError: exit code 2\nplain Z"), "{:?}", viewer.log_error);
+        assert_eq!(viewer.log_lines.as_ref().map(|lines| lines.join("\n")).as_deref(), Some("Run make\nbad\n\nError: exit code 2\nplain Z"), "{:?}", viewer.log_error);
         assert!(!app.has_active_gitlab_pipelines());
     });
     let seen = storage.requests();
