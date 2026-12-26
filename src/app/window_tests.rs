@@ -9,12 +9,17 @@ use gpui::{TestAppContext, WindowHandle};
 pub(super) type Win = WindowHandle<App>;
 
 pub(super) fn open(cx: &mut TestAppContext, tabs: &[&str]) -> Win {
+    open_with_height(cx, tabs, 900.)
+}
+
+/// Changing the size of a test window later has no effect.
+fn open_with_height(cx: &mut TestAppContext, tabs: &[&str], height: f32) -> Win {
     let session = Session {
         active: tabs.first().unwrap_or(&"").to_string(),
         open_tabs: tabs.iter().map(|tab| tab.to_string()).collect(),
         ..Session::default()
     };
-    let bounds = WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1400.), px(900.))));
+    let bounds = WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1400.), px(height))));
     let win = cx.update(|cx| open_workspace_window(cx, session, bounds, true, None, None, false)).unwrap();
     settle(win, cx);
     win
@@ -604,15 +609,13 @@ fn long_lists_draw_only_what_is_on_screen() {
     assert!(bounds(win, cx, "project-0").is_some() && bounds(win, cx, "project-1").is_some());
 }
 
-#[test]
-fn requests_and_issues_share_the_sidebar() {
-    use super::mouse_tests::bounds;
-    let repo = started();
-    let cx = &mut TestAppContext::single();
-    let win = open(cx, &[&repo.root]);
+/// A repository with many requests and issues, and the window at this height.
+fn busy_sidebar(cx: &mut TestAppContext, root: &str, height: f32, zoom: u16) -> Win {
+    let win = open_with_height(cx, &[root], height);
     let data = gitlab::sample_launchpad_data();
     with(win, cx, |app| {
         app.tab = "Graph".into();
+        app.session.preferences.zoom_percent = zoom;
         app.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
             remote: gitlab::DetectedRemote { host: GitHost::GitLab, remote_name: "origin".into(), project_path: "group/app".into() },
             project: Box::new(gitlab::sample_browse_projects().remove(0)),
@@ -620,17 +623,145 @@ fn requests_and_issues_share_the_sidebar() {
         app.gitlab_mrs = Listing::new(vec![data.merge_requests[0].clone(); 90], false);
         app.gitlab_issues = Listing::new(vec![data.issues[0].clone(); 60], false);
     });
-    for height in [900., 700.] {
-        win.update(cx, |_, window, _| window.resize(size(px(1400.), px(height)))).unwrap();
-        cx.run_until_parked();
+    for _ in 0..2 {
         with(win, cx, |_| {});
-        for name in ["gitlab-mr-row-1", "gitlab-issue-row-0"] {
-            let row = bounds(win, cx, name).unwrap_or_else(|| panic!("{name} at {height}"));
-            assert!(height < 900. || row.bottom() <= px(height), "{name} is in view: {row:?}");
-        }
-        let (request, issue) = (bounds(win, cx, "gitlab-mr-row-1").unwrap(), bounds(win, cx, "gitlab-issue-row-0").unwrap());
-        assert!(request.bottom() < issue.top(), "{request:?} {issue:?}");
     }
+    win
+}
+
+/// Turns the wheel over a place, and draws the result.
+fn wheel(win: Win, cx: &mut TestAppContext, position: gpui::Point<gpui::Pixels>, distance: f32) {
+    let mut window = gpui::VisualTestContext::from_window(win.into(), cx);
+    window.simulate_mouse_move(position, None, gpui::Modifiers::default());
+    window.simulate_event(gpui::ScrollWheelEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(distance))),
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        with(win, cx, |_| {});
+    }
+}
+
+#[test]
+fn requests_and_issues_share_the_sidebar() {
+    use super::mouse_tests::bounds;
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    for (height, zoom, notes) in [(1100., 100, false), (900., 100, false), (700., 100, false), (700., 150, false), (700., 100, true)] {
+        let win = busy_sidebar(cx, &repo.root, height, zoom);
+        if notes {
+            with(win, cx, |app| {
+                app.gitlab_mrs.cut = true;
+                app.gitlab_mrs_error = Some("The server did not answer".into());
+            });
+            with(win, cx, |_| {});
+        }
+        let case = format!("{height} {zoom} {notes}");
+        let get = |cx: &mut TestAppContext, name: &str| bounds(win, cx, name).unwrap_or_else(|| panic!("{name} at {case}"));
+        let refs = get(cx, "refs");
+        assert!(refs.bottom() <= px(height), "{case}");
+        // Two requests fit between the headers.
+        assert!(get(cx, "gitlab-mr-row-1").bottom() <= get(cx, "sec-hdr-gitlab-issues").top(), "{case}");
+        if height == 1100. {
+            assert!(get(cx, "gitlab-issue-row-1").bottom() <= refs.bottom(), "{case}: nothing has to scroll");
+        }
+        // The wheel over a header scrolls the sidebar, which brings two issues into view.
+        wheel(win, cx, refs.origin + point(px(40.), px(12.)), -5000.);
+        for name in ["gitlab-issue-row-0", "gitlab-issue-row-1"] {
+            let row = get(cx, name);
+            assert!(row.top() >= refs.top() && row.bottom() <= refs.bottom(), "{case}: {name} {row:?} in {refs:?}");
+        }
+        win.update(cx, |_, window, _| window.remove_window()).unwrap();
+    }
+}
+
+#[test]
+fn a_sidebar_list_scrolls_before_the_sidebar() {
+    use super::mouse_tests::bounds;
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    for zoom in [100, 150] {
+        let win = busy_sidebar(cx, &repo.root, 700., zoom);
+        let refs = bounds(win, cx, "refs").unwrap();
+        let header = |cx: &mut TestAppContext| bounds(win, cx, "sec-hdr-gitlab-issues").unwrap().top();
+        let start = header(cx);
+        // The few local branches do not scroll, so the sidebar does.
+        let local = refs.origin + point(px(40.), px(80.));
+        wheel(win, cx, local, -40.);
+        assert_eq!(header(cx), start - px(40.));
+        wheel(win, cx, local, 40.);
+        // The last open part is higher than its set height, and has more branches than fit.
+        with(win, cx, |app| app.repo.remote_branches = (0..50).map(|n| format!("origin/b{n}")).collect());
+        with(win, cx, |_| {});
+        let remote = refs.origin + point(px(40.), px(162. + 60.));
+        wheel(win, cx, remote, -40.);
+        assert_eq!(header(cx), start, "the remote branches scroll");
+        wheel(win, cx, remote, -5000.);
+        assert_eq!(header(cx), start, "up to their end");
+        wheel(win, cx, remote, -40.);
+        assert_eq!(header(cx), start - px(40.), "and then the sidebar does");
+
+        with(win, cx, |app| app.gitlab_issues.cut = true);
+        wheel(win, cx, refs.origin + point(px(40.), px(12.)), -5000.);
+        let end = header(cx);
+        let issue = bounds(win, cx, "gitlab-issue-row-0").unwrap();
+        wheel(win, cx, issue.center(), -30.);
+        assert_eq!((header(cx), bounds(win, cx, "gitlab-issue-row-0").unwrap().top()), (end, issue.top() - px(30.)));
+        wheel(win, cx, issue.center(), 30.);
+        assert_eq!((header(cx), bounds(win, cx, "gitlab-issue-row-0").unwrap().top()), (end, issue.top()));
+        wheel(win, cx, issue.center(), 30.);
+        assert_eq!(header(cx), end + px(30.), "the list is at its start");
+        wheel(win, cx, refs.origin + point(px(40.), px(12.)), -5000.);
+        let note = bounds(win, cx, "list-cut").unwrap().center();
+        wheel(win, cx, note, 20.);
+        assert_eq!(header(cx), end + px(20.), "a note is not part of the list");
+        win.update(cx, |_, window, _| window.remove_window()).unwrap();
+    }
+}
+
+#[test]
+fn text_is_shortened_to_the_width_it_gets() {
+    use gpui::{AvailableSpace, IntoElement, ParentElement, Styled};
+    let cx = &mut TestAppContext::single();
+    let repo = started();
+    let win = open(cx, &[&repo.root]);
+    let mut window = gpui::VisualTestContext::from_window(win.into(), cx);
+    let title = "Improve a rather long part of the app, AVAVAV To.";
+    window.draw(point(px(0.), px(0.)), size(px(500.), px(500.)), |window, cx| {
+        let text = gpui::StyledText::new(title);
+        let layout = text.layout().clone();
+        let mut element = gpui::div().truncate().child(text).into_any_element();
+        let mut measure = |width: Option<f32>| {
+            let width = width.map_or(AvailableSpace::MaxContent, |width| AvailableSpace::Definite(px(width)));
+            let size = element.layout_as_root(size(width, AvailableSpace::MaxContent), window, cx);
+            (f32::from(size.width), layout.len())
+        };
+        let (full, all) = measure(None);
+        assert_eq!(all, title.len());
+        let (_, narrow) = measure(Some(full / 2.));
+        assert!(narrow < all, "{narrow}");
+        let (_, narrower) = measure(Some(full / 3.));
+        assert!(narrower < narrow, "{narrower}");
+        // The whole width is known, but the text that will be painted stays short.
+        assert_eq!(measure(None), (full, narrower));
+        assert_eq!(measure(Some(full / 3.)).1, narrower);
+        assert_eq!(measure(Some(full / 2.)).1, narrow);
+        assert_eq!(measure(Some(full)).1, all, "it fits exactly");
+        assert_eq!(measure(Some(full * 2.)).1, all);
+        assert_eq!(measure(None), (full, all));
+
+        // The same when the whole width was not asked for before: the layout engine remembers its answers.
+        let text = gpui::StyledText::new(title);
+        let layout = text.layout().clone();
+        let mut element = gpui::div().truncate().child(text).into_any_element();
+        let height = AvailableSpace::MaxContent;
+        element.layout_as_root(size(AvailableSpace::Definite(px(full / 3.)), height), window, cx);
+        assert_eq!(layout.len(), narrower);
+        let whole = element.layout_as_root(size(AvailableSpace::MaxContent, height), window, cx);
+        assert_eq!((f32::from(whole.width), layout.len()), (full, narrower));
+        gpui::div()
+    });
 }
 
 #[test]

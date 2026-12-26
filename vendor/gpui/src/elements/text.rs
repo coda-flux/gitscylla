@@ -316,8 +316,12 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
-    /// The width that the text was shortened to, if it did not fit.
-    shortened_to: Option<Pixels>,
+    /// The width that the text had to fit in, if that was known.
+    truncate_width: Option<Pixels>,
+    /// Whether the text was too long for that width.
+    shortened: bool,
+    /// The size of the whole text, once that was measured.
+    full_size: Option<Size<Pixels>>,
     size: Option<Size<Pixels>>,
     bounds: Option<Bounds<Pixels>>,
 }
@@ -375,13 +379,18 @@ impl TextLayout {
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
                     && let Some(size) = text_layout.size
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
-                    // The first measurement often has no width yet, so text that is too wide is shortened later.
-                    && match text_layout.shortened_to {
-                        Some(width) => truncate_width == Some(width),
-                        None => truncate_width.is_none_or(|width| size.width <= width + crate::px(1.)),
-                    }
                 {
-                    return size;
+                    // The first measurement often has no width yet, so text that is too wide is shortened later.
+                    let whole_text_fits = !text_layout.shortened
+                        && truncate_width.is_none_or(|width| size.width <= width + crate::px(1.));
+                    if truncate_width == text_layout.truncate_width || whole_text_fits {
+                        return size;
+                    }
+                    if truncate_width.is_none()
+                        && let Some(full_size) = text_layout.full_size
+                    {
+                        return full_size;
+                    }
                 }
 
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
@@ -398,7 +407,7 @@ impl TextLayout {
                     text.clone()
                 };
                 let len = text.len();
-                let shortened_to = truncate_width.filter(|_| text != full_text);
+                let shortened = text != full_text;
 
                 let Some(lines) = window
                     .text_system()
@@ -416,7 +425,9 @@ impl TextLayout {
                         len: 0,
                         line_height,
                         wrap_width,
-                        shortened_to,
+                        truncate_width,
+                        shortened,
+                        full_size: None,
                         size: Some(Size::default()),
                         bounds: None,
                     });
@@ -430,12 +441,29 @@ impl TextLayout {
                     size.width = size.width.max(line_size.width).ceil();
                 }
 
-                element_state.0.borrow_mut().replace(TextLayoutInner {
+                let mut state = element_state.0.borrow_mut();
+                // Asking for the size of the whole text does not undo the shortening, because this can
+                // be the last measurement before the text is painted.
+                if truncate_width.is_none()
+                    && wrap_width.is_none()
+                    && let Some(previous) = state.as_mut().filter(|previous| previous.shortened)
+                {
+                    previous.full_size = Some(size);
+                    return size;
+                }
+                let full_size = if shortened {
+                    state.as_ref().and_then(|previous| if previous.shortened { previous.full_size } else { previous.size })
+                } else {
+                    Some(size)
+                };
+                state.replace(TextLayoutInner {
                     lines,
                     len,
                     line_height,
                     wrap_width,
-                    shortened_to,
+                    truncate_width,
+                    shortened,
+                    full_size,
                     size: Some(size),
                     bounds: None,
                 });

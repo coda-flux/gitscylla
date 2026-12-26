@@ -1788,6 +1788,7 @@ impl App {
                 ];
                 column()
                     .id("refs")
+                    .debug_selector(|| "refs".into())
                     .flex_1()
                     .min_h_0()
                     // Only when the window is too low for the smallest size of every open part.
@@ -1947,19 +1948,16 @@ impl App {
                                             .and_then(|nk| self.sidebar_section_heights.get(nk).copied())
                                             .unwrap_or(SIDEBAR_SECTION_DEFAULT_HEIGHT)
                                             .max(SIDEBAR_SECTION_MIN_HEIGHT);
-                                        // A list that scrolls does not scroll the sidebar as well.
-                                        let scrolls = rows.len() as f32 * 24. * self.zoom_scale() > sec_h - SIDEBAR_HEADER_HEIGHT;
                                         section
-                                            .when(scrolls, |s| s.on_scroll_wheel(|_, _, cx| cx.stop_propagation()))
                                             .child(
                                                 // Only the rows on screen are drawn: there can be thousands of branches.
-                                                gpui::uniform_list(
+                                                scrolls_first(&self.sidebar_lists[sec_idx], gpui::uniform_list(
                                                     ("sec-body", sec_idx),
                                                     rows.len(),
                                                     cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
                                                         range.map(|index| app.sidebar_row(group, index, &rows[index], cx)).collect::<Vec<_>>()
                                                     }),
-                                                )
+                                                ))
                                                 .flex_1()
                                                 .min_h_0(),
                                             )
@@ -2025,14 +2023,15 @@ impl App {
                             sb.child(
                                 column()
                                     .w_full()
-                                    .map(|col| self.shared_section(col, self.gitlab_mrs_open, filtered_mrs.len(), self.gitlab_mrs.cut || self.gitlab_mrs_error.is_some()))
+                                    .map(|col| self.shared_section(col, self.gitlab_mrs_open, filtered_mrs.len(), [self.gitlab_mrs.cut, self.gitlab_mrs_error.is_some()]))
                                     .border_t_1()
                                     .border_color(rgb(BORDER))
                                     .child(
                                         row()
                                             .id("sec-hdr-gitlab-mrs")
+                                            .debug_selector(|| "sec-hdr-gitlab-mrs".into())
                                             .flex_shrink_0()
-                                            .h(px(28.))
+                                            .h(px(SHARED_HEADER_HEIGHT))
                                             .px_2()
                                             .gap_1p5()
                                             .items_center()
@@ -2094,7 +2093,7 @@ impl App {
                                     )
                                     .when(self.gitlab_mrs_open, |sec| {
                                         sec.child(
-                                            row().flex_shrink_0().px_2().pb_1().gap_1().children(
+                                            row().h(px(filter_height())).flex_shrink_0().px_2().pb_1().gap_1().children(
                                                 ["All", "Draft", "Assigned"]
                                                     .into_iter()
                                                     .enumerate()
@@ -2129,7 +2128,6 @@ impl App {
                                         .child(
                                             column()
                                                 .min_h_0()
-                                                .when(filtered_mrs.len() > 2, |col| col.on_scroll_wheel(|_, _, cx| cx.stop_propagation()))
                                                 .pb_1()
                                                 .when_some(
                                                     self.gitlab_mrs_error.as_ref(),
@@ -2164,7 +2162,7 @@ impl App {
                                                 )
                                                 .child(
                                                     // Only the rows on screen are drawn. All are as high as the first.
-                                                    gpui::uniform_list(
+                                                    scrolls_first(&self.sidebar_lists[6], gpui::uniform_list(
                                                         "gitlab-mrs-list",
                                                         filtered_mrs.len(),
                                                         cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
@@ -2172,7 +2170,7 @@ impl App {
                                                                 .filter_map(|index| Some(app.sidebar_request(app.gitlab_mrs.get(*filtered_mrs.get(index)?)?, index, cx)))
                                                                 .collect::<Vec<_>>()
                                                         }),
-                                                    )
+                                                    ))
                                                     .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
                                                     .w_full()
                                                     .min_h_0()
@@ -2215,14 +2213,15 @@ impl App {
                                 let issue_count = self.gitlab_issues.len();
                                 column()
                                     .w_full()
-                                    .map(|col| self.shared_section(col, self.gitlab_issues_open, filtered_issues.len(), self.gitlab_issues.cut || self.gitlab_issues_error.is_some()))
+                                    .map(|col| self.shared_section(col, self.gitlab_issues_open, filtered_issues.len(), [self.gitlab_issues.cut, self.gitlab_issues_error.is_some()]))
                                     .border_t_1()
                                     .border_color(rgb(BORDER))
                                     .child(
                                         row()
                                             .id("sec-hdr-gitlab-issues")
+                                            .debug_selector(|| "sec-hdr-gitlab-issues".into())
                                             .flex_shrink_0()
-                                            .h(px(28.))
+                                            .h(px(SHARED_HEADER_HEIGHT))
                                             .px_2()
                                             .gap_1p5()
                                             .items_center()
@@ -2285,7 +2284,7 @@ impl App {
                                     )
                                     .when(self.gitlab_issues_open, |sec| {
                                         sec.child(
-                                            row().flex_shrink_0().px_2().pb_1().gap_1().children(
+                                            row().h(px(filter_height())).flex_shrink_0().px_2().pb_1().gap_1().children(
                                                 ["Open", "Assigned", "Closed"]
                                                     .into_iter()
                                                     .enumerate()
@@ -2327,7 +2326,6 @@ impl App {
                                         .child(
                                             column()
                                                 .min_h_0()
-                                                .when(filtered_issues.len() > 2, |col| col.on_scroll_wheel(|_, _, cx| cx.stop_propagation()))
                                                 .pb_1()
                                                 .when_some(
                                                     self.gitlab_issues_error.as_ref(),
@@ -2362,7 +2360,7 @@ impl App {
                                                 )
                                                 .child(
                                                     // Only the rows on screen are drawn. All are as high as the first.
-                                                    gpui::uniform_list(
+                                                    scrolls_first(&self.sidebar_lists[7], gpui::uniform_list(
                                                         "gitlab-issues-list",
                                                         filtered_issues.len(),
                                                         cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
@@ -2370,7 +2368,7 @@ impl App {
                                                                 .filter_map(|index| Some(app.sidebar_issue(app.gitlab_issues.get(*filtered_issues.get(index)?)?, index, cx)))
                                                                 .collect::<Vec<_>>()
                                                         }),
-                                                    )
+                                                    ))
                                                     .with_sizing_behavior(gpui::ListSizingBehavior::Infer)
                                                     .w_full()
                                                     .min_h_0()
@@ -2396,12 +2394,26 @@ impl App {
     }
 
     /// Sizes the requests or the issues. They share the height that is left, with at least two rows each.
-    fn shared_section(&self, section: Div, open: bool, rows: usize, note: bool) -> Div {
+    fn shared_section(&self, section: Div, open: bool, rows: usize, [cut, error]: [bool; 2]) -> Div {
         if !open {
             return section.flex_shrink_0();
         }
-        let text = rows.clamp(1, 2) as f32 * 41. + if note { 44. } else { 0. };
-        section.min_h(px(28. + (32. + text) * self.zoom_scale()))
+        let line = f32::from(crate::tpx(11.)) * LINE;
+        let rows_height = match rows {
+            0 if error => 0.,
+            0 => line + 8.,
+            _ => rows.min(2) as f32 * self.shared_row_height(),
+        };
+        // Each note can take two lines, in the width that the sidebar has at first.
+        let notes = [cut, error].into_iter().filter(|shown| *shown).count() as f32 * (line * 2. + 8.);
+        section.overflow_hidden().min_h(px((SHARED_HEADER_HEIGHT + filter_height() + rows_height + notes + 5.).ceil()))
+    }
+
+    /// A request or an issue: two lines of text with a little space around them.
+    fn shared_row_height(&self) -> f32 {
+        let fonts = &self.session.preferences.ui_metrics;
+        let title = f32::from(crate::tpx(fonts.gitlab_list_font.max(11.)));
+        ((title + f32::from(crate::tpx(fonts.gitlab_list_meta_font))) * LINE + 9.).ceil()
     }
 
     fn sidebar_request(&self, mr: &gitlab::GitLabMergeRequest, mr_idx: usize, cx: &Context<Self>) -> gpui::Stateful<Div> {
@@ -2420,6 +2432,7 @@ impl App {
         column()
             .id(("gitlab-mr-row", mr_idx))
             .w_full()
+            .h(px(self.shared_row_height()))
             .debug_selector(move || format!("gitlab-mr-row-{mr_idx}"))
             .px_2p5()
             .py_1()
@@ -2497,6 +2510,7 @@ impl App {
         column()
             .id(("gitlab-issue-row", iss_idx))
             .w_full()
+            .h(px(self.shared_row_height()))
             .debug_selector(move || format!("gitlab-issue-row-{iss_idx}"))
             .px_2p5()
             .py_1()
@@ -2547,4 +2561,28 @@ impl App {
                     .truncate(),
             )
     }
+}
+
+const SHARED_HEADER_HEIGHT: f32 = 28.;
+/// The height of a line of text, for each unit of its font size.
+const LINE: f32 = 1.618_034;
+
+fn filter_height() -> f32 {
+    (f32::from(crate::tpx(10.)) * LINE + 6.).ceil()
+}
+
+/// The wheel moves the list as long as it can move that way, and then what is around it.
+fn scrolls_first(place: &gpui::UniformListScrollHandle, list: gpui::UniformList) -> gpui::UniformList {
+    let handle = place.0.borrow().base_handle.clone();
+    let end = |handle: &gpui::ScrollHandle| -handle.max_offset().height;
+    // The list has already moved when it tells about the wheel, so remember where it was drawn.
+    let drawn_at = handle.offset().y.min(px(0.)).max(end(&handle));
+    list.track_scroll(place.clone()).on_scroll_wheel(move |event, window, cx| {
+        let delta = event.delta.pixel_delta(window.line_height());
+        let distance = if delta.y == px(0.) { delta.x } else { delta.y };
+        let has_room = if distance > px(0.) { drawn_at < px(-0.5) } else { drawn_at > end(&handle) + px(0.5) };
+        if distance != px(0.) && has_room {
+            cx.stop_propagation();
+        }
+    })
 }

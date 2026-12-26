@@ -1457,6 +1457,8 @@ struct App {
     inspector_collapsed: bool,
     sidebar_sections: HashSet<&'static str>,
     sidebar_section_heights: HashMap<&'static str, f32>,
+    /// Where each list of the sidebar is: the six kinds of refs, the requests and the issues.
+    sidebar_lists: [gpui::UniformListScrollHandle; 8],
     sidebar_resize_next_initial: f32,
     repo_mgmt_sections: HashSet<&'static str>,
     prefs_section: &'static str,
@@ -1832,6 +1834,7 @@ impl App {
             inspector_collapsed: false,
             sidebar_sections: HashSet::from(["LOCAL", "REMOTE"]),
             sidebar_section_heights: HashMap::new(),
+            sidebar_lists: Default::default(),
             sidebar_resize_next_initial: 162.0,
             repo_mgmt_sections: HashSet::from([
                 "Open repositories",
