@@ -217,8 +217,21 @@ impl App {
             WorkspaceTab::Document(doc) => {
                 let open = self.open_doc_tabs();
                 let _ = handle.update(cx, |app, _, cx| {
-                    app.gitlab_repo_state = self.gitlab_repo_state.clone();
-                    app.gitlab_repo_checked_root = self.gitlab_repo_checked_root.clone();
+                    // A window that already shows this repository has its own, maybe newer, data.
+                    let known = app.gitlab_repo_checked_root == self.gitlab_repo_checked_root
+                        && matches!(
+                            app.gitlab_repo_state,
+                            gitlab::GitLabRepoState::Connected { .. } | gitlab::GitLabRepoState::Detecting(_)
+                        );
+                    // An AI answer can go to a window with another repository.
+                    if !known && doc != DocTab::AiResult {
+                        app.gitlab_repo_state = self.gitlab_repo_state.clone();
+                        app.gitlab_repo_checked_root = self.gitlab_repo_checked_root.clone();
+                        app.gitlab_pipelines_by_sha = self.gitlab_pipelines_by_sha.clone();
+                        app.gitlab_mrs = self.gitlab_mrs.clone();
+                        app.gitlab_issues = self.gitlab_issues.clone();
+                        app.gitlab_issues_filter = self.gitlab_issues_filter;
+                    }
                     match doc {
                         DocTab::GitLabMr => {
                             app.gitlab_mr_viewer = self.gitlab_mr_viewer.take();

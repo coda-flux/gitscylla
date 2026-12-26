@@ -61,6 +61,9 @@ pub struct GitLabConfig {
     /// Auto-refresh interval in seconds for Issues (`0` = manual only).
     #[serde(default)]
     pub issue_poll_secs: u64,
+    /// The token is in the Keychain entry of this exact server, not in one for its host name.
+    #[serde(default)]
+    pub own_token_entry: bool,
 }
 
 impl GitLabConfig {
@@ -99,6 +102,7 @@ impl Default for GitLabConfig {
             pipeline_poll_configured: false,
             mr_poll_secs: 0,
             issue_poll_secs: 0,
+            own_token_entry: false,
         }
     }
 }
@@ -699,6 +703,7 @@ impl GitLabIssue {
 pub struct GitLabIssueDetail {
     pub issue: GitLabIssue,
     pub notes: Vec<GitLabMrNote>,
+    pub notes_complete: bool,
 }
 
 /// CI/CD Pipeline summary returned by `GET /api/v4/projects/:id/pipelines`.
@@ -760,7 +765,8 @@ pub fn shown_pipelines(pipelines: &[GitLabPipeline]) -> Vec<GitLabPipeline> {
 pub fn main_pipeline(pipelines: &[GitLabPipeline]) -> Option<GitLabPipeline> {
     let shown = shown_pipelines(pipelines);
     if shown.first()?.host == GitHost::GitLab {
-        return shown.into_iter().next();
+        // Not the last one to change: that can be an old one that someone tried again.
+        return shown.into_iter().max_by_key(|pipeline| pipeline.id);
     }
     shown.into_iter().min_by_key(|pipeline| match pipeline.status.as_str() {
         "failed" => 0,
@@ -772,8 +778,14 @@ pub fn main_pipeline(pipelines: &[GitLabPipeline]) -> Option<GitLabPipeline> {
     })
 }
 
+/// Nothing changes until someone does something. A manual pipeline waits for a person.
 pub fn ci_status_is_finished(status: &str) -> bool {
-    matches!(status, "success" | "failed" | "canceled" | "skipped" | "action_required")
+    matches!(status, "success" | "failed" | "canceled" | "skipped" | "action_required" | "manual")
+}
+
+/// The job itself is over. Trying again makes a new job, but a manual or skipped one can still start.
+pub fn job_has_run(status: &str) -> bool {
+    matches!(status, "success" | "failed" | "canceled")
 }
 
 /// Shared status badge styling for pipelines and jobs.
@@ -1217,10 +1229,55 @@ pub fn percent_encode_project_path(path: &str) -> String {
     out
 }
 
-#[cfg(target_os = "macos")]
+/// The Keychain entry of a server. Servers can share a host and differ in scheme, port or path, and
+/// each must get only its own token. An ordinary `https://host` keeps the entry it always had.
 fn keychain_account(host: GitHost, server_url: &str) -> Result<String, String> {
-    let normalized = host.normalize_server_url(server_url)?;
-    extract_host(&normalized).ok_or_else(|| format!("Could not determine {} server host", host.name()))
+    let url = host.normalize_server_url(server_url)?;
+    let name = extract_host(&url).ok_or_else(|| format!("Could not determine {} server host", host.name()))?;
+    let (scheme, rest) = url.split_once("://").unwrap_or(("https", &url));
+    let (server, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let server = server.rsplit('@').next().unwrap_or(server).to_ascii_lowercase();
+    let server = server.strip_suffix(if scheme == "http" { ":80" } else { ":443" }).unwrap_or(&server);
+    let path = path.trim_matches('/');
+    if scheme == "https" && path.is_empty() && server.trim_matches(['[', ']']) == name {
+        return Ok(name);
+    }
+    Ok(format!("{scheme}://{server}/{path}").trim_end_matches('/').to_string())
+}
+
+/// Tokens used to be kept by host name alone. Moves the one for this server to its own entry, and
+/// says whether there was one to move.
+pub fn move_old_token(host: GitHost, server_url: &str) -> Result<bool, String> {
+    let account = keychain_account(host, server_url)?;
+    let old = extract_host(&host.normalize_server_url(server_url)?).unwrap_or_default();
+    if old == account || keychain::load(host, &account)?.is_some() {
+        return Ok(false);
+    }
+    let Some(token) = keychain::load(host, &old)? else {
+        return Ok(false);
+    };
+    keychain::save(host, &account, &token)?;
+    keychain::delete(host, &old)?;
+    Ok(true)
+}
+
+/// Save a Personal Access Token to the macOS Keychain. An empty one removes the saved one.
+pub fn save_token_keychain(host: GitHost, server_url: &str, token: &str) -> Result<(), String> {
+    let account = keychain_account(host, server_url)?;
+    match token.trim() {
+        "" => keychain::delete(host, &account),
+        token => keychain::save(host, &account, token),
+    }
+}
+
+/// Load a previously saved token from the macOS Keychain.
+pub fn load_token_keychain(host: GitHost, server_url: &str) -> Result<Option<String>, String> {
+    keychain::load(host, &keychain_account(host, server_url)?)
+}
+
+/// Delete a saved token from the macOS Keychain.
+pub fn delete_token_keychain(host: GitHost, server_url: &str) -> Result<(), String> {
+    keychain::delete(host, &keychain_account(host, server_url)?)
 }
 
 #[cfg(target_os = "macos")]
@@ -1239,166 +1296,151 @@ fn escape_security_arg(s: &str) -> String {
     out
 }
 
-/// Save a Personal Access Token to the macOS Keychain.
-/// Uses `security -i` via stdin so the token is never exposed in process arguments.
 #[cfg(all(target_os = "macos", not(test)))]
-pub fn save_token_keychain(host: GitHost, server_url: &str, token: &str) -> Result<(), String> {
-    let token = token.trim();
-    if token.is_empty() {
-        return delete_token_keychain(host, server_url);
-    }
-    let account = keychain_account(host, server_url)?;
-    let cmd_line = format!(
-        "add-generic-password -U -s {} -a {} -w {}\n",
-        escape_security_arg(keychain_service(host)),
-        escape_security_arg(&account),
-        escape_security_arg(token),
-    );
-    let mut child = Command::new("/usr/bin/security")
-        .arg("-i")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to access macOS Keychain: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(cmd_line.as_bytes())
-            .map_err(|e| format!("Failed to write to macOS Keychain: {e}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed waiting for macOS Keychain: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("Could not save {} token to macOS Keychain", host.name())
-        } else {
-            format!("Keychain error: {stderr}")
-        });
-    }
-    Ok(())
-}
+mod keychain {
+    use super::*;
 
-#[cfg(not(any(target_os = "macos", test)))]
-pub fn save_token_keychain(_host: GitHost, _server_url: &str, _token: &str) -> Result<(), String> {
-    Err("Keychain storage is only supported on macOS".into())
-}
-
-/// Load a previously saved token from the macOS Keychain.
-#[cfg(all(target_os = "macos", not(test)))]
-pub fn load_token_keychain(host: GitHost, server_url: &str) -> Result<Option<String>, String> {
-    let account = keychain_account(host, server_url)?;
-    let output = Command::new("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-s",
-            keychain_service(host),
-            "-a",
-            &account,
-            "-w",
-        ])
-        .output()
-        .map_err(|e| format!("Failed to read macOS Keychain: {e}"))?;
-    if output.status.success() {
-        let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if token.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(token))
+    /// Uses `security -i` via stdin so the token is never exposed in process arguments.
+    pub fn save(host: GitHost, account: &str, token: &str) -> Result<(), String> {
+        let cmd_line = format!(
+            "add-generic-password -U -s {} -a {} -w {}\n",
+            escape_security_arg(keychain_service(host)),
+            escape_security_arg(account),
+            escape_security_arg(token),
+        );
+        let mut child = Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to access macOS Keychain: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(cmd_line.as_bytes())
+                .map_err(|e| format!("Failed to write to macOS Keychain: {e}"))?;
         }
-    } else {
-        // Exit code 44 means item not found in Keychain.
-        let code = output.status.code().unwrap_or(-1);
-        if code == 44 {
-            Ok(None)
-        } else {
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed waiting for macOS Keychain: {e}"))?;
+        if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            if stderr.contains("could not be found") {
+            return Err(if stderr.is_empty() {
+                format!("Could not save {} token to macOS Keychain", host.name())
+            } else {
+                format!("Keychain error: {stderr}")
+            });
+        }
+        Ok(())
+    }
+
+    pub fn load(host: GitHost, account: &str) -> Result<Option<String>, String> {
+        let output = Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                keychain_service(host),
+                "-a",
+                account,
+                "-w",
+            ])
+            .output()
+            .map_err(|e| format!("Failed to read macOS Keychain: {e}"))?;
+        if output.status.success() {
+            let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if token.is_empty() {
                 Ok(None)
             } else {
-                Err(if stderr.is_empty() {
-                    format!("Could not read {} token from macOS Keychain", host.name())
+                Ok(Some(token))
+            }
+        } else {
+            // Exit code 44 means item not found in Keychain.
+            let code = output.status.code().unwrap_or(-1);
+            if code == 44 {
+                Ok(None)
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if stderr.contains("could not be found") {
+                    Ok(None)
                 } else {
-                    format!("Keychain error: {stderr}")
-                })
+                    Err(if stderr.is_empty() {
+                        format!("Could not read {} token from macOS Keychain", host.name())
+                    } else {
+                        format!("Keychain error: {stderr}")
+                    })
+                }
             }
         }
     }
-}
 
-#[cfg(not(any(target_os = "macos", test)))]
-pub fn load_token_keychain(_host: GitHost, _server_url: &str) -> Result<Option<String>, String> {
-    Ok(None)
-}
-
-/// Delete a saved token from the macOS Keychain.
-#[cfg(all(target_os = "macos", not(test)))]
-pub fn delete_token_keychain(host: GitHost, server_url: &str) -> Result<(), String> {
-    let account = keychain_account(host, server_url)?;
-    let output = Command::new("/usr/bin/security")
-        .args([
-            "delete-generic-password",
-            "-s",
-            keychain_service(host),
-            "-a",
-            &account,
-        ])
-        .output()
-        .map_err(|e| format!("Failed to access macOS Keychain: {e}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let code = output.status.code().unwrap_or(-1);
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    if code == 44 || stderr.contains("could not be found") {
-        Ok(())
-    } else {
-        Err(if stderr.is_empty() {
-            format!("Could not remove {} token from macOS Keychain", host.name())
+    pub fn delete(host: GitHost, account: &str) -> Result<(), String> {
+        let output = Command::new("/usr/bin/security")
+            .args([
+                "delete-generic-password",
+                "-s",
+                keychain_service(host),
+                "-a",
+                account,
+            ])
+            .output()
+            .map_err(|e| format!("Failed to access macOS Keychain: {e}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let code = output.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if code == 44 || stderr.contains("could not be found") {
+            Ok(())
         } else {
-            format!("Keychain error: {stderr}")
-        })
+            Err(if stderr.is_empty() {
+                format!("Could not remove {} token from macOS Keychain", host.name())
+            } else {
+                format!("Keychain error: {stderr}")
+            })
+        }
     }
 }
 
 #[cfg(not(any(target_os = "macos", test)))]
-pub fn delete_token_keychain(_host: GitHost, _server_url: &str) -> Result<(), String> {
-    Ok(())
+mod keychain {
+    use super::GitHost;
+
+    pub fn save(_: GitHost, _: &str, _: &str) -> Result<(), String> {
+        Err("Keychain storage is only supported on macOS".into())
+    }
+
+    pub fn load(_: GitHost, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    pub fn delete(_: GitHost, _: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Tests keep tokens in memory, so they never read or change the real Keychain.
 #[cfg(test)]
-mod memory_keychain {
+pub(crate) mod keychain {
     use super::GitHost;
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    static TOKENS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+    static TOKENS: Mutex<Option<HashMap<(GitHost, String), String>>> = Mutex::new(None);
 
-    fn with<R>(host: GitHost, server_url: &str, run: impl FnOnce(&mut HashMap<String, String>, String) -> R) -> Result<R, String> {
-        let key = format!("{} {}", host.name(), host.normalize_server_url(server_url)?);
-        Ok(run(TOKENS.lock().unwrap().get_or_insert_with(HashMap::new), key))
+    pub fn save(host: GitHost, account: &str, token: &str) -> Result<(), String> {
+        TOKENS.lock().unwrap().get_or_insert_default().insert((host, account.into()), token.into());
+        Ok(())
     }
 
-    pub fn save_token_keychain(host: GitHost, server_url: &str, token: &str) -> Result<(), String> {
-        with(host, server_url, |tokens, key| {
-            tokens.insert(key, token.trim().to_string());
-        })
+    pub fn load(host: GitHost, account: &str) -> Result<Option<String>, String> {
+        Ok(TOKENS.lock().unwrap().get_or_insert_default().get(&(host, account.into())).cloned())
     }
 
-    pub fn load_token_keychain(host: GitHost, server_url: &str) -> Result<Option<String>, String> {
-        with(host, server_url, |tokens, key| tokens.get(&key).cloned())
-    }
-
-    pub fn delete_token_keychain(host: GitHost, server_url: &str) -> Result<(), String> {
-        with(host, server_url, |tokens, key| {
-            tokens.remove(&key);
-        })
+    pub fn delete(host: GitHost, account: &str) -> Result<(), String> {
+        TOKENS.lock().unwrap().get_or_insert_default().remove(&(host, account.into()));
+        Ok(())
     }
 }
-#[cfg(test)]
-pub use memory_keychain::{delete_token_keychain, load_token_keychain, save_token_keychain};
 
 /// Runs one request and returns its HTTP status and body. `config` goes to curl's standard input,
 /// so a token in it never appears in `ps`.
@@ -1453,11 +1495,7 @@ pub(crate) fn curl(host: GitHost, url: &str, config: &str) -> Result<(u16, Strin
 
 /// Strictly read-only HTTP GET helper using `curl -K -` so the token never appears in `ps`.
 fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String> {
-    let token: String = token
-        .trim()
-        .chars()
-        .filter(|c| *c != '\r' && *c != '\n')
-        .collect();
+    let token: String = token.trim().chars().filter(|c| !c.is_control()).collect();
     if token.is_empty() {
         return Err("No GitLab Personal Access Token configured".into());
     }
@@ -1488,6 +1526,61 @@ fn gitlab_get_raw(url: &str, token: &str, accept: &str) -> Result<String, String
 
 fn gitlab_get_json(url: &str, token: &str) -> Result<String, String> {
     gitlab_get_raw(url, token, "application/json")
+}
+
+/// More pages than any one item has, in case a server never says that it is done.
+const MAX_PAGES: usize = if cfg!(test) { 5 } else { 100 };
+/// How many pages of a list that can grow without end are loaded. The screens say so.
+const LIST_PAGES: usize = 5;
+pub const LIST_LIMIT: usize = LIST_PAGES * 100;
+
+struct Pages<T> {
+    items: Vec<T>,
+    /// Why the rest is missing.
+    error: Option<String>,
+    /// There was more than the most pages allowed.
+    more: bool,
+}
+
+impl<T> Pages<T> {
+    fn is_complete(&self) -> bool {
+        self.error.is_none() && !self.more
+    }
+
+    /// Everything, or an error.
+    fn all(self) -> Result<Vec<T>, String> {
+        if self.more {
+            return Err("GitLab sent more pages than expected, so the list could not be completed.".into());
+        }
+        self.first()
+    }
+
+    /// As much as was allowed, or an error if a request failed.
+    fn first(self) -> Result<Vec<T>, String> {
+        self.error.map_or(Ok(self.items), Err)
+    }
+}
+
+/// Collects the pages of a list, up to `most`. `url` already has a query.
+fn get_pages<T>(url: &str, token: &str, most: usize, parse: fn(&str) -> Result<Vec<T>, String>) -> Pages<T> {
+    let mut pages = Pages { items: Vec::new(), error: None, more: false };
+    for page in 1..=most {
+        match gitlab_get_json(&format!("{url}&per_page=100&page={page}"), token).and_then(|body| parse(&body)) {
+            Ok(batch) => {
+                let last_page = batch.len() < 100;
+                pages.items.extend(batch);
+                if last_page {
+                    return pages;
+                }
+            }
+            Err(error) => {
+                pages.error = Some(error);
+                return pages;
+            }
+        }
+    }
+    pages.more = true;
+    pages
 }
 
 /// Parse `/api/v4/user` JSON response.
@@ -1523,15 +1616,35 @@ pub fn fetch_project(
     parse_project_json(&body)
 }
 
+#[derive(Deserialize)]
+struct MergeRequestAnswer {
+    #[serde(flatten)]
+    mr: GitLabMergeRequest,
+    /// Empty when the fork has been deleted.
+    #[serde(default)]
+    source_project_id: Option<u64>,
+    #[serde(default)]
+    target_project_id: Option<u64>,
+}
+
+impl From<MergeRequestAnswer> for GitLabMergeRequest {
+    fn from(answer: MergeRequestAnswer) -> Self {
+        let from_fork = answer.target_project_id.is_some() && answer.source_project_id != answer.target_project_id;
+        Self { from_fork, ..answer.mr }
+    }
+}
+
 /// Parse `/api/v4/projects/:id/merge_requests` JSON response.
 pub fn parse_merge_requests_json(body: &str) -> Result<Vec<GitLabMergeRequest>, String> {
-    serde_json::from_str::<Vec<GitLabMergeRequest>>(body)
+    serde_json::from_str::<Vec<MergeRequestAnswer>>(body)
+        .map(|list| list.into_iter().map(Into::into).collect())
         .map_err(|e| format!("Unexpected GitLab merge requests response: {e}"))
 }
 
 /// Parse `/api/v4/projects/:id/merge_requests/:iid` JSON response.
 pub fn parse_merge_request_json(body: &str) -> Result<GitLabMergeRequest, String> {
-    serde_json::from_str::<GitLabMergeRequest>(body)
+    serde_json::from_str::<MergeRequestAnswer>(body)
+        .map(Into::into)
         .map_err(|e| format!("Unexpected GitLab merge request response: {e}"))
 }
 
@@ -1556,10 +1669,10 @@ pub fn fetch_merge_requests(
 ) -> Result<Vec<GitLabMergeRequest>, String> {
     let base = normalize_server_url(server_url)?;
     let url = format!(
-        "{base}/api/v4/projects/{project_id}/merge_requests?state=opened&per_page=50&order_by=updated_at&sort=desc"
+        "{base}/api/v4/projects/{project_id}/merge_requests?state=opened&order_by=updated_at&sort=desc"
     );
-    let body = gitlab_get_json(&url, token)?;
-    parse_merge_requests_json(&body)
+    // An item can move to the next page while the pages load.
+    Ok(merge_unique_mrs(vec![get_pages(&url, token, LIST_PAGES, parse_merge_requests_json).first()?]))
 }
 
 /// Fetch the merge request overview and discussion.
@@ -1571,34 +1684,40 @@ pub fn fetch_merge_request_detail(
 ) -> Result<GitLabMrDetail, String> {
     let base = normalize_server_url(server_url)?;
     let mr_url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}");
-    let notes_url = format!(
-        "{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/notes?per_page=100&sort=asc&activity_filter=only_comments"
-    );
-
     let mr = parse_merge_request_json(&gitlab_get_json(&mr_url, token)?)?;
-    let mut notes = Vec::new();
-    let mut notes_complete = false;
-    for page in 1.. {
-        let Ok(batch) = gitlab_get_json(&format!("{notes_url}&page={page}"), token)
-            .and_then(|body| parse_mr_notes_json(&body))
-        else {
-            break;
-        };
-        let last_page = batch.len() < 100;
-        notes.extend(batch);
-        if last_page {
-            notes_complete = true;
-            break;
-        }
+    let found = get_discussions(&base, token, project_id, mr_iid);
+    if found.items.is_empty() && found.error.is_some() {
+        // Plain comments are better than nothing.
+        let url = format!("{mr_url}/notes?sort=asc&activity_filter=only_comments");
+        let found = get_pages(&url, token, MAX_PAGES, parse_mr_notes_json);
+        return Ok(GitLabMrDetail { mr, notes_complete: found.is_complete(), notes: found.items, discussions: Vec::new() });
     }
-    let discussions = fetch_merge_request_discussions(&base, token, project_id, mr_iid)
-        .unwrap_or_default();
-    Ok(GitLabMrDetail {
-        mr,
-        notes,
-        notes_complete,
-        discussions,
-    })
+    let notes_complete = found.is_complete();
+    let discussions = with_comments(found.items);
+    let notes = discussions
+        .iter()
+        .flat_map(|discussion| &discussion.notes)
+        .map(|note| GitLabMrNote {
+            id: note.id,
+            body: note.body.clone(),
+            author: note.author.clone(),
+            created_at: note.created_at.clone(),
+            system: note.system,
+            resolvable: note.resolvable,
+            resolved: note.resolved,
+        })
+        .collect();
+    Ok(GitLabMrDetail { mr, notes, notes_complete, discussions })
+}
+
+fn get_discussions(base: &str, token: &str, project_id: u64, mr_iid: u64) -> Pages<GitLabDiscussion> {
+    let url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/discussions?");
+    get_pages(&url, token, MAX_PAGES, parse_discussions_json)
+}
+
+/// Leaves out the ones that only record an event.
+fn with_comments(discussions: Vec<GitLabDiscussion>) -> Vec<GitLabDiscussion> {
+    discussions.into_iter().filter(|discussion| !discussion.user_notes().is_empty()).collect()
 }
 
 /// Collect commit messages for the explanation, including the body of each commit.
@@ -1614,19 +1733,11 @@ pub fn fetch_mr_commit_messages(
     }
 
     let base = normalize_server_url(server_url)?;
-    let url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/commits");
-    let mut messages = Vec::new();
-    for page in 1.. {
-        let body = gitlab_get_json(&format!("{url}?per_page=100&page={page}"), token)?;
-        let commits = serde_json::from_str::<Vec<Commit>>(&body)
-            .map_err(|e| format!("Unexpected GitLab commit response: {e}"))?;
-        let last_page = commits.len() < 100;
-        messages.extend(commits.into_iter().map(|commit| commit.message));
-        if last_page {
-            break;
-        }
-    }
-    Ok(messages)
+    let url = format!("{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/commits?");
+    let commits = get_pages(&url, token, MAX_PAGES, |body| {
+        serde_json::from_str::<Vec<Commit>>(body).map_err(|e| format!("Unexpected GitLab commit response: {e}"))
+    });
+    Ok(commits.all()?.into_iter().map(|commit| commit.message).collect())
 }
 
 /// Fetch file changes only when the viewer or local reviewer needs them.
@@ -1662,24 +1773,15 @@ pub fn fetch_pipelines(
 ) -> Result<Vec<GitLabPipeline>, String> {
     let base = normalize_server_url(server_url)?;
     let mut url = format!(
-        "{base}/api/v4/projects/{project_id}/pipelines?per_page=100&order_by=updated_at&sort=desc"
+        "{base}/api/v4/projects/{project_id}/pipelines?order_by=updated_at&sort=desc"
     );
     if let Some(updated_after) = updated_after {
         url.push_str("&updated_after=");
         url.push_str(&percent_encode_project_path(updated_after));
     }
 
-    let mut pipelines = Vec::new();
-    let mut page = 1;
-    loop {
-        let batch = parse_pipelines_json(&gitlab_get_json(&format!("{url}&page={page}"), token)?)?;
-        let last_page = batch.len() < 100;
-        pipelines.extend(batch);
-        if updated_after.is_none() || last_page {
-            return Ok(pipelines);
-        }
-        page += 1;
-    }
+    // The newest come first, so what the last page leaves out matters least.
+    get_pages(&url, token, if updated_after.is_some() { MAX_PAGES } else { 1 }, parse_pipelines_json).first()
 }
 
 /// Fetch jobs for a pipeline via read-only `GET /api/v4/projects/:id/pipelines/:pipeline_id/jobs`.
@@ -1690,11 +1792,8 @@ pub fn fetch_pipeline_jobs(
     pipeline_id: u64,
 ) -> Result<Vec<GitLabJob>, String> {
     let base = normalize_server_url(server_url)?;
-    let url = format!(
-        "{base}/api/v4/projects/{project_id}/pipelines/{pipeline_id}/jobs?per_page=100"
-    );
-    let body = gitlab_get_json(&url, token)?;
-    parse_jobs_json(&body)
+    let url = format!("{base}/api/v4/projects/{project_id}/pipelines/{pipeline_id}/jobs?");
+    get_pages(&url, token, MAX_PAGES, parse_jobs_json).all()
 }
 
 /// Fetch plain-text job output log via read-only `GET /api/v4/projects/:id/jobs/:job_id/trace`.
@@ -1736,10 +1835,9 @@ pub fn fetch_issues(
         _ => "opened",
     };
     let url = format!(
-        "{base}/api/v4/projects/{project_id}/issues?state={safe_state}&per_page=50&order_by=updated_at&sort=desc"
+        "{base}/api/v4/projects/{project_id}/issues?state={safe_state}&order_by=updated_at&sort=desc"
     );
-    let body = gitlab_get_json(&url, token)?;
-    parse_issues_json(&body)
+    Ok(merge_unique_issues(vec![get_pages(&url, token, LIST_PAGES, parse_issues_json).first()?]))
 }
 
 /// Fetch full read-only Issue details and comments via HTTP GET only.
@@ -1752,13 +1850,11 @@ pub fn fetch_issue_detail(
     let base = normalize_server_url(server_url)?;
     let issue_url = format!("{base}/api/v4/projects/{project_id}/issues/{issue_iid}");
     let notes_url = format!(
-        "{base}/api/v4/projects/{project_id}/issues/{issue_iid}/notes?per_page=100&sort=asc&activity_filter=only_comments"
+        "{base}/api/v4/projects/{project_id}/issues/{issue_iid}/notes?sort=asc&activity_filter=only_comments"
     );
     let issue = parse_issue_json(&gitlab_get_json(&issue_url, token)?)?;
-    let notes = gitlab_get_json(&notes_url, token)
-        .and_then(|b| parse_mr_notes_json(&b))
-        .unwrap_or_default();
-    Ok(GitLabIssueDetail { issue, notes })
+    let notes = get_pages(&notes_url, token, MAX_PAGES, parse_mr_notes_json);
+    Ok(GitLabIssueDetail { issue, notes_complete: notes.is_complete(), notes: notes.items })
 }
 
 /// Fetch project metadata by numeric ID via read-only `GET /api/v4/projects/:id`.
@@ -1787,15 +1883,7 @@ pub fn fetch_merge_request_discussions(
     mr_iid: u64,
 ) -> Result<Vec<GitLabDiscussion>, String> {
     let base = normalize_server_url(server_url)?;
-    let url = format!(
-        "{base}/api/v4/projects/{project_id}/merge_requests/{mr_iid}/discussions?per_page=100"
-    );
-    let body = gitlab_get_json(&url, token)?;
-    let discussions = parse_discussions_json(&body)?;
-    Ok(discussions
-        .into_iter()
-        .filter(|d| !d.user_notes().is_empty())
-        .collect())
+    get_discussions(&base, token, project_id, mr_iid).all().map(with_comments)
 }
 
 /// Sample MR discussions for the `--screenshot-launchpad` preview (never contacts a server).
@@ -1870,6 +1958,8 @@ pub struct GitLabLaunchpadData {
     pub usernames: Vec<(GitHost, String)>,
     pub merge_requests: Vec<GitLabMergeRequest>,
     pub issues: Vec<GitLabIssue>,
+    /// Why some of it is missing.
+    pub problem: Option<String>,
 }
 
 impl GitLabLaunchpadData {
@@ -1922,54 +2012,44 @@ pub fn fetch_launchpad(server_url: &str, token: &str) -> Result<GitLabLaunchpadD
     // A remembered name may belong to a previous token, so always ask.
     let username = fetch_current_user(&base, token)?.username;
 
-    let mut mr_batches = Vec::new();
-    let mut first_error: Option<String> = None;
-    for scope in ["created_by_me", "assigned_to_me"] {
-        let url = format!(
-            "{base}/api/v4/merge_requests?state=opened&scope={scope}&per_page=50&order_by=updated_at&sort=desc"
-        );
-        match gitlab_get_json(&url, token).and_then(|b| parse_merge_requests_json(&b)) {
-            Ok(list) => mr_batches.push(list),
-            Err(e) => {
-                if first_error.is_none() {
-                    first_error = Some(e);
-                }
-            }
-        }
-    }
-    if !username.is_empty() {
-        let encoded_user = percent_encode_project_path(&username);
-        let url = format!(
-            "{base}/api/v4/merge_requests?state=opened&scope=all&reviewer_username={encoded_user}&per_page=50&order_by=updated_at&sort=desc"
-        );
-        if let Ok(list) = gitlab_get_json(&url, token).and_then(|b| parse_merge_requests_json(&b)) {
-            mr_batches.push(list);
-        }
-    }
+    let mut problems: Vec<String> = Vec::new();
+    let mut failed = 0;
+    let list = |path: &str| format!("{base}/api/v4/{path}&order_by=updated_at&sort=desc");
+    let mut note = |error: Option<String>, more: bool, nothing: bool| {
+        failed += usize::from(error.is_some() && nothing);
+        let problem = error.or_else(|| more.then(|| format!("Only the newest {LIST_LIMIT} items of a long list are shown.")));
+        problems.extend(problem);
+    };
 
+    let mut scopes = vec!["scope=created_by_me".to_string(), "scope=assigned_to_me".into()];
+    if !username.is_empty() {
+        scopes.push(format!("scope=all&reviewer_username={}", percent_encode_project_path(&username)));
+    }
+    let mut mr_batches = Vec::new();
+    for scope in &scopes {
+        let found = get_pages(&list(&format!("merge_requests?state=opened&{scope}")), token, LIST_PAGES, parse_merge_requests_json);
+        note(found.error, found.more, found.items.is_empty());
+        mr_batches.push(found.items);
+    }
     let mut issue_batches = Vec::new();
     for scope in ["assigned_to_me", "created_by_me"] {
-        let url = format!(
-            "{base}/api/v4/issues?state=opened&scope={scope}&per_page=50&order_by=updated_at&sort=desc"
-        );
-        match gitlab_get_json(&url, token).and_then(|b| parse_issues_json(&b)) {
-            Ok(list) => issue_batches.push(list),
-            Err(e) => {
-                if first_error.is_none() {
-                    first_error = Some(e);
-                }
-            }
-        }
+        let found = get_pages(&list(&format!("issues?state=opened&scope={scope}")), token, LIST_PAGES, parse_issues_json);
+        note(found.error, found.more, found.items.is_empty());
+        issue_batches.push(found.items);
     }
 
-    if mr_batches.is_empty() && issue_batches.is_empty() {
-        return Err(first_error.unwrap_or_else(|| "Could not load GitLab Launchpad data".into()));
+    let nothing = failed == scopes.len() + issue_batches.len();
+    let mut seen = std::collections::HashSet::new();
+    problems.retain(|problem| seen.insert(problem.clone()));
+    let problem = problems.join(" ");
+    if nothing {
+        return Err(problem);
     }
-
     Ok(GitLabLaunchpadData {
         usernames: vec![(GitHost::GitLab, username)],
         merge_requests: merge_unique_mrs(mr_batches),
         issues: merge_unique_issues(issue_batches),
+        problem: (!problem.is_empty()).then(|| format!("Some GitLab items may be missing. {problem}")),
     })
 }
 
@@ -2032,6 +2112,7 @@ pub fn sample_launchpad_data() -> GitLabLaunchpadData {
         name: "Sam Patel".into(),
     };
     GitLabLaunchpadData {
+        problem: None,
         usernames: vec![(GitHost::GitLab, "alex".into())],
         merge_requests: vec![
             GitLabMergeRequest {
@@ -2183,19 +2264,14 @@ pub fn fetch_accessible_projects(
     search: &str,
 ) -> Result<Vec<GitLabProject>, String> {
     let base = normalize_server_url(server_url)?;
-    let q = search.trim();
-    let url = if q.is_empty() {
-        format!(
-            "{base}/api/v4/projects?membership=true&order_by=last_activity_at&sort=desc&per_page=50"
-        )
-    } else {
-        let encoded_q = percent_encode_project_path(q);
-        format!(
-            "{base}/api/v4/projects?membership=true&order_by=last_activity_at&sort=desc&per_page=50&search={encoded_q}"
-        )
-    };
-    let body = gitlab_get_json(&url, token)?;
-    parse_projects_list_json(&body)
+    let mut url = format!("{base}/api/v4/projects?membership=true&order_by=last_activity_at&sort=desc");
+    if !search.trim().is_empty() {
+        url.push_str(&format!("&search={}", percent_encode_project_path(search.trim())));
+    }
+    let mut projects = get_pages(&url, token, LIST_PAGES, parse_projects_list_json).first()?;
+    let mut seen = std::collections::HashSet::new();
+    projects.retain(|project| seen.insert(project.id));
+    Ok(projects)
 }
 
 /// Format a Merge Request's metadata, description, and file diffs into `(context, unified_diff)`
@@ -2306,17 +2382,31 @@ pub fn format_mr_explanation_input(
     if !detail.notes_complete {
         context.push_str(" Some or all comments could not be retrieved.");
     }
-    let mut comments = detail.notes.iter().filter(|note| !note.system).peekable();
-    if comments.peek().is_none() {
-        context.push_str(" No comments available.");
-    }
-    for note in comments {
-        let status = match note.resolved {
+    let mut comment = |reply: bool, author: &GitLabAuthor, place: Option<String>, resolvable: bool, resolved: Option<bool>, body: &str| {
+        let status = match resolved {
             Some(true) => " (resolved)",
-            Some(false) if note.resolvable => " (unresolved)",
+            Some(false) if resolvable => " (unresolved)",
             _ => "",
         };
-        let _ = write!(context, "\n\n- {status} {}", note.body.trim());
+        let place = place.map(|place| format!(" on {place}")).unwrap_or_default();
+        let start = if reply { "\n  - Reply from" } else { "\n\n-" };
+        let _ = write!(context, "{start} {}{place}{status}: {}", author.display_name(), body.trim());
+    };
+    // The same threads that the viewer shows. An old server only has a plain list.
+    for discussion in &detail.discussions {
+        for (index, note) in discussion.user_notes().into_iter().enumerate() {
+            let place = discussion.location_label().filter(|_| index == 0);
+            comment(index > 0, &note.author, place, note.resolvable, note.resolved, &note.body);
+        }
+    }
+    let plain: Vec<_> = detail.notes.iter().filter(|note| !note.system).collect();
+    if detail.discussions.is_empty() {
+        for note in &plain {
+            comment(false, &note.author, None, note.resolvable, note.resolved, &note.body);
+        }
+    }
+    if detail.discussions.is_empty() && plain.is_empty() {
+        context.push_str(" No comments available.");
     }
     (context, patch)
 }
@@ -2970,32 +3060,138 @@ mod tests {
         }
     }
 
+    /// `count` JSON objects, numbered from `first`.
+    fn page(first: usize, count: usize, item: impl Fn(usize) -> String) -> String {
+        format!("[{}]", (first..first + count).map(item).collect::<Vec<_>>().join(","))
+    }
+
     #[test]
-    fn merge_request_notes_follow_pages_and_report_missing_ones() {
+    fn merge_request_comments_follow_pages_and_report_missing_ones() {
         use crate::test_server::TestServer;
         let mr = r#"{"iid":5,"title":"Change"}"#;
-        let note = r#"{"id":1,"body":"note","author":{"username":"a","name":"A"},"created_at":"2026-12-01T00:00:00Z","system":false}"#;
-        let full_page = format!("[{}]", vec![note; 100].join(","));
-        let server = TestServer::start(vec![
-            (200, mr.into()),
-            (200, full_page.clone()),
-            (200, format!("[{note}]")),
-            (200, "[]".into()),
-        ]);
+        let thread = |n: usize| format!(r#"{{"id":"d{n}","notes":[{{"id":{n},"body":"note {n}","author":{{"username":"a"}},"position":{{"new_path":"x.rs","new_line":{n}}}}}]}}"#);
+        let event = r#"[{"id":"e","notes":[{"id":900,"body":"changed","system":true}]}]"#;
+        let server = TestServer::start(vec![(200, mr.into()), (200, page(1, 100, thread)), (200, page(101, 100, thread)), (200, event.into())]);
         let detail = fetch_merge_request_detail(&server.url, "t", 7, 5).unwrap();
-        assert_eq!(detail.notes.len(), 101);
-        assert!(detail.notes_complete);
-        assert!(server.requests()[2].contains("&page=2 "));
+        assert_eq!((detail.discussions.len(), detail.notes.len(), detail.notes_complete), (200, 200, true));
+        assert_eq!(detail.discussions[199].location_label().as_deref(), Some("x.rs:200"));
+        assert!(server.requests()[2].contains("/discussions?&per_page=100&page=2 "));
 
-        let server = TestServer::start(vec![
-            (200, mr.into()),
-            (200, full_page),
-            (500, "down".into()),
-            (200, "[]".into()),
-        ]);
+        let server = TestServer::start(vec![(200, mr.into()), (200, page(1, 100, thread)), (500, "down".into())]);
         let detail = fetch_merge_request_detail(&server.url, "t", 7, 5).unwrap();
-        assert_eq!(detail.notes.len(), 100);
-        assert!(!detail.notes_complete, "a failed page must not look complete");
+        assert_eq!((detail.discussions.len(), detail.notes_complete), (100, false), "a failed page must not look complete");
+        let server = TestServer::start(vec![(200, page(1, 100, thread)), (500, "down".into())]);
+        assert!(fetch_merge_request_discussions(&server.url, "t", 7, 5).unwrap_err().contains("500"));
+
+        // A server without threads still has plain comments.
+        let note = |n: usize| format!(r#"{{"id":{n},"body":"note","author":{{"username":"a"}}}}"#);
+        for (last, complete) in [((200, page(101, 1, note)), true), ((500, String::new()), false)] {
+            let server = TestServer::start(vec![(200, mr.into()), (404, String::new()), (200, page(1, 100, note)), last]);
+            let detail = fetch_merge_request_detail(&server.url, "t", 7, 5).unwrap();
+            assert_eq!((detail.notes.len(), detail.notes_complete), (if complete { 101 } else { 100 }, complete));
+            assert!(detail.discussions.is_empty());
+        }
+    }
+
+    #[test]
+    fn lists_follow_pages_and_a_server_that_never_ends_is_stopped() {
+        use crate::test_server::TestServer;
+        let item = |n: usize| format!(r#"{{"id":{n},"iid":{n},"title":"t","message":"m","name":"j","path_with_namespace":"g/p{n}"}}"#);
+        let project = "/api/v4/projects/7";
+        let endless = page(1, 100, item);
+        let server = TestServer::with_routes(&[]);
+        let paths = ["merge_requests", "issues", "pipelines", "pipelines/3/jobs", "merge_requests/5/commits"].map(|path| format!("{project}/{path}"));
+        for path in &paths {
+            server.route(path, 200, &endless);
+        }
+        server.route("/api/v4/projects", 200, &endless);
+        let (url, t) = (server.url.as_str(), "t");
+        assert_eq!(fetch_merge_requests(url, t, 7).unwrap().len(), 100, "each is listed once");
+        assert_eq!(fetch_issues(url, t, 7, "opened").unwrap().len(), 100);
+        assert_eq!(fetch_accessible_projects(url, t, "").unwrap().len(), 100);
+        assert_eq!(fetch_pipelines(url, t, 7, Some("2026-01-01")).unwrap().len(), 500);
+        assert_eq!(fetch_pipelines(url, t, 7, None).unwrap().len(), 100, "recent history is one page");
+        assert!(fetch_pipeline_jobs(url, t, 7, 3).unwrap_err().contains("more pages than expected"));
+        assert!(fetch_mr_commit_messages(url, t, 7, 5).unwrap_err().contains("more pages than expected"));
+        assert_eq!([0, 1, 2, 3, 4].map(|n| server.hits(&paths[n])), [5, 5, 6, 5, 5]);
+
+        let server = TestServer::start(vec![(200, page(1, 100, item)), (200, page(101, 3, item)), (200, page(1, 100, item)), (500, String::new())]);
+        assert_eq!(fetch_pipeline_jobs(&server.url, t, 7, 3).unwrap().len(), 103);
+        assert!(fetch_merge_requests(&server.url, t, 7).unwrap_err().contains("500"));
+
+        let server = TestServer::start(vec![(200, item(1)), (200, page(1, 100, item)), (500, String::new())]);
+        let detail = fetch_issue_detail(&server.url, t, 7, 1).unwrap();
+        assert_eq!((detail.notes.len(), detail.notes_complete), (100, false));
+    }
+
+    #[test]
+    fn launchpad_says_which_parts_are_missing() {
+        use crate::test_server::TestServer;
+        let server = TestServer::with_routes(&[("/api/v4/user", r#"{"id":1,"username":"sam"}"#), ("/api/v4/issues", "[]")]);
+        let list = "/api/v4/merge_requests";
+        server.route(list, 200, r#"[{"iid":5,"project_id":7,"title":"Change"}]"#);
+        assert_eq!(fetch_launchpad(&server.url, "t").unwrap().problem, None);
+        server.route(&format!("{list}?state=opened&scope=all&reviewer_username=sam"), 403, "");
+        let data = fetch_launchpad(&server.url, "t").unwrap();
+        assert_eq!(data.merge_requests.len(), 1);
+        assert!(data.problem.unwrap().contains("read_api"));
+        server.route(list, 500, "");
+        server.route("/api/v4/issues", 500, "");
+        let error = fetch_launchpad(&server.url, "t").unwrap_err();
+        assert_eq!(error.matches("500").count(), 1, "each reason is given once: {error}");
+    }
+
+    #[test]
+    fn merge_requests_from_forks_are_recognized() {
+        let fork = |projects: &str| parse_merge_request_json(&format!(r#"{{"iid":5,"project_id":7,"title":"t"{projects}}}"#)).unwrap().from_fork;
+        assert!(!fork(""));
+        assert!(!fork(r#","source_project_id":7,"target_project_id":7"#));
+        assert!(fork(r#","source_project_id":9,"target_project_id":7"#));
+        assert!(fork(r#","source_project_id":null,"target_project_id":7"#), "the fork was deleted");
+        let list = parse_merge_requests_json(r#"[{"iid":5,"title":"t","source_project_id":9,"target_project_id":7}]"#).unwrap();
+        assert!(list[0].from_fork);
+    }
+
+    #[test]
+    fn the_newest_pipeline_counts_even_when_an_old_one_ran_again() {
+        let list = parse_pipelines_json(r#"[{"id":1,"status":"failed","updated_at":"2026-02-01"},{"id":2,"status":"success","updated_at":"2026-01-01"}]"#).unwrap();
+        assert_eq!(main_pipeline(&list).unwrap().id, 2);
+        assert!(ci_status_is_finished("manual") && !ci_status_is_finished("created"));
+        assert!(job_has_run("success") && !job_has_run("manual") && !job_has_run("skipped"));
+    }
+
+    #[test]
+    fn an_explanation_gets_the_threads_with_their_authors() {
+        let project = parse_project_json(r#"{"id":7,"name":"app","path_with_namespace":"group/app"}"#).unwrap();
+        let mr = parse_merge_request_json(r#"{"iid":5,"title":"Change"}"#).unwrap();
+        let mut detail = GitLabMrDetail { mr, notes: Vec::new(), notes_complete: true, discussions: sample_mr_discussions(142) };
+        let (context, _) = format_mr_explanation_input(&project, &detail, &[], None);
+        assert!(context.contains("- Alex Rivera (@alex) on src/workspace/diff.rs:148 (unresolved): Should we"), "{context}");
+        assert!(context.contains("\n  - Reply from Sam Patel (@sam) (unresolved): Good catch"), "{context}");
+        detail.discussions.clear();
+        assert!(format_mr_explanation_input(&project, &detail, &[], None).0.ends_with("No comments available."));
+        detail.notes = parse_mr_notes_json(r#"[{"id":1,"body":"Nice","author":{"username":"sam"}}]"#).unwrap();
+        assert!(format_mr_explanation_input(&project, &detail, &[], None).0.ends_with("- @sam: Nice"));
+    }
+
+    #[test]
+    fn each_server_has_its_own_token() {
+        let account = |url: &str| keychain_account(GitHost::GitLab, url).unwrap();
+        assert_eq!(account("https://GitLab.tokens.test:443/"), "gitlab.tokens.test");
+        assert_eq!(account("http://GitLab.tokens.test:8080"), "http://gitlab.tokens.test:8080");
+        let servers = ["https://t.test", "http://t.test", "https://t.test:8443", "https://t.test/a", "https://t.test/b", "http://t.test:8080"];
+        let accounts: std::collections::HashSet<String> = servers.map(account).into();
+        assert_eq!(accounts.len(), servers.len());
+
+        // An earlier version kept the token by host name.
+        let server = "http://moved.test:8080";
+        keychain::save(GitHost::GitLab, "moved.test", "old").unwrap();
+        assert_eq!(load_token_keychain(GitHost::GitLab, server).unwrap(), None);
+        assert!(move_old_token(GitHost::GitLab, server).unwrap());
+        assert_eq!(load_token_keychain(GitHost::GitLab, server).unwrap().as_deref(), Some("old"));
+        assert_eq!(load_token_keychain(GitHost::GitLab, "https://moved.test").unwrap(), None);
+        assert!(!move_old_token(GitHost::GitLab, server).unwrap());
+        assert!(!move_old_token(GitHost::GitLab, "https://moved.test").unwrap());
     }
 
     #[test]
@@ -3010,6 +3206,9 @@ mod tests {
         let server = TestServer::start(vec![(200, "<html>".into())]);
         assert!(fetch_current_user(&server.url, "t").unwrap_err().contains("Unexpected GitLab user response"));
         assert!(fetch_current_user(&server.url, "\r\n").unwrap_err().contains("No GitLab"));
+        let server = TestServer::start(vec![(200, r#"{"id":1,"username":"sam"}"#.into())]);
+        fetch_current_user(&server.url, "a\u{1}b\tc\nd").unwrap();
+        assert!(server.requests()[0].contains("PRIVATE-TOKEN: abcd\r\n"));
     }
 
     #[test]
@@ -3028,6 +3227,6 @@ mod tests {
     #[test]
     fn keychain_arguments_cannot_add_a_second_command() {
         assert_eq!(escape_security_arg("a\"b\\c\nquit\r"), r#""a\"b\\cquit""#);
-        assert_eq!(keychain_account(GitHost::GitLab, "https://GitLab.example.com:8443/base/").unwrap(), "gitlab.example.com");
+        assert_eq!(keychain_account(GitHost::GitLab, "https://GitLab.example.com/").unwrap(), "gitlab.example.com");
     }
 }

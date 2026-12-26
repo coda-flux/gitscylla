@@ -2235,7 +2235,16 @@ impl App {
                                                                     .truncate(),
                                                             )
                                                     },
-                                                )),
+                                                ))
+                                                .when(self.gitlab_mrs.len() >= host.list_limit(), |list| {
+                                                    list.child(
+                                                        label(format!("Only the {} most recently updated are shown.", host.list_limit()), MUTED)
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .text_size(crate::tpx(11.))
+                                                            .whitespace_normal(),
+                                                        )
+                                                }),
                                         )
                                     }),
                             )
@@ -2468,7 +2477,16 @@ impl App {
                                                                 )
                                                         },
                                                     ),
-                                                ),
+                                                )
+                                                .when(self.gitlab_issues.len() >= host.list_limit(), |list| {
+                                                    list.child(
+                                                        label(format!("Only the {} most recently updated are shown.", host.list_limit()), MUTED)
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .text_size(crate::tpx(11.))
+                                                            .whitespace_normal(),
+                                                        )
+                                                }),
                                         )
                                     })
                             })

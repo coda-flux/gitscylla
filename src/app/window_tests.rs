@@ -402,6 +402,65 @@ fn moving_a_repository_tab_opens_it_in_one_window_only() {
 }
 
 #[test]
+fn service_data_moves_with_a_tab_but_never_replaces_another_windows() {
+    let (repo, other_repo) = (started(), started());
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let (same, other) = (open(cx, &[&repo.root]), open(cx, &[&other_repo.root]));
+    let project: gitlab::GitLabProject = serde_json::from_str(r#"{"id":7,"name":"app","path_with_namespace":"group/app"}"#).unwrap();
+    let pipeline: gitlab::GitLabPipeline = serde_json::from_str(r#"{"id":1,"sha":"abc","status":"success"}"#).unwrap();
+    let connect = |app: &mut App, name: &str| {
+        app.gitlab_repo_state = gitlab::GitLabRepoState::Connected {
+            remote: gitlab::DetectedRemote { host: GitHost::GitLab, remote_name: name.into(), project_path: "group/app".into() },
+            project: Box::new(project.clone()),
+        };
+        app.gitlab_pipelines_by_sha.insert("abc".into(), vec![pipeline.clone()]);
+    };
+    let name = |app: &App| match &app.gitlab_repo_state {
+        gitlab::GitLabRepoState::Connected { remote, .. } => remote.remote_name.clone(),
+        _ => String::new(),
+    };
+    with(win, cx, |app| {
+        connect(app, "from");
+        app.show_sample_mr_tab();
+        let viewer = app.gitlab_mr_viewer.as_mut().unwrap();
+        viewer.mr.sha = Some("abc".into());
+        viewer.project = git_host::ProjectRef { id: 7, path: "group/app".into() };
+        app.open_ai_result_tab("Summary", "# Result", None);
+        app.activate_doc_tab(DocTab::GitLabMr);
+    });
+    with(win, cx, |_| {});
+    assert!(super::mouse_tests::bounds(win, cx, "mr-open-pipeline").is_some());
+    // From Launchpad, it can belong to another project.
+    with(win, cx, |app| app.gitlab_mr_viewer.as_mut().unwrap().project.id = 8);
+    with(win, cx, |_| {});
+    assert!(super::mouse_tests::bounds(win, cx, "mr-open-pipeline").is_none());
+    assert!(super::mouse_tests::bounds(win, cx, "comments-missing").is_none());
+    with(win, cx, |app| app.gitlab_mr_viewer.as_mut().unwrap().detail.as_mut().unwrap().notes_complete = false);
+    with(win, cx, |_| {});
+    assert!(super::mouse_tests::bounds(win, cx, "comments-missing").is_some());
+
+    let move_doc = |cx: &mut TestAppContext, from: Win, doc: DocTab, target: Win| {
+        from.update(cx, |app, window, cx| app.move_tab_to_window(WorkspaceTab::Document(doc), window, cx, Some((target, 0)))).unwrap();
+        cx.run_until_parked();
+    };
+    let checked = with(other, cx, |app| app.gitlab_repo_checked_root.clone());
+    move_doc(cx, win, DocTab::AiResult, other);
+    with(other, cx, |app| {
+        assert!(app.ai_result_tab.is_some() && name(app).is_empty() && app.gitlab_pipelines_by_sha.is_empty());
+        assert_eq!(app.gitlab_repo_checked_root, checked);
+    });
+    move_doc(cx, win, DocTab::GitLabMr, same);
+    with(same, cx, |app| {
+        assert!(app.gitlab_mr_viewer.is_some());
+        assert_eq!((name(app).as_str(), app.gitlab_pipelines_by_sha.len()), ("from", 1), "the pipelines come along");
+        connect(app, "own");
+    });
+    move_doc(cx, same, DocTab::GitLabMr, win);
+    with(win, cx, |app| assert_eq!(name(app), "from", "this window keeps its own"));
+}
+
+#[test]
 fn moving_a_document_tab_takes_its_content_along() {
     let repo = started();
     let other_repo = started();
@@ -938,7 +997,7 @@ fn preferences_and_gitlab_screens_can_be_drawn() {
             project: issue.project_ref(),
             issue: issue.clone(),
             loading: false,
-            detail: Some(gitlab::GitLabIssueDetail { issue, notes: Vec::new() }),
+            detail: Some(gitlab::GitLabIssueDetail { issue, notes: Vec::new(), notes_complete: true }),
             error: None,
         });
         app.activate_doc_tab(DocTab::GitLabIssue);

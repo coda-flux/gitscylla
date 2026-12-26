@@ -56,6 +56,8 @@ impl App {
         let mr_pipeline = mr
             .sha
             .as_ref()
+            // Launchpad opens requests of other projects, and these are the open repository's.
+            .filter(|_| self.repo_project().is_some_and(|(open, project)| open == host && viewer.project.is_same(&project, host)))
             .and_then(|sha| self.gitlab_pipelines_by_sha.get(sha))
             .and_then(|list| gitlab::main_pipeline(list));
         let status_color = match status_text {
@@ -175,6 +177,7 @@ impl App {
                                     app.open_gitlab_pipeline(pipe.clone());
                                 },
                             )
+                            .debug_selector(|| "mr-open-pipeline".into())
                             .px_2()
                             .py(px(2.))
                             .rounded_sm()
@@ -255,6 +258,9 @@ impl App {
             )
             .when_some(viewer.error.as_ref(), |col, err| {
                 col.child(label(err.clone(), 0xe88b8b).text_size(crate::tpx(12.)))
+            })
+            .when(viewer.detail.as_ref().is_some_and(|detail| !detail.notes_complete), |col| {
+                col.child(comments_missing())
             })
             .child(
                 column()
@@ -842,6 +848,9 @@ impl App {
             .when_some(viewer.error.as_ref(), |col, err| {
                 col.child(label(err.clone(), 0xe88b8b).text_size(crate::tpx(12.)))
             })
+            .when(viewer.detail.as_ref().is_some_and(|detail| !detail.notes_complete), |col| {
+                col.child(comments_missing())
+            })
             .child(
                 column()
                     .id("issue-modal-body")
@@ -909,6 +918,12 @@ impl App {
 
 }
 
+fn comments_missing() -> Div {
+    label("Some comments could not be loaded. Open this in the browser to see all of them.", 0xe0b25c)
+        .debug_selector(|| "comments-missing".into())
+        .text_size(crate::tpx(12.))
+}
+
 #[derive(Clone, Debug)]
 enum MrSideBySideRow {
     Hunk(String),
@@ -925,6 +940,8 @@ enum MrSideBySideRow {
 fn parse_mr_side_by_side_rows(diff: &str) -> Vec<MrSideBySideRow> {
     let mut rows = Vec::new();
     let (mut old_no, mut new_no) = (1u64, 1u64);
+    // The lines that name the file come before the first change. Later ones are part of the file.
+    let mut in_file = false;
     let mut removed: Vec<(u64, String)> = Vec::new();
     let mut added: Vec<(u64, String)> = Vec::new();
     let flush = |rows: &mut Vec<MrSideBySideRow>,
@@ -949,6 +966,7 @@ fn parse_mr_side_by_side_rows(diff: &str) -> Vec<MrSideBySideRow> {
 
     for raw in diff.replace("\r\n", "\n").replace('\r', "\n").lines() {
         if raw.starts_with("@@ -") {
+            in_file = true;
             flush(&mut rows, &mut removed, &mut added);
             let mut fields = raw.split_whitespace().skip(1);
             old_no = fields
@@ -960,7 +978,7 @@ fn parse_mr_side_by_side_rows(diff: &str) -> Vec<MrSideBySideRow> {
                 .and_then(|s| s.trim_start_matches('+').split(',').next()?.parse().ok())
                 .unwrap_or(1);
             rows.push(MrSideBySideRow::Hunk(raw.to_string()));
-        } else if raw.starts_with("+++") || raw.starts_with("---") || raw.starts_with("\\ ") {
+        } else if (!in_file && (raw.starts_with("+++") || raw.starts_with("---"))) || raw.starts_with("\\ ") {
             continue;
         } else if let Some(text) = raw.strip_prefix('-') {
             removed.push((old_no, text.to_string()));
@@ -1217,4 +1235,21 @@ fn render_mr_side_by_side_file_card(
                     )
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_lines_that_look_like_file_names_are_kept() {
+        let diff = "--- a/list.sql\n+++ b/list.sql\n@@ -4,2 +4,2 @@\n same\n--- old note\n+++ counter\n\\ No newline at end of file\n";
+        let rows = parse_mr_side_by_side_rows(diff);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let MrSideBySideRow::Pair { left_no, left_text, left_removed, right_no, right_text, right_added } = &rows[2] else {
+            panic!("{rows:?}")
+        };
+        assert_eq!((left_no, left_text.as_str(), left_removed), (&Some(5), "-- old note", &true));
+        assert_eq!((right_no, right_text.as_str(), right_added), (&Some(5), "++ counter", &true));
+    }
 }

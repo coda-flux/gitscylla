@@ -337,8 +337,7 @@ fn merge_request_viewer_loads_details_and_changes_once() {
     let detail = format!("{MRS}/5");
     let changes = format!("{MRS}/5/changes");
     server.route(&detail, 200, &MR_5.replace("Add search", "Add faster search"));
-    server.route(&format!("{detail}/notes"), 200, r#"[{"id":1,"body":"Nice"}]"#);
-    server.route(&format!("{detail}/discussions"), 200, "[]");
+    server.route(&format!("{detail}/discussions"), 200, r#"[{"id":"d","notes":[{"id":1,"body":"Nice"}]}]"#);
     server.route(&changes, 200, r#"{"changes":[{"old_path":"a.txt","new_path":"a.txt","diff":"@@ -1 +1 @@\n-a\n+b\n"}]}"#);
     let cx = &mut TestAppContext::single();
     let (_repo, app) = connected(&server, cx);
@@ -499,7 +498,7 @@ fn browsing_projects_sends_the_search_and_reports_errors() {
         assert!(app.gitlab_account.browse_loading);
     });
     settle(&app, cx);
-    assert!(server.requests()[0].contains("&search=my%20app "));
+    assert!(server.requests()[0].contains("&search=my%20app&"));
     server.route("/api/v4/projects", 403, "");
     app.update(cx, |app, _| {
         assert_eq!(app.gitlab_account.browse_projects[0].path_with_namespace, "group/app");
@@ -668,4 +667,138 @@ fn switching_servers_reloads_launchpad() {
     });
     assert!(new.requests().iter().any(|request| request.contains("reviewer_username=alex")));
     assert!(!new.requests().iter().any(|request| request.contains("reviewer_username=sam")));
+}
+
+#[test]
+fn a_request_that_dies_does_not_leave_the_refresh_running() {
+    let server = server();
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    app.update(cx, |app, _| {
+        app.start_gitlab_refresh_toast("Checking…");
+        // Dropping the other end is what a crashed request does.
+        app.gitlab_mrs_bg_rx = Some(mpsc::channel().1);
+        app.gitlab_pipelines_bg_rx = Some(mpsc::channel().1);
+        app.gitlab_issues_bg_rx = Some(mpsc::channel().1);
+        (app.gitlab_mrs_loading, app.gitlab_issues_loading) = (true, true);
+        app.poll();
+        assert!(app.gitlab_refresh_progress.is_none() && !app.gitlab_mrs_loading && !app.gitlab_issues_loading);
+        assert!(app.notice.contains("stopped unexpectedly"), "{}", app.notice);
+        assert!(app.gitlab_mrs_error.is_some() && app.gitlab_issues_error.is_some());
+
+        app.detect_gitlab_project(true);
+        app.gitlab_bg_rx = Some(mpsc::channel().1);
+        app.poll();
+        assert!(matches!(app.gitlab_repo_state, gitlab::GitLabRepoState::Error { .. }));
+        assert!(app.gitlab_refresh_progress.is_none());
+    });
+}
+
+#[test]
+fn replies_from_the_other_service_do_not_fill_the_open_tab() {
+    let server = server();
+    server.route(&format!("{MRS}/5"), 200, MR_5);
+    server.route(&format!("{MRS}/5/discussions"), 200, "[]");
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    app.update(cx, |app, _| {
+        app.open_gitlab_mr(mr(5));
+        let (tx, rx) = mpsc::channel();
+        app.gitlab_mr_detail_rx = Some(rx);
+        // The same numbers, on GitHub.
+        let project = app.gitlab_mr_viewer.as_ref().unwrap().project.clone();
+        tx.send(((GitHost::GitHub, project), 5, Err("wrong".into()))).unwrap();
+        app.poll();
+        let viewer = app.gitlab_mr_viewer.as_ref().unwrap();
+        assert!(viewer.loading && viewer.error.is_none());
+
+        // Without a project there is nothing to ask for.
+        let before = server.requests().len();
+        let nowhere = git_host::ProjectRef { id: 0, path: String::new() };
+        app.open_gitlab_mr_in_project(nowhere.clone(), mr(5));
+        app.open_gitlab_issue_in_project(nowhere, gitlab::parse_issue_json(r#"{"iid":3,"title":"Crash"}"#).unwrap());
+        assert!(app.gitlab_mr_detail_rx.is_none() && app.gitlab_issue_detail_rx.is_none());
+        let (mr, issue) = (app.gitlab_mr_viewer.as_ref().unwrap(), app.gitlab_issue_viewer.as_ref().unwrap());
+        assert!(!mr.loading && mr.error.as_ref().unwrap().contains("which project this merge request is in"));
+        assert!(!issue.loading && issue.error.as_ref().unwrap().contains("which project this issue is in"));
+        assert_eq!(server.requests().len(), before);
+    });
+}
+
+#[test]
+fn saving_without_a_test_still_finds_out_who_you_are() {
+    let server = server();
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = open_with_remote(&server, cx);
+    app.update(cx, |app, _| {
+        app.gitlab_account.token_input = TOKEN.into();
+        app.session.preferences.gitlab.connected_username = Some("someone-else".into());
+        app.save_host_token(GitHost::GitLab);
+        assert!(app.session.preferences.gitlab.connected_username.is_none());
+    });
+    settle(&app, cx);
+    app.update(cx, |app, _| {
+        let config = &mut app.session.preferences.gitlab;
+        assert_eq!((config.connected_username.as_deref(), config.connected_name.as_deref()), (Some("sam"), Some("Sam")));
+        // A name that is still missing is looked up with the next refresh.
+        config.connected_username = None;
+        app.fetch_gitlab_merge_requests();
+    });
+    settle(&app, cx);
+    app.update(cx, |app, _| {
+        assert_eq!(app.session.preferences.gitlab.connected_username.as_deref(), Some("sam"));
+        // Another port is another server, so its first save needs a token.
+        app.session.preferences.gitlab.server_url = "http://127.0.0.1:1".into();
+        app.save_host_token(GitHost::GitLab);
+        assert!(app.error && app.notice.contains("Enter a GitLab Personal Access Token first"), "{}", app.notice);
+    });
+}
+
+#[test]
+fn a_waiting_manual_pipeline_is_not_active() {
+    let server = server();
+    server.route(PIPELINES, 200, &format!("[{}]", pipeline(1, "aaa", "manual", "2026-01-01T00:00:00Z")));
+    server.route("/api/v4/projects/7/pipelines/1/jobs", 200, r#"[{"id":10,"name":"deploy","status":"manual"}]"#);
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    app.update(cx, |app, _| {
+        assert!(!app.has_active_gitlab_pipelines());
+        app.open_gitlab_pipeline(app.gitlab_pipelines_by_sha["aaa"][0].clone());
+    });
+    settle(&app, cx);
+    // Someone starts the job.
+    server.route(PIPELINES, 200, &format!("[{}]", pipeline(1, "aaa", "running", "2026-01-02T00:00:00Z")));
+    server.route("/api/v4/projects/7/pipelines/1/jobs", 200, r#"[{"id":10,"name":"deploy","status":"running"}]"#);
+    app.update(cx, |app, _| {
+        assert!(app.gitlab_pipeline_viewer.as_ref().unwrap().final_jobs_loaded);
+        app.fetch_gitlab_pipelines();
+    });
+    settle(&app, cx);
+    app.read_with(cx, |app, _| {
+        let viewer = app.gitlab_pipeline_viewer.as_ref().unwrap();
+        assert_eq!((viewer.pipeline.status.as_str(), viewer.jobs[0].status.as_str()), ("running", "running"));
+        assert!(app.has_active_gitlab_pipelines() && !viewer.final_jobs_loaded);
+    });
+}
+
+#[test]
+fn choosing_another_request_in_launchpad_ends_the_wait_for_the_first() {
+    let server = server();
+    let cx = &mut TestAppContext::single();
+    let (_repo, app) = connected(&server, cx);
+    app.update(cx, |app, _| {
+        app.launchpad_mr_discussions.insert(mr(6).launchpad_key(), Vec::new());
+        let mut nowhere = mr(8);
+        nowhere.project_id = 0;
+        for next in [mr(6), nowhere] {
+            app.select_launchpad_mr(mr(5));
+            assert!(app.launchpad_mr_discussions_loading.is_some());
+            app.select_launchpad_mr(next);
+            assert!(app.launchpad_mr_discussions_loading.is_none() && app.launchpad_mr_discussions_rx.is_none());
+        }
+        let mut fork = mr(5);
+        fork.from_fork = true;
+        app.clone_launchpad_mr_repo(&fork);
+        assert_eq!(app.dialog.as_ref().unwrap().clone_branch, None, "the branch is in the fork");
+    });
 }

@@ -892,6 +892,7 @@ pub fn fetch_issue_detail(server_url: &str, token: &str, path: &str, number: u64
             break talk.issue;
         }
     };
+    let complete = comments.complete && !comments.more;
     let notes = (1..)
         .zip(comments.all)
         .map(|(id, comment)| GitLabMrNote {
@@ -904,7 +905,7 @@ pub fn fetch_issue_detail(server_url: &str, token: &str, path: &str, number: u64
             resolved: None,
         })
         .collect();
-    Ok(GitLabIssueDetail { issue: issue.into(), notes })
+    Ok(GitLabIssueDetail { issue: issue.into(), notes, notes_complete: complete })
 }
 
 // ---- Launchpad ----
@@ -939,6 +940,8 @@ pub fn fetch_launchpad(server_url: &str, token: &str) -> Result<GitLabLaunchpadD
     if no_requests && found.assigned_issues.is_none() && found.created_issues.is_none() {
         return Err(reason);
     }
+    let lists = [found.to_review.is_none(), found.created.is_none(), found.assigned.is_none()];
+    let missing = lists.contains(&true) || found.assigned_issues.is_none() || found.created_issues.is_none();
     let me = author(Some(found.viewer));
     let requests = |list| items(list).into_iter().map(GitLabMergeRequest::from).collect::<Vec<_>>();
     let mut to_review = requests(found.to_review);
@@ -951,6 +954,7 @@ pub fn fetch_launchpad(server_url: &str, token: &str) -> Result<GitLabLaunchpadD
     let issues = |list| items(list).into_iter().map(GitLabIssue::from).collect::<Vec<_>>();
     Ok(GitLabLaunchpadData {
         usernames: vec![(GitHost::GitHub, me.username)],
+        problem: missing.then(|| format!("Some GitHub items may be missing. {reason}")),
         merge_requests: merge_unique_mrs(vec![to_review, requests(found.created), requests(found.assigned)]),
         issues: merge_unique_issues(vec![issues(found.assigned_issues), issues(found.created_issues)]),
     })

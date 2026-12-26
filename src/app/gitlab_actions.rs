@@ -36,7 +36,7 @@ impl App {
         }
     }
 
-    fn repo_project(&self) -> Option<(GitHost, ProjectRef)> {
+    pub(crate) fn repo_project(&self) -> Option<(GitHost, ProjectRef)> {
         match &self.gitlab_repo_state {
             gitlab::GitLabRepoState::Connected { project, .. } => Some((project.host, project.as_ref().into())),
             _ => None,
@@ -51,6 +51,22 @@ impl App {
 
     pub(crate) fn saved_account(&self, host: GitHost) -> Result<Account, String> {
         Account::saved(host, &self.session.preferences.host(host).server_url)
+    }
+
+    /// Asks the server who the saved token belongs to.
+    fn look_up_username(&mut self, host: GitHost) {
+        if self.account(host).user_rx.is_some() {
+            return;
+        }
+        let Ok(account) = self.saved_account(host) else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.account_mut(host).user_rx = Some(rx);
+        std::thread::spawn(move || {
+            let user = account.user();
+            let _ = tx.send((account.server_url, user));
+        });
     }
 
     pub(crate) fn load_account_status(&mut self, host: GitHost) {
@@ -208,6 +224,7 @@ impl App {
         account.token_input.clear();
         account.has_saved_token = true;
         account.keychain_checked_url.clone_from(&server_url);
+        account.user_rx = None;
         account.browse_rx = None;
         account.browse_loading = false;
         account.browse_loaded = false;
@@ -216,13 +233,14 @@ impl App {
         let tested = account.last_tested_user.clone().filter(|(url, ..)| url.eq_ignore_ascii_case(&server_url));
         let config = self.session.preferences.host_mut(host);
         config.enabled = true;
-        if let Some((_, username, display_name)) = tested {
-            config.connected_username = Some(username);
-            config.connected_name = display_name;
-        } else if !previous_url.eq_ignore_ascii_case(&server_url) {
-            config.connected_username = None;
-            config.connected_name = None;
+        // The token or the server may be another one now, so an older name does not count.
+        let (username, display_name) = tested.map_or((None, None), |(_, username, name)| (Some(username), name));
+        config.connected_username = username;
+        config.connected_name = display_name;
+        if config.connected_username.is_none() {
+            self.look_up_username(host);
         }
+        self.gitlab_cache.forget_server(&previous_url);
         self.gitlab_cache.forget_server(&server_url);
         self.notice = format!("{name} settings saved");
         self.error = false;
@@ -435,10 +453,14 @@ impl App {
         self.gitlab_mrs_error = None;
         let (tx, rx) = mpsc::channel();
         self.gitlab_mrs_bg_rx = Some(rx);
+        let host = account.host;
         std::thread::spawn(move || {
             let res = account.merge_requests(&project);
             let _ = tx.send((root, res));
         });
+        if self.session.preferences.host(host).connected_username.is_none() {
+            self.look_up_username(host);
+        }
     }
 
     pub(crate) fn activate_doc_tab(&mut self, tab: DocTab) {
@@ -482,7 +504,8 @@ impl App {
             changes_error: None,
             changes_rx: None,
         });
-        let account = match self.saved_account(host) {
+        self.gitlab_mr_detail_rx = None;
+        let account = match self.account_for(host, &project, host.request()) {
             Ok(account) => account,
             Err(error) => {
                 if let Some(v) = self.gitlab_mr_viewer.as_mut() {
@@ -496,8 +519,19 @@ impl App {
         self.gitlab_mr_detail_rx = Some(rx);
         std::thread::spawn(move || {
             let res = account.merge_request(&project, iid);
-            let _ = tx.send((project.id, iid, res));
+            let _ = tx.send(((host, project), iid, res));
         });
+    }
+
+    fn account_for(&self, host: GitHost, project: &ProjectRef, item: &str) -> Result<Account, String> {
+        if !project.is_known(host) {
+            return Err(format!(
+                "{} did not say which {} this {item} is in, so its details cannot be loaded. Open it in the browser instead.",
+                host.name(),
+                host.project(),
+            ));
+        }
+        self.saved_account(host)
     }
 
     pub(crate) fn show_gitlab_mr_changes(&mut self) {
@@ -621,7 +655,7 @@ impl App {
         self.gitlab_pipeline_jobs_rx = Some(rx);
         std::thread::spawn(move || {
             let res = account.jobs(&project, pipeline_id);
-            let _ = tx.send((project.id, pipeline_id, pipeline_was_finished, res));
+            let _ = tx.send(((host, project), pipeline_id, pipeline_was_finished, res));
         });
     }
 
@@ -652,7 +686,7 @@ impl App {
         self.gitlab_job_log_rx = Some(rx);
         std::thread::spawn(move || {
             let res = account.job_log(&project, job_id);
-            let _ = tx.send((project.id, job_id, res));
+            let _ = tx.send(((host, project), job_id, res));
         });
     }
 
@@ -698,7 +732,8 @@ impl App {
             detail: None,
             error: None,
         });
-        let account = match self.saved_account(host) {
+        self.gitlab_issue_detail_rx = None;
+        let account = match self.account_for(host, &project, "issue") {
             Ok(account) => account,
             Err(error) => {
                 if let Some(v) = self.gitlab_issue_viewer.as_mut() {
@@ -712,7 +747,7 @@ impl App {
         self.gitlab_issue_detail_rx = Some(rx);
         std::thread::spawn(move || {
             let res = account.issue(&project, iid);
-            let _ = tx.send((project.id, iid, res));
+            let _ = tx.send(((host, project), iid, res));
         });
     }
 

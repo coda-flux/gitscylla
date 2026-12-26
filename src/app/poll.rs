@@ -2,6 +2,8 @@
 
 use crate::*;
 
+const LOST: &str = "The request stopped unexpectedly. Try again.";
+
 impl App {
     pub(crate) fn poll_gitlab_timers(&mut self) -> bool {
         let host = self.repo_host().unwrap_or_default();
@@ -71,7 +73,7 @@ impl App {
             || self.gitlab_job_log_rx.is_some()
             || self.gitlab_issues_bg_rx.is_some()
             || self.gitlab_issue_detail_rx.is_some()
-            || GitHost::ALL.into_iter().any(|host| self.account(host).browse_rx.is_some())
+            || GitHost::ALL.into_iter().any(|host| self.account(host).browse_rx.is_some() || self.account(host).user_rx.is_some())
             || self.launchpad_rx.is_some()
             || self.launchpad_mr_discussions_rx.is_some()
             || self.launchpad_clone_url_rx.is_some()
@@ -130,6 +132,12 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gitlab_bg_rx = None;
+                    gitlab_changed = true;
+                    if let gitlab::GitLabRepoState::Detecting(remote) = &self.gitlab_repo_state {
+                        self.gitlab_repo_state =
+                            gitlab::GitLabRepoState::Error { remote: remote.clone(), message: LOST.into() };
+                    }
+                    self.fail_gitlab_refresh_toast(LOST.into());
                 }
             }
         }
@@ -145,35 +153,28 @@ impl App {
                                 self.gitlab_mrs = mrs;
                                 self.gitlab_mrs_error = None;
                             }
-                            Err(err) => {
-                                if let Some(p) = self.gitlab_refresh_progress.as_mut() {
-                                    if p.error.is_none() {
-                                        p.error = Some(err.clone());
-                                    }
-                                }
-                                self.gitlab_mrs_error = Some(err);
-                            }
+                            Err(err) => self.gitlab_mrs_error = Some(err),
                         }
-                        if let Some(p) = self.gitlab_refresh_progress.as_mut() {
-                            p.mrs_done = true;
-                        }
-                        self.update_gitlab_refresh_toast();
+                        self.finish_refresh_part(self.gitlab_mrs_error.clone(), |part| part.mrs_done = true);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gitlab_mrs_bg_rx = None;
                     self.gitlab_mrs_loading = false;
+                    self.gitlab_mrs_error = Some(LOST.into());
+                    gitlab_changed = true;
+                    self.finish_refresh_part(Some(LOST.into()), |part| part.mrs_done = true);
                 }
             }
         }
         if let Some(rx) = self.gitlab_mr_detail_rx.as_ref() {
             match rx.try_recv() {
-                Ok((proj_id, iid, res)) => {
+                Ok(((host, project), iid, res)) => {
                     self.gitlab_mr_detail_rx = None;
                     gitlab_changed = true;
                     if let Some(viewer) = self.gitlab_mr_viewer.as_mut() {
-                        if viewer.project.id == proj_id && viewer.mr.iid == iid {
+                        if viewer.mr.host == host && viewer.project == project && viewer.mr.iid == iid {
                             viewer.loading = false;
                             match res {
                                 Ok(detail) => {
@@ -222,6 +223,7 @@ impl App {
                     self.gitlab_pipelines_bg_rx = None;
                     gitlab_changed = true;
                     if root == self.repo.root {
+                        let mut failure = None;
                         match res {
                             Ok(pipelines) => {
                                 let by_sha = &mut self.gitlab_pipelines_by_sha;
@@ -235,7 +237,7 @@ impl App {
                                     } else {
                                         entries.push(pipeline);
                                     }
-                                    entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                                    entries.sort_by_key(|pipeline| std::cmp::Reverse(pipeline.id));
                                 }
                                 let mut refresh_open_jobs = false;
                                 if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
@@ -261,37 +263,26 @@ impl App {
                                     self.fetch_open_gitlab_pipeline_jobs();
                                 }
                             }
-                            Err(err) => {
-                                if let Some(p) = self.gitlab_refresh_progress.as_mut() {
-                                    if p.error.is_none() {
-                                        p.error = Some(err);
-                                    }
-                                }
-                            }
+                            Err(err) => failure = Some(err),
                         }
-                        if let Some(p) = self.gitlab_refresh_progress.as_mut() {
-                            p.pipelines_done = true;
-                        }
-                        self.update_gitlab_refresh_toast();
+                        self.finish_refresh_part(failure, |part| part.pipelines_done = true);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gitlab_pipelines_bg_rx = None;
+                    gitlab_changed = true;
+                    self.finish_refresh_part(Some(LOST.into()), |part| part.pipelines_done = true);
                 }
             }
         }
         if let Some(rx) = self.gitlab_pipeline_jobs_rx.as_ref() {
             match rx.try_recv() {
-                Ok((proj_id, pipeline_id, pipeline_was_finished, res)) => {
+                Ok((project, pipeline_id, pipeline_was_finished, res)) => {
                     self.gitlab_pipeline_jobs_rx = None;
                     gitlab_changed = true;
-                    let active_proj = match &self.gitlab_repo_state {
-                        gitlab::GitLabRepoState::Connected { project, .. } => Some(project.id),
-                        _ => None,
-                    };
                     let mut finished_job = None;
-                    if active_proj == Some(proj_id) {
+                    if self.repo_project() == Some(project) {
                         if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
                             if viewer.pipeline.id == pipeline_id {
                                 viewer.loading_jobs = false;
@@ -300,7 +291,7 @@ impl App {
                                         for job in &mut jobs {
                                             if let Some(previous) = viewer.jobs.iter().find(|previous| {
                                                 previous.id == job.id
-                                                    && gitlab::ci_status_is_finished(&previous.status)
+                                                    && gitlab::job_has_run(&previous.status)
                                             }) {
                                                 job.status.clone_from(&previous.status);
                                             }
@@ -345,14 +336,10 @@ impl App {
         }
         if let Some(rx) = self.gitlab_job_log_rx.as_ref() {
             match rx.try_recv() {
-                Ok((proj_id, job_id, res)) => {
+                Ok((project, job_id, res)) => {
                     self.gitlab_job_log_rx = None;
                     gitlab_changed = true;
-                    let active_proj = match &self.gitlab_repo_state {
-                        gitlab::GitLabRepoState::Connected { project, .. } => Some(project.id),
-                        _ => None,
-                    };
-                    if active_proj == Some(proj_id) {
+                    if self.repo_project() == Some(project) {
                         if let Some(viewer) = self.gitlab_pipeline_viewer.as_mut() {
                             if viewer.selected_job.as_ref().map(|j| j.id) == Some(job_id) {
                                 viewer.loading_log = false;
@@ -395,35 +382,28 @@ impl App {
                                 self.gitlab_issues = issues;
                                 self.gitlab_issues_error = None;
                             }
-                            Err(err) => {
-                                if let Some(p) = self.gitlab_refresh_progress.as_mut() {
-                                    if p.error.is_none() {
-                                        p.error = Some(err.clone());
-                                    }
-                                }
-                                self.gitlab_issues_error = Some(err);
-                            }
+                            Err(err) => self.gitlab_issues_error = Some(err),
                         }
-                        if let Some(p) = self.gitlab_refresh_progress.as_mut() {
-                            p.issues_done = true;
-                        }
-                        self.update_gitlab_refresh_toast();
+                        self.finish_refresh_part(self.gitlab_issues_error.clone(), |part| part.issues_done = true);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.gitlab_issues_bg_rx = None;
                     self.gitlab_issues_loading = false;
+                    self.gitlab_issues_error = Some(LOST.into());
+                    gitlab_changed = true;
+                    self.finish_refresh_part(Some(LOST.into()), |part| part.issues_done = true);
                 }
             }
         }
         if let Some(rx) = self.gitlab_issue_detail_rx.as_ref() {
             match rx.try_recv() {
-                Ok((proj_id, iid, res)) => {
+                Ok(((host, project), iid, res)) => {
                     self.gitlab_issue_detail_rx = None;
                     gitlab_changed = true;
                     if let Some(viewer) = self.gitlab_issue_viewer.as_mut() {
-                        if viewer.project.id == proj_id && viewer.issue.iid == iid {
+                        if viewer.issue.host == host && viewer.project == project && viewer.issue.iid == iid {
                             viewer.loading = false;
                             match res {
                                 Ok(detail) => {
@@ -448,6 +428,21 @@ impl App {
             }
         }
         for host in GitHost::ALL {
+            let answer = self.account(host).user_rx.as_ref().map(mpsc::Receiver::try_recv);
+            if !matches!(answer, None | Some(Err(mpsc::TryRecvError::Empty))) {
+                self.account_mut(host).user_rx = None;
+            }
+            // Without a name the "Assigned" filters stay empty. The next refresh asks again.
+            if let Some(Ok((server_url, Ok(user)))) = answer {
+                let config = self.session.preferences.host_mut(host);
+                let same = host.normalize_server_url(&config.server_url).is_ok_and(|url| url == server_url);
+                if same && config.connected_username.is_none() && !user.username.is_empty() {
+                    config.connected_username = Some(user.username);
+                    config.connected_name = Some(user.name).filter(|name| !name.trim().is_empty());
+                    gitlab_changed = true;
+                    self.save();
+                }
+            }
             let account = self.account_mut(host);
             let Some(rx) = account.browse_rx.as_ref() else {
                 continue;

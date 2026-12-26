@@ -33,6 +33,20 @@ impl GitHost {
         }
     }
 
+    /// The most merge or pull requests, or issues, that a project's list holds.
+    pub fn list_limit(self) -> usize {
+        match self {
+            Self::GitLab => gitlab::LIST_LIMIT,
+            Self::GitHub => 50,
+        }
+    }
+
+    /// A note for a list of `count` repositories to browse, when it cannot hold all of them.
+    pub fn browse_note(self, count: usize) -> Option<String> {
+        (self == Self::GitLab && count >= gitlab::LIST_LIMIT)
+            .then(|| format!("Only the {} most recently active projects are shown. Search to find others.", gitlab::LIST_LIMIT))
+    }
+
     /// "Merge Request" or "Pull Request".
     pub fn request_title(self) -> &'static str {
         match self {
@@ -93,6 +107,15 @@ impl ProjectRef {
             GitHost::GitLab => self.id != 0,
             GitHost::GitHub => self.path.contains('/'),
         }
+    }
+
+    /// Whether both name the same project on `host`.
+    pub fn is_same(&self, other: &Self, host: GitHost) -> bool {
+        self.is_known(host)
+            && match host {
+                GitHost::GitLab => self.id == other.id,
+                GitHost::GitHub => self.path.eq_ignore_ascii_case(&other.path),
+            }
     }
 }
 

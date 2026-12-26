@@ -39,14 +39,16 @@ type GitLabDetectRx = mpsc::Receiver<(
     Result<gitlab::GitLabProject, String>,
 )>;
 type GitLabMrListRx = mpsc::Receiver<(String, Result<Vec<gitlab::GitLabMergeRequest>, String>)>;
-type GitLabMrDetailRx = mpsc::Receiver<(u64, u64, Result<gitlab::GitLabMrDetail, String>)>;
+/// The project a request was for. The two services can use the same number for different projects.
+type ProjectKey = (GitHost, git_host::ProjectRef);
+type GitLabMrDetailRx = mpsc::Receiver<(ProjectKey, u64, Result<gitlab::GitLabMrDetail, String>)>;
 type GitLabPipelinesRx = mpsc::Receiver<(String, Result<Vec<gitlab::GitLabPipeline>, String>)>;
 type GitLabPipelineJobsRx =
-    mpsc::Receiver<(u64, u64, bool, Result<Vec<gitlab::GitLabJob>, String>)>;
-type GitLabJobLogRx = mpsc::Receiver<(u64, u64, Result<String, String>)>;
+    mpsc::Receiver<(ProjectKey, u64, bool, Result<Vec<gitlab::GitLabJob>, String>)>;
+type GitLabJobLogRx = mpsc::Receiver<(ProjectKey, u64, Result<String, String>)>;
 type GitLabIssuesRx =
     mpsc::Receiver<(String, &'static str, Result<Vec<gitlab::GitLabIssue>, String>)>;
-type GitLabIssueDetailRx = mpsc::Receiver<(u64, u64, Result<gitlab::GitLabIssueDetail, String>)>;
+type GitLabIssueDetailRx = mpsc::Receiver<(ProjectKey, u64, Result<gitlab::GitLabIssueDetail, String>)>;
 type GitLabBrowseRx = mpsc::Receiver<Result<Vec<gitlab::GitLabProject>, String>>;
 /// The items that loaded, and what went wrong with any service that failed.
 type LaunchpadDataRx = mpsc::Receiver<(Option<gitlab::GitLabLaunchpadData>, Option<String>)>;
@@ -816,6 +818,21 @@ impl Preferences {
             GitHost::GitHub => &mut self.github,
         }
     }
+
+    /// Runs once for tokens that an earlier version kept by host name. Says whether any was moved.
+    fn give_tokens_own_entries(&mut self) -> bool {
+        let mut moved = false;
+        for host in GitHost::ALL {
+            let config = self.host_mut(host);
+            if !config.own_token_entry {
+                if let Ok(found) = gitlab::move_old_token(host, &config.server_url) {
+                    config.own_token_entry = true;
+                    moved |= found;
+                }
+            }
+        }
+        moved
+    }
 }
 
 /// Document tabs open next to the repository tabs (merge requests, pipelines,
@@ -867,6 +884,8 @@ struct HostAccount {
     test_status: Option<(bool, String)>,
     /// Server, username, and display name.
     last_tested_user: Option<(String, String, Option<String>)>,
+    /// The server that was asked who you are, and its answer.
+    user_rx: Option<mpsc::Receiver<(String, Result<gitlab::GitLabUser, String>)>>,
     browse_projects: Vec<gitlab::GitLabProject>,
     browse_loading: bool,
     browse_error: Option<String>,
@@ -1688,8 +1707,12 @@ impl App {
         shot_diff: Option<(String, String)>,
         detached_window: bool,
     ) -> Self {
+        let mut session = session;
         if !detached_window {
             git::set_selected_ssh_key(&session.preferences.ssh_key_path);
+            if shot.is_none() && session.preferences.give_tokens_own_entries() {
+                session.write();
+            }
         }
         let mut app = Self {
             repo: git::Repo::default(),
@@ -3011,10 +3034,13 @@ impl App {
             let mut data: Option<gitlab::GitLabLaunchpadData> = None;
             for request in requests {
                 match request.join().unwrap_or_else(|_| Err("Could not load Launchpad data".into())) {
-                    Ok(found) => match &mut data {
-                        Some(data) => data.add(found),
-                        None => data = Some(found),
-                    },
+                    Ok(mut found) => {
+                        errors.extend(found.problem.take());
+                        match &mut data {
+                            Some(data) => data.add(found),
+                            None => data = Some(found),
+                        }
+                    }
                     Err(error) => errors.push(error),
                 }
             }
@@ -3026,12 +3052,13 @@ impl App {
         let key = mr.launchpad_key();
         let (host, project, iid) = (mr.host, mr.project_ref(), mr.iid);
         self.launchpad_selected_mr = Some(mr);
-        if self.launchpad_mr_discussions.contains_key(&key)
-            || self.launchpad_mr_discussions_loading.as_deref() == Some(key.as_str())
-        {
+        if self.launchpad_mr_discussions_loading.as_deref() == Some(key.as_str()) {
             return;
         }
-        if !project.is_known(host) {
+        // Nobody waits for the previous one any more.
+        self.launchpad_mr_discussions_loading = None;
+        self.launchpad_mr_discussions_rx = None;
+        if self.launchpad_mr_discussions.contains_key(&key) || !project.is_known(host) {
             return;
         }
         let account = match self.saved_account(host) {
@@ -4369,6 +4396,17 @@ impl App {
             issues_done: false,
             error: None,
         });
+    }
+
+    /// Ticks off one part of a refresh. A failure is named when all are done.
+    pub(crate) fn finish_refresh_part(&mut self, error: Option<String>, part: impl FnOnce(&mut GitLabRefreshProgress)) {
+        if let Some(progress) = self.gitlab_refresh_progress.as_mut() {
+            part(progress);
+            if progress.error.is_none() {
+                progress.error = error;
+            }
+        }
+        self.update_gitlab_refresh_toast();
     }
 
     fn update_gitlab_refresh_toast(&mut self) {
