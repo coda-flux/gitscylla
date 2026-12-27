@@ -5,11 +5,14 @@ mod cleanup;
 mod console;
 mod conflicts;
 mod hand_edits;
+mod hidden;
 mod network;
 mod pull;
+mod submodules;
 mod undo;
 pub use aside::*;
 pub use ask::*;
+pub use hidden::keeping_hidden_edits;
 pub use network::{Cancel, CANCELLED};
 pub use conflicts::*;
 pub use undo::{guard_saved, put_back, save_file, save_index, Saved};
@@ -1167,6 +1170,7 @@ pub fn resolve_conflict_side(root: &str, path: &str, use_theirs: bool) -> Result
             .collect();
         Ok(move_submodule(root, path, &commit, &known).err())
     } else if entry.is_some() {
+        guard_place(root, path, false)?;
         let flag = if use_theirs { "--theirs" } else { "--ours" };
         run(root, &["--literal-pathspecs", "checkout", flag, "--", path])?;
         run(root, &["--literal-pathspecs", "add", "--", path]).map(|_| None)
@@ -1621,10 +1625,33 @@ const STASH: &str = "Stashing";
 /// with its history and everything unsaved in it.
 pub fn guard_repositories(root: &str, target: &str) -> Result<(), String> {
     let (changes, _) = git_bytes(root, &["diff-index", "--raw", "--no-renames", "--ignore-submodules=all", "-z", target, "--"])?;
+    refuse_repositories(root, &changes, false)
+}
+
+/// The same for taking over what changed between two commits.
+fn guard_repositories_changed(root: &str, from: &str, to: &str) -> Result<(), String> {
+    let (changes, _) = git_bytes(root, &["diff-tree", "-r", "--raw", "--no-renames", "-z", from, to, "--"])?;
+    refuse_repositories(root, &changes, true)
+}
+
+/// The same for a merge, which takes over what changed there since the branches split.
+fn guard_repositories_merged(root: &str, target: &str) -> Result<(), String> {
+    match git_output(root, &["merge-base", "HEAD", target]) {
+        Ok((base, _)) => guard_repositories_changed(root, base.trim_end(), target),
+        // Git refuses to merge without a common commit.
+        Err(_) => Ok(()),
+    }
+}
+
+/// The changes lead from a file to a repository, or the other way round if `forward`.
+fn refuse_repositories(root: &str, changes: &[u8], forward: bool) -> Result<(), String> {
     let mut fields = changes.split(|byte| *byte == 0);
     while let (Some(change), Some(path)) = (fields.next(), fields.next()) {
-        let modes: Vec<&[u8]> = change.split(|byte| *byte == b' ').take(2).collect();
-        if let [b":100644" | b":100755" | b":120000", b"160000"] = modes[..] {
+        let mut modes: Vec<&[u8]> = change.strip_prefix(b":").unwrap_or(change).split(|byte| *byte == b' ').take(2).collect();
+        if forward {
+            modes.reverse();
+        }
+        if let [b"100644" | b"100755" | b"120000", b"160000"] = modes[..] {
             let path = os_string_from_git_path(path.to_vec())?;
             // One that isn't checked out is an empty folder.
             if Path::new(root).join(&path).read_dir().is_ok_and(|mut entries| entries.next().is_some()) {
@@ -2009,11 +2036,24 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
         &["rev-parse", "--verify", "--end-of-options", &format!("{target}^{{commit}}")],
     )?;
     let revision = revision.trim_end();
+    // What the commit is compared with. A merge has several parents to choose from.
+    let parent = || -> Result<Option<String>, String> {
+        let mainline = options
+            .iter()
+            .position(|option| *option == "-m")
+            .and_then(|index| options.get(index + 1))
+            .and_then(|number| number.parse::<usize>().ok())
+            .unwrap_or(1);
+        let (parents, _) = git_output(root, &["rev-list", "--parents", "-n", "1", "--end-of-options", revision, "--"])?;
+        Ok(parents.split_whitespace().nth(mainline).map(str::to_owned))
+    };
     match *command {
         "merge" => {
             guard_history_obstructions(root, revision, true, "Merge", false)?;
             if run(root, &["merge-base", "--is-ancestor", "HEAD", revision]).is_ok() {
                 guard_move(root, revision)?;
+            } else {
+                guard_repositories_merged(root, revision)?;
             }
             // Git's merge abort may be unable to restore pre-existing edits.
             if !options.contains(&"--ff-only") {
@@ -2028,6 +2068,9 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
         }
         "cherry-pick" => {
             guard_history_obstructions(root, revision, true, "Cherry-pick", false)?;
+            if let Some(parent) = &parent()? {
+                guard_repositories_changed(root, parent, revision)?;
+            }
             let mut args = vec!["-c", "submodule.recurse=false", "cherry-pick"];
             let mut flags = &options[..options.len() - 1];
             while let Some(rest) = flags
@@ -2052,15 +2095,9 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
             guard_history_obstructions(root, revision, true, "Revert", false)?;
             // Reverting restores files the commit deleted. Those exist only in
             // the parent, so an ignored copy there must be checked as well.
-            let mainline = options
-                .iter()
-                .position(|option| *option == "-m")
-                .and_then(|index| options.get(index + 1))
-                .and_then(|number| number.parse::<usize>().ok())
-                .unwrap_or(1);
-            let (parents, _) = git_output(root, &["rev-list", "--parents", "-n", "1", "--end-of-options", revision, "--"])?;
-            if let Some(parent) = parents.split_whitespace().nth(mainline) {
+            if let Some(parent) = &parent()? {
                 guard_history_obstructions(root, parent, true, "Revert", false)?;
+                guard_repositories_changed(root, revision, parent)?;
             }
             let mut args = vec!["-c", "submodule.recurse=false", "revert"];
             let mut flags = &options[..options.len() - 1];
@@ -2246,6 +2283,25 @@ fn rebase_reword_state_dir(root: &str) -> Option<std::path::PathBuf> {
     dir.is_dir().then(|| dir.join("gitscylla-rewords"))
 }
 
+/// Paths that the rest of a rebase writes.
+fn paths_still_to_replay(root: &str, todo: &str) -> Result<Vec<u8>, String> {
+    let commits: Vec<&str> = todo
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let action = words.next()?;
+            let commit = words.find(|word| !word.starts_with('-'))?;
+            matches!(action, "pick" | "p" | "reword" | "r" | "edit" | "e" | "squash" | "s" | "fixup" | "f").then_some(commit)
+        })
+        .collect();
+    let mut paths = Vec::new();
+    for commits in commits.chunks(500) {
+        let show = ["show", "--format=", "--name-only", "-z", "--no-renames", "--diff-filter=AMT", "--end-of-options"];
+        paths.extend(git_bytes(root, &[&show, commits, &["--"]].concat())?.0);
+    }
+    Ok(paths)
+}
+
 pub fn run_operation_control(
     root: &str,
     operation: PendingOperation,
@@ -2261,6 +2317,12 @@ pub fn run_operation_control(
         if let Some((start, _)) = operation_start(root, operation) {
             // Whatever isn't ignored was listed before the user agreed.
             guard_history_obstructions(root, &start, true, "Aborting", false)?;
+        }
+    }
+    if operation == PendingOperation::Rebase && flag != "--abort" {
+        // An ignored file may have appeared since the rebase stopped.
+        if let Ok(todo) = std::fs::read_to_string(git_state_path(root, "rebase-merge/git-rebase-todo")?) {
+            guard_paths(root, &paths_still_to_replay(root, &todo)?, true, "Rebase")?;
         }
     }
     let mut comment = PRIVATE_COMMENT_CHAR;
@@ -2953,6 +3015,13 @@ pub fn guard_drop_commit(root: &str, commit: &str) -> Result<(), String> {
         return Err("Dropping this commit would rewrite a merge. Choose a commit after the merge.".into());
     }
     guard_history_obstructions(root, &parent, false, "Drop commit", true)
+}
+
+/// A copy of the index, to look at it with other settings.
+fn private_index(root: &str) -> Result<tempfile::TempDir, String> {
+    let folder = private_git_tempdir()?;
+    std::fs::copy(git_state_path(root, "index")?, folder.path().join("index")).map_err(|error| error.to_string())?;
+    Ok(folder)
 }
 
 fn private_git_tempdir() -> Result<tempfile::TempDir, String> {
@@ -3661,8 +3730,23 @@ pub fn run_network_action(path: &str, args: &[&str]) -> Result<String, String> {
     if args.first() == Some(&"pull") {
         return pull::pull(path, args, &[], |_| {});
     }
+    guard_submodules(path, args, &[], |_| {})?;
     let mut cmd = network_command(path, args, &[])?;
     network_output(path, args, &mut cmd)
+}
+
+/// `prepare` adds what the connection needs, such as a sign-in.
+fn guard_submodules(path: &str, args: &[&str], config: &[&str], prepare: impl Fn(&mut Command)) -> Result<(), String> {
+    if !args.starts_with(&["submodule", "update"]) {
+        return Ok(());
+    }
+    submodules::guard_update(path, args, &|sub| {
+        // If this fails, the update fails as well and says why.
+        if let Ok(mut cmd) = network_command(sub, &["fetch"], config) {
+            prepare(&mut cmd);
+            let _ = network_output(sub, &["fetch"], &mut cmd);
+        }
+    })
 }
 
 /// Fetches without ever asking the user for anything.
@@ -4750,8 +4834,9 @@ esac
             .env("GITSCYLLA_PASS", password);
     };
     if args.first() == Some(&"pull") {
-        return pull::pull(path, args, &config, sign_in);
+        return keeping_hidden_edits(path, || pull::pull(path, args, &config, sign_in));
     }
+    guard_submodules(path, args, &config, sign_in)?;
     let mut cmd = network_command(path, args, &config)?;
     sign_in(&mut cmd);
     network_output(path, args, &mut cmd)

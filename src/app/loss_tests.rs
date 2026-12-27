@@ -239,6 +239,309 @@ fn aborting_a_rebase_never_deletes_an_ignored_file() {
     assert_eq!((repo.read("d"), repo.read("a.txt")), ("file\n".into(), "topic\n".into()));
 }
 
+/// `b.txt` is marked as unchanged and has a private edit. `topic` changes `a.txt` and `main` too.
+fn hidden_edit() -> Fixture {
+    let (repo, _) = started();
+    commit_file(&repo.root, "b.txt", "shared\n", "b");
+    repo.git(&["switch", "-c", "topic"]);
+    commit_file(&repo.root, "a.txt", "topic\n", "topic");
+    repo.git(&["switch", "main"]);
+    commit_file(&repo.root, "a.txt", "main\n", "main");
+    repo.git(&["update-index", "--assume-unchanged", "b.txt"]);
+    repo.write("b.txt", "private\n");
+    repo
+}
+
+#[test]
+fn edits_in_a_file_marked_as_unchanged_are_kept() {
+    let repo = hidden_edit();
+    let first = repo.git(&["rev-parse", "HEAD~1"]);
+    let cx = &mut TestAppContext::single();
+    let app = repo.open(cx);
+    let kept = |what: &str| {
+        assert_eq!(repo.read("b.txt"), "private\n", "{what}");
+        assert_eq!(repo.git(&["ls-files", "-v", "b.txt"]), "h b.txt", "{what}");
+        let left: Vec<_> = std::fs::read_dir(repo.dir.path().join(".git")).unwrap().flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("gitscylla-hidden")).collect();
+        assert!(left.is_empty(), "{what}");
+    };
+    repo.write("a.txt", "edited\n");
+    confirm(&app, cx, "Save stash", "", |_| {});
+    assert_ok(&app, cx);
+    kept("stash");
+    confirm(&app, cx, "Pop stash", "stash@{0}", |_| {});
+    assert_ok(&app, cx);
+    kept("pop");
+    act(&app, cx, |app| {
+        app.changes = app::network::Changes::SetAside;
+        app.start("Checkout commit", app.repo.root.clone(), ["switch", "--detach", "HEAD~1"].map(String::from).to_vec(), true);
+    });
+    kept("set aside");
+    repo.git(&["checkout", "-q", "-f", "main"]);
+    repo.git(&["stash", "clear"]);
+    repo.write("b.txt", "private\n");
+    repo.write("a.txt", "edited\n");
+    refresh(&app, cx);
+    confirm(&app, cx, "Discard all changes", "", |_| {});
+    assert_ok(&app, cx);
+    assert_eq!(repo.read("a.txt"), "main\n");
+    kept("discard all");
+    confirm(&app, cx, "Rebase onto branch", "topic", |_| {});
+    app.read_with(cx, |app, _| assert!(app.repo.has_conflicts(), "{}", app.notice));
+    confirm(&app, cx, "Abort operation", "", |_| {});
+    assert_ok(&app, cx);
+    kept("abort");
+    confirm(&app, cx, "Reset Hard", &first, |_| {});
+    assert_ok(&app, cx);
+    kept("reset");
+    // Restoring a version is meant to replace the file, and so is undoing that.
+    confirm(&app, cx, "Restore file version", "b.txt", |dialog| dialog.extra = "HEAD".into());
+    assert_ok(&app, cx);
+    assert_eq!(repo.read("b.txt"), "shared\n");
+}
+
+#[test]
+fn removing_a_worktree_lists_hidden_edits() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let (repo, _) = started();
+        let place = tempfile::tempdir().unwrap();
+        let path = place.path().canonicalize().unwrap().join("tree");
+        let path = path.to_str().unwrap();
+        repo.git(&["worktree", "add", path]);
+        assert!(!git::worktree_removal(&repo.root, path).unwrap().needs_force);
+        git::run(path, &["update-index", flag, "a.txt"]).unwrap();
+        assert!(!git::worktree_removal(&repo.root, path).unwrap().needs_force, "marked, but not edited");
+        std::fs::write(format!("{path}/a.txt"), "private\n").unwrap();
+        let removal = git::worktree_removal(&repo.root, path).unwrap();
+        assert!(removal.needs_force && removal.text.contains("a.txt  (marked as unchanged)"), "{}", removal.text);
+    }
+}
+
+#[test]
+fn a_revert_never_deletes_a_submodule() {
+    let (repo, _source, one, _) = with_submodule();
+    // The submodule took the place of a file.
+    repo.git(&["switch", "--orphan", "again"]);
+    let _ = std::fs::remove_dir_all(repo.dir.path().join("sub"));
+    commit_file(&repo.root, "sub", "file\n", "file");
+    repo.git(&["rm", "sub"]);
+    git::run(&repo.root, &["-c", "protocol.file.allow=always", "clone", "-q", &repo.git(&["config", "submodule.sub.url"]), "sub"]).unwrap();
+    let inner = format!("{}/sub", repo.root);
+    git::run(&inner, &["switch", "--detach", &one]).unwrap();
+    repo.git(&["add", "sub"]);
+    repo.git(&["commit", "-m", "now a submodule"]);
+    let change = repo.git(&["rev-parse", "HEAD"]);
+    repo.write("sub/unsaved", "unsaved\n");
+    let cx = &mut TestAppContext::single();
+    let app = repo.open(cx);
+    confirm(&app, cx, "Revert commit", &change, |_| {});
+    assert_refused(&app, cx, "would delete the repository in sub");
+    assert_eq!(repo.read("sub/unsaved"), "unsaved\n");
+    // A revert that leaves the submodule alone still works.
+    let other = commit_file(&repo.root, "other", "other\n", "other");
+    refresh(&app, cx);
+    confirm(&app, cx, "Revert commit", &other, |_| {});
+    assert_ok(&app, cx);
+    assert_eq!(repo.read("sub/unsaved"), "unsaved\n");
+}
+
+#[test]
+fn taking_over_a_commit_never_deletes_a_submodule() {
+    let (repo, _source, _, _) = with_submodule();
+    let bare = add_origin(&repo);
+    // Another clone replaces the submodule with a file.
+    let other = colleague(&bare);
+    let path = other.path().to_str().unwrap();
+    git::run(path, &["rm", "sub"]).unwrap();
+    let change = commit_file(path, "sub", "file\n", "now a file");
+    git::run(path, &["push", "origin", "HEAD:topic"]).unwrap();
+    repo.git(&["fetch", "origin", "topic:topic"]);
+    commit_file(&repo.root, "mine", "mine\n", "mine");
+    repo.write("sub/unsaved", "unsaved\n");
+    let cx = &mut TestAppContext::single();
+    let app = repo.open(cx);
+    let refused = |cx: &mut TestAppContext| {
+        assert_refused(&app, cx, "would delete the repository in sub");
+        assert_eq!(repo.read("sub/unsaved"), "unsaved\n");
+    };
+    confirm(&app, cx, "Merge branch", "topic", |_| {});
+    refused(cx);
+    confirm(&app, cx, "Cherry-pick commit", &change, |_| {});
+    refused(cx);
+    git::run(path, &["push", "origin", "HEAD:main"]).unwrap();
+    pull(&app, cx, PullMode::PullMerge);
+    refused(cx);
+    pull(&app, cx, PullMode::PullRebase);
+    refused(cx);
+}
+
+#[test]
+fn a_merge_that_git_refuses_keeps_a_hidden_edit() {
+    let repo = hidden_edit();
+    repo.write("b.txt", "shared\n");
+    repo.git(&["switch", "topic"]);
+    repo.git(&["update-index", "--no-assume-unchanged", "b.txt"]);
+    commit_file(&repo.root, "b.txt", "theirs\n", "theirs");
+    repo.git(&["switch", "main"]);
+    repo.git(&["update-index", "--assume-unchanged", "b.txt"]);
+    repo.write("b.txt", "private\n");
+    let cx = &mut TestAppContext::single();
+    let app = repo.open(cx);
+    confirm(&app, cx, "Merge branch", "topic", |_| {});
+    assert_refused(&app, cx, "overwritten by merge");
+    assert_eq!(repo.read("b.txt"), "private\n");
+}
+
+#[test]
+fn going_on_with_a_rebase_never_replaces_an_ignored_file() {
+    for (label, kind) in [("Continue Rebase", "--continue"), ("Skip commit", "--skip")] {
+        let (repo, _) = started();
+        commit_file(&repo.root, ".gitignore", "*.key\n", "ignore");
+        repo.git(&["switch", "-c", "topic"]);
+        commit_file(&repo.root, "a.txt", "topic\n", "topic");
+        repo.write("my.key", "theirs\n");
+        repo.git(&["add", "-f", "my.key"]);
+        repo.git(&["commit", "-m", "key"]);
+        repo.git(&["switch", "main"]);
+        commit_file(&repo.root, "a.txt", "main\n", "main");
+        repo.git(&["switch", "topic"]);
+        let cx = &mut TestAppContext::single();
+        let app = repo.open(cx);
+        confirm(&app, cx, "Rebase onto branch", "main", |_| {});
+        app.read_with(cx, |app, _| assert!(app.repo.has_conflicts(), "{}", app.notice));
+        repo.write("a.txt", "both\n");
+        repo.git(&["add", "a.txt"]);
+        repo.write("my.key", "secret\n");
+        refresh(&app, cx);
+        act(&app, cx, |app| app.action(label, &["rebase", kind]));
+        assert_refused(&app, cx, "ignored path my.key");
+        assert_eq!(repo.read("my.key"), "secret\n");
+        std::fs::remove_file(repo.dir.path().join("my.key")).unwrap();
+        act(&app, cx, |app| app.action(label, &["rebase", kind]));
+        assert_ok(&app, cx);
+        assert_eq!(repo.read("my.key"), "theirs\n");
+    }
+}
+
+#[test]
+fn taking_a_side_never_deletes_the_folder_in_its_place() {
+    let (repo, _) = started();
+    repo.git(&["switch", "-c", "topic"]);
+    commit_file(&repo.root, "a.txt", "topic\n", "topic");
+    repo.git(&["switch", "main"]);
+    commit_file(&repo.root, "a.txt", "main\n", "main");
+    assert!(git::run(&repo.root, &["merge", "topic"]).is_err());
+    std::fs::remove_file(repo.dir.path().join("a.txt")).unwrap();
+    mkdir(&repo, "a.txt");
+    repo.write("a.txt/new", "new\n");
+    for theirs in [false, true] {
+        assert!(git::resolve_conflict_side(&repo.root, "a.txt", theirs).unwrap_err().contains("a.txt is now a folder"));
+        assert_eq!(repo.read("a.txt/new"), "new\n");
+    }
+}
+
+/// `sub` is a submodule with commits `one` and `two`, and is at `one`. Commit `two` has the file `my.key`.
+/// The commit after HEAD, on `newer`, uses `two`.
+fn with_submodule() -> (Fixture, Fixture, String, String) {
+    let (source, _) = started();
+    let one = commit_file(&source.root, ".gitignore", "*.key\n", "one");
+    let (repo, _) = started();
+    repo.git(&["config", "protocol.file.allow", "always"]);
+    repo.git(&["-c", "protocol.file.allow=always", "submodule", "add", "--", &source.root, "sub"]);
+    let sub = format!("{}/sub", repo.root);
+    for (key, value) in [("user.name", "T"), ("user.email", "t@example.invalid"), ("protocol.file.allow", "always")] {
+        git::run(&sub, &["config", key, value]).unwrap();
+    }
+    git::run(&sub, &["switch", "--detach"]).unwrap();
+    git::run(&sub, &["branch", "-D", "main"]).unwrap();
+    repo.git(&["commit", "-m", "sub"]);
+    source.write("my.key", "theirs\n");
+    source.git(&["add", "-f", "my.key"]);
+    source.git(&["commit", "-m", "two"]);
+    let two = source.git(&["rev-parse", "HEAD"]);
+    repo.git(&["switch", "-c", "newer"]);
+    repo.git(&["update-index", "--cacheinfo", &format!("160000,{two},sub")]);
+    repo.git(&["commit", "-m", "newer"]);
+    repo.git(&["switch", "main"]);
+    (repo, source, one, two)
+}
+
+#[test]
+fn updating_a_submodule_never_abandons_a_commit() {
+    let (repo, _source, one, _) = with_submodule();
+    let sub = format!("{}/sub", repo.root);
+    let mine = commit_file(&sub, "mine", "mine\n", "mine");
+    let cx = &mut TestAppContext::single();
+    let app = repo.open(cx);
+    let head = || git::head_sha(&sub).unwrap();
+    confirm(&app, cx, "Update submodule", "sub", |_| {});
+    assert_refused(&app, cx, "submodule sub was not updated");
+    act(&app, cx, |app| app.action("Update submodules", &["submodule", "update", "--init", "--recursive"]));
+    assert_refused(&app, cx, "on no branch");
+    assert_eq!(head(), mine);
+    // Unless the update merges.
+    repo.git(&["config", "submodule.sub.update", "merge"]);
+    confirm(&app, cx, "Update submodule", "sub", |_| {});
+    assert_ok(&app, cx);
+    assert_eq!(head(), mine);
+    repo.git(&["config", "--unset", "submodule.sub.update"]);
+    // A branch keeps the commit, and so does a commit in the outer repository.
+    git::run(&sub, &["branch", "keep"]).unwrap();
+    confirm(&app, cx, "Update submodule", "sub", |_| {});
+    assert_ok(&app, cx);
+    assert_eq!(head(), one);
+    git::run(&sub, &["switch", "--detach", "keep"]).unwrap();
+    git::run(&sub, &["branch", "-D", "keep"]).unwrap();
+    repo.git(&["switch", "-c", "other"]);
+    repo.git(&["commit", "-am", "mine"]);
+    repo.git(&["switch", "main"]);
+    refresh(&app, cx);
+    confirm(&app, cx, "Update submodule", "sub", |_| {});
+    assert_ok(&app, cx);
+    assert_eq!(head(), one);
+}
+
+#[test]
+fn updating_a_submodule_never_replaces_an_ignored_file() {
+    let (repo, _source, one, two) = with_submodule();
+    let sub = format!("{}/sub", repo.root);
+    repo.write("sub/my.key", "secret\n");
+    assert!(git::run(&sub, &["cat-file", "-e", &two]).is_err(), "not downloaded yet");
+    let cx = &mut TestAppContext::single();
+    let app = repo.open(cx);
+    // The update starts by itself after the checkout.
+    confirm(&app, cx, "Checkout branch", "newer", |_| {});
+    super::state_tests::finish_task(&app, cx);
+    assert_refused(&app, cx, "Updating the submodule sub would overwrite the ignored path my.key");
+    assert_eq!((repo.read("sub/my.key"), git::head_sha(&sub).unwrap()), ("secret\n".into(), one));
+    std::fs::remove_file(format!("{sub}/my.key")).unwrap();
+    confirm(&app, cx, "Update submodule", "sub", |_| {});
+    assert_ok(&app, cx);
+    assert_eq!((repo.read("sub/my.key"), git::head_sha(&sub).unwrap()), ("theirs\n".into(), two));
+}
+
+#[test]
+fn updating_submodules_checks_the_ones_inside_them() {
+    let (repo, _source, one, two) = with_submodule();
+    let (outer, _) = started();
+    repo.git(&["switch", "newer"]);
+    outer.git(&["-c", "protocol.file.allow=always", "submodule", "add", "--", &repo.root, "mid"]);
+    outer.git(&["config", "protocol.file.allow", "always"]);
+    let mid = format!("{}/mid", outer.root);
+    git::run(&mid, &["switch", "--detach", "HEAD~1"]).unwrap();
+    git::run(&mid, &["-c", "protocol.file.allow=always", "submodule", "update", "--init"]).unwrap();
+    let deep = format!("{mid}/sub");
+    assert_eq!(git::head_sha(&deep).unwrap(), one);
+    std::fs::write(format!("{deep}/my.key"), "secret\n").unwrap();
+    git::run(&deep, &["config", "protocol.file.allow", "always"]).unwrap();
+    let _ = git::run(&deep, &["fetch", "origin", &two]);
+    let cx = &mut TestAppContext::single();
+    let app = outer.open(cx);
+    act(&app, cx, |app| app.action("Update submodules", &["submodule", "update", "--init", "--recursive"]));
+    assert_refused(&app, cx, "Updating the submodule mid/sub would overwrite the ignored path my.key");
+    assert_eq!(std::fs::read_to_string(format!("{deep}/my.key")).unwrap(), "secret\n");
+}
+
 #[test]
 fn a_pull_that_fails_never_deletes_what_took_the_place_of_a_folder() {
     let (repo, _) = started();

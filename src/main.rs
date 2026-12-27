@@ -2420,6 +2420,8 @@ impl App {
                     git::guard_history_target(&path, expected)?;
                 }
                 let set_aside = matches!(changes, app::network::Changes::SetAside);
+                // These two are meant to replace the file.
+                let replaces_file = restore_file || put_back.is_some();
                 let act = || Ok(if let Some((target, head)) = put_back {
                     git::put_back(&path, target, head)?;
                     String::new()
@@ -2486,6 +2488,11 @@ impl App {
                     }
                     out
                 });
+                let act = || if replaces_file || !existing_repo {
+                    act()
+                } else {
+                    git::keeping_hidden_edits(&path, act)
+                };
                 let out = if set_aside {
                     let (out, aside) = git::with_changes_aside(&path, &name, act);
                     if let Some(aside) = aside {

@@ -1,6 +1,6 @@
 //! Setting uncommitted changes aside while Git changes the files, and the saved commit message.
 
-use super::{current_branch, git_bytes, git_state_path, guard_history_operation, guard_stash, guard_unstash, run};
+use super::{current_branch, git_bytes, git_state_path, guard_history_operation, guard_stash, guard_unstash, keeping_hidden_edits, run};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
@@ -133,7 +133,7 @@ pub fn with_changes_aside(
         let message = format!("GitScylla: before {label}");
         let args = ["stash", "push", "--no-include-untracked", "--message", &message];
         guard_stash(root, &args)?;
-        run(root, &args)?;
+        keeping_hidden_edits(root, || run(root, &args))?;
         let after = stashes(root)?;
         Ok(after.first().filter(|_| after.len() > before.len()).cloned())
     };

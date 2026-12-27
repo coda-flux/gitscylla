@@ -111,6 +111,9 @@ pub fn worktree_removal(root: &str, path: &str) -> Result<WorktreeRemoval, Strin
             _ => changes.push(format!("  {name}")),
         }
     }
+    for name in super::hidden::hidden_edits(path)? {
+        changes.push(format!("  {}  (marked as unchanged)", name.to_string_lossy()));
+    }
     // Git treats any submodule as unsaved work here.
     let (index, _) = git_bytes(path, &["ls-files", "--stage", "-z"])?;
     let submodules = index.split(|&byte| byte == 0).any(|entry| entry.starts_with(b"160000 "));

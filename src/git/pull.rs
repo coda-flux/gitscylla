@@ -3,7 +3,8 @@
 
 use super::{
     git_bytes, git_output, git_state_path, guard_history_obstructions, guard_move, guard_paths, guard_replaced,
-    guard_repositories, head_sha, network_command, network_config, network_output, run, STASH,
+    guard_repositories, guard_repositories_merged, head_sha, network_command, network_config,
+    network_output, run, STASH,
 };
 use std::process::Command;
 
@@ -66,6 +67,7 @@ pub(super) fn pull(root: &str, args: &[&str], config: &[&str], prepare: impl Fn(
     if forward {
         guard_move(root, target)?;
     } else if !up_to_date {
+        guard_repositories_merged(root, target)?;
         // With uncommitted changes, a merge that fails stashes them, resets everything, and applies them again.
         guard_replaced(root, false).map_err(|error| error.replace(STASH, "Pull"))?;
     }
