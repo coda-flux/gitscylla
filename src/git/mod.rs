@@ -1606,12 +1606,44 @@ pub fn renamed_version(root: &str, revision: &str, old_path: &str, path: &str) -
 /// `git stash` saves the files at the paths it knows. When a file has taken the place of a tracked
 /// folder, or a folder that of a tracked file, it deletes what is there without saving it.
 pub fn guard_stash(root: &str, args: &[&str]) -> Result<(), String> {
-    if args.contains(&"--staged") || staged_review_head(root)?.is_none() {
+    if staged_review_head(root)?.is_none() {
         return Ok(());
+    }
+    if args.contains(&"--staged") {
+        return guard_staged_stash(root);
     }
     let untracked_too = args.iter().any(|arg| matches!(*arg, "-u" | "--include-untracked"));
     guard_replaced(root, untracked_too)
         .map_err(|error| format!("{error} Move or delete it, or commit your changes instead."))
+}
+
+/// `git stash --staged` first makes the stash, and then takes the changes out of the files. If that
+/// fails, the stash stays, and files with other edits can already be gone.
+fn guard_staged_stash(root: &str) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom, Write};
+    let advice = "Stage the other edits as well, or stash everything.";
+    // A file added with `git add -N` has nothing staged.
+    let diff = ["diff-index", "--cached", "--ita-invisible-in-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"];
+    // Git puts these back, which fails halfway if something else is there now.
+    let (paths, _) = git_bytes(root, &[&diff[..], &["--name-only", "--diff-filter=DMT", "-z", "HEAD", "--"]].concat())?;
+    guard_paths(root, &paths, false, "Stashing").map_err(|error| format!("{error} {advice}"))?;
+    let (patch, _) = git_bytes(root, &[&diff[..], &["--patch", "--binary", "HEAD", "--"]].concat())?;
+    if patch.is_empty() {
+        return Ok(());
+    }
+    let mut input = tempfile::tempfile().map_err(|error| error.to_string())?;
+    input.write_all(&patch).and_then(|()| input.seek(SeekFrom::Start(0))).map_err(|error| error.to_string())?;
+    let out = git_in_directory(root)
+        .args(["apply", "--reverse", "--check", "-"])
+        .stdin(input)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let errors = String::from_utf8_lossy(&out.stderr);
+    let reason = errors.lines().find_map(|line| line.strip_prefix("error: ")).unwrap_or(errors.trim());
+    Err(format!("The staged changes can't be separated from other edits in the same place ({reason}). {advice}"))
 }
 
 fn guard_replaced(root: &str, ignored_only: bool) -> Result<(), String> {
@@ -1672,7 +1704,8 @@ pub fn guard_unstash(root: &str, args: &[&str]) -> Result<(), String> {
         // This checks out the commit the stash was made on first.
         paths.extend(git_bytes(root, &["ls-tree", "-r", "--name-only", "-z", &base, "--"])?.0);
     }
-    guard_paths(root, &paths, true, "The stash")
+    guard_paths(root, &paths, true, "The stash")?;
+    guard_repositories_changed(root, &base, stash)
 }
 
 /// Moving to `target` keeps uncommitted changes, or Git refuses. But it drops staged ones without a
@@ -2245,6 +2278,7 @@ pub fn abort_conflicts(root: &str) -> Result<String, String> {
     if git_bytes(root, &["ls-files", "--unmerged", "-z"])?.0.is_empty() {
         return Err("There are no conflicts left to abort. Review the repository and try again.".into());
     }
+    guard_history_obstructions(root, "HEAD", true, "Aborting", false)?;
     run(root, &["-c", "submodule.recurse=false", "reset", "--merge"])
 }
 
@@ -2318,6 +2352,10 @@ pub fn run_operation_control(
             // Whatever isn't ignored was listed before the user agreed.
             guard_history_obstructions(root, &start, true, "Aborting", false)?;
         }
+    }
+    if flag == "--skip" {
+        // This resets the files first.
+        guard_history_obstructions(root, "HEAD", true, "Skipping", false)?;
     }
     if operation == PendingOperation::Rebase && flag != "--abort" {
         // An ignored file may have appeared since the rebase stopped.

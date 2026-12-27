@@ -52,6 +52,107 @@ fn stashing_never_deletes_what_took_the_place_of_a_file() {
 }
 
 #[test]
+fn stashing_staged_changes_never_stops_halfway() {
+    let (repo, _) = started();
+    let text = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n7\n8\n{last}\n");
+    commit_file(&repo.root, "z", "z\n", "z");
+    commit_file(&repo.root, "a.txt", &text("1", "9"), "long");
+    repo.write("a.txt", &text("staged", "9"));
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", &text("mine", "9"));
+    let cx = &mut TestAppContext::single();
+    let app = repo.open(cx);
+    let stash = |cx: &mut TestAppContext| {
+        refresh(&app, cx);
+        confirm(&app, cx, "Save stash", "", |dialog| dialog.stash_staged_only = true);
+    };
+    stash(cx);
+    assert_refused(&app, cx, "can't be separated from other edits in the same place (patch failed: a.txt:1)");
+    assert_eq!((repo.read("a.txt"), stashes(&repo)), (text("mine", "9"), 0));
+
+    // `z` can't come back while a new file is in the folder in its place.
+    repo.write("a.txt", &text("staged", "mine"));
+    repo.git(&["rm", "z"]);
+    mkdir(&repo, "z");
+    repo.write("z/new", "new\n");
+    stash(cx);
+    assert_refused(&app, cx, "untracked path z/");
+    assert_eq!((repo.read("a.txt"), repo.read("z/new"), stashes(&repo)), (text("staged", "mine"), "new\n".into(), 0));
+
+    // Edits elsewhere in the file stay, and so does a new file with nothing staged.
+    std::fs::remove_dir_all(repo.dir.path().join("z")).unwrap();
+    repo.write("new", "new\n");
+    repo.git(&["add", "-N", "new"]);
+    stash(cx);
+    assert_ok(&app, cx);
+    assert_eq!((repo.read("a.txt"), repo.read("z"), stashes(&repo)), (text("1", "mine"), "z\n".into(), 1));
+    assert_eq!(repo.read("new"), "new\n");
+}
+
+#[test]
+fn skipping_or_aborting_a_pick_never_deletes_an_ignored_file() {
+    for (no_commit, action) in [(false, "Skip commit"), (true, "Abort conflicted changes")] {
+        let (repo, _) = started();
+        commit_file(&repo.root, ".gitignore", "*.key\n", "ignore");
+        commit_file(&repo.root, "d", "file\n", "file");
+        repo.git(&["switch", "-c", "topic"]);
+        repo.git(&["rm", "d"]);
+        let pick = commit_file(&repo.root, "a.txt", "topic\n", "topic");
+        repo.git(&["switch", "main"]);
+        commit_file(&repo.root, "a.txt", "main\n", "main");
+        let cx = &mut TestAppContext::single();
+        let app = repo.open(cx);
+        confirm(&app, cx, "Cherry-pick commit", &pick, |dialog| dialog.no_commit = no_commit);
+        app.read_with(cx, |app, _| assert!(app.repo.has_conflicts(), "{}", app.notice));
+        // The commit deleted `d`, and now a folder takes its place.
+        mkdir(&repo, "d");
+        repo.write("d/my.key", "secret\n");
+        confirm(&app, cx, action, "", |_| {});
+        assert_refused(&app, cx, "ignored path d/my.key");
+        assert_eq!(repo.read("d/my.key"), "secret\n", "{action}");
+        std::fs::remove_dir_all(repo.dir.path().join("d")).unwrap();
+        confirm(&app, cx, action, "", |_| {});
+        assert_ok(&app, cx);
+        assert_eq!((repo.read("d"), repo.read("a.txt")), ("file\n".into(), "main\n".into()));
+    }
+}
+
+#[test]
+fn taking_changes_out_of_a_stash_never_deletes_a_submodule() {
+    for staged in [false, true] {
+        let (repo, _source, _, _) = with_submodule();
+        let sub = repo.dir.path().join("sub");
+        let away = tempfile::tempdir().unwrap();
+        let away = away.path().join("sub");
+        repo.write("a.txt", "mine\n");
+        if staged {
+            // The folder is still there when the changes are stashed.
+            repo.write("file", "file\n");
+            let blob = repo.git(&["hash-object", "-w", "file"]);
+            std::fs::remove_file(repo.dir.path().join("file")).unwrap();
+            repo.git(&["update-index", "--force-remove", "sub"]);
+            repo.git(&["update-index", "--add", "--cacheinfo", &format!("100644,{},sub", blob.trim())]);
+            repo.git(&["stash", "push"]);
+        } else {
+            std::fs::rename(&sub, &away).unwrap();
+            repo.write("sub", "file\n");
+            repo.git(&["stash", "push"]);
+            // Git puts an empty folder there.
+            std::fs::remove_dir(&sub).unwrap();
+            std::fs::rename(&away, &sub).unwrap();
+        }
+        repo.write("sub/unsaved", "unsaved\n");
+        let cx = &mut TestAppContext::single();
+        let app = repo.open(cx);
+        for restore_index in [false, true] {
+            confirm(&app, cx, "Pop stash", "stash@{0}", |dialog| dialog.restore_stash_index = restore_index);
+            assert_refused(&app, cx, "would delete the repository in sub");
+            assert_eq!((repo.read("sub/unsaved"), stashes(&repo)), ("unsaved\n".into(), 1));
+        }
+    }
+}
+
+#[test]
 fn a_file_that_is_no_longer_tracked_can_still_be_stashed() {
     let (repo, _) = started();
     commit_file(&repo.root, ".gitignore", "a.txt\n", "ignore");

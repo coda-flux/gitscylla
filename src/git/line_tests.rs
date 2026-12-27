@@ -32,7 +32,7 @@
         let dir = std::env::temp_dir().join(format!("quiet-lines-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let root = dir.to_str().unwrap();
-        run(root, &["init"]).unwrap();
+        run(root, &["init", "-b", "main"]).unwrap();
         run(root, &["config", "user.name", "Test"]).unwrap();
         run(root, &["config", "user.email", "test@example.invalid"]).unwrap();
         std::fs::write(dir.join("file.txt"), "one\ntwo\nthree\n").unwrap();
