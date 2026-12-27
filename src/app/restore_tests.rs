@@ -91,6 +91,37 @@ fn the_preview_names_everything_a_restore_replaces() {
     assert_eq!(repo.read("a.txt"), "private\n");
 }
 
+/// On macOS and Windows, `Lib/Readme.md` and `lib/README.md` are one file.
+#[test]
+fn the_preview_names_a_file_whose_capitals_differ() {
+    let (repo, _) = started();
+    mkdir(&repo, "Lib");
+    let old = commit_file(&repo.root, "Lib/Readme.md", "old\n", "add");
+    if !repo.dir.path().join("lib/README.md").exists() {
+        return; // This disk tells them apart.
+    }
+    repo.git(&["rm", "Lib/Readme.md"]);
+    mkdir(&repo, "lib");
+    commit_file(&repo.root, "lib/README.md", "new\n", "rename");
+    let cx = &mut TestAppContext::single();
+    let app = repo.open(cx);
+    let preview = |cx: &mut TestAppContext| {
+        app.update(cx, |app, _| {
+            app.dialog("Restore file version", "Lib/Readme.md");
+            let mut dialog = app.dialog.take().unwrap();
+            dialog.extra = old.clone();
+            dialog.preview.unwrap().unwrap()
+        })
+    };
+    assert_eq!(preview(cx).trim(), "The file has no uncommitted changes.");
+    repo.write("lib/README.md", "unsaved\n");
+    let shown = preview(cx);
+    assert!(shown.contains("will be replaced") && shown.contains("Unstaged    lib/README.md"), "{shown}");
+    repo.git(&["rm", "--cached", "lib/README.md"]);
+    let shown = preview(cx);
+    assert!(shown.contains("Untracked    lib/README.md"), "{shown}");
+}
+
 #[test]
 fn restoring_never_deletes_what_took_the_place_of_the_file_or_its_folder() {
     let (repo, _) = started();

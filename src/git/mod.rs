@@ -6663,6 +6663,20 @@ pub fn apply_composed_hunk_commits_with_state(
     restore_remaining_index: bool,
     committed_deltas: &mut std::collections::HashMap<String, Vec<(isize, isize)>>,
 ) -> Result<usize, String> {
+    hidden::keeping_marks(root, || {
+        split_commits(root, all_hunks, commits, recompose_head, no_verify, restore_remaining_index, committed_deltas)
+    })
+}
+
+fn split_commits(
+    root: &str,
+    all_hunks: &[DiffHunkUnit],
+    commits: &[(String, String, Vec<String>)],
+    recompose_head: bool,
+    no_verify: bool,
+    restore_remaining_index: bool,
+    committed_deltas: &mut std::collections::HashMap<String, Vec<(isize, isize)>>,
+) -> Result<usize, String> {
     if commits.is_empty() {
         return Err("No commits to apply.".into());
     }
@@ -6688,12 +6702,12 @@ pub fn apply_composed_hunk_commits_with_state(
         None
     };
 
-    // When composing from staged changes, snapshot exact staged index entries (mode + blob SHA)
-    // for whole-file units (and rename old_paths) BEFORE resetting the index so unstaged
-    // working-tree edits are never pulled in.
+    // Snapshot exact index entries (mode + blob SHA) for whole-file units (and rename old_paths)
+    // BEFORE resetting the index. The files can have edits that are not staged, or that Git
+    // doesn't show, and a sparse checkout doesn't have all of them.
     let mut staged_whole_entries: std::collections::HashMap<String, Option<(String, String)>> =
         std::collections::HashMap::new();
-    if !recompose_head {
+    {
         let mut snapshot_path = |p: &str| -> Result<(), String> {
             if staged_whole_entries.contains_key(p) {
                 return Ok(());
@@ -6765,7 +6779,7 @@ pub fn apply_composed_hunk_commits_with_state(
         } else if let Some(ref tree) = orig_index_tree {
             // Always restore the original index tree on failure so remaining staged hunks
             // (for commits 1..N or 2..N) are never wiped after an earlier commit succeeded.
-            run(root, &["read-tree", tree])
+            run(root, &["read-tree", "-i", "-m", tree])
                 .map_err(|e| format!("Could not restore staged tree {tree} after {created} commits. {e}"))?;
         }
         Ok(())
@@ -6808,32 +6822,14 @@ pub fn apply_composed_hunk_commits_with_state(
             }
         }
 
-        if !whole_paths.is_empty() {
-            if recompose_head {
-                // The commit may contain files that .gitignore now excludes.
-                let mut add_args = vec!["--literal-pathspecs", "add", "-A", "-f", "--"];
-                add_args.extend_from_slice(&whole_paths);
-                if let Err(err) = run(root, &add_args) {
-                    rollback_if_needed(created)?;
-                    return Err(format_partial_err(created, summary, err));
-                }
-            } else {
-                for path in &whole_paths {
-                    let res = match staged_whole_entries.get(*path).and_then(|e| e.as_ref()) {
-                        Some((mode, sha)) => run(
-                            root,
-                            &["update-index", "--add", "--cacheinfo", mode, sha, path],
-                        ),
-                        None => run(
-                            root,
-                            &["--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "--", path],
-                        ),
-                    };
-                    if let Err(err) = res {
-                        rollback_if_needed(created)?;
-                        return Err(format_partial_err(created, summary, err));
-                    }
-                }
+        for path in &whole_paths {
+            let res = match staged_whole_entries.get(*path).and_then(|e| e.as_ref()) {
+                Some((mode, sha)) => run(root, &["update-index", "--add", "--replace", "--cacheinfo", mode, sha, path]),
+                None => run(root, &["update-index", "--force-remove", "--", path]),
+            };
+            if let Err(err) = res {
+                rollback_if_needed(created)?;
+                return Err(format_partial_err(created, summary, err));
             }
         }
 
@@ -6909,7 +6905,7 @@ pub fn apply_composed_hunk_commits_with_state(
     }
     if restore_remaining_index && !recompose_head {
         if let Some(ref tree) = orig_index_tree {
-            run(root, &["read-tree", tree])?;
+            run(root, &["read-tree", "-i", "-m", tree])?;
         }
     }
     Ok(created)

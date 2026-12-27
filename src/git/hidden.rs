@@ -65,6 +65,39 @@ pub(super) fn hidden_edits(root: &str) -> Result<Vec<OsString>, String> {
     if marked.is_empty() { Ok(marked) } else { edited(root, &marked) }
 }
 
+/// Runs `act`, and marks files again that lost their mark, because Git wrote a new entry for them.
+/// Without it, hidden edits show up, and files outside a sparse checkout look deleted.
+pub(super) fn keeping_marks<T>(root: &str, act: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let marks = |root| -> Result<Vec<(u8, Vec<u8>)>, String> {
+        let (files, _) = git_bytes(root, &["ls-files", "-v", "-z"])?;
+        Ok(files.split(|byte| *byte == 0).filter(|file| file.len() > 2).map(|file| (file[0], file[2..].to_vec())).collect())
+    };
+    let skipped = |mark: u8| mark.eq_ignore_ascii_case(&b's');
+    let mut before = marks(root)?;
+    before.retain(|(mark, _)| skipped(*mark) || mark.is_ascii_lowercase());
+    let result = act();
+    if before.is_empty() {
+        return result;
+    }
+    let restore = || -> Result<(), String> {
+        let now: std::collections::HashMap<Vec<u8>, u8> = marks(root)?.into_iter().map(|(mark, path)| (path, mark)).collect();
+        for (flag, has) in [
+            ("--skip-worktree", &skipped as &dyn Fn(u8) -> bool),
+            ("--assume-unchanged", &|mark: u8| mark.is_ascii_lowercase()),
+        ] {
+            let lost = before.iter().filter(|(mark, path)| has(*mark) && now.get(path).is_some_and(|now| !has(*now)));
+            let lost = lost.map(|(_, path)| os_string_from_git_path(path.clone())).collect::<Result<Vec<_>, _>>()?;
+            for paths in lost.chunks(500) {
+                let args: Vec<OsString> = ["update-index", flag, "--"].iter().map(OsString::from).chain(paths.iter().cloned()).collect();
+                git_bytes_with_index(root, &args, None)?;
+            }
+        }
+        Ok(())
+    };
+    let restored = restore();
+    result.and_then(|value| restored.map(|()| value))
+}
+
 fn marked(root: &str, with_skipped: bool) -> Result<Vec<OsString>, String> {
     let (files, _) = git_bytes(root, &["ls-files", "-v", "-z"])?;
     files

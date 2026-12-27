@@ -175,6 +175,96 @@ fn splitting_does_not_depend_on_diff_settings() {
     in_parallel(&configs, |config| split_random_changes(9, false, config));
 }
 
+/// Files that Git is told not to look at stay that way, and their content stays private.
+#[test]
+fn splitting_leaves_hidden_files_alone() {
+    for (recompose, fail) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = init_repo(&dir);
+        let git = |args: &[&str]| run(&root, args).unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        for name in ["a.txt", "b.txt", "conf", "d/old"] {
+            std::fs::write(dir.path().join(name), "x\n").unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "base"]);
+        std::fs::write(dir.path().join("a.txt"), "staged\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "staged\n").unwrap();
+        std::fs::write(dir.path().join("d/new"), "new\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["update-index", "--chmod=+x", "conf"]);
+        if recompose {
+            git(&["commit", "-m", "big"]);
+            git(&["checkout", "--", "."]);
+        }
+        let wanted = git(&["write-tree"]);
+        let diff = if recompose { commit_compose_diff(&root, "HEAD") } else { staged_compose_diff(&root) }.unwrap();
+        git(&["sparse-checkout", "set", "--no-cone", "/*", "!/d/"]);
+        let _ = std::fs::remove_dir_all(dir.path().join("d"));
+        git(&["update-index", "--skip-worktree", "d/new", "d/old"]);
+        git(&["update-index", "--assume-unchanged", "conf"]);
+        std::fs::write(dir.path().join("conf"), "private\n").unwrap();
+        let seen = || (git(&["ls-files", "-v"]), git(&["status", "--porcelain"]), git(&["write-tree"]));
+        let before = seen();
+        assert!(before.0.contains("S d/new") && before.0.contains("h conf"), "{before:?}");
+
+        let hunks = extract_diff_hunks(&diff, &[]);
+        let mut commits: Vec<_> = hunks.iter().map(|hunk| (hunk.path.clone(), String::new(), vec![hunk.id.clone()])).collect();
+        assert_eq!(commits.len(), 4);
+        if fail {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let hook = dir.path().join(".git/hooks/pre-commit");
+                std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(apply_composed_hunk_commits(&root, &hunks, &commits, recompose, false).is_err());
+            assert_eq!(seen(), before);
+            continue;
+        }
+        if !recompose {
+            let one = commits.remove(0);
+            apply_composed_hunk_commits_with_state(&root, &hunks, &[one], false, false, true, &mut Default::default()).unwrap();
+            assert_eq!((git(&["ls-files", "-v"]), git(&["write-tree"])), (before.0.clone(), wanted.clone()));
+        }
+        assert_eq!(apply_composed_hunk_commits(&root, &hunks, &commits, recompose, false), Ok(commits.len()));
+        assert_eq!((git(&["ls-files", "-v"]), git(&["write-tree"])), (before.0, wanted.clone()));
+        assert_eq!((tree(&root, "HEAD").trim(), git(&["status", "--porcelain"])), (wanted.trim(), String::new()));
+        assert_eq!(std::fs::read_to_string(dir.path().join("conf")).unwrap(), "private\n");
+    }
+}
+
+#[test]
+fn a_file_that_became_a_folder_can_be_split_in_any_order() {
+    for (recompose, folder_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = init_repo(&dir);
+        super::ops_tests::commit_file(&root, "d", "file\n", "base");
+        std::fs::remove_file(dir.path().join("d")).unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d/in"), "folder\n").unwrap();
+        run(&root, &["add", "-A"]).unwrap();
+        let wanted = run(&root, &["write-tree"]).unwrap();
+        let diff = if recompose {
+            run(&root, &["commit", "-m", "big"]).unwrap();
+            commit_compose_diff(&root, "HEAD").unwrap()
+        } else {
+            staged_compose_diff(&root).unwrap()
+        };
+        let hunks = extract_diff_hunks(&diff, &[]);
+        let mut commits: Vec<_> = hunks.iter().map(|hunk| (hunk.path.clone(), String::new(), vec![hunk.id.clone()])).collect();
+        commits.sort_by_key(|(path, ..)| (path != "d/in") == folder_first);
+        assert_eq!(commits.len(), 2);
+        // The folder already takes the file away, which leaves nothing for a second commit.
+        let made = if folder_first { 1 } else { 2 };
+        assert_eq!(apply_composed_hunk_commits(&root, &hunks, &commits, recompose, false), Ok(made), "{commits:?}");
+        assert_eq!(tree(&root, "HEAD").trim(), wanted.trim());
+        assert_eq!(run(&root, &["status", "--porcelain"]).unwrap(), "");
+    }
+}
+
 #[test]
 fn a_commit_with_an_ignored_file_can_be_split() {
     let dir = tempfile::tempdir().unwrap();

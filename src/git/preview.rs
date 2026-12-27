@@ -1,5 +1,21 @@
 use super::*;
 
+/// The name of the file on disk that `path` opens, if its capitals differ, as they can on macOS and Windows.
+fn other_name(root: &str, path: &str) -> Option<String> {
+    let full = Path::new(root).join(path);
+    full.symlink_metadata().ok()?;
+    // This also gives the folders their real names.
+    let folder = full.parent()?.canonicalize().ok()?;
+    let name = full.file_name()?;
+    let names: Vec<_> = std::fs::read_dir(&folder).ok()?.flatten().map(|entry| entry.file_name()).collect();
+    let real = names.iter().find(|found| *found == name).or_else(|| {
+        names.iter().find(|found| found.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase())
+    })?;
+    let folder = folder.strip_prefix(Path::new(root).canonicalize().ok()?).ok()?.to_owned();
+    let real = folder.join(real).to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
+    (real != path).then_some(real)
+}
+
 pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<String, String>> {
     let read = |args: &[&str]| {
         git_output(root, args).map(|(out, _)| out.trim_end_matches('\n').to_owned())
@@ -71,7 +87,11 @@ pub(crate) fn impact(root: &str, kind: &str, value: &str) -> Option<Result<Strin
             }
             "Restore file version" | "Discard file changes" => {
                 let restore = kind == "Restore file version";
-                let files = status(root, Some(value), restore)?;
+                let mut files = status(root, Some(value), restore)?;
+                if let Some(other) = restore.then(|| other_name(root, value)).flatten() {
+                    let more = status(root, Some(&other), true)?;
+                    files = [files, more].into_iter().filter(|list| !list.is_empty()).collect::<Vec<_>>().join("\n");
+                }
                 format!(
                     "{}\n{files}",
                     match (restore, files.is_empty()) {
