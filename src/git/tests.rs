@@ -153,6 +153,18 @@
         run(root, &["switch", "main"]).unwrap();
         commit("-main");
         assert_eq!(grep_files(root, "-main").unwrap(), [(path.to_string(), 1, "-main".to_string())]);
+        // One file with many matches is listed in full when there is room, up to the limit.
+        let many = std::path::Path::new(root).join("many.txt");
+        std::fs::write(&many, "needle\n".repeat(30)).unwrap();
+        run(root, &["add", "many.txt"]).unwrap();
+        assert_eq!(grep_files(root, "needle").unwrap().len(), 30);
+        std::fs::write(&many, "needle\n".repeat(300)).unwrap();
+        assert_eq!(grep_files(root, "needle").unwrap().len(), 100);
+        // A match far into a long line is still visible.
+        std::fs::write(&many, format!("{}é Needle end\n", "ü ".repeat(200))).unwrap();
+        let found = grep_files(root, "needle").unwrap();
+        assert!(found[0].2.starts_with('…') && found[0].2.ends_with("é Needle end") && found[0].2.chars().count() < 60, "{found:?}");
+        run(root, &["rm", "-qf", "many.txt"]).unwrap();
         assert!(run(root, &["merge", "other"]).is_err());
         assert!(guard_staging_conflicts(root, &[]).is_err());
         assert!(guard_staging_conflicts(root, &["."]).is_err());
@@ -1119,6 +1131,7 @@
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].subject, "add b");
         assert_eq!(entries[1].subject, "add a");
+        assert!(entries.iter().all(|entry| entry.email == run(root, &["config", "user.email"]).unwrap().trim()));
 
         let blame = file_blame_lines(root, "HEAD", "lib.rs").unwrap();
         assert_eq!(blame.len(), 2);
@@ -1435,6 +1448,7 @@
              \tline 1 from A\n\
              {sha_b} 2 2 1\n\
              author Bob\n\
+             author-mail <bob@example.com>\n\
              author-time 1700086400\n\
              summary Middle fix\n\
              \tline 2 from B\n\
@@ -1446,6 +1460,7 @@
         assert_eq!(parsed[0].author, "Alice");
         assert_eq!(parsed[0].summary, "Initial commit");
         assert_eq!(parsed[1].author, "Bob");
+        assert_eq!((&*parsed[1].email, &*parsed[2].email), ("bob@example.com", ""));
         assert_eq!(parsed[1].summary, "Middle fix");
         // Line 3 repeats sha_a without metadata headers; must restore Alice's metadata, not Bob's!
         assert_eq!(parsed[2].sha, sha_a);

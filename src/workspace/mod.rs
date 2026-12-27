@@ -80,7 +80,7 @@ pub(crate) fn button(
         .id(id)
         .gap_1()
         .px_2()
-        .min_h(px(24.))
+        .min_h(crate::room(24.))
         .rounded_sm()
         .cursor_pointer()
         .hover(|style| style.bg(rgb(0x414a5c)))
@@ -112,7 +112,7 @@ pub(crate) fn checkbox(
     let text: SharedString = text.into();
     let has_text = !text.is_empty();
     let box_el = div()
-        .size(px(16.))
+        .size(crate::room(16.))
         .flex_none()
         .rounded(px(3.))
         .border_1()
@@ -128,7 +128,7 @@ pub(crate) fn checkbox(
         });
     row()
         .id(id)
-        .min_h(px(24.))
+        .min_h(crate::room(24.))
         .gap_2()
         .px_1()
         .rounded_sm()
@@ -296,6 +296,30 @@ impl App {
 
     pub(crate) fn zoom_scale(&self) -> f32 {
         self.session.preferences.zoom_percent.clamp(50, 200) as f32 / 100.0
+    }
+
+    /// A branch by its name, or a commit by its short number and what it does.
+    pub(crate) fn commit_words(&self, reference: &str) -> String {
+        if !(reference.len() >= 40 && reference.bytes().all(|byte| byte.is_ascii_hexdigit())) {
+            return ["refs/heads/", "refs/remotes/", "refs/tags/"]
+                .iter()
+                .find_map(|prefix| reference.strip_prefix(prefix))
+                .unwrap_or(reference)
+                .into();
+        }
+        match self.repo.commits.iter().find(|commit| commit.id == reference) {
+            Some(commit) => format!("commit {} “{}”", &reference[..7], commit.subject),
+            None => format!("commit {}", &reference[..7]),
+        }
+    }
+
+    /// The tabs and the toolbar.
+    fn bars_height(&self) -> f32 {
+        self.tab_bar_height() + crate::grow(self.session.preferences.ui_metrics.toolbar_h)
+    }
+
+    pub(crate) fn tab_bar_height(&self) -> f32 {
+        self.session.preferences.ui_metrics.tab_bar_h * self.zoom_scale().max(1.0)
     }
 
     fn clone_choice(&self, proj: &gitlab::GitLabProject, idx: usize, cx: &Context<Self>) -> gpui::Stateful<Div> {
@@ -963,6 +987,8 @@ impl App {
                 | "Clear all stashes"
                 | "Drop stash"
                 | "Drop commit"
+                | "Skip commit"
+                | "Abort operation"
                 | "Force push (with lease)"
         );
         let confirm_label = match kind {
@@ -990,7 +1016,34 @@ impl App {
             "Rebase onto branch" | "Pull (rebase)" if dialog.preview.is_some() => "Rebase Anyway",
             "Drop commit" => "Drop Commit",
             "Reset Hard" => "Reset Hard",
+            "Reset Mixed" => "Reset Mixed",
+            "Reset Soft" => "Reset Soft",
+            "Delete branch" | "Delete remote branch" => "Delete Branch",
+            "Force delete branch" => "Force Delete",
+            "Delete tag" | "Delete tag from remote" => "Delete Tag",
+            "Clear all stashes" => "Clear All Stashes",
+            "Apply stash" => "Apply Stash",
+            "Pop stash" => "Pop Stash",
+            "Drop stash" => "Drop Stash",
+            "Force push (with lease)" => "Force Push",
+            "Push all tags" => "Push All Tags",
+            "Cherry-pick commit" => "Cherry-Pick",
+            "Revert commit" => "Revert Commit",
+            "Skip commit" => "Skip Commit",
+            "Checkout commit" => "Checkout Commit",
+            "Restore file version" => "Restore File",
+            "Update submodule" => "Update Submodule",
+            "Rebase onto branch" | "Pull (rebase)" => "Rebase",
+            "Review force push" => "Force Push",
+            "Abort operation" => "Abort",
+            "Commit without Git hooks" => "Commit Without Hooks",
+            "Initialize existing folder" => "Initialize",
             _ => "Continue",
+        };
+        let here = match self.repo.branch.as_str() {
+            "" => "the current commit",
+            _ if self.is_detached_head() => "the current commit",
+            branch => branch,
         };
         let modal_w = if dialog.preview.is_some() || dialog.worktree.is_some() { px(580.) } else if commit_failed {
             px(700.)
@@ -1069,7 +1122,10 @@ impl App {
             .map(|c| c.url_hint.clone())
             .filter(|u| !u.is_empty());
         let clone_host = GitHost::from_name(dialog.clone_source_tab).filter(|_| kind == "Clone repository");
+        // The buttons stay in view when the window is too low for the whole dialog.
         let body = column()
+            .id("dialog-body")
+            .overflow_y_scroll()
             .px_5()
             .py_4()
             .gap_3p5()
@@ -1196,7 +1252,7 @@ impl App {
                         .when(gl_connected, |c| {
                             c.child(
                                 row()
-                                    .h(px(30.))
+                                    .h(crate::room(30.))
                                     .px_2p5()
                                     .gap_1p5()
                                     .rounded_sm()
@@ -1425,6 +1481,7 @@ impl App {
                                     dialog.value = value.clone();
                                 }
                             })
+                            .when(*branch == dialog.value, |item| item.bg(rgb(SELECTED)))
                         }),
                 )
             })
@@ -1462,7 +1519,7 @@ impl App {
                                         simple("browse-clone", "Browse…", cx, |app| {
                                             app.pending_pick = Some(crate::PendingPick::CloneDest);
                                         })
-                                        .h(px(34.))
+                                        .h(crate::room(34.))
                                         .px_3(),
                                         false,
                                     ))
@@ -1479,7 +1536,7 @@ impl App {
                                                 }
                                             },
                                         )
-                                        .h(px(34.))
+                                        .h(crate::room(34.))
                                         .px_3(),
                                         false,
                                     ))
@@ -1687,6 +1744,18 @@ impl App {
                                 dialog.extra.chars().take(7).collect::<String>(),
                                 dialog.restore_from.as_ref().map(|old| format!(", when it was named {old}")).unwrap_or_default()
                             ),
+                            "Pull (rebase)" => format!("Fetch the upstream branch and move your own commits in {here} on top of it?"),
+                            "Rebase onto branch" => {
+                                let onto = self.commit_words(&dialog.value);
+                                format!("Move the commits of {here} that aren’t in {onto} on top of it? They become new commits.")
+                            }
+                            "Cherry-pick commit" => format!("Copy {} onto {here}?", self.commit_words(&dialog.value)),
+                            "Revert commit" => format!(
+                                "Add a commit to {here} that undoes {}?", self.commit_words(&dialog.value)
+                            ),
+                            "Update submodule" => format!(
+                                "Check out the commit that this repository records for {}?", dialog.value
+                            ),
                             _ => dialog.value.clone(),
                         })),
                 )
@@ -1723,6 +1792,8 @@ impl App {
             (!input && dialog.worktree.is_none() && !dialog.value.trim().is_empty()).then(|| dialog.value.clone())
         };
         let footer = row()
+            .debug_selector(|| "dialog-buttons".into()) // Only used by tests.
+            .flex_none()
             .px_5()
             .py_3()
             .gap_2()
@@ -1739,7 +1810,7 @@ impl App {
                         }
                     })
                     .px_3()
-                    .h(px(30.))
+                    .h(crate::room(30.))
                     .text_color(rgb(TEAL)),
                     false,
                 ))
@@ -1763,7 +1834,7 @@ impl App {
                     },
                 )
                 .px_3()
-                .h(px(30.)),
+                .h(crate::room(30.)),
                 false,
             ))
             .when(!details, |buttons| {
@@ -1781,7 +1852,7 @@ impl App {
                         }
                     })
                     .px_4()
-                    .h(px(30.))
+                    .h(crate::room(30.))
                     .rounded_md()
                     .bg(rgb(bg_col))
                     .border_1()
@@ -2319,7 +2390,7 @@ impl Render for App {
             })
             .child(
                 row()
-                    .h(px(self.session.preferences.ui_metrics.status_bar_h))
+                    .h(crate::room(self.session.preferences.ui_metrics.status_bar_h))
                     .flex_shrink_0()
                     .px(px(self.session.preferences.ui_metrics.panel_pad))
                     .gap_2()
@@ -2522,7 +2593,7 @@ impl Render for App {
                     )
                     .child(
                         consume_popup_card_clicks(
-                            div().absolute().left(px(12.)).top(px(92.)),
+                            div().absolute().left(px(12.)).top(px(self.bars_height() + 6.)),
                         )
                         .child(self.repo_popover(cx)),
                     ),
@@ -2543,7 +2614,7 @@ impl Render for App {
                     )
                     .child(
                         consume_popup_card_clicks(
-                            div().absolute().left(px(136.)).top(px(92.)),
+                            div().absolute().left(px(136.)).top(px(self.bars_height() + 6.)).debug_selector(|| "branch-popover".into()),
                         )
                         .child(self.branch_popover(cx)),
                     ),
@@ -2858,16 +2929,16 @@ impl Render for App {
                     ) = target {
                         let left = left_x.clamp(8., (win_w - 308.).max(8.));
                         return root.child(
-                            div().absolute().left(px(left)).bottom(px(34.)).child(self.tab_hover_tooltip(&target)),
+                            div().absolute().left(px(left)).bottom(crate::room(self.session.preferences.ui_metrics.status_bar_h) + px(8.)).child(self.tab_hover_tooltip(&target)),
                         );
                     }
                     let top = match target {
-                        HoveredTab::Toolbar("discard-all") => 126.,
+                        HoveredTab::Toolbar("discard-all") => self.bars_height() + crate::grow(40.),
                         HoveredTab::Toolbar(
                             "previous-hunk" | "next-hunk" | "whitespace" | "word-wrap",
-                        ) => 170.,
-                        HoveredTab::Toolbar(_) => 88.,
-                        _ => 40.,
+                        ) => self.bars_height() + crate::grow(84.),
+                        HoveredTab::Toolbar(_) => self.bars_height() + 2.,
+                        _ => self.tab_bar_height() + 2.,
                     };
                     let left = left_x.clamp(8., (win_w - 308.).max(8.));
                     root.child(
@@ -2928,19 +2999,14 @@ impl Render for App {
                                         row()
                                             .gap_1p5()
                                             .child({
-                                                let avatar_seed = if !commit.author_email.is_empty()
-                                                {
-                                                    commit.author_email.as_str()
-                                                } else {
-                                                    commit.author.as_str()
-                                                };
+                                                let seed = avatar_seed(&commit.author, &commit.author_email);
                                                 div()
                                                     .size(px(18.))
                                                     .flex_shrink_0()
                                                     .rounded_full()
                                                     .overflow_hidden()
                                                     .bg(rgb(0xf0f2f5))
-                                                    .child(identicon_avatar(avatar_seed, 18., true))
+                                                    .child(identicon_avatar(seed, 18., true))
                                             })
                                             .child(
                                                 label(commit.author.clone(), TEXT)
@@ -3092,7 +3158,7 @@ impl Render for App {
                                                     cx.notify();
                                                 },
                                             )
-                                            .h(px(26.))
+                                            .h(crate::room(26.))
                                             .px_3()
                                             .text_size(crate::tpx(12.5))
                                             .text_color(rgb(TEXT)),
@@ -3112,7 +3178,7 @@ impl Render for App {
                                                         cx.notify();
                                                     },
                                                 )
-                                                .h(px(26.))
+                                                .h(crate::room(26.))
                                                 .px_3()
                                                 .text_size(crate::tpx(12.5))
                                                 .text_color(rgb(0xe87b7b)),
@@ -3134,7 +3200,7 @@ impl Render for App {
                         .id("notice-toast-container")
                         .absolute()
                         .left(px(16.))
-                        .bottom(px(36.))
+                        .bottom(crate::room(self.session.preferences.ui_metrics.status_bar_h) + px(10.))
                         .gap_2()
                         .children(toasts.into_iter().map(|toast| {
                             let tid = toast.id;
@@ -3291,7 +3357,7 @@ impl Render for App {
                                                 },
                                             )
                                             .w(px(20.))
-                                            .h(px(20.))
+                                            .h(crate::room(20.))
                                             .px_0()
                                             .text_size(crate::tpx(11.))
                                             .text_color(rgb(MUTED)),
@@ -3356,6 +3422,18 @@ pub(crate) fn consume_popup_card_clicks<E: InteractiveElement>(el: E) -> E {
     .on_mouse_down(gpui::MouseButton::Middle, |_, _, cx| {
         cx.stop_propagation();
     })
+}
+
+/// The same person has the same picture everywhere, also when their name is written differently.
+fn avatar_seed<'a>(name: &'a str, email: &'a str) -> &'a str {
+    if email.is_empty() { name } else { email }
+}
+
+/// A file's name after its folder. When there is no space for both, the folder is cut off first.
+pub(super) fn path_text(folder: String, name: String, color: u32) -> Div {
+    let mut folder = label(folder, MUTED).min_w_0().truncate();
+    folder.style().flex_shrink = Some(1000.);
+    row().min_w_0().overflow_hidden().child(folder).child(label(name, color).min_w_0().truncate())
 }
 
 fn identicon_avatar(seed: &str, size_px: f32, circular: bool) -> Div {
@@ -4001,7 +4079,7 @@ impl MinimapLayout {
             0.0
         };
         let scroll_y = progress * max_mm_scroll;
-        let lens_h = (visible_rows.min(total_f.max(1.0)) * MINIMAP_ROW_PITCH).clamp(4.0, viewport_h);
+        let lens_h = (visible_rows.min(total_f.max(1.0)) * MINIMAP_ROW_PITCH).max(4.0).min(viewport_h);
         let lens_top = (clamped_top * MINIMAP_ROW_PITCH - scroll_y)
             .clamp(0.0, (viewport_h - lens_h).max(0.0));
         let lens_travel = if max_mm_scroll > 0.0 {
@@ -4614,6 +4692,8 @@ diff --git a/a.rs b/a.rs
         assert!(!mm[2].spans.is_empty());
 
         // Short file: fixed 2px pitch (1px line + 1px gap), no minimap scroll
+        // Hardly any height is left in a low window.
+        assert_eq!(MinimapLayout::compute(1000, 1.0, 0.0, 1.0).lens_h, 1.0);
         let short = MinimapLayout::compute(25, 40.0, 0.0, 600.0);
         assert_eq!(short.content_h, 50.0);
         assert_eq!(short.scroll_y, 0.0);

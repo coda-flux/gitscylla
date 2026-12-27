@@ -416,3 +416,160 @@ fn the_discard_preview_is_quick_with_many_new_files() {
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     assert!(text.ends_with("\nWould remove empty/"), "only the empty folder is extra: {}", &text[text.len().saturating_sub(200)..]);
 }
+
+fn resize(win: super::window_tests::Win, cx: &mut TestAppContext, width: f32, height: f32) {
+    gpui::VisualTestContext::from_window(win.into(), cx).simulate_resize(gpui::size(px(width), px(height)));
+    with(win, cx, |_| {});
+}
+
+#[test]
+fn many_tabs_scroll_and_leave_room_for_the_buttons() {
+    let repos: Vec<_> = (0..12).map(|_| started()).collect();
+    let roots: Vec<&str> = repos.iter().map(|repo| repo.root.as_str()).collect();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &roots);
+    resize(win, cx, 1000., 650.);
+    let plus = bounds(win, cx, "open-plus").unwrap();
+    let gear = bounds(win, cx, "preferences").unwrap();
+    assert!(plus.right() < gear.left() && gear.right() <= px(1000.), "{plus:?} {gear:?}");
+
+    // The tab in use is brought into view, but scrolling away from it is allowed.
+    let visible = |cx: &mut TestAppContext, tab: &str| {
+        with(win, cx, |_| {});
+        let tab = bounds(win, cx, tab).unwrap();
+        tab.left() >= px(0.) && tab.right() <= plus.left() + px(1.)
+    };
+    assert!(visible(cx, "tab-0") && !visible(cx, "tab-11"));
+    with(win, cx, |app| app.open(roots[11].into()));
+    super::window_tests::settle(win, cx);
+    assert!(visible(cx, "tab-11") && !visible(cx, "tab-0"));
+    with(win, cx, |app| app.tab_scroll.set_offset(gpui::point(px(0.), px(0.))));
+    assert!(visible(cx, "tab-0") && !visible(cx, "tab-11"));
+
+    // Tabs are measured where they are drawn, which dropping one relies on.
+    with(win, cx, |app| app.tab_scroll.scroll_to_item(11));
+    with(win, cx, |_| {});
+    let drawn = bounds(win, cx, "tab-11").unwrap().center().x;
+    with(win, cx, |app| assert_eq!(app.tab_midpoints.borrow()[11].1, drawn));
+    click(win, cx, "tab-10");
+    with(win, cx, |app| assert_eq!(app.repo.root, roots[10]));
+}
+
+#[test]
+fn dialog_buttons_stay_in_the_window_at_every_zoom() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    resize(win, cx, 1000., 650.);
+    for zoom in [100, 150, 200] {
+        for kind in ["Add worktree", "Clone repository", "Create branch"] {
+            with(win, cx, |app| {
+                app.session.preferences.zoom_percent = zoom;
+                app.dialog(kind, "");
+            });
+            with(win, cx, |_| {});
+            let buttons = bounds(win, cx, "dialog-buttons").unwrap_or_else(|| panic!("{kind}"));
+            assert!(buttons.top() >= px(0.) && buttons.bottom() <= px(650.), "{kind} at {zoom}%: {buttons:?}");
+        }
+    }
+}
+
+#[test]
+fn bars_and_tabs_grow_with_the_zoom() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let height = |cx: &mut TestAppContext, zoom: u16| {
+        with(win, cx, |app| app.session.preferences.zoom_percent = zoom);
+        with(win, cx, |_| {});
+        f32::from(bounds(win, cx, "tab-0").unwrap().size.height)
+    };
+    assert_eq!((height(cx, 100), height(cx, 200), height(cx, 80)), (32., 64., 32.));
+    // A menu opens below the toolbar.
+    for zoom in [100, 200] {
+        with(win, cx, |app| {
+            app.session.preferences.zoom_percent = zoom;
+            app.branch_menu_open = true;
+        });
+        with(win, cx, |_| {});
+        let menu = bounds(win, cx, "branch-popover").unwrap();
+        let toolbar = bounds(win, cx, "toolbar-Branch").unwrap();
+        assert!(menu.top() >= toolbar.bottom(), "{zoom}%: {menu:?} {toolbar:?}");
+    }
+}
+
+#[test]
+fn long_branch_names_leave_room_for_the_count_of_the_others() {
+    let repo = started();
+    for name in ["one", "two", "three", "four"] {
+        repo.git(&["branch", &format!("feature/a-really-long-branch-name-that-cannot-fit-{name}")]);
+    }
+    // The current branch would be shown first.
+    commit_file(&repo.root, "b.txt", "b\n", "second");
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, |_| {});
+    let row = (0..5).find(|row| bounds(win, cx, &format!("more-refs-{row}")).is_some()).expect("a count");
+    let [cell, pill, more] = ["ref-cell", "ref-pill", "more-refs"].map(|part| bounds(win, cx, &format!("{part}-{row}")).unwrap());
+    assert!(pill.right() <= more.left() && more.right() <= cell.right(), "{cell:?} {pill:?} {more:?}");
+}
+
+#[test]
+fn binary_files_have_no_buttons_for_text() {
+    let repo = started();
+    std::fs::write(repo.dir.path().join("data.bin"), [0u8, 159, 146, 150, 0]).unwrap();
+    repo.write("a.txt", "changed\n");
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    for (file, shown) in [("a.txt", true), ("data.bin", false)] {
+        with(win, cx, |app| app.select_file(file.into(), false));
+        with(win, cx, |_| {});
+        for button in ["blame-toggle", "Split", "minimap-toggle"] {
+            assert_eq!(bounds(win, cx, button).is_some(), shown, "{button} for {file}");
+        }
+        assert!(bounds(win, cx, "close-file").is_some());
+    }
+}
+
+#[test]
+fn a_reference_is_described_in_words() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    with(win, cx, |app| {
+        let commit = app.repo.commits[0].clone();
+        let short = &commit.id[..7];
+        assert_eq!(app.commit_words(&commit.id), format!("commit {short} “{}”", commit.subject));
+        assert_eq!(app.commit_words(&"f".repeat(40)), "commit fffffff");
+        for (name, shown) in [("topic/a", "topic/a"), ("refs/heads/topic", "topic"), ("refs/remotes/origin/a", "origin/a")] {
+            assert_eq!(app.commit_words(name), shown);
+        }
+    });
+}
+
+#[test]
+fn launchpad_cards_keep_their_text_and_buttons_apart() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let mr: gitlab::GitLabMergeRequest = serde_json::from_str(
+        r#"{"iid":5,"project_id":7,"title":"A title that is long enough to need a lot of room in a card","state":"opened","source_branch":"search","target_branch":"main"}"#,
+    )
+    .unwrap();
+    let key = mr.launchpad_key();
+    with(win, cx, |app| {
+        app.session.preferences.gitlab.enabled = true;
+        app.launchpad_data = Some(gitlab::GitLabLaunchpadData { merge_requests: vec![mr], ..Default::default() });
+        app.tab = "Launchpad".into();
+    });
+    for (width, height, zoom) in [(1400., 900., 100), (1000., 650., 100), (1000., 650., 200)] {
+        with(win, cx, |app| app.session.preferences.zoom_percent = zoom);
+        resize(win, cx, width, height);
+        let text = bounds(win, cx, "lp-card-text").unwrap();
+        let first = bounds(win, cx, &format!("lp-clone:{key}")).unwrap();
+        let last = bounds(win, cx, &format!("lp-snooze:{key}")).unwrap();
+        assert!(f32::from(text.size.width) >= 299., "{text:?}");
+        assert!(text.right() <= first.left() || text.bottom() <= first.top(), "{width} at {zoom}%: {text:?} {first:?}");
+        assert!(last.right() <= px(width), "{last:?}");
+    }
+}

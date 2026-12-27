@@ -83,7 +83,7 @@ impl App {
                                 outlined(simple(("ai-answer-file", index), name, cx, move |app| app.open_file_at(&target, line)), false)
                                     .debug_selector(move || format!("ai-answer-file-{index}"))
                                     .px_2()
-                                    .h(px(22.))
+                                    .h(crate::room(22.))
                                     .text_size(crate::tpx(11.))
                                     .font_family(crate::code_font())
                             })),

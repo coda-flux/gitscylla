@@ -279,7 +279,7 @@ impl App {
                         let count = section_count(sec);
                         row()
                             .id(SharedString::from(format!("lp-sec:{sec}")))
-                            .h(px(30.))
+                            .h(crate::room(30.))
                             .px_2p5()
                             .rounded_sm()
                             .cursor_pointer()
@@ -324,6 +324,7 @@ impl App {
 
         let search_focused = self.editing == Some(Field::LaunchpadSearch);
         let top_bar = row()
+            .flex_wrap()
             .flex_shrink_0()
             .px_4()
             .py_2p5()
@@ -334,6 +335,7 @@ impl App {
             .when(matches!(section, "All" | "Merge Requests" | "Issues"), |bar| {
                 bar.child(
                     row()
+                        .flex_wrap()
                         .gap_1()
                         .children(
                             LAUNCHPAD_INVOLVEMENTS
@@ -349,7 +351,7 @@ impl App {
                                             app.launchpad_involvement = inv;
                                         },
                                     )
-                                    .h(px(26.))
+                                    .h(crate::room(26.))
                                     .px_2p5()
                                     .rounded_sm()
                                     .text_size(crate::tpx(11.5))
@@ -366,7 +368,7 @@ impl App {
                     .flex_1()
                     .min_w(px(160.))
                     .max_w(px(340.))
-                    .h(px(26.))
+                    .h(crate::room(26.))
                     .px_2()
                     .gap_1p5()
                     .rounded_sm()
@@ -423,7 +425,7 @@ impl App {
                     ),
                     false,
                 )
-                .h(px(26.))
+                .h(crate::room(26.))
                 .text_size(crate::tpx(11.5)),
             );
 
@@ -791,7 +793,7 @@ impl App {
                                 button("lp-ctx-clone", "Clone this repo", cx, move |app, _, _| {
                                     app.clone_launchpad_mr_repo(&clone_mr);
                                 })
-                                .h(px(26.))
+                                .h(crate::room(26.))
                                 .px_2p5()
                                 .bg(rgb(0x285f6b))
                                 .border_color(rgb(TEAL))
@@ -808,7 +810,7 @@ impl App {
                                     }),
                                     false,
                                 )
-                                .h(px(26.))
+                                .h(crate::room(26.))
                                 .text_size(crate::tpx(11.5)),
                             )
                             .when(!web_url.is_empty(), |r| {
@@ -822,7 +824,7 @@ impl App {
                                         }),
                                         false,
                                     )
-                                    .h(px(26.))
+                                    .h(crate::room(26.))
                                     .text_size(crate::tpx(11.5)),
                                 )
                             }),
@@ -923,7 +925,7 @@ impl App {
             mr.source_branch,
             mr.target_branch,
             if mr.user_notes_count > 0 {
-                format!(" · {} comments", mr.user_notes_count)
+                format!(" · {}", crate::app::ai_merge_actions::count(mr.user_notes_count as usize, "comment"))
             } else {
                 String::new()
             },
@@ -934,10 +936,13 @@ impl App {
             }
         );
 
+        // The actions move below the text when there is no space beside it.
         row()
+            .flex_wrap()
             .px_3()
             .py_2()
-            .gap_3()
+            .gap_x_3()
+            .gap_y_1()
             .rounded_sm()
             .bg(rgb(if is_selected { 0x252c38 } else { PANEL }))
             .border_1()
@@ -946,8 +951,9 @@ impl App {
             .child(
                 column()
                     .id(SharedString::from(format!("lp-open:{key}")))
+                    .debug_selector(|| "lp-card-text".into()) // Only used by tests.
                     .flex_1()
-                    .min_w_0()
+                    .min_w(crate::room(300.))
                     .gap_1()
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _, _, cx| {
@@ -1016,6 +1022,7 @@ impl App {
                 row()
                     .gap_1()
                     .flex_none()
+                    .ml_auto()
                     .child(
                         simple(
                             SharedString::from(format!("lp-clone:{key}")),
@@ -1102,7 +1109,7 @@ impl App {
             issue.author.display_name(),
             milestone.map(|m| format!(" · {m}")).unwrap_or_default(),
             if issue.user_notes_count > 0 {
-                format!(" · {} comments", issue.user_notes_count)
+                format!(" · {}", crate::app::ai_merge_actions::count(issue.user_notes_count as usize, "comment"))
             } else {
                 String::new()
             },
@@ -1113,10 +1120,13 @@ impl App {
             }
         );
 
+        // The actions move below the text when there is no space beside it.
         row()
+            .flex_wrap()
             .px_3()
             .py_2()
-            .gap_3()
+            .gap_x_3()
+            .gap_y_1()
             .rounded_sm()
             .bg(rgb(PANEL))
             .border_1()
@@ -1126,7 +1136,7 @@ impl App {
                 column()
                     .id(SharedString::from(format!("lp-open:{key}")))
                     .flex_1()
-                    .min_w_0()
+                    .min_w(crate::room(300.))
                     .gap_1()
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _, _, cx| {
@@ -1180,6 +1190,7 @@ impl App {
                 row()
                     .gap_1()
                     .flex_none()
+                    .ml_auto()
                     .child(
                         simple(
                             SharedString::from(format!("lp-pin:{key}")),

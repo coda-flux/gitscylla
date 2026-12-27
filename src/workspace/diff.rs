@@ -100,7 +100,8 @@ impl App {
         let found = self.diff_search_open && self.diff_search_match == Some(index);
         row()
             .w_full()
-            .when(self.session.preferences.word_wrap, |row| row.min_h(px(height)))
+            // The number belongs beside the first line of a wrapped one.
+            .when(self.session.preferences.word_wrap, |row| row.min_h(px(height)).items_start())
             .when(!self.session.preferences.word_wrap, |row| row.h(px(height)).overflow_hidden())
             .when(found, |row| row.border_l_2().border_color(rgb(0xf5c542)))
     }
@@ -158,7 +159,7 @@ impl App {
                 .rounded_full()
                 .overflow_hidden()
                 .bg(rgb(0xf0f2f5))
-                .child(identicon_avatar(&line.author, 14., true))
+                .child(identicon_avatar(avatar_seed(&line.author, &line.email), 14., true))
         });
         let gutter = row()
             .id(("blame-gutter", index))
@@ -190,9 +191,9 @@ impl App {
             .child(
                 label(summary, TEXT)
                     .flex_1()
+                    .min_w_0()
                     .text_size(px(11.0 * zoom))
-                    .overflow_hidden()
-                    .whitespace_nowrap(),
+                    .truncate(),
             )
             .child(
                 label(if first_in_group { line.date.clone() } else { String::new() }, MUTED)
@@ -412,8 +413,10 @@ impl App {
             .map(|commit| commit.id.as_str())
             .unwrap_or("HEAD");
         let edit_path = std::path::Path::new(&self.repo.root).join(&self.file);
+        // Nothing below applies to an image or another binary file.
+        let has_text = self.binary_file.is_none();
         let toolbar = row()
-            .min_h(px(46.))
+            .min_h(crate::room(46.))
             .py_1p5()
             // A narrow window needs a second line for the last buttons.
             .flex_wrap()
@@ -458,15 +461,17 @@ impl App {
                 !self.file_view && self.file_inspection.is_none() && self.blame_lines.is_none(),
             ))
             .child(spacer())
-            .child(outlined(
-                simple("blame-toggle", "Blame", cx, |app| app.toggle_blame()),
-                self.blame_lines.is_some(),
-            ))
+            .when(has_text, |bar| {
+                bar.child(outlined(
+                    simple("blame-toggle", "Blame", cx, |app| app.toggle_blame()),
+                    self.blame_lines.is_some(),
+                ))
+            })
             .child(outlined(
                 simple("history-toggle", if self.history_rx.is_some() { "Loading history…" } else { "History" }, cx, |app| app.open_file_history()),
                 self.file_history_state.is_some() || self.history_rx.is_some(),
             ))
-            .when(!data.hunks.is_empty(), |bar| {
+            .when(has_text && !data.hunks.is_empty(), |bar| {
                 let text = match self.comparison_hunk {
                     Some(i) => format!("{}/{}", i + 1, data.hunks.len()),
                     None => count(data.hunks.len(), "hunk"),
@@ -476,6 +481,7 @@ impl App {
             .children(
                 [("previous-hunk", "↑", false), ("next-hunk", "↓", true)]
                     .into_iter()
+                    .filter(|_| has_text)
                     .map(|(id, icon, forward)| {
                         let data = data.clone();
                         outlined(
@@ -529,6 +535,7 @@ impl App {
                     (DiffLayout::Split, "Split"),
                 ]
                 .into_iter()
+                .filter(|_| has_text)
                 .map(|(mode, name)| {
                     outlined(
                         simple(name, name, cx, move |app| {
@@ -550,7 +557,7 @@ impl App {
                     )
                 }),
             )
-            .child(outlined(
+            .when(has_text, |bar| bar.child(outlined(
                 simple("whitespace", "¶", cx, |app| {
                     app.session.ignore_whitespace = !app.session.ignore_whitespace;
                     app.comparison_data = None;
@@ -645,7 +652,7 @@ impl App {
                     }
                 })),
                 self.session.preferences.show_minimap,
-            ));
+            )));
         let code_zoom = self.zoom_scale();
         let code_font = self.session.preferences.ui_metrics.diff_font * code_zoom;
         let code_row_h = (self.session.preferences.ui_metrics.diff_line_h * code_zoom)
@@ -935,7 +942,7 @@ impl App {
                                                     }
                                                 },
                                             )
-                                            .text_color(rgb(GREEN))
+                                            .text_color(rgb(if staged_bin { 0xe0b25c } else { GREEN }))
                                         },
                                         false,
                                     ))
@@ -1424,7 +1431,7 @@ impl App {
                                 .overflow_hidden()
                                 .flex_none()
                                 .bg(rgb(0xf0f2f5))
-                                .child(identicon_avatar(&entry.author, 22., true)),
+                                .child(identicon_avatar(avatar_seed(&entry.author, &entry.email), 22., true)),
                         )
                         .child(
                             column()
@@ -1438,8 +1445,7 @@ impl App {
                                             label(entry.subject.clone(), TEXT)
                                                 .flex_1()
                                                 .text_size(crate::tpx(12.))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap(),
+                                                .truncate(),
                                         )
                                         .child(
                                             label(entry.short_sha.clone(), MUTED)
@@ -1454,8 +1460,7 @@ impl App {
                                         MUTED,
                                     )
                                     .text_size(crate::tpx(11.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap(),
+                                    .truncate(),
                                 ),
                         )
                 }))
@@ -1501,7 +1506,7 @@ impl App {
             .as_ref()
             .is_some_and(|e| e.path == self.file && e.dirty);
         let header_bar = row()
-            .h(px(36.))
+            .h(crate::room(36.))
             .flex_shrink_0()
             .bg(rgb(PANEL))
             .border_b_1()
@@ -1775,6 +1780,9 @@ impl App {
                                     },
                                 )
                                 .px_1()
+                                // The row below starts with a space as wide as this.
+                                .w(px(20.))
+                                .flex_none()
                                 .text_color(rgb(MUTED)),
                             )
                             .child(label("Find", MUTED).w(px(52.)).text_size(crate::tpx(11.5)))
@@ -1964,7 +1972,7 @@ impl App {
                     )
                     .child(
                         row()
-                            .h(px(26.))
+                            .h(crate::room(26.))
                             .flex_shrink_0()
                             .px_3()
                             .gap_3()
@@ -2057,7 +2065,7 @@ impl App {
                                         };
                                         col.child(
                                             row()
-                                                .h(px(32.))
+                                                .h(crate::room(32.))
                                                 .flex_shrink_0()
                                                 .px_3()
                                                 .gap_2()
@@ -2538,6 +2546,11 @@ impl App {
                 .id(("diff-cell", index * 2 + usize::from(addition)))
                 .relative()
                 .when(!wrap, |r| r.h_full().overflow_hidden())
+                // Both sides are as high as the higher one, and start at the top.
+                .when(wrap, |mut r| {
+                    r.style().align_self = Some(gpui::AlignSelf::Stretch);
+                    r.items_start()
+                })
                 .flex_1()
                 .min_w_0()
                 .bg(rgb(cell_bg))

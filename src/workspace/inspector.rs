@@ -183,7 +183,7 @@ impl App {
             return panel
                 .child(
                     row()
-                        .h(px(36.))
+                        .h(crate::room(36.))
                         .justify_center()
                         .gap_2()
                         .bg(rgb(SELECTED))
@@ -202,7 +202,7 @@ impl App {
                         let other_short: String = other.id.chars().take(7).collect();
                         p.child(
                             row()
-                                .h(px(30.))
+                                .h(crate::room(30.))
                                 .px_3()
                                 .gap_2()
                                 .bg(rgb(0x213a44))
@@ -224,7 +224,7 @@ impl App {
                 )
                 .child(
                     row()
-                        .h(px(36.))
+                        .h(crate::room(36.))
                         .px_3()
                         .border_b_1()
                         .border_color(rgb(BORDER))
@@ -317,7 +317,7 @@ impl App {
                                 row()
                                     .id("commit-actions")
                                     .px_1p5()
-                                    .min_h(px(24.))
+                                    .min_h(crate::room(24.))
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgb(0x414a5c)))
@@ -425,18 +425,14 @@ impl App {
                             row()
                                 .gap_2()
                                 .child({
-                                    let avatar_seed = if !commit.author_email.is_empty() {
-                                        commit.author_email.as_str()
-                                    } else {
-                                        commit.author.as_str()
-                                    };
+                                    let seed = avatar_seed(&commit.author, &commit.author_email);
                                     div()
                                         .size(px(36.))
                                         .flex_shrink_0()
                                         .rounded_md()
                                         .overflow_hidden()
                                         .bg(rgb(0xf0f2f5))
-                                        .child(identicon_avatar(avatar_seed, 36., false))
+                                        .child(identicon_avatar(seed, 36., false))
                                 })
                                 .child(
                                     column()
@@ -697,7 +693,7 @@ impl App {
                                             None => (" ", MUTED),
                                         };
                                         let item_row = row()
-                                            .h(px(28.))
+                                            .h(crate::room(28.))
                                             .w_full()
                                             .flex_shrink_0()
                                             .children(Self::tree_indent_guides(*depth))
@@ -731,20 +727,14 @@ impl App {
                                                 .child({
                                                     if !is_tree {
                                                         if let Some((dir, fname)) = path.rsplit_once('/') {
-                                                            row()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .overflow_hidden()
-                                                                .whitespace_nowrap()
-                                                                .child(label(format!("{dir}/"), MUTED))
-                                                                .child(label(fname.to_string(), TEXT))
+                                                            path_text(format!("{dir}/"), fname.to_string(), TEXT).flex_1()
                                                         } else {
                                                             row()
                                                                 .flex_1()
                                                                 .min_w_0()
                                                                 .overflow_hidden()
                                                                 .whitespace_nowrap()
-                                                                .child(label(path.clone(), TEXT))
+                                                                .child(label(path.clone(), TEXT).min_w_0().truncate())
                                                         }
                                                     } else {
                                                         row()
@@ -752,7 +742,7 @@ impl App {
                                                             .min_w_0()
                                                             .overflow_hidden()
                                                             .whitespace_nowrap()
-                                                            .child(label(name.clone(), TEXT))
+                                                            .child(label(name.clone(), TEXT).min_w_0().truncate())
                                                     }
                                                 })
                                                 .when_some(
@@ -802,7 +792,7 @@ impl App {
         panel
             .child(
                 row()
-                    .h(px(36.))
+                    .h(crate::room(36.))
                     .flex_shrink_0()
                     .px_3()
                     .gap_2()
@@ -997,7 +987,7 @@ impl App {
                 panel.child(
                     div().flex_shrink_0().px_3().pb_2().child(
                         row()
-                            .h(px(28.))
+                            .h(crate::room(28.))
                             .px_2()
                             .gap_1p5()
                             .rounded_sm()
@@ -1036,7 +1026,8 @@ impl App {
                     .relative()
                     .flex_1()
                     .min_h(px(150.))
-                    .overflow_hidden()
+                    // In a low window, not even the smallest lists may fit.
+                    .overflow_y_scroll()
                     .px(px(self.session.preferences.ui_metrics.panel_pad))
                     .child(
                         gpui::canvas(
@@ -1061,14 +1052,14 @@ impl App {
                                 .collect(),
                         );
                         let conflict_count = conflict_indices.len();
-                        let row_h = self.session.preferences.ui_metrics.file_row_h;
+                        let row_h = crate::grow(self.session.preferences.ui_metrics.file_row_h);
                         let list_h = ((conflict_count as f32) * row_h).min(112.).max(row_h);
                         panel.child(
                             column()
                                 .flex_shrink_0()
                                 .child(
                                     row()
-                                        .h(px(self.session.preferences.ui_metrics.section_header_h))
+                                        .h(crate::room(self.session.preferences.ui_metrics.section_header_h))
                                         .border_b_1()
                                         .border_color(rgb(BORDER))
                                         .child(label(
@@ -1083,7 +1074,7 @@ impl App {
                                         "conflicted-files",
                                         conflict_count,
                                         cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
-                                            let row_h = app.session.preferences.ui_metrics.file_row_h;
+                                            let row_h = crate::grow(app.session.preferences.ui_metrics.file_row_h);
                                             let mut out = Vec::with_capacity(range.len());
                                             for index in range {
                                                 let Some(&file_idx) = conflict_indices.get(index) else {
@@ -1115,13 +1106,13 @@ impl App {
                                                         )
                                                         .child(outlined(simple(("conflict-ours", index), "Current", cx, move |app| {
                                                             app.resolve_conflict_side(&ours_path, false);
-                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)).min_h(px(20.)).px_1p5(), false))
+                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)).min_h(crate::room(20.)).px_1p5(), false))
                                                         .child(outlined(simple(("conflict-theirs", index), "Incoming", cx, move |app| {
                                                             app.resolve_conflict_side(&theirs_path, true);
-                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)).min_h(px(20.)).px_1p5(), false))
+                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)).min_h(crate::room(20.)).px_1p5(), false))
                                                         .child(outlined(simple(("external-conflict", index), "External", cx, move |app| {
                                                             app.external_merge(&external_path);
-                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)).min_h(px(20.)).px_1p5(), false))
+                                                        }).flex_shrink_0().text_size(crate::tpx(10.5)).min_h(crate::room(20.)).px_1p5(), false))
                                                         .into_any_element(),
                                                 );
                                             }
@@ -1189,14 +1180,14 @@ impl App {
                         if !group_open {
                             pane = pane.flex_shrink_0();
                         } else if has_below_open {
-                            pane = pane.h(px(pane_h)).min_h(px(64.)).flex_shrink();
+                            pane = pane.h(px(pane_h)).min_h(crate::room(64.)).flex_shrink();
                         } else {
-                            pane = pane.flex_1().min_h(px(64.));
+                            pane = pane.flex_1().min_h(crate::room(64.));
                         }
                         pane
                             .child(
                                 row()
-                                    .h(px(self.session.preferences.ui_metrics.section_header_h))
+                                    .h(crate::room(self.session.preferences.ui_metrics.section_header_h))
                                     .flex_shrink_0()
                                     .border_b_1()
                                     .border_color(rgb(BORDER))
@@ -1224,15 +1215,17 @@ impl App {
                                             12.,
                                             MUTED,
                                         ))
+                                        .flex_1()
+                                        .min_w_0()
                                         .child(label(
                                             format!("{group} Files ({file_count_total})"),
                                             TEXT,
-                                        )),
+                                        ).flex_1().min_w_0().truncate()),
                                     )
-                                    .child(spacer())
                                     .when(staged && staged_count > 0 && self.real(), |header| {
                                         header.child(
                                             ai_button("review-staged", "✦ Review", self.ai_busy, cx, |app, cx| app.review_staged_ai(None, cx))
+                                                .flex_none()
                                                 .mr_1(),
                                         )
                                     })
@@ -1257,9 +1250,9 @@ impl App {
                                                     }
                                                 },
                                             )
-                                            .text_color(rgb(GREEN)),
+                                            .text_color(rgb(if staged { 0xe0b25c } else { GREEN })),
                                             false,
-                                        ))
+                                        ).flex_none())
                                     }),
                             )
                             .when(group_open, |sec| {
@@ -1297,7 +1290,7 @@ impl App {
                                         list_id,
                                         total_rows,
                                         cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
-                                            let row_h = app.session.preferences.ui_metrics.file_row_h;
+                                            let row_h = crate::grow(app.session.preferences.ui_metrics.file_row_h);
                                             let render_wip_file = |index: usize,
                                                                    file: &git::File,
                                                                    display_name: String,
@@ -1406,18 +1399,7 @@ impl App {
                                                                         .overflow_hidden()
                                                                         .whitespace_nowrap()
                                                                         .child(
-                                                                            row()
-                                                                                .min_w_0()
-                                                                                .overflow_hidden()
-                                                                                .whitespace_nowrap()
-                                                                                .child(label(
-                                                                                    format!("{dir_part}/"),
-                                                                                    MUTED,
-                                                                                ))
-                                                                                .child(label(
-                                                                                    format!("{base}{suffix}"),
-                                                                                    TEXT,
-                                                                                )),
+                                                                            path_text(format!("{dir_part}/"), format!("{base}{suffix}"), TEXT),
                                                                         )
                                                                         .when(is_dir_entry, |r| {
                                                                             r.child(
@@ -1435,10 +1417,7 @@ impl App {
                                                                         .gap_1p5()
                                                                         .overflow_hidden()
                                                                         .whitespace_nowrap()
-                                                                        .child(label(
-                                                                            display_name,
-                                                                            TEXT,
-                                                                        ))
+                                                                        .child(label(display_name, TEXT).min_w_0().truncate())
                                                                         .when(is_dir_entry, |r| {
                                                                             r.child(
                                                                                 label("empty", MUTED)
@@ -1458,7 +1437,7 @@ impl App {
                                                             .right_1()
                                                             .opacity(0.)
                                                             .group_hover(row_group, |s| s.opacity(1.))
-                                                            .h(px(20.))
+                                                            .h(crate::room(20.))
                                                             .px_2()
                                                             .flex_shrink_0()
                                                             .rounded_sm()
@@ -1654,12 +1633,12 @@ impl App {
                         if !ignored_open {
                             pane = pane.flex_shrink_0();
                         } else {
-                            pane = pane.flex_1().min_h(px(64.));
+                            pane = pane.flex_1().min_h(crate::room(64.));
                         }
                         col.child(
                             pane.child(
                                 row()
-                                    .h(px(self.session.preferences.ui_metrics.section_header_h))
+                                    .h(crate::room(self.session.preferences.ui_metrics.section_header_h))
                                     .flex_shrink_0()
                                     .border_b_1()
                                     .border_color(rgb(BORDER))
@@ -1734,7 +1713,7 @@ impl App {
                                         "ignored-files-list",
                                         total_rows,
                                         cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
-                                            let row_h = app.session.preferences.ui_metrics.file_row_h;
+                                            let row_h = crate::grow(app.session.preferences.ui_metrics.file_row_h);
                                             let render_ignored_row = |index: usize,
                                                                       full_path: &str,
                                                                       display_name: String,
@@ -1802,29 +1781,14 @@ impl App {
                                                             {
                                                                 let suffix =
                                                                     if is_dir { "/" } else { "" };
-                                                                row()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .overflow_hidden()
-                                                                    .whitespace_nowrap()
-                                                                    .child(label(
-                                                                        format!("{dir_part}/"),
-                                                                        MUTED,
-                                                                    ))
-                                                                    .child(label(
-                                                                        format!("{base}{suffix}"),
-                                                                        0xb0b8c5,
-                                                                    ))
+                                                                path_text(format!("{dir_part}/"), format!("{base}{suffix}"), 0xb0b8c5).flex_1()
                                                             } else {
                                                                 row()
                                                                     .flex_1()
                                                                     .min_w_0()
                                                                     .overflow_hidden()
                                                                     .whitespace_nowrap()
-                                                                    .child(label(
-                                                                        display_name,
-                                                                        0xb0b8c5,
-                                                                    ))
+                                                                    .child(label(display_name, 0xb0b8c5).min_w_0().truncate())
                                                             },
                                                         ),
                                                     )
@@ -1970,7 +1934,7 @@ impl App {
                     })
                     .child(
                         row()
-                            .h(px(31.))
+                            .h(crate::room(31.))
                             .children(
                                 [
                                     ("tab-commit-box", "Commit", "icons/commit.svg", false),
@@ -2057,7 +2021,7 @@ impl App {
                                                 |app, _, cx| app.generate_stash_message_ai(cx),
                                             )
                                             .px_1p5()
-                                            .min_h(px(22.))
+                                            .min_h(crate::room(22.))
                                             .text_size(crate::tpx(12.))
                                             .text_color(rgb(0xc4b5fd)),
                                             false,
@@ -2100,7 +2064,7 @@ impl App {
                             )
                             .w_full()
                             .justify_center()
-                            .h(px(39.)),
+                            .h(crate::room(39.)),
                             has_changes && !self.repo.has_conflicts(),
                         ))
                     })
@@ -2139,7 +2103,7 @@ impl App {
                             .overflow_hidden()
                             .child(
                                 row()
-                                    .h(px(34.))
+                                    .h(crate::room(34.))
                                     .flex_shrink_0()
                                     .px_2p5()
                                     .gap_2()
@@ -2169,7 +2133,7 @@ impl App {
                                             |app, _, cx| app.generate_commit_message_ai(cx),
                                         )
                                         .px_1p5()
-                                        .min_h(px(22.))
+                                        .min_h(crate::room(22.))
                                         .text_size(crate::tpx(12.))
                                         .text_color(rgb(0xc4b5fd)),
                                         false,
@@ -2221,12 +2185,13 @@ impl App {
                                             12.,
                                             MUTED,
                                         ))
-                                        .child(label("Commit options", MUTED)),
+                                        .min_w_0()
+                                        .child(label("Commit options", MUTED).min_w_0().truncate()),
                                     )
                                     .child(spacer())
                                     .when(self.real() && !self.repo.files.is_empty(), |r| {
                                         let waiting = self.ai_busy || !self.repo.files.iter().any(git::File::is_staged);
-                                        r.child(ai_button("compose-commits-ai", "✦ Compose commits", waiting, cx, App::compose_commits_ai))
+                                        r.child(ai_button("compose-commits-ai", "✦ Compose commits", waiting, cx, App::compose_commits_ai).flex_none())
                                     }),
                             )
                             .when(self.commit_options_open, |opts| {
@@ -2420,7 +2385,7 @@ impl App {
                                 .flex_1()
                                 .justify_center()
                                 .gap_2()
-                                .h(px(39.))
+                                .h(crate::room(39.))
                                 .rounded_sm()
                                 .bg(rgb(submit_bg))
                                 .border_1()
@@ -2431,7 +2396,7 @@ impl App {
                             .when(can_commit && self.draft_before_amend.is_none(), |r| {
                                 r.child(outlined(
                                     simple("commit-and-push", "", cx, Self::commit_and_push)
-                                        .h(px(39.))
+                                        .h(crate::room(39.))
                                         .px_3()
                                         .gap_1()
                                         .child(icons::icon("icons/push.svg", 13., TEAL))

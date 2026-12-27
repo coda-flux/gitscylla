@@ -26,7 +26,7 @@ impl App {
         let date_w: f32 = self.session.preferences.date_col_width.clamp(70., 260.);
         let sha_w: f32 = self.session.preferences.sha_col_width.clamp(56., 160.);
         let pipeline_w: f32 = self.session.preferences.pipeline_col_width.clamp(64., 240.);
-        let row_h: f32 = m.graph_row_h;
+        let row_h: f32 = crate::grow(m.graph_row_h);
         let node_sz: f32 = m.graph_node_size;
         let subject_font: f32 = m.commit_subject_font;
         let meta_font: f32 = m.commit_meta_font;
@@ -156,7 +156,7 @@ impl App {
             simple("graph-cols-toggle", "", cx, |app| {
                 app.graph_columns_open = !app.graph_columns_open;
             })
-            .min_h(px(20.))
+            .min_h(crate::room(20.))
             .w(px(settings_width))
             .flex_shrink_0()
             .justify_center()
@@ -429,7 +429,7 @@ impl App {
                                                 );
                                             },
                                         )
-                                        .h(px(22.))
+                                        .h(crate::room(22.))
                                         .px_2p5()
                                         .text_size(crate::tpx(11.))
                                         .text_color(rgb(GREEN)),
@@ -763,11 +763,7 @@ impl App {
                                 .justify_center()
                                 .child(div().size(px((node_sz * 0.28).max(4.))).rounded_full().bg(rgb(TEXT)))
                         } else {
-                            let avatar_seed = if !commit.author_email.is_empty() {
-                                commit.author_email.as_str()
-                            } else {
-                                commit.author.as_str()
-                            };
+                            let seed = avatar_seed(&commit.author, &commit.author_email);
                             div()
                                 .size(px(node_sz))
                                 .rounded_full()
@@ -778,7 +774,7 @@ impl App {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(identicon_avatar(avatar_seed, (node_sz - 4.).max(8.), true))
+                                .child(identicon_avatar(seed, (node_sz - 4.).max(8.), true))
                         };
                         let hit_sz = (node_sz + 2.).max(20.);
                         let node_el = div()
@@ -838,6 +834,7 @@ impl App {
                         let mut ref_cell_opt = Some(
                             row()
                                 .id(("ref-cell", index))
+                                .debug_selector(move || format!("ref-cell-{index}")) // Only used by tests.
                                 .relative()
                                 .w(px(ref_w + 3.))
                                 .h_full()
@@ -944,7 +941,8 @@ impl App {
                                             let name_dbl = name.clone();
                                             row()
                                                 .id(("ref-pill", index * 4 + pill_idx))
-                                                .flex_shrink_0()
+                                                .debug_selector(move || format!("ref-pill-{index}"))
+                                                .min_w_0()
                                                 .gap(px(3.))
                                                 .bg(rgb(bg))
                                                 .border_1()
@@ -970,7 +968,8 @@ impl App {
                                                         ),
                                                         fg,
                                                     )
-                                                    .whitespace_nowrap(),
+                                                    .min_w_0()
+                                                    .truncate(),
                                                 )
                                                 .when(pill.has_local, |p| {
                                                     p.child(icons::icon("icons/laptop.svg", 10., fg))
@@ -1051,6 +1050,7 @@ impl App {
                                     .when(extra_refs > 0, |cell| {
                                         cell.child(
                                             label(format!("+{extra_refs}"), TEXT)
+                                                .debug_selector(move || format!("more-refs-{index}"))
                                                 .flex_shrink_0()
                                                 .px_1()
                                                 .py(px(1.))
@@ -1331,7 +1331,7 @@ impl App {
             .when(self.commit_search_open, |col| {
                 col.child(
                     row()
-                        .h(px(34.))
+                        .h(crate::room(34.))
                         .flex_shrink_0()
                         .px_3()
                         .gap_2()
@@ -1375,7 +1375,7 @@ impl App {
             .when_some(self.pinned_branch.as_ref().map(|(b, _)| b.clone()), |col, pinned_name| {
                 col.child(
                     row()
-                        .h(px(30.))
+                        .h(crate::room(30.))
                         .flex_shrink_0()
                         .px_3()
                         .gap_2()
@@ -1397,7 +1397,7 @@ impl App {
             .when_some(self.solo_branch.as_ref().map(|(b, _)| b.clone()), |col, solo_name| {
                 col.child(
                     row()
-                        .h(px(30.))
+                        .h(crate::room(30.))
                         .flex_shrink_0()
                         .px_3()
                         .gap_2()
@@ -1421,7 +1421,7 @@ impl App {
                 let summary = names.join(", ");
                 col.child(
                     row()
-                        .h(px(30.))
+                        .h(crate::room(30.))
                         .flex_shrink_0()
                         .px_3()
                         .gap_2()
@@ -1443,7 +1443,7 @@ impl App {
             .when(self.graph_columns_open, |col| {
                 col.child(
                     row()
-                        .h(px(28.))
+                        .h(crate::room(28.))
                         .flex_shrink_0()
                         .px_3()
                         .gap_3()

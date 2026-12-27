@@ -66,7 +66,7 @@ impl App {
         let action = |button: Stateful<Div>, enabled: bool| {
             button
                 .px_3()
-                .h(px(28.))
+                .h(crate::room(28.))
                 .rounded_sm()
                 .border_1()
                 .bg(rgb(if enabled { 0x245238 } else { 0x26313d }))
@@ -155,7 +155,7 @@ impl App {
                         &self.ai_merge.guidance,
                         cx,
                     )))
-                    .child(outlined(simple("ai-merge-again", "Ask again", cx, App::ask_ai_merge_again), false).px_3().h(px(28.))),
+                    .child(outlined(simple("ai-merge-again", "Ask again", cx, App::ask_ai_merge_again), false).px_3().h(crate::room(28.))),
             )
             .child(
                 row()
@@ -173,7 +173,7 @@ impl App {
                         .text_size(crate::tpx(11.5)),
                     )
                     .child(spacer())
-                    .child(outlined(simple("ai-merge-cancel", "Close", cx, close).px_3().h(px(28.)), false))
+                    .child(outlined(simple("ai-merge-cancel", "Close", cx, close).px_3().h(crate::room(28.)), false))
                     .child(action(
                         simple("ai-merge-apply", format!("Apply {}", count(selected, "file")), cx, |app| app.apply_ai_merge(false)),
                         !busy && selected > 0,

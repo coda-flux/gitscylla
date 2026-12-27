@@ -94,7 +94,7 @@ impl App {
             let index = handle.update(cx, |app, window, _| {
                 let position = Self::incoming_tab_position(
                     window,
-                    app.session.preferences.ui_metrics.tab_bar_h,
+                    app.tab_bar_height(),
                 )?;
                 Some(
                     app.tab_midpoints

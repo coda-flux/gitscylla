@@ -1,4 +1,4 @@
-use gpui::{px, rgb, svg, AssetSource, Result, SharedString, Styled, Svg};
+use gpui::{rgb, svg, AssetSource, Result, SharedString, Styled, Svg};
 use std::borrow::Cow;
 
 pub struct IconAssets;
@@ -19,7 +19,7 @@ impl AssetSource for IconAssets {
 pub fn icon(name: &'static str, size: f32, color: u32) -> Svg {
     svg()
         .path(name)
-        .size(px(size))
+        .size(crate::room(size))
         .flex_shrink_0()
         .text_color(rgb(color))
 }

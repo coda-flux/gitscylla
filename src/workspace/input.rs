@@ -963,9 +963,9 @@ impl App {
             .bg(rgb(BACKGROUND))
             .overflow_x_scroll();
         let styled_box = if spacious {
-            base.min_h(px(34.)).px_3().py_1p5().rounded_md()
+            base.min_h(crate::room(34.)).px_3().py_1p5().rounded_md()
         } else {
-            base.min_h(px(22.)).px_1().rounded_sm()
+            base.min_h(crate::room(22.)).px_1().rounded_sm()
         };
         let (content, text_layout) =
             self.render_editable_text(field, placeholder, raw_value, masked, false, None);

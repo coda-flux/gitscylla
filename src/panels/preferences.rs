@@ -559,7 +559,7 @@ impl App {
                 })
                 .gap_1p5()
                 .text_size(crate::tpx(14.))
-                .h(px(32.))
+                .h(crate::room(32.))
                 .child(icons::icon("icons/chevron-left.svg", 14., TEXT))
                 .child(label("Exit Preferences", TEXT)),
             )
@@ -576,7 +576,7 @@ impl App {
                                 app.load_account_status(app.integration_host);
                             }
                         })
-                        .h(px(32.))
+                        .h(crate::room(32.))
                         .gap_2()
                         .bg(rgb(if active { SELECTED } else { PANEL }))
                         .child(icons::icon(
@@ -849,7 +849,7 @@ impl App {
                                     gpui::div()
                                         .id(("ai-prov-agent-disabled", i))
                                         .px_2p5()
-                                        .min_h(px(28.))
+                                        .min_h(crate::room(28.))
                                         .flex()
                                         .items_center()
                                         .rounded_sm()
@@ -2044,7 +2044,7 @@ impl App {
                                 .child(
                                     row()
                                         .px_3()
-                                        .h(px(30.))
+                                        .h(crate::room(30.))
                                         .rounded_sm()
                                         .bg(rgb(PANEL))
                                         .border_1()

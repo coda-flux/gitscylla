@@ -81,7 +81,7 @@ impl App {
                     .gap_1()
                     .children(bindings.into_iter().map(|(k, desc)| {
                         row()
-                            .h(px(26.))
+                            .h(crate::room(26.))
                             .flex_shrink_0()
                             .px_2()
                             .border_b_1()
@@ -509,7 +509,7 @@ impl App {
                         button(("pal-item", idx), "", cx, move |app, _, cx| {
                             app.run_palette_entry(entry.clone(), cx);
                         })
-                        .h(px(30.))
+                        .h(crate::room(30.))
                         .px_2()
                         .bg(rgb(if is_sel { SELECTED } else { 0x22262e }))
                         .child(label(title, color).flex_1().truncate())
@@ -563,7 +563,7 @@ impl App {
                         let sha_reset = sha.clone();
                         let sha_co = sha.clone();
                         row()
-                            .h(px(30.))
+                            .h(crate::room(30.))
                             .px_2()
                             .gap_2()
                             .border_b_1()
@@ -615,7 +615,7 @@ impl App {
             _ => TEXT,
         };
         let is_reword = step.action == "reword";
-        let row_h = REBASE_ROW_H - 4.;
+        let row_h = crate::grow(REBASE_ROW_H) - 4.;
         let step_view = column()
             .bg(rgb(BACKGROUND))
             .rounded_sm()
@@ -689,7 +689,7 @@ impl App {
             .when(is_reword, |col| {
                 col.child(
                     row()
-                        .h(px(REBASE_ROW_H))
+                        .h(crate::room(REBASE_ROW_H))
                         .px_2()
                         .pb_1()
                         .gap_2()
@@ -775,7 +775,7 @@ impl App {
                 })
                 .w_full()
                 .flex_shrink_0()
-                .h(px((rows as f32 * REBASE_ROW_H).min(360.))),
+                .h(px((rows as f32 * crate::grow(REBASE_ROW_H)).min(360.))),
             )
             .child(
                 row()
@@ -844,7 +844,7 @@ impl App {
                 super::short_list("stats-contributors", contributors.len(), 30., 240., cx, |app, index, _| {
                         let (count, author) = &app.stats_contributors.as_ref().unwrap()[index];
                         row()
-                            .h(px(26.))
+                            .h(crate::room(26.))
                             .px_2()
                             .border_b_1()
                             .border_color(rgb(0x2d323c))
@@ -920,7 +920,7 @@ impl App {
                     }
                 })
                 .justify_center()
-                .min_h(px(30.)),
+                .min_h(crate::room(30.)),
                 false,
             ))
             .child(self.input(Field::GitFlowName, "Branch name (e.g. login-page or 1.2.0)", &self.gitflow_name, cx))
@@ -1044,7 +1044,7 @@ impl App {
                         }
                     })
                     .justify_center()
-                    .min_h(px(30.)),
+                    .min_h(crate::room(30.)),
                     false,
                 )
             }))
@@ -1095,7 +1095,7 @@ impl App {
                         app.action(label_text, args);
                     })
                     .justify_center()
-                    .min_h(px(30.)),
+                    .min_h(crate::room(30.)),
                     false,
                 )
             }))
@@ -1161,7 +1161,7 @@ impl App {
                         let key_unset = k.clone();
                         let val_unset = v.clone();
                         row()
-                            .h(px(26.))
+                            .h(crate::room(26.))
                             .px_2()
                             .gap_2()
                             .border_b_1()
@@ -1240,7 +1240,7 @@ impl App {
                 let found = match self.grep_results.len() {
                     0 => format!("No matches for “{query}”"),
                     1 => format!("1 match for “{query}”"),
-                    crate::git::MAX_GREP_RESULTS => format!("First {} matches for “{query}”", self.grep_results.len()),
+                    crate::git::MAX_GREP_RESULTS => format!("Showing {} matches for “{query}”. There may be more.", self.grep_results.len()),
                     many => format!("{many} matches for “{query}”"),
                 };
                 modal.child(label(found, MUTED).text_size(crate::tpx(11.)).truncate())
@@ -1259,7 +1259,7 @@ impl App {
                             app.grep_open = false;
                             app.open_file_at(&target, line_no);
                         })
-                        .h(px(26.))
+                        .h(crate::room(26.))
                         .px_2()
                         .gap_2()
                         .child(label(format!("{path}:{line_no}"), TEAL).w(px(230.)).truncate())
@@ -1608,7 +1608,7 @@ impl App {
                                                         move |app| app.apply_ai_compose_single(idx),
                                                     )
                                                     .px_2p5()
-                                                    .h(px(22.))
+                                                    .h(crate::room(22.))
                                                     .rounded_sm()
                                                     .bg(rgb(if busy { 0x26313d } else { 0x245238 }))
                                                     .border_1()
@@ -1661,7 +1661,7 @@ impl App {
                                     app.ai_compose = None;
                                 })
                                 .px_3()
-                                .h(px(28.)),
+                                .h(crate::room(28.)),
                                 false,
                             ))
                             .when(state.can_apply, |r| {
@@ -1670,7 +1670,7 @@ impl App {
                                         app.apply_ai_compose();
                                     })
                                     .px_3()
-                                    .h(px(28.))
+                                    .h(crate::room(28.))
                                     .rounded_sm()
                                     .bg(rgb(if busy { 0x26313d } else { 0x245238 }))
                                     .border_1()

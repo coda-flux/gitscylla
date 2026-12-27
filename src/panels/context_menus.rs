@@ -278,7 +278,7 @@ impl App {
             });
         }
         let mut col = column()
-            .w(px(276.))
+            .w(crate::room(276.))
             .bg(rgb(0x22262e))
             .border_1()
             .border_color(rgb(0x3f4656))
@@ -641,7 +641,7 @@ impl App {
                     }
                 })
                 .debug_selector(|| format!("menu:{name}")) // Only used by tests.
-                .h(px(26.))
+                .h(crate::room(26.))
                 .px_3()
                 .text_size(crate::tpx(12.5))
                 .flex_shrink_0()
@@ -698,7 +698,7 @@ impl App {
                 app.file_menu = None;
                 run(app, window, cx);
             })
-            .h(px(26.))
+            .h(crate::room(26.))
             .px_3()
             .text_size(crate::tpx(12.5))
             .flex_shrink_0()
@@ -718,7 +718,7 @@ impl App {
         let p_ign = git::literal_ignore_pattern(&path);
 
         column()
-            .w(px(270.))
+            .w(crate::room(270.))
             .bg(rgb(0x22262e))
             .border_1()
             .border_color(rgb(0x3f4656))
@@ -970,7 +970,7 @@ impl App {
                 app.commit_menu = None;
                 run(app, window, cx);
             })
-            .h(px(26.))
+            .h(crate::room(26.))
             .px_3()
             .overflow_hidden()
             .text_size(crate::tpx(12.5))
@@ -996,7 +996,7 @@ impl App {
         let has_parent = first_parent.is_some();
 
         column()
-            .w(px(296.))
+            .w(crate::room(296.))
             .overflow_hidden()
             .bg(rgb(0x22262e))
             .border_1()
@@ -1128,7 +1128,7 @@ impl App {
                         m.reset_submenu = !m.reset_submenu;
                     }
                 })
-                .h(px(26.))
+                .h(crate::room(26.))
                 .px_3()
                 .overflow_hidden()
                 .text_size(crate::tpx(12.5))
@@ -1260,7 +1260,7 @@ impl App {
                         app.commit_menu = None;
                         app.dialog("Drop commit", &id_drop);
                     })
-                    .h(px(26.))
+                    .h(crate::room(26.))
                     .px_3()
                     .overflow_hidden()
                     .text_size(crate::tpx(12.5))
@@ -1271,7 +1271,7 @@ impl App {
 
     pub(crate) fn tab_hover_tooltip(&self, target: &crate::HoveredTab) -> Div {
         let card = column()
-            .w(px(292.))
+            .w(crate::room(292.))
             .bg(rgb(0x1f242d))
             .border_1()
             .border_color(rgb(0x414a5c))
@@ -1450,7 +1450,7 @@ impl App {
                     _ => ((*id).to_string(), String::new()),
                 };
                 column()
-                    .max_w(px(300.))
+                    .max_w(crate::room(300.))
                     .bg(rgb(0x1f242d))
                     .border_1()
                     .border_color(rgb(0x414a5c))
@@ -1568,7 +1568,7 @@ impl App {
                 app.tab_menu = None;
                 run(app, window, cx);
             })
-            .h(px(26.))
+            .h(crate::room(26.))
             .px_3()
             .text_size(crate::tpx(12.5))
             .text_color(rgb(TEXT))
@@ -1580,7 +1580,7 @@ impl App {
         let p_reveal = path.clone();
         let p_copy = path.clone();
         column()
-            .w(px(236.))
+            .w(crate::room(236.))
             .bg(rgb(0x22262e))
             .border_1()
             .border_color(rgb(0x3f4656))

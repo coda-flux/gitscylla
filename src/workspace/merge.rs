@@ -219,7 +219,7 @@ impl App {
                     .id(("merge-expand-ctx", item.segment))
                     .flex()
                     .w_full()
-                    .h(px(24.))
+                    .h(crate::room(24.))
                     .justify_center()
                     .items_center()
                     .bg(rgb(0x1d2129))
@@ -335,7 +335,7 @@ impl App {
             .id(("hunk-hdr", seg_idx))
             .flex()
             .w_full()
-            .h(px(32.))
+            .h(crate::room(32.))
             .px_2p5()
             .gap_1p5()
             .items_center()
@@ -591,7 +591,7 @@ impl App {
             .overflow_hidden()
             .child(
                 row()
-                    .h(px(42.))
+                    .h(crate::room(42.))
                     .flex_shrink_0()
                     .px_3()
                     .gap_2()
@@ -765,7 +765,7 @@ impl App {
             .when(conflicted_files.len() > 1, |col| {
                 col.child(
                     row()
-                        .h(px(30.))
+                        .h(crate::room(30.))
                         .flex_shrink_0()
                         .px_3()
                         .gap_1p5()
@@ -814,7 +814,7 @@ impl App {
             })
             .child(
                 row()
-                    .h(px(28.))
+                    .h(crate::room(28.))
                     .flex_shrink_0()
                     .bg(rgb(0x1b2029))
                     .border_b_1()
@@ -884,7 +884,7 @@ impl App {
                     .bg(rgb(0x161920))
                     .child(
                         row()
-                            .h(px(34.))
+                            .h(crate::room(34.))
                             .flex_shrink_0()
                             .px_3()
                             .gap_2()

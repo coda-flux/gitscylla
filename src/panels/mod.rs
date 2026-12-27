@@ -159,6 +159,7 @@ fn short_list<R: IntoElement + 'static>(
     cx: &Context<App>,
     draw: impl Fn(&App, usize, &Context<App>) -> R + 'static,
 ) -> gpui::UniformList {
+    let row_h = crate::grow(row_h);
     gpui::uniform_list(
         id,
         count,
@@ -222,7 +223,7 @@ fn panel_tab(
     open: fn(&mut App),
 ) -> Div {
     row()
-        .h(px(24.))
+        .h(crate::room(24.))
         .px_2()
         .rounded_sm()
         .bg(rgb(if active { HEADER } else { PANEL }))
@@ -401,7 +402,7 @@ impl App {
             .gap_1p5()
             .child(
                 row()
-                    .h(px(28.))
+                    .h(crate::room(28.))
                     .px_2()
                     .gap_1p5()
                     .rounded_sm()
@@ -449,7 +450,7 @@ impl App {
                                 }
                             },
                         )
-                        .h(px(28.))
+                        .h(crate::room(28.))
                         .gap_1p5()
                         .bg(rgb(if active { 0x3b4d3e } else { HEADER }))
                         .text_color(rgb(if active { 0xd8f5dc } else { TEXT }))
@@ -491,7 +492,7 @@ impl App {
                 let active = self.session.pull_mode == mode;
                 let disabled = detached && mode != PullMode::FetchAll;
                 row()
-                    .h(px(30.))
+                    .h(crate::room(30.))
                     .px_1p5()
                     .gap_2()
                     .rounded_sm()
@@ -591,7 +592,7 @@ impl App {
         let focused = self.editing == Some(field);
         row()
             .w(px(220.))
-            .h(px(22.))
+            .h(crate::room(22.))
             .px_2()
             .gap_1()
             .rounded_sm()
@@ -660,7 +661,7 @@ impl App {
             .child(self.h_resize_handle("resize-terminal", ResizeTarget::Terminal, self.session.preferences.terminal_height, cx))
             .child(
                 row()
-                    .h(px(30.))
+                    .h(crate::room(30.))
                     .flex_shrink_0()
                     .px_2()
                     .gap_1()
@@ -670,7 +671,7 @@ impl App {
                     .children(self.terminals.iter().enumerate().filter(|_| on_graph).map(|(idx, pty)| {
                         let active = on_terminal && idx == self.active_terminal;
                         row()
-                            .h(px(24.))
+                            .h(crate::room(24.))
                             .px_2()
                             .gap_1()
                             .rounded_sm()
@@ -1072,7 +1073,7 @@ impl App {
                         .child(
                             row()
                                 .flex_1()
-                                .h(px(30.))
+                                .h(crate::room(30.))
                                 .px_2p5()
                                 .gap_1p5()
                                 .rounded_sm()
@@ -1242,7 +1243,7 @@ impl App {
                         let repo_search_focused = self.editing == Some(Field::RepoSearch);
                         row()
                             .flex_1()
-                            .h(px(30.))
+                            .h(crate::room(30.))
                             .px_2p5()
                             .gap_1p5()
                             .rounded_sm()
@@ -1305,7 +1306,7 @@ impl App {
                         column()
                             .child(
                                 row()
-                                    .h(px(34.))
+                                    .h(crate::room(34.))
                                     .px_3()
                                     .bg(rgb(PANEL))
                                     .rounded_sm()
@@ -1368,7 +1369,7 @@ impl App {
                                     let fav_path = path.clone();
                                     let remove_path = path.clone();
                                     row()
-                                        .h(px(36.))
+                                        .h(crate::room(36.))
                                         .px_4()
                                         .gap_3()
                                         .border_b_1()
@@ -1483,7 +1484,7 @@ impl App {
             ))
             .child(
                 row()
-                    .h(px(28.))
+                    .h(crate::room(28.))
                     .flex_shrink_0()
                     .px_3()
                     .gap_2()
@@ -1725,7 +1726,7 @@ impl App {
                 .child(
                     row()
                         .id(("tuner-font-trigger", role_idx))
-                        .h(px(26.))
+                        .h(crate::room(26.))
                         .px_2()
                         .gap_2()
                         .rounded_sm()
@@ -1787,7 +1788,7 @@ impl App {
                         })
                         .child(
                             row()
-                                .h(px(24.))
+                                .h(crate::room(24.))
                                 .px_2()
                                 .gap_1()
                                 .rounded_sm()
@@ -2040,7 +2041,7 @@ impl App {
             .child(
                 row()
                     .id("ui-tuner-header")
-                    .h(px(34.))
+                    .h(crate::room(34.))
                     .flex_shrink_0()
                     .px_3()
                     .gap_2()
@@ -2073,8 +2074,8 @@ impl App {
                             }
                             app.save();
                         })
-                        .min_h(px(20.))
-                        .h(px(20.))
+                        .min_h(crate::room(20.))
+                        .h(crate::room(20.))
                         .px_2()
                         .text_size(crate::tpx(11.))
                         .text_color(rgb(MUTED)),
@@ -2089,8 +2090,8 @@ impl App {
                                 app.editing = None;
                             }
                         })
-                        .min_h(px(20.))
-                        .h(px(20.))
+                        .min_h(crate::room(20.))
+                        .h(crate::room(20.))
                         .px_1p5()
                         .text_size(crate::tpx(14.))
                         .text_color(rgb(MUTED)),
@@ -2099,7 +2100,7 @@ impl App {
             .child(list)
             .child(
                 row()
-                    .h(px(18.))
+                    .h(crate::room(18.))
                     .flex_shrink_0()
                     .px_2()
                     .bg(rgb(0x181c24))
@@ -2182,7 +2183,7 @@ impl App {
                                 app.open(target.clone());
                             },
                         )
-                        .h(px(28.))
+                        .h(crate::room(28.))
                         .px_3()
                         .text_size(crate::tpx(12.5))
                         .when(is_active, |b| b.bg(rgb(0x2d4a3a)))
@@ -2194,7 +2195,7 @@ impl App {
                     app.repo_menu_open = false;
                     app.pick_open();
                 })
-                .h(px(26.))
+                .h(crate::room(26.))
                 .px_3()
                 .text_size(crate::tpx(12.5)),
             )
@@ -2203,7 +2204,7 @@ impl App {
                     app.repo_menu_open = false;
                     app.dialog("Clone repository", "");
                 })
-                .h(px(26.))
+                .h(crate::room(26.))
                 .px_3()
                 .text_size(crate::tpx(12.5)),
             )
@@ -2212,7 +2213,7 @@ impl App {
                     app.repo_menu_open = false;
                     app.pick_init();
                 })
-                .h(px(26.))
+                .h(crate::room(26.))
                 .px_3()
                 .text_size(crate::tpx(12.5)),
             )

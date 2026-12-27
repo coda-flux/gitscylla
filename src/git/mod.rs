@@ -3638,8 +3638,33 @@ pub fn grep_files(root: &str, query: &str) -> Result<Vec<(String, usize, String)
     if q.is_empty() {
         return Ok(vec![]);
     }
+    // A few from each file show more of the repository when there are too many. When there is
+    // space left, one file can fill it.
+    let hits = grep_limited(root, q, 5)?;
+    if hits.len() >= MAX_GREP_RESULTS || !hits.chunk_by(|a, b| a.0 == b.0).any(|file| file.len() >= 5) {
+        return Ok(hits);
+    }
+    grep_limited(root, q, MAX_GREP_RESULTS)
+}
+
+/// The part of a line around a match, because the start of a long line can leave no space for it.
+fn around_match(line: &str, query: &str) -> String {
+    const BEFORE: usize = 24;
+    let line = line.trim();
+    let lower = line.to_lowercase();
+    let Some(at) = lower.find(&query.to_lowercase()) else { return line.to_owned() };
+    let chars = lower[..at].chars().count();
+    if chars <= BEFORE * 2 {
+        return line.to_owned();
+    }
+    let rest: String = line.chars().skip(chars - BEFORE).collect();
+    format!("…{}", rest.trim_start())
+}
+
+fn grep_limited(root: &str, q: &str, per_file: usize) -> Result<Vec<(String, usize, String)>, String> {
+    let limit = format!("--max-count={per_file}");
     let out = git_command_output(root, &["grep", "--no-color", "--no-column", "-z", "-n", "-I", "-i",
-        "--max-count=5", "-F", "-e", q, "--"], None)?;
+        &limit, "-F", "-e", q, "--"], None)?;
     if out.status.code() == Some(1) && out.stderr.is_empty() {
         return Ok(Vec::new());
     }
@@ -3661,7 +3686,7 @@ pub fn grep_files(root: &str, query: &str) -> Result<Vec<(String, usize, String)
         if let Ok(path) = std::str::from_utf8(path) {
             let number = std::str::from_utf8(number).ok().and_then(|n| n.parse().ok())
                 .ok_or("Invalid line number in Git search result")?;
-            hits.push((path.to_owned(), number, String::from_utf8_lossy(snippet).trim().to_owned()));
+            hits.push((path.to_owned(), number, around_match(&String::from_utf8_lossy(snippet), q)));
         }
     }
     Ok(hits)
@@ -4548,6 +4573,7 @@ pub struct FileHistoryEntry {
     pub short_sha: String,
     pub date: String,
     pub author: String,
+    pub email: String,
     pub subject: String,
 }
 
@@ -4556,6 +4582,7 @@ pub struct BlameLine {
     pub sha: String,
     pub short_sha: String,
     pub author: String,
+    pub email: String,
     pub date: String,
     pub timestamp: i64,
     pub summary: String,
@@ -4596,7 +4623,7 @@ pub fn file_history_entries(
             "--follow",
             "--date-order",
             "--date=format:%d/%m/%Y",
-            "--format=%H%x1f%h%x1f%ad%x1f%an%x1f%s",
+            "--format=%H%x1f%h%x1f%ad%x1f%an%x1f%ae%x1f%s",
             "--end-of-options",
             revision,
             "--",
@@ -4621,6 +4648,7 @@ pub fn file_history_entries(
             short_sha: short_sha.to_string(),
             date: parts.next().unwrap_or("").to_string(),
             author: parts.next().unwrap_or("").to_string(),
+            email: parts.next().unwrap_or("").to_string(),
             subject: parts.next().unwrap_or("").to_string(),
         });
     }
@@ -4629,10 +4657,11 @@ pub fn file_history_entries(
 
 pub fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
     let mut out = Vec::new();
-    let mut commit_meta: std::collections::HashMap<String, (String, String, i64, String)> =
+    let mut commit_meta: std::collections::HashMap<String, (String, String, String, i64, String)> =
         std::collections::HashMap::new();
     let mut sha = String::new();
     let mut author = String::new();
+    let mut email = String::new();
     let mut date = String::new();
     let mut timestamp = 0i64;
     let mut summary = String::new();
@@ -4643,7 +4672,7 @@ pub fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
             if !sha.is_empty() {
                 commit_meta.insert(
                     sha.clone(),
-                    (author.clone(), date.clone(), timestamp, summary.clone()),
+                    (author.clone(), email.clone(), date.clone(), timestamp, summary.clone()),
                 );
             }
             let short_sha = sha.chars().take(7).collect();
@@ -4651,6 +4680,7 @@ pub fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
                 sha: sha.clone(),
                 short_sha,
                 author: author.clone(),
+                email: email.clone(),
                 date: date.clone(),
                 timestamp,
                 summary: summary.clone(),
@@ -4661,6 +4691,8 @@ pub fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
         }
         if let Some(val) = line.strip_prefix("author ") {
             author = val.to_string();
+        } else if let Some(val) = line.strip_prefix("author-mail ") {
+            email = val.trim().trim_start_matches('<').trim_end_matches('>').to_string();
         } else if let Some(val) = line.strip_prefix("author-time ") {
             if let Ok(ts) = val.trim().parse::<i64>() {
                 timestamp = ts;
@@ -4678,13 +4710,15 @@ pub fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
                 .unwrap_or(out.len() + 1);
             // `git blame --porcelain` omits author/time/summary when a commit SHA repeats later
             // in the file; restore cached metadata so lines don't inherit the previous commit's info.
-            if let Some((a, d, ts, s)) = commit_meta.get(&sha) {
+            if let Some((a, e, d, ts, s)) = commit_meta.get(&sha) {
                 author = a.clone();
+                email = e.clone();
                 date = d.clone();
                 timestamp = *ts;
                 summary = s.clone();
             } else {
                 author.clear();
+                email.clear();
                 date.clear();
                 timestamp = 0;
                 summary.clear();

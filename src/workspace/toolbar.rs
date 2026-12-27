@@ -24,6 +24,11 @@ impl Render for TabDrag {
     }
 }
 
+/// Where the name of the tab under the mouse is shown.
+fn under_mouse(window: &Window) -> f32 {
+    (f32::from(window.mouse_position().x) - 40.).max(8.)
+}
+
 #[derive(Default)]
 struct TabDropLayout {
     area: Option<gpui::Bounds<gpui::Pixels>>,
@@ -92,8 +97,8 @@ impl App {
         };
         let tab_order = self.ordered_tabs();
         let window_handle = window.window_handle();
-        let tab_bar_h = self.session.preferences.ui_metrics.tab_bar_h;
-        let toolbar_h = self.session.preferences.ui_metrics.toolbar_h;
+        let tab_bar_h = self.tab_bar_height();
+        let toolbar_h = crate::grow(self.session.preferences.ui_metrics.toolbar_h);
         let toolbar_font = self.session.preferences.ui_metrics.toolbar_font;
         let tab_bar_bg = 0x2b2d34;
         let tab_start = if crate::platform::has_macos_traffic_lights() { 110. } else { 46. };
@@ -133,26 +138,38 @@ impl App {
         let finish_outside = finish_tab_drag.clone();
         let drop_layout = std::rc::Rc::new(std::cell::RefCell::new(TabDropLayout::default()));
         let measure_drop_layout = drop_layout.clone();
+        let tab_scroll = self.tab_scroll.clone();
+        let shown_tab = tab_order.iter().find(|tab| match tab {
+            WorkspaceTab::Repo(path) => self.active_doc_tab().is_none() && *path == self.session.active,
+            WorkspaceTab::Document(doc) => self.active_doc_tab() == Some(*doc),
+        });
+        if *self.revealed_tab.borrow() != shown_tab.cloned() {
+            if let Some(index) = tab_order.iter().position(|tab| Some(tab) == shown_tab) {
+                self.tab_scroll.scroll_to_item(index);
+            }
+            *self.revealed_tab.borrow_mut() = shown_tab.cloned();
+        }
         let paint_drop_layout = drop_layout.clone();
         let tabs = div()
             .relative()
             .on_children_prepainted(move |bounds, _, _| {
                 let mut layout = measure_drop_layout.borrow_mut();
-                let after_tabs = 1 + measured_tabs.len();
                 let leading = bounds[0];
-                let plus = bounds[after_tabs];
+                let plus = bounds[2];
+                layout.tabs = (0..measured_tabs.len())
+                    .filter_map(|index| tab_scroll.bounds_for_item(index))
+                    .map(|tab| tab + tab_scroll.offset())
+                    .collect();
                 layout.empty_marker = Some(gpui::Bounds::new(
                     gpui::point(leading.right() - px(0.5), plus.top() + px(3.)),
                     gpui::size(px(3.), plus.size.height - px(6.)),
                 ));
-                layout.tabs.clear();
-                layout.tabs.extend_from_slice(&bounds[1..after_tabs]);
-                layout.area = layout.tabs.first().map(|first| {
+                layout.area = (!layout.tabs.is_empty()).then(|| {
                     let left = leading.right();
                     let right = plus.right();
                     gpui::Bounds::new(
                         gpui::point(left, px(0.)),
-                        gpui::size(right - left, first.bottom()),
+                        gpui::size(right - left, plus.bottom()),
                     )
                 });
                 *tab_midpoints.borrow_mut() = measured_tabs
@@ -188,6 +205,7 @@ impl App {
                     .h_full()
                     .flex()
                     .items_center()
+                    .flex_none()
                     .gap(px(4.))
                     .pr_1()
                     .child(
@@ -249,7 +267,17 @@ impl App {
                             )),
                     ),
             )
-            .children(tab_order.into_iter().enumerate().map(|(idx, tab)| {
+            // The tabs scroll when they need more space than there is, so that the buttons after
+            // them stay in the window.
+            .child(div()
+                .id("tab-strip")
+                .flex()
+                .items_end()
+                .gap(px(2.))
+                .min_w_0()
+                .overflow_x_scroll()
+                .track_scroll(&self.tab_scroll)
+                .children(tab_order.into_iter().enumerate().map(|(index, tab)| {
                 let (title, element) = match &tab {
                     WorkspaceTab::Repo(path) => {
                         let title = git::name(path);
@@ -258,14 +286,13 @@ impl App {
                         let close_path = path.clone();
                         let ctx_path = path.clone();
                         let hover_path = path.clone();
-                        let est_left = tab_start + (idx as f32) * 116.;
                         let selected = is_active && self.in_repo_view() && !self.settings;
                         let tab_bg = if selected { HEADER } else { tab_bar_bg };
                         let element = div()
                             .id(SharedString::from(format!("repo-tab:{path}")))
                             .flex()
                             .items_center()
-                            .h(px(32.))
+                            .h(crate::room(32.))
                             .pl_3()
                             .pr_2()
                             .gap_2()
@@ -273,13 +300,13 @@ impl App {
                             .bg(rgb(tab_bg))
                             .cursor_pointer()
                             .when(!selected, |t| t.hover(|s| s.bg(rgb(0x262b35))))
-                            .on_hover(cx.listener(move |app, hovered: &bool, _, cx| {
+                            .on_hover(cx.listener(move |app, hovered: &bool, window, cx| {
                                 if *hovered {
                                     if app.repo.root != hover_path && !hover_path.is_empty() {
                                         app.check_repo_summaries(vec![hover_path.clone()]);
                                     }
                                     app.hovered_tab =
-                                        Some((HoveredTab::Repo(hover_path.clone()), est_left));
+                                        Some((HoveredTab::Repo(hover_path.clone()), under_mouse(window)));
                                 } else if matches!(
                                     &app.hovered_tab,
                                     Some((HoveredTab::Repo(p), _)) if p == &hover_path
@@ -366,7 +393,7 @@ impl App {
                             .id(("doc-tab", doc as usize))
                             .flex()
                             .items_center()
-                            .h(px(32.))
+                            .h(crate::room(32.))
                             .max_w(px(240.))
                             .pl_3()
                             .pr_2()
@@ -418,6 +445,8 @@ impl App {
                 };
                 let source = cx.entity().downgrade();
                 element
+                    .debug_selector(move || format!("tab-{index}")) // Only used by tests.
+                    .flex_none()
                     .on_drag(
                         TabDrag {
                             tab: tab.clone(),
@@ -443,16 +472,18 @@ impl App {
                             cx.new(|_| preview)
                         },
                     )
-            }))
+            })))
             .child(
                 div()
-                    .h(px(32.))
+                    .flex_none()
+                    .h(crate::room(32.))
                     .flex()
                     .items_center()
                     .pl_1()
                     .child(
                         div()
                             .id("open-plus")
+                            .debug_selector(|| "open-plus".into())
                             .flex()
                             .items_center()
                             .justify_center()
@@ -462,19 +493,13 @@ impl App {
                             .text_size(crate::tpx(15.))
                             .text_color(rgb(MUTED))
                             .hover(|s| s.bg(rgb(0x2b303b)).text_color(rgb(TEXT)))
-                            .on_hover(cx.listener({
-                                let plus_left = tab_start + (self.session.open_tabs.len() as f32) * 116.;
-                                move |app, hovered: &bool, _, cx| {
-                                    if *hovered {
-                                        app.hovered_tab = Some((HoveredTab::NewTab, plus_left));
-                                    } else if matches!(
-                                        app.hovered_tab,
-                                        Some((HoveredTab::NewTab, _))
-                                    ) {
-                                        app.hovered_tab = None;
-                                    }
-                                    cx.notify();
+                            .on_hover(cx.listener(|app, hovered: &bool, window, cx| {
+                                if *hovered {
+                                    app.hovered_tab = Some((HoveredTab::NewTab, under_mouse(window)));
+                                } else if matches!(app.hovered_tab, Some((HoveredTab::NewTab, _))) {
+                                    app.hovered_tab = None;
                                 }
+                                cx.notify();
                             }))
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.show_repository_management();
@@ -483,11 +508,13 @@ impl App {
                             .child("+"),
                     ),
             )
-            .child(titlebar_drag_area(spacer().h_full()))
+            // Enough to move the window by, also when the tabs take all other space.
+            .child(titlebar_drag_area(spacer().h_full().min_w(px(40.))))
             .child(
                 div()
                     .h_full()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap_2()
                     .child(
@@ -504,6 +531,7 @@ impl App {
                     .child(
                         div()
                             .id("preferences")
+                            .debug_selector(|| "preferences".into())
                             .flex()
                             .items_center()
                             .justify_center()
@@ -565,6 +593,7 @@ impl App {
                         run: fn(&mut App)| {
             div()
                 .id(id)
+                .debug_selector(move || format!("toolbar-{id}")) // Only used by tests.
                 .flex()
                 .flex_col()
                 .items_center()
@@ -877,7 +906,7 @@ impl App {
                         .child(
                             row()
                                 .id("prompt-add-remote-yes")
-                                .h(px(26.))
+                                .h(crate::room(26.))
                                 .px_3()
                                 .rounded(px(3.))
                                 .cursor_pointer()
@@ -895,14 +924,14 @@ impl App {
                         .child(
                             row()
                                 .id("prompt-add-remote-cancel")
-                                .h(px(26.))
+                                .h(crate::room(26.))
                                 .px_3()
                                 .rounded(px(3.))
                                 .cursor_pointer()
-                                .bg(rgb(0xd9413d))
-                                .hover(|s| s.bg(rgb(0xe6534f)))
+                                .bg(rgb(0x3c414d))
+                                .hover(|s| s.bg(rgb(0x4b5160)))
                                 .text_size(crate::tpx(12.))
-                                .text_color(rgb(0xffffff))
+                                .text_color(rgb(TEXT))
                                 .child("Cancel")
                                 .on_click(cx.listener(|app, _, _, cx| {
                                     app.toolbar_prompt = None;
@@ -943,7 +972,7 @@ impl App {
                             .child(
                                 row()
                                     .id("upstream-remote-select")
-                                    .h(px(28.))
+                                    .h(crate::room(28.))
                                     .min_w(px(110.))
                                     .px_2p5()
                                     .rounded(px(3.))
@@ -990,7 +1019,7 @@ impl App {
                             .child(
                                 row()
                                     .id("upstream-prompt-submit")
-                                    .h(px(28.))
+                                    .h(crate::room(28.))
                                     .px_3()
                                     .rounded(px(3.))
                                     .cursor_pointer()
@@ -1007,14 +1036,14 @@ impl App {
                             .child(
                                 row()
                                     .id("upstream-prompt-cancel")
-                                    .h(px(28.))
+                                    .h(crate::room(28.))
                                     .px_3()
                                     .rounded(px(3.))
                                     .cursor_pointer()
-                                    .bg(rgb(0xd9413d))
-                                    .hover(|s| s.bg(rgb(0xe6534f)))
+                                    .bg(rgb(0x3c414d))
+                                    .hover(|s| s.bg(rgb(0x4b5160)))
                                     .text_size(crate::tpx(12.))
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(rgb(TEXT))
                                     .child("Cancel")
                                     .on_click(cx.listener(|app, _, _, cx| {
                                         app.toolbar_prompt = None;
@@ -1049,7 +1078,7 @@ impl App {
                                         *open = false;
                                     }
                                 })
-                                .h(px(22.))
+                                .h(crate::room(22.))
                                 .px_2()
                                 .rounded(px(3.))
                                 .bg(rgb(if is_sel { SELECTED } else { 0x181c24 }))
@@ -1095,7 +1124,7 @@ impl App {
                         .child(if is_current_branch {
                             row()
                                 .id("push-rejected-pull")
-                                .h(px(26.))
+                                .h(crate::room(26.))
                                 .px_3()
                                 .rounded(px(3.))
                                 .cursor_pointer()
@@ -1117,7 +1146,7 @@ impl App {
                             let switch_lbl = format!("Switch to {branch}");
                             row()
                                 .id("push-rejected-switch")
-                                .h(px(26.))
+                                .h(crate::room(26.))
                                 .px_3()
                                 .rounded(px(3.))
                                 .cursor_pointer()
@@ -1135,7 +1164,7 @@ impl App {
                         .child(
                             row()
                                 .id("push-rejected-force")
-                                .h(px(26.))
+                                .h(crate::room(26.))
                                 .px_3()
                                 .rounded(px(3.))
                                 .cursor_pointer()
@@ -1172,7 +1201,7 @@ impl App {
                         .child(
                             row()
                                 .id("push-rejected-cancel")
-                                .h(px(26.))
+                                .h(crate::room(26.))
                                 .px_3()
                                 .rounded(px(3.))
                                 .cursor_pointer()
@@ -1375,7 +1404,7 @@ impl App {
         let target_dbl = target.clone();
         let target_rclick = target.clone();
         row()
-            .h(px(self.session.preferences.ui_metrics.sidebar_row_h))
+            .h(crate::room(self.session.preferences.ui_metrics.sidebar_row_h))
             .w_full()
             .flex_shrink_0()
             .pl_2()
@@ -1547,7 +1576,7 @@ impl App {
         let r_ctx = remote_name.clone();
         let r_fetch = remote_name.clone();
         row()
-            .h(px(self.session.preferences.ui_metrics.sidebar_row_h))
+            .h(crate::room(self.session.preferences.ui_metrics.sidebar_row_h))
             .w_full()
             .flex_shrink_0()
             .pl_3()
@@ -1600,7 +1629,7 @@ impl App {
             .unwrap_or(&full_path)
             .to_string();
         row()
-            .h(px(self.session.preferences.ui_metrics.sidebar_row_h))
+            .h(crate::room(self.session.preferences.ui_metrics.sidebar_row_h))
             .w_full()
             .flex_shrink_0()
             .pl_2()
@@ -1725,7 +1754,7 @@ impl App {
                     .child({
                         let filter_focused = self.editing == Some(Field::Filter);
                         row()
-                            .h(px(28.))
+                            .h(crate::room(28.))
                             .px_2()
                             .gap_1p5()
                             .rounded_sm()

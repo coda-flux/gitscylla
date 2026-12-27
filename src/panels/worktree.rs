@@ -32,6 +32,7 @@ impl App {
             .gap_3p5()
             .child(
                 row()
+                    .flex_wrap()
                     .gap_1p5()
                     .child(mode("worktree-new", "New branch", WorktreeMode::NewBranch))
                     .child(mode("worktree-existing", "Existing branch", WorktreeMode::Existing))
@@ -188,7 +189,7 @@ impl App {
                                 simple("browse-worktree", "Browse…", cx, |app| {
                                     app.pending_pick = Some(crate::PendingPick::WorktreeParent);
                                 })
-                                .h(px(34.))
+                                .h(crate::room(34.))
                                 .px_3(),
                                 false,
                             )),

@@ -1572,6 +1572,9 @@ struct App {
     closed_tabs: Vec<String>,
     tab_order: Vec<WorkspaceTab>,
     tab_midpoints: Rc<RefCell<Vec<(WorkspaceTab, gpui::Pixels)>>>,
+    tab_scroll: gpui::ScrollHandle,
+    /// The tab that was last scrolled into view.
+    revealed_tab: RefCell<Option<WorkspaceTab>>,
     detached_window: bool,
     grep_open: bool,
     grep_query: String,
@@ -1956,6 +1959,8 @@ impl App {
             closed_tabs: Vec::new(),
             tab_order: Vec::new(),
             tab_midpoints: Default::default(),
+            tab_scroll: Default::default(),
+            revealed_tab: Default::default(),
             detached_window,
             grep_open: false,
             grep_query: String::new(),
@@ -6043,6 +6048,16 @@ pub(crate) fn current_render_zoom() -> f32 {
 /// A distance that follows the zoom, without the smallest size that text has.
 pub(crate) fn tpx_exact(size: f32) -> gpui::Pixels {
     px(size * current_render_zoom())
+}
+
+/// The size of something that has to hold text. It grows with the zoom, but doesn't shrink,
+/// so that it stays easy to click.
+pub(crate) fn grow(size: f32) -> f32 {
+    size * current_render_zoom().max(1.0)
+}
+
+pub(crate) fn room(size: f32) -> gpui::Pixels {
+    px(grow(size))
 }
 
 pub(crate) fn tpx(size: f32) -> gpui::Pixels {
