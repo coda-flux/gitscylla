@@ -1,6 +1,6 @@
 //! Cases where Git deletes or replaces files that it doesn't keep anywhere. The app must refuse them.
 
-use super::action_tests::{act, add_origin, assert_ok, assert_refused, confirm, started, Ui};
+use super::action_tests::{act, add_origin, assert_ok, assert_refused, confirm, push_from_elsewhere, started, Ui};
 use super::state_tests::{refresh, Fixture};
 use crate::*;
 use git::ops_tests::{commit_file, init_repo};
@@ -87,6 +87,157 @@ fn stashing_staged_changes_never_stops_halfway() {
     assert_ok(&app, cx);
     assert_eq!((repo.read("a.txt"), repo.read("z"), stashes(&repo)), (text("1", "mine"), "z\n".into(), 1));
     assert_eq!(repo.read("new"), "new\n");
+}
+
+#[test]
+fn a_sparse_checkout_never_replaces_an_untracked_file() {
+    let (repo, _) = started();
+    let bare = add_origin(&repo);
+    let _ = &bare;
+    repo.git(&["switch", "-c", "topic"]);
+    let topic = commit_file(&repo.root, "new", "theirs\n", "topic");
+    repo.git(&["switch", "main"]);
+    repo.git(&["push", "origin", "topic:main"]);
+    repo.git(&["sparse-checkout", "set", "--no-cone", "/*", "!/d/"]);
+    repo.write("new", "mine\n");
+    let cx = &mut TestAppContext::single();
+    let app = repo.open(cx);
+    for (kind, value) in [
+        ("Checkout branch", "topic"), ("Checkout commit", &topic), ("Merge branch", "topic"),
+        ("Rebase onto branch", "topic"), ("Cherry-pick commit", &topic),
+    ] {
+        confirm(&app, cx, kind, value, |_| {});
+        assert_refused(&app, cx, "would overwrite the untracked path new");
+        assert_eq!((repo.read("new"), repo.git(&["branch", "--show-current"])), ("mine\n".into(), "main".into()), "{kind}");
+        app.update(cx, |app, _| app.dialog = None);
+    }
+    for mode in [PullMode::PullFfOnly, PullMode::PullMerge, PullMode::PullRebase] {
+        act(&app, cx, |app| app.execute_specific_pull_mode(mode));
+        assert_refused(&app, cx, "would overwrite the untracked path new");
+        assert_eq!(repo.read("new"), "mine\n");
+        app.update(cx, |app, _| app.dialog = None);
+    }
+    // Nothing is in the way any more.
+    std::fs::remove_file(repo.dir.path().join("new")).unwrap();
+    repo.write("other", "mine\n");
+    confirm(&app, cx, "Checkout branch", "topic", |_| {});
+    assert_ok(&app, cx);
+    assert_eq!((repo.read("new"), repo.read("other")), ("theirs\n".into(), "mine\n".into()));
+}
+
+#[test]
+fn unstaged_edits_outside_a_sparse_checkout_come_back() {
+    for set_aside in [false, true] {
+        let (repo, _) = started();
+        let away = commit_file(&repo.root, "other", "other\n", "other");
+        repo.git(&["branch", "topic"]);
+        repo.git(&["reset", "--hard", "HEAD~1"]);
+        mkdir(&repo, "d");
+        commit_file(&repo.root, "d/[c]", "base\n", "d");
+        repo.git(&["sparse-checkout", "set", "--no-cone", "/*", "!/d/"]);
+        mkdir(&repo, "d");
+        repo.write("d/[c]", "staged\n");
+        repo.git(&["--literal-pathspecs", "add", "--sparse", "--", "d/[c]"]);
+        repo.write("d/[c]", "mine\n");
+        let cx = &mut TestAppContext::single();
+        if set_aside {
+            let app = repo.open(cx);
+            confirm(&app, cx, "Merge branch", "topic", |_| {});
+            app.read_with(cx, |app, _| assert!(app.dialog.as_ref().is_some_and(|dialog| dialog.request.is_some()), "{}", app.notice));
+            act(&app, cx, |app| app.confirm_dialog());
+            assert_ok(&app, cx);
+            repo.git(&["merge-base", "--is-ancestor", &away, "HEAD"]);
+        } else {
+            repo.git(&["stash", "push"]);
+            let app = repo.open(cx);
+            confirm(&app, cx, "Pop stash", "stash@{0}", |dialog| dialog.restore_stash_index = true);
+            assert_ok(&app, cx);
+        }
+        assert_eq!((repo.read("d/[c]"), repo.git(&["show", ":d/[c]"]), stashes(&repo)), ("mine\n".into(), "staged".into(), 0));
+    }
+}
+
+#[test]
+fn a_stash_stays_when_a_file_outside_a_sparse_checkout_has_changed() {
+    let (repo, _) = started();
+    mkdir(&repo, "d");
+    let text = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n7\n8\n{last}\n");
+    commit_file(&repo.root, "d/c", &text("1", "9"), "d");
+    repo.write("d/c", &text("staged", "9"));
+    repo.git(&["add", "d/c"]);
+    repo.write("d/c", &text("mine", "9"));
+    repo.git(&["stash", "push"]);
+    commit_file(&repo.root, "d/c", &text("1", "newer"), "newer");
+    repo.git(&["sparse-checkout", "set", "--no-cone", "/*", "!/d/"]);
+    let cx = &mut TestAppContext::single();
+    let app = repo.open(cx);
+    confirm(&app, cx, "Pop stash", "stash@{0}", |dialog| dialog.restore_stash_index = true);
+    assert_refused(&app, cx, "d/c is outside the sparse checkout, and has changed since. stash@{0} keeps a full copy.");
+    assert_eq!((repo.git(&["show", "stash@{0}:d/c"]), stashes(&repo)), (text("mine", "9").trim().into(), 1));
+}
+
+#[test]
+fn a_pull_that_fails_keeps_edits_outside_a_sparse_checkout() {
+    // The setting makes Git merge even where it could move forward.
+    for no_ff in [false, true] {
+        let (repo, _) = started();
+        mkdir(&repo, "d");
+        commit_file(&repo.root, "d/c", "base\n", "d");
+        commit_file(&repo.root, "z", "z\n", "z");
+        let bare = add_origin(&repo);
+        push_from_elsewhere(&bare, "a.txt");
+        if no_ff {
+            repo.git(&["config", "pull.ff", "false"]);
+        } else {
+            commit_file(&repo.root, "own", "own\n", "own");
+        }
+        repo.git(&["sparse-checkout", "set", "--no-cone", "/*", "!/d/"]);
+        repo.write("z", "staged\n");
+        repo.git(&["add", "z"]);
+        repo.write("a.txt", "mine\n");
+        mkdir(&repo, "d");
+        repo.write("d/c", "mine\n");
+        let cx = &mut TestAppContext::single();
+        let app = repo.open(cx);
+        pull(&app, cx, PullMode::PullMerge);
+        // It offers to set the changes aside, which can restore them.
+        app.read_with(cx, |app, _| assert!(app.dialog.as_ref().is_some_and(|dialog| dialog.request.is_some()), "{}", app.notice));
+        assert_eq!((repo.read("d/c"), repo.read("a.txt"), repo.read("z")), ("mine\n".into(), "mine\n".into(), "staged\n".into()));
+    }
+}
+
+/// The same as Git LFS stores, so that the test doesn't need it.
+fn lfs_pointer(id: char, size: usize) -> String {
+    format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {size}\n", id.to_string().repeat(64))
+}
+
+#[test]
+fn lfs_files_are_only_used_as_a_whole() {
+    let (repo, _) = started();
+    let root = &repo.root;
+    commit_file(root, "f.dat", &lfs_pointer('a', 14), "base");
+    repo.write("f.dat", &lfs_pointer('b', 22));
+    let diff = git::run(root, &["diff", "--", "f.dat"]).unwrap();
+    let line = diff.lines().position(|line| line.starts_with("+oid")).unwrap();
+    for use_lines in [git::stage_lines, git::unstage_lines, git::discard_lines] {
+        assert!(use_lines(root, &diff, &[line]).unwrap_err().contains("stored with Git LFS"));
+    }
+    git::apply_hunk(root, &diff, 0, false).unwrap();
+    assert_eq!(repo.git(&["show", ":f.dat"]), lfs_pointer('b', 22).trim());
+
+    repo.git(&["commit", "-m", "ours"]);
+    repo.git(&["switch", "-c", "topic", "HEAD~1"]);
+    commit_file(root, "f.dat", &lfs_pointer('c', 7), "theirs");
+    let _ = git::run(root, &["merge", "main"]);
+    let cx = &mut TestAppContext::single();
+    let app = repo.open(cx);
+    act(&app, cx, |app| app.resolve_file("f.dat".into()));
+    assert_refused(&app, cx, "Use Checkout Ours/Theirs to resolve a file stored with Git LFS.");
+    app.read_with(cx, |app, _| assert!(app.merge.is_none() && !app.notice.contains("external")));
+    assert!(git::guard_external_merge(root, "f.dat").unwrap_err().contains("Git LFS"));
+    act(&app, cx, |app| app.resolve_conflict_side("f.dat", true));
+    assert_ok(&app, cx);
+    assert_eq!(repo.git(&["show", ":f.dat"]), lfs_pointer('b', 22).trim());
 }
 
 #[test]

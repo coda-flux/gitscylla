@@ -2,9 +2,9 @@
 //! so what arrived is checked before anything changes.
 
 use super::{
-    git_bytes, git_output, git_state_path, guard_history_obstructions, guard_move, guard_paths, guard_replaced,
+    git_bytes, git_output, git_state_path, guard_history_obstructions, guard_move, guard_no_changes, guard_paths, guard_replaced,
     guard_repositories, guard_repositories_merged, head_sha, network_command, network_config,
-    network_output, run, STASH,
+    network_output, is_sparse, run, STASH,
 };
 use std::process::Command;
 
@@ -82,6 +82,11 @@ pub(super) fn pull(root: &str, args: &[&str], config: &[&str], prepare: impl Fn(
             Ok("true" | "yes" | "on" | "1" | "only") => git.push("--ff"),
             _ => {}
         }
+    }
+    let merges = !up_to_date && !git.contains(&"--ff-only") && (!forward || git.contains(&"--no-ff"));
+    if merges && is_sparse(root) {
+        // What Git puts back after a merge that fails can miss edits outside the sparse checkout.
+        guard_no_changes(root)?;
     }
     git.push("FETCH_HEAD");
     run(root, &git)

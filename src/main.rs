@@ -2477,6 +2477,8 @@ impl App {
                         git::run_network_action(&path, &args)?
                     } else if history_action {
                         git::run_history_action(&path, &args)?
+                    } else if let ["stash", action @ ("apply" | "pop"), "--index", ref stash @ ..] = args[..] {
+                        git::unstash_with_index(&path, action, stash.first().unwrap_or(&"stash@{0}"))?
                     } else {
                         git::run(&path, &args)?
                     };

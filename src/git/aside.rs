@@ -1,6 +1,6 @@
 //! Setting uncommitted changes aside while Git changes the files, and the saved commit message.
 
-use super::{current_branch, git_bytes, git_state_path, guard_history_operation, guard_stash, guard_unstash, keeping_hidden_edits, run};
+use super::{current_branch, git_bytes, git_state_path, guard_history_operation, guard_stash, guard_unstash, keeping_hidden_edits, run, unstash_with_index};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
@@ -176,7 +176,7 @@ fn put_changes_back(root: &str, stash: &str) -> Result<(), String> {
         .ok_or("The stash with your changes is no longer in the list.")?;
     let name = format!("stash@{{{index}}}");
     guard_unstash(root, &["stash", "pop", &name])
-        .and_then(|()| run(root, &["stash", "pop", "--index", &name]))
+        .and_then(|()| unstash_with_index(root, "pop", &name))
         .or_else(|error| {
             // Git stops before changing any file when only the staging can't be repeated.
             if error.contains("--index") && !stopped_halfway(root) {

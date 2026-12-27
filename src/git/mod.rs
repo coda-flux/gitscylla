@@ -503,6 +503,13 @@ pub struct ConflictEdit {
     history: crate::text_history::TextHistory,
 }
 
+/// Git LFS keeps a few lines about a file in its place. Mixing two versions of them breaks the file.
+fn is_lfs_pointer<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
+    lines.next().is_some_and(|line| line.trim_end() == "version https://git-lfs.github.com/spec/v1")
+}
+
+const LFS_CONFLICT: &str = "Use Checkout Ours/Theirs to resolve a file stored with Git LFS.";
+
 impl ConflictEdit {
     fn marker_size_for(root: &str, path: &str) -> Result<usize, String> {
         let (attribute, _) = git_bytes(
@@ -558,6 +565,9 @@ impl ConflictEdit {
         file.read_to_string(&mut text).map_err(|e| e.to_string())?;
         if text.contains('\0') {
             return Err("Use Checkout Ours/Theirs to resolve a binary conflict.".into());
+        }
+        if is_lfs_pointer(text.lines().skip_while(|line| line.starts_with("<<<<<<<"))) {
+            return Err(LFS_CONFLICT.into());
         }
         Ok((text, meta.permissions()))
     }
@@ -1185,6 +1195,9 @@ pub fn guard_external_merge(root: &str, path: &str) -> Result<(), String> {
     if path.starts_with('-') {
         return Err("Git cannot open names starting with '-' in an external tool. Resolve this file here instead.".into());
     }
+    if ConflictEdit::read(root, path).is_err_and(|error| error == LFS_CONFLICT) {
+        return Err(LFS_CONFLICT.into());
+    }
     let (matches, _) = git_bytes(root, &["ls-files", "--unmerged", "-z", "--", &format!(":(top){path}")])?;
     let other = matches.split(|&byte| byte == 0).any(|record| {
         let name = record.iter().position(|&byte| byte == b'\t').map(|tab| &record[tab + 1..]);
@@ -1708,6 +1721,38 @@ pub fn guard_unstash(root: &str, args: &[&str]) -> Result<(), String> {
     guard_repositories_changed(root, &base, stash)
 }
 
+/// Applies or pops a stash, with what was staged. For a file outside a sparse checkout, Git only
+/// brings back the staged version, and then drops the stash with the other one.
+pub fn unstash_with_index(root: &str, action: &str, stash: &str) -> Result<String, String> {
+    if !is_sparse(root) {
+        return run(root, &["stash", action, "--index", stash]);
+    }
+    let mut out = run(root, &["stash", "apply", "--index", stash])?;
+    let staged = format!("{stash}^2");
+    let (paths, _) = git_bytes(root, &["diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=AMT", "-z", &staged, stash, "--"])?;
+    let missing = paths
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| os_string_from_git_path(path.to_vec()))
+        .filter(|path| path.as_ref().map_or(true, |path| Path::new(root).join(path).symlink_metadata().is_err()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(first) = missing.first() {
+        let with_paths = |args: &[&str]| args.iter().map(std::ffi::OsString::from).chain(missing.iter().cloned()).collect::<Vec<_>>();
+        // The version in the stash would undo what was committed since.
+        let base = format!("{stash}^1");
+        git_bytes_with_index(root, &with_paths(&["--literal-pathspecs", "diff", "--quiet", &base, "HEAD", "--"]), None).map_err(|_| {
+            format!("{} is outside the sparse checkout, and has changed since. {stash} keeps a full copy.", Path::new(first).display())
+        })?;
+        git_bytes_with_index(root, &with_paths(&[
+            "--literal-pathspecs", "restore", "--worktree", "--ignore-skip-worktree-bits", &format!("--source={stash}"), "--",
+        ]), None)?;
+    }
+    if action == "pop" {
+        out.push_str(&run(root, &["stash", "drop", stash])?);
+    }
+    Ok(out)
+}
+
 /// Moving to `target` keeps uncommitted changes, or Git refuses. But it drops staged ones without a
 /// word when either commit has a file where their folder is, or a folder where the file is.
 pub fn guard_move(root: &str, target: &str) -> Result<(), String> {
@@ -1716,6 +1761,9 @@ pub fn guard_move(root: &str, target: &str) -> Result<(), String> {
         path.iter().enumerate().filter(|(_, byte)| **byte == b'/').map(|(at, _)| &path[..at])
     }
     guard_repositories(root, target)?;
+    if is_sparse(root) {
+        guard_history_obstructions(root, target, false, "Checkout", false)?;
+    }
     let (staged, _) = git_bytes(root, &["diff", "--cached", "--name-only", "--no-renames", "--diff-filter=AMT", "-z", "--"])?;
     let staged: HashSet<&[u8]> = staged.split(|byte| *byte == 0).filter(|path| !path.is_empty()).collect();
     let head = head_sha(root);
@@ -1753,6 +1801,16 @@ pub fn guard_reset_obstructions(root: &str, target: &str, ignored_only: bool) ->
     guard_history_obstructions(root, target, ignored_only, "Reset", false)
 }
 
+fn guard_no_changes(root: &str) -> Result<(), String> {
+    let (changes, _) = git_bytes(root, &["status", "--porcelain", "-uno", "--ignore-submodules=none"])?;
+    if changes.is_empty() { Ok(()) } else { Err("Commit or stash tracked changes before merging.".into()) }
+}
+
+/// With a sparse checkout, Git replaces untracked files without a word instead of refusing.
+fn is_sparse(root: &str) -> bool {
+    run(root, &["config", "--type=bool", "--get", "core.sparseCheckout"]).is_ok_and(|value| value.trim() == "true")
+}
+
 fn guard_history_obstructions(
     root: &str,
     target: &str,
@@ -1779,6 +1837,8 @@ fn guard_paths(root: &str, tracked: &[u8], ignored_only: bool, operation: &str) 
     use std::collections::{HashMap, HashSet};
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
+    // Stashing saves the untracked files first.
+    let ignored_only = ignored_only && (operation == STASH || !is_sparse(root));
     let mut args = vec!["ls-files", "--others", "-z"];
     if ignored_only {
         args.extend(["--ignored", "--exclude-standard"]);
@@ -1847,6 +1907,8 @@ fn guard_paths(root: &str, tracked: &[u8], ignored_only: bool, operation: &str) 
 fn guard_paths(root: &str, tracked: &[u8], ignored_only: bool, operation: &str) -> Result<(), String> {
     use std::collections::HashSet;
 
+    // Stashing saves the untracked files first.
+    let ignored_only = ignored_only && (operation == STASH || !is_sparse(root));
     let mut args = vec!["ls-files", "--others", "-z"];
     if ignored_only {
         args.extend(["--ignored", "--exclude-standard"]);
@@ -2090,10 +2152,7 @@ pub fn run_history_action(root: &str, args: &[&str]) -> Result<String, String> {
             }
             // Git's merge abort may be unable to restore pre-existing edits.
             if !options.contains(&"--ff-only") {
-                let (changes, _) = git_bytes(root, &["status", "--porcelain", "-uno", "--ignore-submodules=none"])?;
-                if !changes.is_empty() {
-                    return Err("Commit or stash tracked changes before merging.".into());
-                }
+                guard_no_changes(root)?;
             }
             let mut args = vec!["-c", "submodule.recurse=false", "merge", "--no-autostash", "--no-overwrite-ignore"];
             args.extend_from_slice(options);
@@ -5755,6 +5814,9 @@ fn apply_lines_patch(
         let end = (start + 1..lines.len())
             .find(|&i| lines[i].starts_with("@@ ") || lines[i].starts_with("diff --git"))
             .unwrap_or(lines.len());
+        if is_lfs_pointer(lines[start + 1..end].iter().filter_map(|line| line.get(1..))) {
+            return Err("This file is stored with Git LFS, so its lines can't be used one by one. Use the whole file.".into());
+        }
         if !hunks.contains(&(start, end)) {
             hunks.push((start, end));
         }

@@ -413,7 +413,8 @@ impl App {
                 self.merge_output_scroll.set_offset(Default::default());
             }
             Err(error) => {
-                self.notice = format!("{error} Try the external merge tool.");
+                // That message already says what to do, and the tool can't help there.
+                self.notice = if error.contains("Checkout Ours/Theirs") { error } else { format!("{error} Try the external merge tool.") };
                 self.error = true;
             }
         }
