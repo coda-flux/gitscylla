@@ -1077,7 +1077,8 @@ impl App {
                 .text_color(rgb(MUTED)),
             );
         let card = column()
-            .w(modal_w)
+            .w(px(crate::grow(f32::from(modal_w))))
+            .max_w(gpui::relative(0.96))
             .max_h_full()
             .bg(rgb(0x212631))
             .border_1()
@@ -1894,11 +1895,11 @@ impl Render for App {
             .is_none_or(|(id, len, _)| id != graph_key_id || *len != graph_key_len)
         {
             let pinned_sha = self.pinned_branch.as_ref().map(|(_, sha)| sha.as_str());
-            let (rows, max_lanes) = compute_graph_lanes(&self.repo.commits, pinned_sha);
+            let cache = GraphCache::new(&self.repo.commits, pinned_sha);
             self.graph_cache = Some((
                 graph_key_id.to_string(),
                 graph_key_len,
-                std::rc::Rc::new(GraphCache { rows, max_lanes }),
+                std::rc::Rc::new(cache),
             ));
         }
         if !self.file.is_empty() && self.comparison_data.is_none() {
@@ -2696,16 +2697,19 @@ impl Render for App {
                                 if self.hide_tags_in_graph {
                                     pills.retain(|p| p.kind != RefPillKind::Tag);
                                 }
+                                // The graph shows the first one itself, or HEAD when no branch is checked out.
+                                if pills.iter().any(|p| p.kind == RefPillKind::Head) || !is_current_commit(&c.refs) {
+                                    pills.drain(..pills.len().min(1));
+                                }
                                 (idx, pills, hx, hy)
                             })
                         })
-                        .filter(|(_, pills, _, _)| pills.len() > 1)
+                        .filter(|(_, pills, _, _)| !pills.is_empty())
                 } else {
                     None
                 },
-                |root, (commit_idx, pills, hx, hy)| {
+                |root, (commit_idx, extra_pills, hx, hy)| {
                     let win_h = f32::from(window.viewport_size().height);
-                    let extra_pills: Vec<RefPill> = pills.into_iter().skip(1).collect();
                     let est_h = (extra_pills.len() as f32 * 22. + 4.).min(320.);
                     let left = hx.clamp(8., (win_w - 220.).max(8.));
                     let top = hy.clamp(60., (win_h - est_h - 8.).max(60.));
@@ -3250,9 +3254,9 @@ impl Render for App {
                                 .occlude() // A click must not reach the sidebar below.
                                 .relative()
                                 .flex()
-                                .w(px(352.))
+                                .w(crate::room(352.))
                                 .min_h(px(72.))
-                                .pl(px(38.))
+                                .pl(crate::room(38.))
                                 .rounded(px(4.))
                                 .overflow_hidden()
                                 .bg(rgb(0x22262e))
@@ -3273,7 +3277,7 @@ impl Render for App {
                                         .left_0()
                                         .top_0()
                                         .bottom_0()
-                                        .w(px(38.))
+                                        .w(crate::room(38.))
                                         .bg(rgb(accent))
                                         .flex()
                                         .items_center()
@@ -3284,7 +3288,7 @@ impl Render for App {
                                     card.child(
                                         div()
                                             .absolute()
-                                            .left(px(38.))
+                                            .left(crate::room(38.))
                                             .right_0()
                                             .bottom_0()
                                             .h(px(3.))
@@ -3406,7 +3410,10 @@ impl Render for App {
                     .on_scroll_wheel(|_, _, cx| {
                         cx.stop_propagation();
                     });
-                backdrop = backdrop.flex().items_center().justify_center().child(modal);
+                // A dialog keeps its buttons in view itself. The others scroll in a low window.
+                let card = modal.id("modal-card").debug_selector(|| "modal-card".into());
+                let card = if self.dialog.is_none() { card.overflow_y_scroll() } else { card };
+                backdrop = backdrop.flex().items_center().justify_center().child(card);
                 root.child(gpui::deferred(backdrop))
             })
     }
@@ -3623,6 +3630,21 @@ enum GraphListItem {
 pub(super) struct GraphCache {
     rows: Vec<GraphRow>,
     max_lanes: usize,
+    /// Where the line from the uncommitted work to the current commit is drawn, if that commit is listed.
+    work_lane: Option<usize>,
+}
+
+impl GraphCache {
+    fn new(commits: &[git::Commit], pinned_sha: Option<&str>) -> Self {
+        let head = commits.iter().find(|commit| is_current_commit(&commit.refs)).map(|commit| commit.id.as_str());
+        let (rows, max_lanes, work_lane) = compute_graph_lanes(commits, pinned_sha, head);
+        Self { rows, max_lanes, work_lane }
+    }
+}
+
+/// Also when no branch is checked out.
+fn is_current_commit(refs: &str) -> bool {
+    refs.split(',').map(str::trim).any(|name| name == "HEAD" || name.starts_with("HEAD -> "))
 }
 
 struct GraphRow {
@@ -3634,7 +3656,11 @@ struct GraphRow {
     branch_name: Option<String>,
 }
 
-fn compute_graph_lanes(commits: &[git::Commit], pinned_sha: Option<&str>) -> (Vec<GraphRow>, usize) {
+fn compute_graph_lanes<'a>(
+    commits: &'a [git::Commit],
+    pinned_sha: Option<&str>,
+    head: Option<&'a str>,
+) -> (Vec<GraphRow>, usize, Option<usize>) {
     let positions: std::collections::HashMap<_, _> = commits
         .iter()
         .enumerate()
@@ -3679,7 +3705,14 @@ fn compute_graph_lanes(commits: &[git::Commit], pinned_sha: Option<&str>) -> (Ve
     }
     let mut lanes = Vec::<Option<&str>>::new();
     let mut rows = Vec::with_capacity(commits.len());
-    let mut max_lanes = 1usize;
+    // The current commit follows the uncommitted work, so its line starts above every other commit.
+    // The leftmost lane is for a pinned branch, unless that is what is checked out.
+    let work_lane = head.map(|head| usize::from(!pinned_chain.is_empty() && pinned_sha != Some(head)));
+    if let Some(lane) = work_lane {
+        lanes.resize(lane, None);
+        lanes.push(head);
+    }
+    let mut max_lanes = lanes.len().max(1);
 
     for (index, commit) in commits.iter().enumerate() {
         let before: Vec<bool> = lanes.iter().map(Option::is_some).collect();
@@ -3764,7 +3797,7 @@ fn compute_graph_lanes(commits: &[git::Commit], pinned_sha: Option<&str>) -> (Ve
             branch_name: branch_names[index].clone(),
         });
     }
-    (rows, max_lanes)
+    (rows, max_lanes, work_lane)
 }
 
 fn capture(window: &Window, path: &str) -> Result<(), String> {
@@ -4427,7 +4460,7 @@ mod comparison_tests {
             mk("C", &["R"]),
             mk("R", &[]),
         ];
-        let (rows, max_lanes) = compute_graph_lanes(&commits, None);
+        let (rows, max_lanes, _) = compute_graph_lanes(&commits, None, None);
         assert_eq!(max_lanes, 2);
         assert_eq!(rows[0].lane, 0); // M on trunk
         assert_eq!(rows[1].lane, 1); // B on side lane
@@ -4435,6 +4468,41 @@ mod comparison_tests {
         assert_eq!(rows[3].lane, 0); // C converges back onto trunk lane 0!
         assert_eq!(rows[3].incoming, vec![1]);
         assert_eq!(rows[4].lane, 0); // R stays on trunk lane 0!
+    }
+
+    #[test]
+    fn the_line_from_uncommitted_work_leads_to_the_current_commit() {
+        let mk = |id: &str, parents: &[&str]| git::Commit {
+            id: id.into(),
+            parents: parents.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let commits = [mk("new", &["mid"]), mk("other", &["old"]), mk("mid", &["old"]), mk("old", &[])];
+        let lanes = |pinned, head| {
+            let (rows, _, work) = compute_graph_lanes(&commits, pinned, head);
+            (work, rows.iter().map(|row| row.lane).collect::<Vec<_>>(), rows)
+        };
+        // The newest commit is checked out.
+        let (work, found, _) = lanes(None, Some("new"));
+        assert_eq!((work, found), (Some(0), vec![0, 1, 0, 0]));
+        // An older one is, so the line goes past the newer commits.
+        let (work, found, rows) = lanes(None, Some("mid"));
+        assert_eq!((work, found), (Some(0), vec![1, 2, 0, 0]));
+        assert!(rows[0].before[0] && !rows[0].before.get(1).copied().unwrap_or(false));
+        // A pinned branch keeps the leftmost lane, also when it contains the current commit.
+        let (work, found, rows) = lanes(Some("new"), Some("mid"));
+        assert_eq!((work, found[0], found[2]), (Some(1), 0, 0));
+        assert!(!rows[0].before[0] && rows[0].before[1] && rows[2].incoming.contains(&1));
+        assert_eq!(lanes(Some("new"), Some("other")).0, Some(1));
+        assert_eq!(lanes(Some("new"), Some("new")).0, Some(0));
+        // Nothing is known about a commit that isn't loaded.
+        assert_eq!(lanes(None, None).0, None);
+        assert!(is_current_commit("HEAD, tag: v1") && is_current_commit("HEAD -> main") && !is_current_commit("origin/HEAD, HEADER"));
+    }
+
+    #[test]
+    fn a_closing_quote_never_starts_a_line() {
+        assert_eq!(wrap_columns("undo “Tidy up 12”?", 16), vec![14]);
     }
 
     #[test]
@@ -4582,7 +4650,7 @@ diff --git a/f.txt b/f.txt
 
     #[test]
     fn compute_graph_lanes_handles_empty_and_octopus_merge() {
-        let (empty_rows, empty_lanes) = compute_graph_lanes(&[], None);
+        let (empty_rows, empty_lanes, _) = compute_graph_lanes(&[], None, None);
         assert!(empty_rows.is_empty());
         assert_eq!(empty_lanes, 1);
 
@@ -4598,7 +4666,7 @@ diff --git a/f.txt b/f.txt
             mk("P3", &["ROOT"]),
             mk("ROOT", &[]),
         ];
-        let (rows, max_lanes) = compute_graph_lanes(&commits, None);
+        let (rows, max_lanes, _) = compute_graph_lanes(&commits, None, None);
         assert_eq!(rows.len(), 5);
         assert!(max_lanes >= 3);
         assert_eq!(rows[0].lane, 0);

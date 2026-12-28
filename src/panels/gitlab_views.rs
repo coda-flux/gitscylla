@@ -1214,7 +1214,7 @@ fn line_row(line: &MrSideBySideRow) -> Div {
                         .border_color(rgb(BORDER))
                         .child(
                             gpui::div()
-                                .w(px(42.))
+                                .w(crate::room(42.))
                                 .flex_shrink_0()
                                 .px_1p5()
                                 .text_color(rgb(MUTED))
@@ -1238,7 +1238,7 @@ fn line_row(line: &MrSideBySideRow) -> Div {
                         .bg(rgb(right_bg))
                         .child(
                             gpui::div()
-                                .w(px(42.))
+                                .w(crate::room(42.))
                                 .flex_shrink_0()
                                 .px_1p5()
                                 .text_color(rgb(MUTED))

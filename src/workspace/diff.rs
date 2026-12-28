@@ -90,6 +90,7 @@ impl App {
         let text = syntax::expand_tabs(&shown.lines[index], tab_size);
         let mut state = shown.states[index];
         let text = div()
+            .debug_selector(move || format!("code-line-{index}"))
             .text_color(rgb(TEXT))
             .when(!self.session.preferences.word_wrap, |text| text.ml(px(-self.diff_hscroll)).whitespace_nowrap())
             .child(syntax::styled_line_with_state(text, &self.file, color, &mut state));
@@ -654,7 +655,8 @@ impl App {
                 self.session.preferences.show_minimap,
             )));
         let code_zoom = self.zoom_scale();
-        let code_font = self.session.preferences.ui_metrics.diff_font * code_zoom;
+        // `tpx` applies the zoom.
+        let code_font = self.session.preferences.ui_metrics.diff_font;
         let code_row_h = (self.session.preferences.ui_metrics.diff_line_h * code_zoom)
             .round()
             .max(12.0);
@@ -1505,14 +1507,14 @@ impl App {
             .file_editor
             .as_ref()
             .is_some_and(|e| e.path == self.file && e.dirty);
-        let header_bar = row()
-            .h(crate::room(36.))
-            .flex_shrink_0()
-            .bg(rgb(PANEL))
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .px_3()
-            .gap_2()
+        // The buttons go on another line when there is no space for them beside the name.
+        let header_buttons = row()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .justify_end()
+            .gap_x_2()
+            .gap_y_1()
             .when(!hdr_badge.is_empty(), |hdr| {
                 hdr.child(label(hdr_badge, hdr_badge_color))
             })
@@ -1523,7 +1525,7 @@ impl App {
                     self.file.clone()
                 },
                 TEXT,
-            ).min_w_0().truncate())
+            ).debug_selector(|| "file-title".into()).flex_1().min_w(crate::room(130.)).truncate())
             .when(editor_dirty, |hdr| {
                 hdr.child(
                     div()
@@ -1536,7 +1538,6 @@ impl App {
                         .child("● Unsaved"),
                 )
             })
-            .child(spacer())
             .when(self.real(), |header| {
                 let is_wip_file = self.selected.is_none()
                     && self.selected_stash.is_none()
@@ -1683,7 +1684,17 @@ impl App {
                     "UTF-8"
                 },
                 MUTED,
-            ))
+            ));
+        let header_bar = row()
+            .min_h(crate::room(36.))
+            .flex_shrink_0()
+            .bg(rgb(PANEL))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .px_3()
+            .py(px(3.))
+            .gap_2()
+            .child(header_buttons)
             .child(simple("close-file", "×", cx, |app| {
                 if app.file_history_state.is_some() {
                     app.open_file_history();
@@ -1731,7 +1742,8 @@ impl App {
             let editor_font = self.session.preferences.ui_metrics.editor_font;
             let gutter_w = ((gutter_digits as f32) * (editor_font * 0.67)
                 + self.session.preferences.ui_metrics.editor_gutter_pad)
-                .max(44.0);
+                .max(44.0)
+                * self.zoom_scale();
             let gutter_text: String = (1..=line_count)
                 .map(|n| format!("{n:>gutter_digits$}"))
                 .collect::<Vec<_>>()
@@ -1785,7 +1797,7 @@ impl App {
                                 .flex_none()
                                 .text_color(rgb(MUTED)),
                             )
-                            .child(label("Find", MUTED).w(px(52.)).text_size(crate::tpx(11.5)))
+                            .child(label("Find", MUTED).w(crate::room(52.)).text_size(crate::tpx(11.5)))
                             .child(
                                 div()
                                     .w(px(240.))
@@ -1856,7 +1868,7 @@ impl App {
                                 .gap_1p5()
                                 .items_center()
                                 .child(div().w(px(20.)).flex_shrink_0())
-                                .child(label("Replace", MUTED).w(px(52.)).text_size(crate::tpx(11.5)))
+                                .child(label("Replace", MUTED).w(crate::room(52.)).text_size(crate::tpx(11.5)))
                                 .child(
                                     div().w(px(240.)).child(self.input(
                                         Field::EditorReplace,

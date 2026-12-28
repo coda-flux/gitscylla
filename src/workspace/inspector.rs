@@ -184,15 +184,16 @@ impl App {
                 .child(
                     row()
                         .h(crate::room(36.))
+                        .px_3()
                         .justify_center()
                         .gap_2()
                         .bg(rgb(SELECTED))
-                        .child(format!(
+                        .child(div().min_w_0().truncate().child(format!(
                             "{} in working directory",
                             count(self.repo.change_count(), "file change")
-                        ))
+                        )))
                         .child(outlined(
-                            simple("work-changes", "View Changes", cx, Self::working_tree),
+                            simple("work-changes", "View Changes", cx, Self::working_tree).flex_none(),
                             false,
                         )),
                 )
@@ -224,7 +225,9 @@ impl App {
                 )
                 .child(
                     row()
-                        .h(crate::room(36.))
+                        .min_h(crate::room(36.))
+                        .flex_shrink_0()
+                        .flex_wrap()
                         .px_3()
                         .border_b_1()
                         .border_color(rgb(BORDER))
@@ -316,6 +319,7 @@ impl App {
                             .child(
                                 row()
                                     .id("commit-actions")
+                                    .debug_selector(|| "commit-actions".into())
                                     .px_1p5()
                                     .min_h(crate::room(24.))
                                     .rounded_sm()
@@ -344,7 +348,8 @@ impl App {
                             )
                         }),
                 )
-                .child(
+                // In a low window this scrolls, so that some of the files are always in view.
+                .child(div().id("commit-details").min_h_0().overflow_y_scroll().child(
                     column()
                         .px_3()
                         .pt_3()
@@ -580,6 +585,7 @@ impl App {
                         .child(
                             row()
                                 .gap_2()
+                                .flex_wrap()
                                 .justify_between()
                                 .child(outlined(
                                     simple(
@@ -605,7 +611,7 @@ impl App {
                                     ))
                                 }),
                         ),
-                )
+                ))
                 .child({
                     let commit_sha = commit.id.clone();
                     let list_rows: std::rc::Rc<Vec<FileTreeRow>> = std::rc::Rc::new(if self.tree_view {
@@ -723,7 +729,7 @@ impl App {
                                                 .h_full()
                                                 .gap_1p5()
                                                 .when(selected, |item| item.bg(rgb(SELECTED)))
-                                                .child(label(badge, badge_color).w(px(14.)).flex_none())
+                                                .child(label(badge, badge_color).w(crate::room(14.)).flex_none())
                                                 .child({
                                                     if !is_tree {
                                                         if let Some((dir, fname)) = path.rsplit_once('/') {
@@ -774,9 +780,10 @@ impl App {
                             items
                         }),
                     )
+                    .debug_selector(|| "commit-files".into())
                     .flex_1()
                     .w_full()
-                    .min_h_0()
+                    .min_h(crate::room(92.))
                     .px_3()
                     .pt_2()
                 });
@@ -810,9 +817,11 @@ impl App {
                         )
                     })
                     .child(spacer())
-                    .child(format!("{} on", count(self.repo.change_count(), "file change")))
+                    .child(div().flex_none().child(format!("{} on", count(self.repo.change_count(), "file change"))))
                     .child(
                         label(self.repo.branch.clone(), TEXT)
+                            .min_w_0()
+                            .truncate()
                             .px_2()
                             .bg(rgb(0x245f6c))
                             .rounded_sm(),
@@ -839,6 +848,7 @@ impl App {
                 panel.child(
                     row()
                         .flex_shrink_0()
+                        .flex_wrap()
                         .px_3()
                         .py_1p5()
                         .gap_2()
@@ -952,6 +962,7 @@ impl App {
                     .py_3()
                     .px_3()
                     .gap_2()
+                    .flex_wrap()
                     .justify_between()
                     .child(outlined(
                         simple(
@@ -1374,7 +1385,7 @@ impl App {
                                                                     .into_any_element()
                                                                 } else {
                                                                     label(glyph, glyph_color)
-                                                                        .w(px(12.))
+                                                                        .w(crate::room(12.))
                                                                         .flex_none()
                                                                         .into_any_element()
                                                                 },

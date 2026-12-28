@@ -61,7 +61,7 @@ impl App {
                     .child(
                         label(
                             match host {
-                                GitHost::GitLab => "GitLab integration is strictly read-only (HTTP GET only). Your Personal Access Token only needs the `read_api` scope and is stored in the macOS Keychain—never saved in plain text. No GitLab requests run unless you enable and connect an account.",
+                                GitHost::GitLab => "GitLab integration is strictly read-only (HTTP GET only). Your Personal Access Token only needs the read_api scope and is stored in the macOS Keychain—never saved in plain text. No GitLab requests run unless you enable and connect an account.",
                                 GitHost::GitHub => "GitHub integration is strictly read-only: it only asks for data and never changes anything. Your token is stored in the macOS Keychain—never saved in plain text. No GitHub requests run unless you enable and connect an account.",
                             },
                             MUTED,
@@ -534,7 +534,8 @@ impl App {
         ];
         let prefs = &self.session.preferences;
         let left = column()
-            .w(px(self.session.preferences.prefs_sidebar_width.clamp(170., 360.)))
+            // Wide enough for the longest name at every zoom.
+            .w(px(self.session.preferences.prefs_sidebar_width.clamp(170., 360.).max(crate::grow(170.))))
             .h_full()
             .flex_shrink_0()
             .bg(rgb(PANEL))

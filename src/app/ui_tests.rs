@@ -573,3 +573,193 @@ fn launchpad_cards_keep_their_text_and_buttons_apart() {
         assert!(last.right() <= px(width), "{last:?}");
     }
 }
+
+/// The part of a row's text that says what it is, and the controls beside it, are all inside the window.
+fn inside(win: super::window_tests::Win, cx: &mut TestAppContext, ids: &[&str], width: f32, height: f32) {
+    for id in ids {
+        let found = bounds(win, cx, id).unwrap_or_else(|| panic!("{id} is not drawn"));
+        assert!(
+            found.left() >= px(0.) && found.top() >= px(0.) && found.right() <= px(width) && found.bottom() <= px(height),
+            "{id}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn bars_keep_every_button_in_a_small_or_zoomed_window() {
+    let repo = started();
+    let path = "a-folder/with-a-really-long-name-that-goes-on/and-a-file-with-a-long-name-too.txt";
+    std::fs::create_dir_all(repo.dir.path().join(path).parent().unwrap()).unwrap();
+    commit_file(&repo.root, path, "one\n", "add");
+    repo.write(path, "two\n");
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    for (width, height, zoom) in [(1000., 650., 100), (1470., 900., 200)] {
+        with(win, cx, |app| app.session.preferences.zoom_percent = zoom);
+        resize(win, cx, width, height);
+        with(win, cx, |app| {
+            app.file_editor = None;
+            app.open_file_editor(path.into());
+        });
+        with(win, cx, |_| {});
+        inside(win, cx, &["file-title", "copy-file-path", "close-file"], width, height);
+        let [title, copy, close, panel] = ["file-title", "copy-file-path", "close-file", "toggle-ignored-files"].map(|id| bounds(win, cx, id).unwrap());
+        assert!(f32::from(title.size.width) >= 129., "{title:?}");
+        assert!(title.right() <= copy.left() || title.bottom() <= copy.top(), "{title:?} {copy:?}");
+        assert!(copy.right() <= close.left() && close.right() < panel.left(), "{copy:?} {close:?}");
+
+        with(win, cx, |app| {
+            app.file.clear();
+            app.file_editor = None;
+            app.open_git_console();
+        });
+        with(win, cx, |_| {});
+        inside(win, cx, &["term-clear", "term-close"], width, height);
+        let [close, panel] = ["term-close", "toggle-ignored-files"].map(|id| bounds(win, cx, id).unwrap());
+        assert!(close.right() < panel.left(), "{zoom}%: {close:?} {panel:?}");
+        inside(win, cx, &["toggle-ignored-files"], width, height);
+
+        with(win, cx, |app| {
+            app.terminal_open = false;
+            app.select_commit(0);
+        });
+        with(win, cx, |_| {});
+        inside(win, cx, &["work-changes", "copy-id", "copy-msg", "commit-actions", "commit-files"], width, height);
+        let files = bounds(win, cx, "commit-files").unwrap();
+        assert!(f32::from(files.size.height) >= 92., "{files:?}");
+        with(win, cx, |app| app.working_tree());
+    }
+}
+
+#[test]
+fn a_question_below_the_toolbar_keeps_its_buttons_with_a_long_branch_name() {
+    let (repo, _origin) = with_origin();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    resize(win, cx, 1000., 650.);
+    with(win, cx, |app| {
+        app.toolbar_prompt = Some(ToolbarPrompt::SetUpstream {
+            local_branch: "feature/a-really-long-branch-name-that-says-everything-about-it".into(),
+            remote: "origin".into(),
+            remote_dropdown_open: false,
+            intent: UpstreamPromptIntent::Push,
+            error: Some("Enter a branch name".into()),
+        });
+    });
+    with(win, cx, |_| {});
+    inside(win, cx, &["upstream-remote-select", "upstream-prompt-submit", "upstream-prompt-cancel"], 1000., 650.);
+}
+
+#[test]
+fn the_rebase_window_holds_its_buttons_at_every_zoom() {
+    let repo = started();
+    let base = repo.git(&["rev-parse", "HEAD"]);
+    for n in 0..12 {
+        commit_file(&repo.root, "b.txt", &format!("{n}\n"), &format!("commit {n}"));
+    }
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    resize(win, cx, 1000., 650.);
+    with(win, cx, |app| app.open_interactive_rebase(&base));
+    super::window_tests::settle(win, cx);
+    for zoom in [100, 150, 200] {
+        with(win, cx, |app| app.session.preferences.zoom_percent = zoom);
+        with(win, cx, |_| {});
+        with(win, cx, |_| {});
+        inside(win, cx, &["modal-card", "close-irebase", "run-irebase", "cancel-irebase"], 1000., 650.);
+        let window = bounds(win, cx, "modal-card").unwrap();
+        for id in ["close-irebase", "run-irebase", "cancel-irebase"] {
+            let button = bounds(win, cx, id).unwrap();
+            assert!(button.bottom() <= window.bottom() && button.right() <= window.right(), "{id} at {zoom}%: {button:?} {window:?}");
+        }
+    }
+}
+
+#[test]
+fn a_checkout_without_a_branch_is_marked_in_the_graph() {
+    let repo = started();
+    commit_file(&repo.root, "b.txt", "b\n", "second");
+    commit_file(&repo.root, "b.txt", "c\n", "third");
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    assert!(bounds(win, cx, "detached-head").is_none());
+    repo.git(&["switch", "-q", "--detach", "HEAD~1"]);
+    with(win, cx, |app| app.refresh_workspace());
+    super::window_tests::settle(win, cx);
+    let mark = bounds(win, cx, "detached-head").unwrap();
+    let row = bounds(win, cx, "ref-cell-1").unwrap();
+    assert!(mark.top() >= row.top() && mark.bottom() <= row.bottom(), "{mark:?} {row:?}");
+}
+
+#[test]
+fn code_is_the_same_size_in_every_view() {
+    let repo = started();
+    repo.write("a.txt", "changed\n");
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let width = |cx: &mut TestAppContext, zoom: u16| {
+        with(win, cx, |app| {
+            app.session.preferences.zoom_percent = zoom;
+            app.select_file("a.txt".into(), false);
+            app.show_selected_file();
+        });
+        super::window_tests::settle(win, cx);
+        f32::from(bounds(win, cx, "code-line-0").unwrap().size.height)
+    };
+    let (normal, double) = (width(cx, 100), width(cx, 200));
+    assert!((double / normal - 2.).abs() < 0.1, "{normal} {double}");
+}
+
+#[test]
+fn sidebar_headings_show_their_names_when_there_is_room() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    let name = bounds(win, cx, "section-name-WORKTREES").unwrap();
+    assert!(f32::from(name.size.width) > 80., "{name:?}");
+    with(win, cx, |app| app.session.preferences.zoom_percent = 200);
+    with(win, cx, |_| {});
+    let [plus, name] = ["add-ref-5", "section-name-WORKTREES"].map(|id| bounds(win, cx, id).unwrap());
+    let sidebar = bounds(win, cx, "refs").unwrap();
+    assert!(name.right() <= plus.left() && plus.right() <= sidebar.right(), "{name:?} {plus:?} {sidebar:?}");
+}
+
+#[test]
+fn every_popup_fits_in_a_low_window_and_can_be_scrolled() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    resize(win, cx, 1000., 500.);
+    with(win, cx, |app| app.session.preferences.zoom_percent = 200);
+    type Open = fn(&mut App);
+    let popups: [(&str, Open); 7] = [
+        ("shortcuts", |app| app.shortcuts_open = true),
+        ("actions", |app| app.actions_open = true),
+        ("gitflow", |app| app.gitflow_open = true),
+        ("lfs", |app| app.lfs_open = true),
+        ("bisect", |app| app.bisect_open = true),
+        ("search", |app| app.grep_open = true),
+        ("cleanup", App::open_branch_cleanup),
+    ];
+    for (name, show) in popups {
+        with(win, cx, show);
+        super::window_tests::settle(win, cx);
+        inside(win, cx, &["modal-card"], 1000., 500.);
+        keys(win, cx, "escape");
+        assert!(bounds(win, cx, "modal-card").is_none(), "{name} is still open");
+    }
+    // The last button of a long one can be reached.
+    with(win, cx, |app| app.lfs_open = true);
+    with(win, cx, |_| {});
+    let last = |cx: &mut TestAppContext| (0..20).filter_map(|n| bounds(win, cx, &format!("lfs-cmd-{n}"))).last().unwrap();
+    assert!(last(cx).bottom() > px(500.), "{:?}", last(cx));
+    let mut window = gpui::VisualTestContext::from_window(win.into(), cx);
+    window.simulate_event(gpui::ScrollWheelEvent {
+        position: gpui::point(px(500.), px(250.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-2000.))),
+        ..Default::default()
+    });
+    with(win, cx, |_| {});
+    let card = bounds(win, cx, "modal-card").unwrap();
+    assert!(last(cx).bottom() <= card.bottom(), "{:?} {card:?}", last(cx));
+}

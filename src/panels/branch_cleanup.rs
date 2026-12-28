@@ -18,7 +18,8 @@ impl App {
             found.branches.iter().filter(|branch| branch.is_safe()).map(|branch| branch.name.clone()).collect();
         let base = found.base.clone();
         column()
-            .w(px(640.))
+            .w(crate::room(640.))
+            .max_w(gpui::relative(0.96))
             .max_h_full()
             .bg(rgb(PANEL))
             .border_1()

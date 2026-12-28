@@ -21,7 +21,8 @@ impl App {
             )
         };
         column()
-            .w(px(680.))
+            .w(crate::room(680.))
+            .max_w(gpui::relative(0.96))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))

@@ -56,8 +56,9 @@ impl App {
             ("Escape", "Close Active Overlay / Dialog"),
         ];
         column()
-            .w(px(600.))
-            .max_h_full()
+            .w(crate::room(600.))
+            .max_w(gpui::relative(0.96))
+            .max_h(gpui::relative(0.96))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
@@ -442,8 +443,9 @@ impl App {
             self.palette_selected.min(items.len() - 1)
         };
         column()
-            .w(px(560.))
-            .max_h(px(480.))
+            .w(crate::room(560.))
+            .max_w(gpui::relative(0.96))
+            .max_h(gpui::relative(0.96))
             .bg(rgb(0x22262e))
             .border_1()
             .border_color(rgb(0x4e5970))
@@ -537,8 +539,9 @@ impl App {
     pub(crate) fn reflog_modal(&self, cx: &Context<Self>) -> Div {
         let entries = self.reflog_entries.as_deref().unwrap_or_default();
         column()
-            .w(px(780.))
-            .max_h(px(520.))
+            .w(crate::room(780.))
+            .max_w(gpui::relative(0.96))
+            .max_h(gpui::relative(0.96))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
@@ -572,13 +575,13 @@ impl App {
                                 label(sha.chars().take(7).collect::<String>(), TEAL)
                                     .font_family(crate::code_font())
                                     .text_size(crate::tpx(12.))
-                                    .w(px(64.)),
+                                    .w(crate::room(64.)),
                             )
                             .child(
                                 label(selector.clone(), MUTED)
                                     .font_family(crate::code_font())
                                     .text_size(crate::tpx(11.))
-                                    .w(px(80.)),
+                                    .w(crate::room(80.)),
                             )
                             .child(label(msg.clone(), TEXT).flex_1().min_w_0().truncate())
                             .child(outlined(
@@ -645,7 +648,7 @@ impl App {
                                 }
                             }
                         })
-                        .w(px(68.))
+                        .w(crate::room(68.))
                         .justify_center()
                         .text_color(rgb(action_color)),
                         false,
@@ -654,7 +657,7 @@ impl App {
                         label(step.sha.chars().take(7).collect::<String>(), TEAL)
                             .font_family(crate::code_font())
                             .text_size(crate::tpx(12.))
-                            .w(px(64.)),
+                            .w(crate::room(64.)),
                     )
                     .child(label(step.subject.clone(), TEXT).flex_1().truncate())
                     .when(idx > 0, |r| {
@@ -696,7 +699,7 @@ impl App {
                         .child(
                             label("New subject:", MUTED)
                                 .text_size(crate::tpx(11.))
-                                .w(px(84.)),
+                                .w(crate::room(84.)),
                         )
                         .child(
                             self.input_with_id(
@@ -729,8 +732,9 @@ impl App {
         let rows = count + state.steps.iter().filter(|step| step.action == "reword").count();
         let entity = cx.entity();
         column()
-            .w(px(680.))
-            .max_h(px(540.))
+            .w(crate::room(680.))
+            .max_w(gpui::relative(0.96))
+            .max_h(gpui::relative(0.96))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
@@ -741,12 +745,13 @@ impl App {
                 row()
                     .child(
                         label(
-                            format!("Interactive Rebase onto {short_base} ({count} commits)"),
+                            format!("Interactive Rebase onto {short_base} ({})", crate::app::ai_merge_actions::count(count, "commit")),
                             TEXT,
                         )
-                        .text_size(crate::tpx(17.)),
+                        .text_size(crate::tpx(17.))
+                        .flex_1()
+                        .min_w_0(),
                     )
-                    .child(spacer())
                     .child(simple("close-irebase", "×", cx, |app| {
                         app.interactive_rebase = None;
                         if matches!(app.editing, Some(Field::RebaseReword(_))) {
@@ -774,7 +779,8 @@ impl App {
                     entity.update(cx, |app, cx| app.rebase_step_row(index, cx).into_any_element())
                 })
                 .w_full()
-                .flex_shrink_0()
+                // In a low window the list gets smaller, not the buttons below it.
+                .flex_shrink()
                 .h(px((rows as f32 * crate::grow(REBASE_ROW_H)).min(360.))),
             )
             .child(
@@ -810,8 +816,9 @@ impl App {
             ("Worktrees", self.repo.worktrees.len().to_string()),
         ];
         column()
-            .w(px(540.))
-            .max_h(px(520.))
+            .w(crate::room(540.))
+            .max_w(gpui::relative(0.96))
+            .max_h(gpui::relative(0.96))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
@@ -829,7 +836,7 @@ impl App {
             .child(
                 row().flex_wrap().gap_2().children(stats.into_iter().map(|(k, v)| {
                     column()
-                        .w(px(156.))
+                        .w(crate::room(156.))
                         .p_2()
                         .rounded_md()
                         .bg(rgb(BACKGROUND))
@@ -849,7 +856,7 @@ impl App {
                             .border_b_1()
                             .border_color(rgb(0x2d323c))
                             .child(label(author.clone(), TEXT).flex_1())
-                            .child(label(format!("{count} commits"), GREEN).text_size(crate::tpx(12.)))
+                            .child(label(crate::app::ai_merge_actions::count(*count, "commit"), GREEN).text_size(crate::tpx(12.)))
                     }),
             )
     }
@@ -857,7 +864,9 @@ impl App {
     pub(crate) fn gitflow_modal(&self, cx: &Context<Self>) -> Div {
         let name = self.gitflow_name.trim().to_string();
         column()
-            .w(px(500.))
+            .w(crate::room(500.))
+            .max_w(gpui::relative(0.96))
+            .max_h(gpui::relative(0.96))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
@@ -1010,7 +1019,9 @@ impl App {
             ("LFS Prune", &["lfs", "prune"]),
         ];
         column()
-            .w(px(440.))
+            .w(crate::room(440.))
+            .max_w(gpui::relative(0.96))
+            .max_h(gpui::relative(0.96))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
@@ -1043,6 +1054,7 @@ impl App {
                             app.action(label_text, args);
                         }
                     })
+                    .debug_selector(move || format!("lfs-cmd-{idx}"))
                     .justify_center()
                     .min_h(crate::room(30.)),
                     false,
@@ -1062,7 +1074,9 @@ impl App {
         // Only offer what Git accepts at this point.
         let items = items.into_iter().enumerate().filter(move |(idx, _)| (*idx > 0) == active);
         column()
-            .w(px(460.))
+            .w(crate::room(460.))
+            .max_w(gpui::relative(0.96))
+            .max_h(gpui::relative(0.96))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
@@ -1104,8 +1118,9 @@ impl App {
     pub(crate) fn git_config_modal(&self, cx: &Context<Self>) -> Div {
         let entries = self.git_config_entries.as_deref().unwrap_or_default();
         column()
-            .w(px(660.))
-            .max_h(px(540.))
+            .w(crate::room(660.))
+            .max_w(gpui::relative(0.96))
+            .max_h(gpui::relative(0.96))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
@@ -1125,7 +1140,7 @@ impl App {
                     .gap_2()
                     .child(
                         self.input(Field::ConfigKey, "key (e.g. core.autocrlf)", &self.config_key_input, cx)
-                            .w(px(220.)),
+                            .w(crate::room(220.)),
                     )
                     .child(
                         self.input(Field::ConfigVal, "value", &self.config_val_input, cx)
@@ -1166,7 +1181,7 @@ impl App {
                             .gap_2()
                             .border_b_1()
                             .border_color(rgb(0x2d323c))
-                            .child(label(k.clone(), TEAL).w(px(230.)).truncate())
+                            .child(label(k.clone(), TEAL).w(crate::room(230.)).truncate())
                             .child(label(v.clone(), TEXT).flex_1().truncate())
                             .child(
                                 simple(("unset-cfg", idx), "×", cx, move |app| {
@@ -1200,8 +1215,9 @@ impl App {
 
     pub(crate) fn grep_modal(&self, cx: &Context<Self>) -> Div {
         column()
-            .w(px(680.))
-            .max_h(px(540.))
+            .w(crate::room(680.))
+            .max_w(gpui::relative(0.96))
+            .max_h(gpui::relative(0.96))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))
@@ -1262,7 +1278,7 @@ impl App {
                         .h(crate::room(26.))
                         .px_2()
                         .gap_2()
-                        .child(label(format!("{path}:{line_no}"), TEAL).w(px(230.)).truncate())
+                        .child(label(format!("{path}:{line_no}"), TEAL).w(crate::room(230.)).truncate())
                         .child(label(snippet.clone(), TEXT).flex_1().truncate())
                     })),
             )
@@ -1525,7 +1541,7 @@ impl App {
             })
             .child(
                 column()
-                    .w(px(640.))
+                    .w(crate::room(640.))
                     .max_h(px(620.))
                     .bg(rgb(0x1f242d))
                     .border_1()
@@ -1597,7 +1613,8 @@ impl App {
                                                 label(c.summary.clone(), TEXT)
                                                     .text_size(crate::tpx(13.))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .flex_1(),
+                                                    .flex_1()
+                                                    .min_w_0(),
                                             )
                                             .when(state.can_apply && !state.recompose_head, |r| {
                                                 r.child(
@@ -1757,8 +1774,9 @@ impl App {
             }))
         };
         column()
-            .w(px(460.))
-            .max_h_full()
+            .w(crate::room(460.))
+            .max_w(gpui::relative(0.96))
+            .max_h(gpui::relative(0.96))
             .bg(rgb(PANEL))
             .border_1()
             .border_color(rgb(BORDER))

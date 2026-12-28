@@ -894,6 +894,7 @@ impl App {
                         .id("toolbar-prompt-no-remote")
                         .w_full()
                         .min_h(px(38.))
+                        .flex_wrap()
                         .px_4()
                         .py_1p5()
                         .gap_3()
@@ -902,7 +903,7 @@ impl App {
                         .bg(rgb(0x233149))
                         .border_b_1()
                         .border_color(rgb(0x3b537d))
-                        .child(label(msg, TEXT).text_size(crate::tpx(12.5)))
+                        .child(label(msg, TEXT).text_size(crate::tpx(12.5)).max_w_full())
                         .child(
                             row()
                                 .id("prompt-add-remote-yes")
@@ -963,15 +964,18 @@ impl App {
                             .id("toolbar-prompt-set-upstream")
                             .w_full()
                             .min_h(px(40.))
+                            .flex_wrap()
                             .px_4()
                             .py_1p5()
                             .gap_2()
                             .items_center()
                             .justify_center()
-                            .child(label(msg, TEXT).text_size(crate::tpx(12.5)))
-                            .child(
+                            .child(label(msg, TEXT).text_size(crate::tpx(12.5)).max_w_full())
+                            // The remote and the branch are one value, so they stay on one line.
+                            .child(row().gap_2().child(
                                 row()
                                     .id("upstream-remote-select")
+                                    .debug_selector(|| "upstream-remote-select".into())
                                     .h(crate::room(28.))
                                     .min_w(px(110.))
                                     .px_2p5()
@@ -1008,7 +1012,7 @@ impl App {
                                     &self.upstream_branch_input,
                                     cx,
                                 )),
-                            )
+                            ))
                             .when_some(error, |r, err| {
                                 r.child(
                                     label(err, 0xe87b7b)
@@ -1019,6 +1023,7 @@ impl App {
                             .child(
                                 row()
                                     .id("upstream-prompt-submit")
+                                    .debug_selector(|| "upstream-prompt-submit".into())
                                     .h(crate::room(28.))
                                     .px_3()
                                     .rounded(px(3.))
@@ -1036,6 +1041,7 @@ impl App {
                             .child(
                                 row()
                                     .id("upstream-prompt-cancel")
+                                    .debug_selector(|| "upstream-prompt-cancel".into())
                                     .h(crate::room(28.))
                                     .px_3()
                                     .rounded(px(3.))
@@ -1097,9 +1103,12 @@ impl App {
                 stale_lease,
             } => {
                 let is_current_branch = !self.is_detached_head() && self.repo.branch == branch;
-                let destination = remote_branch.as_deref().unwrap_or(&branch);
+                let destination = match (&remote, &remote_branch) {
+                    (Some(remote), Some(on_remote)) => format!("{remote}/{on_remote}"),
+                    _ => format!("the remote branch {branch}"),
+                };
                 let msg = if stale_lease {
-                    format!("Remote branch {destination} changed. Fetch and review its commits before pushing again.")
+                    format!("Push rejected: {destination} has changed. Fetch and review its commits before pushing again.")
                 } else {
                     format!("Push rejected. Review {destination} before replacing its history with {branch}.")
                 };
@@ -1112,6 +1121,7 @@ impl App {
                         .id("toolbar-prompt-push-rejected")
                         .w_full()
                         .min_h(px(38.))
+                        .flex_wrap()
                         .px_4()
                         .py_1p5()
                         .gap_2()
@@ -1120,7 +1130,7 @@ impl App {
                         .bg(rgb(0x3a2629))
                         .border_b_1()
                         .border_color(rgb(0x7d3b42))
-                        .child(label(msg, TEXT).text_size(crate::tpx(12.)))
+                        .child(label(msg, TEXT).text_size(crate::tpx(12.)).max_w_full())
                         .child(if is_current_branch {
                             row()
                                 .id("push-rejected-pull")
@@ -1874,6 +1884,7 @@ impl App {
                                                     },
                                                 )
                                                 .flex_1()
+                                                .min_w_0()
                                                 .h_full()
                                                 .gap_1p5()
                                                 .text_color(rgb(MUTED))
@@ -1911,10 +1922,10 @@ impl App {
                                                     MUTED,
                                                 ))
                                                 .child(icons::icon(icon_path, 13., MUTED))
-                                                .child(label(group, MUTED).text_size(crate::tpx(11.5)))
-                                                .child(spacer())
+                                                .child(label(group, MUTED).debug_selector(move || format!("section-name-{group}")).text_size(crate::tpx(11.5)).flex_1().min_w_0().truncate())
                                                 .child(
                                                     label(count.to_string(), MUTED)
+                                                        .flex_none()
                                                         .text_size(crate::tpx(11.)),
                                                 ),
                                             )
@@ -1933,6 +1944,8 @@ impl App {
                                                         _ => {}
                                                     }
                                                 })
+                                                .debug_selector(move || format!("add-ref-{sec_idx}"))
+                                                .flex_none()
                                                 .text_color(rgb(MUTED))
                                                 .px_1p5(),
                                             ),

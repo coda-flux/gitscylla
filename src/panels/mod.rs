@@ -59,6 +59,22 @@ pub(super) fn render_discussion_thread_card(
         BORDER
     };
     let bg_col = if inline_margins { 0x212632 } else { 0x1c1e24 };
+    let badge = resolvable.then(|| {
+        let badge_color = if resolved { GREEN } else { 0xf0b866 };
+        gpui::div()
+            .flex_none()
+            .px_1p5()
+            .py(px(1.))
+            .rounded_sm()
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(badge_color))
+            .text_size(crate::tpx(10.))
+            .text_color(rgb(badge_color))
+            .child(if resolved { "Resolved" } else { "Unresolved" })
+    });
+    // Without a file name to show, the badge goes beside the first author.
+    let (location_badge, mut author_badge) = if location.is_some() { (badge, None) } else { (None, badge) };
     column()
         .when(!inline_margins, |c| c.w_full().min_w_0())
         .when(inline_margins, |c| c.mx_3().my_1p5())
@@ -68,35 +84,18 @@ pub(super) fn render_discussion_thread_card(
         .bg(rgb(bg_col))
         .border_1()
         .border_color(rgb(border_col))
-        .when(location.is_some() || resolvable, |card| {
+        .when_some(location, |card, location| {
             card.child(
                 row()
                     .gap_2()
-                    .when_some(location.clone(), |r, loc| {
-                        r.child(
-                            label(loc, TEAL)
-                                .font_family(crate::code_font())
-                                .text_size(crate::tpx(10.5))
-                                .flex_1()
-                                .truncate(),
-                        )
-                    })
-                    .when(location.is_none(), |r| r.child(spacer()))
-                    .when(resolvable, |r| {
-                        let badge_color = if resolved { GREEN } else { 0xf0b866 };
-                        r.child(
-                            gpui::div()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded_sm()
-                                .bg(rgb(PANEL))
-                                .border_1()
-                                .border_color(rgb(badge_color))
-                                .text_size(crate::tpx(10.))
-                                .text_color(rgb(badge_color))
-                                .child(if resolved { "Resolved" } else { "Unresolved" }),
-                        )
-                    }),
+                    .child(
+                        label(location, TEAL)
+                            .font_family(crate::code_font())
+                            .text_size(crate::tpx(10.5))
+                            .flex_1()
+                            .truncate(),
+                    )
+                    .children(location_badge),
             )
         })
         .children(notes.into_iter().enumerate().map(|(idx, note)| {
@@ -121,7 +120,8 @@ pub(super) fn render_discussion_thread_card(
                         )
                         .when(!date.is_empty(), |r| {
                             r.child(label(date.to_string(), MUTED).text_size(crate::tpx(10.)))
-                        }),
+                        })
+                        .children(author_badge.take()),
                 )
                 .child(review::render_markdown(&note.body))
         }))
@@ -661,13 +661,19 @@ impl App {
             .child(self.h_resize_handle("resize-terminal", ResizeTarget::Terminal, self.session.preferences.terminal_height, cx))
             .child(
                 row()
-                    .h(crate::room(30.))
+                    .min_h(crate::room(30.))
                     .flex_shrink_0()
                     .px_2()
                     .gap_1()
                     .bg(rgb(PANEL))
                     .border_b_1()
                     .border_color(rgb(BORDER))
+                    // What doesn't fit goes on another line. The last two buttons stay in place.
+                    .child(row()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_1()
                     .children(self.terminals.iter().enumerate().filter(|_| on_graph).map(|(idx, pty)| {
                         let active = on_terminal && idx == self.active_terminal;
                         row()
@@ -717,7 +723,7 @@ impl App {
                             Self::open_ai_log,
                         ))
                     })
-                    .child(spacer())
+                    .when(on_terminal, |bar| bar.child(spacer()))
                     .when(on_console, |bar| {
                         bar.child(
                             label(
@@ -729,6 +735,10 @@ impl App {
                                 MUTED,
                             )
                             .text_size(crate::tpx(11.))
+                            .text_right()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .pr_2(),
                         )
                         .child(self.panel_search(
@@ -767,6 +777,10 @@ impl App {
                                 MUTED,
                             )
                             .text_size(crate::tpx(11.))
+                            .text_right()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .pr_2(),
                         )
                         .child(self.panel_search(
@@ -798,7 +812,7 @@ impl App {
                             .text_size(crate::tpx(11.))
                             .text_color(rgb(MUTED)),
                         )
-                    })
+                    }))
                     .child(
                         simple("term-clear", "", cx, |app| {
                             match app.bottom_tab {

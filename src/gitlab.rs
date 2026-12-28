@@ -1540,7 +1540,7 @@ fn gitlab_request(url: &str, token: &str, accept: &str) -> Result<(String, Strin
             "GitLab redirected the request (HTTP {status}). Check whether your Server URL should use https:// or a different base path."
         )),
         401 => Err("GitLab rejected the token (401 Unauthorized). Check that your Personal Access Token is valid and not expired.".into()),
-        403 => Err("GitLab denied access (403 Forbidden). Make sure your token has the `read_api` scope.".into()),
+        403 => Err("GitLab denied access (403 Forbidden). Make sure your token has the read_api scope.".into()),
         404 => Err("GitLab project or endpoint not found (404). Verify the server URL and project access.".into()),
         _ => {
             let snippet: String = body.trim().chars().take(160).collect();

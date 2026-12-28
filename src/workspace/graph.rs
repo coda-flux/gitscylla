@@ -9,8 +9,7 @@ impl App {
             .map(|(_, _, c)| c.clone())
             .unwrap_or_else(|| {
                 let pinned_sha = self.pinned_branch.as_ref().map(|(_, sha)| sha.as_str());
-                let (rows, max_lanes) = compute_graph_lanes(&self.repo.commits, pinned_sha);
-                std::rc::Rc::new(GraphCache { rows, max_lanes })
+                std::rc::Rc::new(GraphCache::new(&self.repo.commits, pinned_sha))
             });
         let m = self.session.preferences.ui_metrics.clone();
         let max_lanes = graph_cache.max_lanes;
@@ -209,22 +208,22 @@ impl App {
             total_items,
             cx.processor(move |app, range: std::ops::Range<usize>, _, cx| {
                 let mut out = Vec::with_capacity(range.len());
-                let x0 = lane_x(0);
+                let work_lane = graph_cache.work_lane;
+                let x0 = lane_x(work_lane.unwrap_or(0));
+                let work_color = lane_color(work_lane.unwrap_or(0));
                 for slot_idx in range {
                     let Some(&item) = visible_items.get(slot_idx) else {
                         continue;
                     };
                     match item {
                         GraphListItem::Wip => {
-                            let has_below_wip =
-                                !app.repo.commits.is_empty() || !app.repo.stashes.is_empty();
                             let wip_graph = row()
                                 .relative()
                                 .w(px(graph_w + 3.))
                                 .h_full()
                                 .flex_shrink_0()
                                 .overflow_hidden()
-                                .when(has_below_wip, |r| {
+                                .when(work_lane.is_some(), |r| {
                                     r.child(
                                         div()
                                             .absolute()
@@ -232,7 +231,7 @@ impl App {
                                             .top(px(mid_y))
                                             .bottom_0()
                                             .w(px(2.))
-                                            .bg(rgb(TEAL)),
+                                            .bg(rgb(work_color)),
                                     )
                                 })
                                 .child(
@@ -467,15 +466,15 @@ impl App {
                                     .h_full()
                                     .flex_shrink_0()
                                     .overflow_hidden()
-                                    .child(
+                                    .when(work_lane.is_some(), |rail| rail.child(
                                         div()
                                             .absolute()
                                             .left(px(x0 - 1.))
                                             .top_0()
                                             .bottom_0()
                                             .w(px(2.))
-                                            .bg(rgb(TEAL)),
-                                    )
+                                            .bg(rgb(work_color)),
+                                    ))
                                     .child(
                                         row()
                                             .absolute()
@@ -574,8 +573,11 @@ impl App {
                             if app.hide_tags_in_graph {
                                 ref_pills.retain(|p| p.kind != RefPillKind::Tag);
                             }
-                            let extra_refs = ref_pills.len().saturating_sub(1);
-                            let has_refs = !ref_pills.is_empty();
+                            // Without a branch, nothing else shows which commit is checked out.
+                            let is_detached_here = !is_head_commit && is_current_commit(&commit.refs);
+                            let shown_refs = usize::from(!is_detached_here);
+                            let extra_refs = ref_pills.len().saturating_sub(shown_refs);
+                            let has_refs = !ref_pills.is_empty() || is_detached_here;
                             let is_node_hovered =
                                 matches!(app.hovered_commit, Some((i, _, _)) if i == index);
                             let is_selected_commit = app.selected == Some(index);
@@ -604,19 +606,14 @@ impl App {
                                 let starts_from_outgoing = i != lane
                                     && row_graph.edges.contains(&i)
                                     && (!before_occ || handled_by_incoming);
-                                let has_top =
-                                    (!handled_by_incoming && before_occ) || (index == 0 && i == lane);
+                                let has_top = !handled_by_incoming && before_occ;
                                 let has_bot = !starts_from_outgoing && after_occ;
                                 if has_top || has_bot {
                                     straight_rails.push((
                                         lane_x(i),
                                         has_top,
                                         has_bot,
-                                        if index == 0 && i == lane && !before_occ {
-                                            TEAL
-                                        } else {
-                                            lane_color(i)
-                                        },
+                                        lane_color(i),
                                     ));
                                 }
                             }
@@ -888,8 +885,22 @@ impl App {
                                         },
                                     ))
                                 })
+                                .when(is_detached_here, |cell| {
+                                    cell.child(
+                                        label("✓ HEAD", 0xf4ffff)
+                                            .debug_selector(|| "detached-head".into()) // Only used by tests.
+                                            .flex_none()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded_sm()
+                                            .bg(rgb(0x245f6c))
+                                            .border_1()
+                                            .border_color(rgb(TEAL))
+                                            .text_size(crate::tpx(11.)),
+                                    )
+                                })
                                 .when(has_refs, |cell| {
-                                    cell.children(ref_pills.into_iter().take(1).enumerate().map(
+                                    cell.children(ref_pills.into_iter().take(shown_refs).enumerate().map(
                                         |(pill_idx, pill)| {
                                             let kind = pill.kind;
                                             let display_name = pill.display_name().to_string();
