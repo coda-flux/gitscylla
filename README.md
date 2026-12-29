@@ -2,6 +2,14 @@
 
 GitScylla is a cross-platform desktop Git client for macOS, Linux, and Windows written in Rust. GPUI renders the interface and hardware-accelerated commit graph (Metal on macOS, Vulkan/Blade on Linux, DirectX on Windows). Repository operations use the installed Git executable and respect your Git configuration, hooks, and credential helpers.
 
+![The commit history of a sample project, with its branches, tags and stash, and the details of the selected commit](docs/history.png)
+
+*Follow branches and merges in the graph, and open any commit to see what it changed.*
+
+![A side-by-side diff of an edited file, beside the staged files and the commit message](docs/changes.png)
+
+*Compare changes side by side, stage what you want, and commit.*
+
 ## Build and run
 
 Install stable Rust and Git (plus Xcode Command Line Tools on macOS, X11/Wayland and Vulkan dev libraries on Linux, or Visual Studio Build Tools on Windows).
