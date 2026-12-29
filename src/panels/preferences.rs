@@ -1,5 +1,15 @@
 use super::*;
 
+/// The name of a setting that takes several lines. It is level with the first control, which has this height.
+fn first_line_label(text: &'static str, control_height: f32) -> Div {
+    row()
+        .debug_selector(move || format!("setting-{text}"))
+        .w(px(220.))
+        .flex_shrink_0()
+        .min_h(crate::room(control_height))
+        .child(label(text, TEXT).min_w_0())
+}
+
 impl App {
     fn integration_page(&self, cx: &Context<Self>) -> Div {
         let host = self.integration_host;
@@ -681,7 +691,8 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Default Pull Action", TEXT).w(px(220.)).flex_shrink_0())
+                        .items_start()
+                        .child(first_line_label("Default Pull Action", 24.))
                         .child(row().gap_2().flex_wrap().flex_1().min_w_0().children(
                             PullMode::ALL.into_iter().enumerate().map(|(i, mode)| {
                                 outlined(
@@ -1766,8 +1777,8 @@ impl App {
                 .gap_4()
                 .child(label("General", TEXT).text_size(crate::tpx(20.)))
                 .child(
-                    row().gap_4()
-                        .child(label("Ask Before", TEXT).w(px(220.)).flex_shrink_0())
+                    row().gap_4().items_start()
+                        .child(first_line_label("Ask Before", 24.))
                         .child(column().gap_2()
                             .children(crate::preview::OPTIONAL_CONFIRMATIONS.into_iter().enumerate().map(
                                 |(i, (key, title))| checkbox(
@@ -1793,7 +1804,8 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Automatic Fetch", TEXT).w(px(220.)).flex_shrink_0())
+                        .items_start()
+                        .child(first_line_label("Automatic Fetch", 24.))
                         .child(
                             column()
                                 .flex_1()
@@ -1856,7 +1868,8 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Default Branch Name", TEXT).w(px(220.)).flex_shrink_0())
+                        .items_start()
+                        .child(first_line_label("Default Branch Name", 24.))
                         .child(
                             column()
                                 .gap_1()
@@ -1951,7 +1964,8 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Initial Commits in Graph", TEXT).w(px(220.)).flex_shrink_0())
+                        .items_start()
+                        .child(first_line_label("Initial Commits in Graph", 24.))
                         .child(
                             column()
                                 .gap_1()
@@ -2038,7 +2052,8 @@ impl App {
                 .child(
                     row()
                         .gap_4()
-                        .child(label("Git Executable", TEXT).w(px(220.)).flex_shrink_0())
+                        .items_start()
+                        .child(first_line_label("Git Executable", 30.))
                         .child(
                             column()
                                 .gap_1()

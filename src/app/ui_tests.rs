@@ -763,3 +763,34 @@ fn every_popup_fits_in_a_low_window_and_can_be_scrolled() {
     let card = bounds(win, cx, "modal-card").unwrap();
     assert!(last(cx).bottom() <= card.bottom(), "{:?} {card:?}", last(cx));
 }
+
+#[test]
+fn the_name_of_a_setting_is_level_with_its_first_control() {
+    let repo = started();
+    let cx = &mut TestAppContext::single();
+    let win = open(cx, &[&repo.root]);
+    resize(win, cx, 1470., 2400.);
+    with(win, cx, App::open_preferences);
+    for zoom in [100, 200] {
+        for (section, name, control) in [
+            ("General", "Ask Before", "confirm-operation-0"),
+            ("General", "Automatic Fetch", "pref-auto-fetch-0"),
+            ("General", "Default Branch Name", "save-default-branch"),
+            ("General", "Initial Commits in Graph", "apply-initial-commits"),
+            ("UI Customization", "Default Pull Action", "pref-pull-0"),
+        ] {
+            with(win, cx, |app| {
+                app.session.preferences.zoom_percent = zoom;
+                app.prefs_section = section;
+            });
+            let name_at = bounds(win, cx, &format!("setting-{name}")).unwrap();
+            let control_at = bounds(win, cx, control).unwrap();
+            let apart = |a: gpui::Pixels, b: gpui::Pixels| (f32::from(a) - f32::from(b)).abs();
+            assert!(apart(name_at.top(), control_at.top()) < 2., "{name} at {zoom}%: {name_at:?} and {control_at:?}");
+            // A long name takes a second line when zoomed.
+            if zoom == 100 {
+                assert!(apart(name_at.center().y, control_at.center().y) < 2., "{name}: {name_at:?} and {control_at:?}");
+            }
+        }
+    }
+}
