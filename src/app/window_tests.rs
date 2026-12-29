@@ -1884,3 +1884,24 @@ fn a_slow_file_history_opens_later_unless_something_else_was_opened() {
         });
     }
 }
+
+#[test]
+fn settings_stay_beside_the_source_only_for_a_program_in_its_build_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let program = |folder: &str| {
+        let path = root.join(folder).join("GitScylla.app/Contents/MacOS/GitScylla");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        path
+    };
+    std::fs::create_dir(root.join("app")).unwrap();
+    std::fs::write(root.join("app/Cargo.toml"), "[package]\nname = \"GitScylla\"\n").unwrap();
+    assert_eq!(source_dir_of(&program("app/target/release")), Some(root.join("app")));
+    assert_eq!(source_dir_of(&program("Applications")), None);
+    // Another project's build folder is not ours to write to.
+    std::fs::create_dir(root.join("other")).unwrap();
+    std::fs::write(root.join("other/Cargo.toml"), "[package]\nname = \"other\"\n").unwrap();
+    assert_eq!(source_dir_of(&program("other/target/release")), None);
+    assert_eq!(source_dir_of(&root.join("app/target/missing")), None);
+}

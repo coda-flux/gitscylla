@@ -4,7 +4,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 echo "==> Building GitScylla (release)..."
+# Error messages in the program name source files. Without this they would include the home folder
+# of whoever builds it. The flags are separated by a character that no path contains.
+SEP=$'\x1f'
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/build${SEP}--remap-path-prefix=${CARGO_HOME:-${HOME}/.cargo}=/cargo${SEP}--remap-path-prefix=$(pwd)=/gitscylla"
 cargo build --release
+if grep -qaF "${HOME}/" "target/release/GitScylla"; then
+    echo "Error: the program contains the path of your home folder." >&2
+    exit 1
+fi
 
 APP_NAME="GitScylla"
 VERSION="0.1.0"

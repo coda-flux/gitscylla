@@ -1728,11 +1728,20 @@ fn session_file_path() -> std::path::PathBuf {
     DIR.with(|dir| dir.path().join("session.json"))
 }
 
+/// The source folder of a program that is still in its build folder. This is found while running,
+/// because a path that is compiled in would name the person who built the app.
+fn source_dir_of(program: &std::path::Path) -> Option<std::path::PathBuf> {
+    let program = program.canonicalize().ok()?;
+    let target = program.ancestors().find(|dir| dir.file_name().is_some_and(|name| name == "target"))?;
+    let source = target.parent()?;
+    let is_ours = std::fs::read_to_string(source.join("Cargo.toml")).is_ok_and(|text| text.contains("name = \"GitScylla\""));
+    is_ours.then(|| source.to_path_buf())
+}
+
 #[cfg(not(test))]
 fn session_file_path() -> std::path::PathBuf {
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    if manifest_dir.exists() {
-        return manifest_dir.join("session.json");
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| source_dir_of(&exe)) {
+        return dir.join("session.json");
     }
     if let Some(dir) = platform::app_data_dir() {
         let _ = std::fs::create_dir_all(&dir);
