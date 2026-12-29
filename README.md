@@ -40,3 +40,7 @@ The vendored GPUI includes a frame capture extension. To save a PNG of the curre
 - Merge and pull requests, pipelines, workflow runs, and issues open as tabs next to your repository tabs instead of popups. Close them with their × button, a middle-click, or Cmd+W (Ctrl+W on Linux and Windows). AI explanations, reviews and answers also open in a tab, which comes back when you reopen GitScylla. **Past Answers** lists the last 50. They are kept in a file on your computer, and you can delete each one. On macOS and Linux only your user account can read the file; on Windows it has the permissions of your user profile folder.
 
 Session state is stored in `session.json` while the app is still in the `target` folder where it was built. Anywhere else, such as in Applications, the app uses `~/Library/Application Support/GitScylla/session.json`.
+
+## License
+
+GitScylla is available under the [MIT License](LICENSE). The libraries in `vendor` keep their own licenses, which are in their folders: `gpui` (Apache 2.0, changed for GitScylla), `xattr` (MIT or Apache 2.0), and `yoke-derive` (Unicode 3.0).
